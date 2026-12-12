@@ -169,6 +169,14 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
 
 ### Phase 1 — Contracts, capabilities and migration
 
+The full Ubuntu Release run at `5e467e721` passed 203 tests with two
+skips. Windows Release at `134ee0b30` passed 207 with two skips and one
+failure. Both skipped `editor-grammars` and `perf-gate-timed`. The Windows
+reactor test in `conformance-2` returned 45 instead of 44. After the
+test fix at `b08bb5cee`, Windows passed 11 targeted tests at `4cd9dd800`,
+including the failed shard. Both [hosted Linux Fast jobs](https://github.com/willramanand/crux/actions/runs/49033410288)
+passed at `d34ae592e`. Full runs on the integrated changes remain pending.
+
 - [ ] L6.7 Cairn `da9038380` evaluates implicit returns and the rejected last-use proposal.
       The [Windows F4 trial](https://github.com/willramanand/crux/blob/main/docs/architecture/inference-principle-evaluation.md)
       at `917ea7839` matched work counts and met the 5% borrow-heavy time budget. Contention and spread left
@@ -183,10 +191,11 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
       search patterns, rewrite, diagnostic and verification.
 - [ ] L3.3 Through cairn `dcb6ccf7b`, optional JSON 1.2 reports support compiler suggestions
       for consuming arguments. Editors can show loan origins and offer the suggested `move`
-      for review. Both shared reborrow cases now pass. All 300 fast seeds agreed with the model.
-      The slow tier had 27 disagreements in 20,000 seeds. Neither tier had an unsound acceptance.
+      for review. Both shared reborrow cases now pass. Ubuntu at `5e467e721` matched all 300 fast
+      seeds. The slow model had 27 disagreements in 20,000 seeds, four imprecise and 23
+      over-strict. Neither tier had an unsound acceptance.
       The [A7 replay](https://github.com/willramanand/crux/blob/main/docs/architecture/diagnostics-a7.md)
-      passed `--require-complete` on Windows (`424ca4965`) and Ubuntu (`89336185a`).
+      passed `--require-complete` on Windows (`4cd9dd800`) and Ubuntu (`5e467e721`).
       Both `check` and `build` reported the same 17 errors across 16 programs. All 17 met the
       criteria. The p02 move needs review and leaves a separate error. Only the p14 import
       is mechanical. It still requires review because other modules can define the same name.
@@ -194,7 +203,9 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
       and advice. Editor hover and `clynx explain` share tested examples for E0202, E0901
       and E0902. Windows review confirmed unchanged short output and JSON 1.1 on all 16
       programs. At `5e467e721`, editor actions for E0101, E0110, E0111 and E0412 use typed subjects
-      from the checker. Replace English message parsing for E0301, E0830, E0601 and E0102. Verify
+      from the checker. Through `7280c87c8`, E0301, E0830 and E0601 also use checker facts.
+      Independent review applied 27 edits and rechecked each without errors, including
+      `try` edits that preserve precedence. Replace English message parsing for E0102. Verify
       JSON and editor actions per code and compare direct, cached, daemon and project reports.
 - [ ] L11.2 Use L3.3 fixes in `clynx fix --migrate <id|all>`. Show a diff by default. Test every mechanical
       rewrite and point judgment calls to the guide.
@@ -217,8 +228,15 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
       revision. Offline Fast tests found no broken Markdown links or unresolved decisions.
 - [ ] L6.6 Standardize user-facing names on Clynx across binaries, environment, cache paths, schemas and
       messages. Document prior aliases and test output.
-- [ ] LC1 Replace duplicated type queries with one capability computation, a fixpoint for cycles and
-      per-generic formulas. Serialize the result. Check unchanged verdicts and linear work on p06.
+- [ ] LC1 Copy and cleanup share storage rules at `880ca36bd`. At `a45eba9c5` the
+      [signature solver](https://github.com/willramanand/crux/blob/main/docs/architecture/capability-derivation.md#settling-signatures)
+      settles nominal traits by strongly connected component. In isolation the solver
+      matched all 682 Windows Release reports. The integrated revision preserved all 682
+      verdicts. One JSON 1.2 report gained the intended E0830 safety information. All 28
+      focused reports matched. Five CTests and 24 compiler, editor and project tests passed.
+      Extend the solver to instances created in bodies, structural proofs and generic
+      formulas. Serialize capabilities and compare hydrated results with clean builds.
+      Require unchanged verdicts and linear work on p06.
 - [ ] LC3 Add `impl not X` and diagnose redundant unsafe assertions. Migrate phantom fields, correct MySql
       safety docs and show explicit opt-outs in E0863.
 - [ ] LC4a After LC3, audit unsafe containers, erased owners and handoffs for escapes, drop order, affinity
