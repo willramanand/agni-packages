@@ -26,8 +26,8 @@ diagnostic numbers and specification text still require review.
 **Decision status.** All twelve decisions LD-030–041 were resolved on 2026-12-12. The checkboxes below
 track implementation. Prototype, measurement and deferral decisions retain their stated limits.
 
-**Order.** L-DX.2 shipped early under revised LD-031. Finish the bug sweep (L3.7), measure
-clean builds (L1.1) and compiler work (L4.1) on quiet hosts, and investigate parallel edit time (L3.4).
+**Order.** L-DX.2 shipped early under revised LD-031. Finish equality and `void` storage checks
+in L3.7, then run the full Windows and Linux suites on the integrated compiler before closing Phase 0.
 G2.7 (`feat/g2.7-p1-deferred-assert`), weft and the std gap sweep stay paused during the language phase.
 
 **Review.** Run up to three builder lanes in separate worktrees. An independent reviewer checks each
@@ -43,8 +43,8 @@ Vortex for new inference or checking unless a task specifies another limit.
 
 ### Phase 0 — Correctness and baselines
 
-At cairn [`19354c40d`](https://github.com/willramanand/crux/commit/19354c40dd233aaad7fffc33d1bf9cd4bae1cb48),
-**18 of 22 Phase 0 items are complete.** Full suite results apply to
+At cairn [`b63415b31`](https://github.com/willramanand/crux/commit/b63415b318045ab0d971f12299286edf66f078bb),
+**21 of 22 Phase 0 items are complete.** Only L3.7 remains open. Full suite results apply to
 the named revisions. See the [detailed roadmap](https://github.com/willramanand/crux/blob/main/docs/architecture/language-simplification-roadmap.md)
 for design notes and the [migration guide](https://github.com/willramanand/crux/blob/main/docs/migration/language.md) for source changes.
 
@@ -64,8 +64,8 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
       deterministic debug outputs (`56b7f15e7`) and the SMTP aggregate `match` return correction (`aa3462387`).
 - [x] L0.1 follow-up. Windows Release at `4007a0887` passed 203 tests in 2,711.58 s with zero failures
       and two skips. The run included `bench-builds` after the cleanup fix (`ae11a674c`) and HTTP
-      shutdown after the readiness fix (`2978543d4`). Windows Release at `3bf981d8c` also passed
-      203 tests with zero failures and two skips.
+      shutdown after the readiness fix (`2978543d4`). Windows Release at `3bf981d8c` and `ed14cdf4b`
+      also passed 203 tests each with zero failures and two skips.
 - [x] L0.2 Native Linux at `961fa087e` passed 198 tests with zero failures. Only `editor-grammars` and
       `perf-gate-timed` skipped. Linux stages eleven vendors offline with platform-specific SQLite
       imports and Linux c-ares configuration.
@@ -75,15 +75,17 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
       failures at [`27862a816`](https://github.com/willramanand/crux/actions/runs/48975371436).
       After fixes `6397d308d` and `4007a0887`, both versions passed at
       [`317aa0c70`](https://github.com/willramanand/crux/actions/runs/48980956421) and
-      [`90106e600`](https://github.com/willramanand/crux/actions/runs/48982594368). Add macOS later.
-- [ ] L1.1 Cairn `233be4ff5` covers the 378 previously missed Windows build inputs. Ninja audits check
+      [`90106e600`](https://github.com/willramanand/crux/actions/runs/48982594368). Both passed again
+      at [`43455a6f0`](https://github.com/willramanand/crux/actions/runs/48997609625) after
+      `a6891d999` restored the E0102 link to Conversions. Add macOS later.
+- [x] L1.1 Cairn `233be4ff5` covers the 378 previously missed Windows build inputs. Ninja audits check
       both tools against the build graph and dependency records. Compiler edits changed the ID and a std
       comment left it unchanged. Through `2db395c74` the driver verifies the selected compiler and the
       daemon rejects requests from another build. Targeted Windows Release and Linux Debug tests passed
       for matching pairs and equal-size, equal-timestamp swaps at the same path, including a forced
-      shared socket. At `90106e600`, a one-source edit rebuilt in 7.02 s and an unchanged build took
-      0.055 s. Repeat the clean build on a quiet host because other builds overlapped. See cairn
-      `docs/architecture/build-identity.md`.
+      shared socket. Separate quiet Windows trials at `90106e600` took 73.448 s for a clean build,
+      7.020 s for one source edit and 0.055 s unchanged. See `docs/architecture/build-identity.md`
+      in cairn `9615599fa`.
 - [x] L1.3 Cairn `8d34b17e7` made the diagnostic registry authoritative. Lint, code splits and fixtures
       through `05fae0052` distinguish generic admission, builtin arity, ambiguous borrow origins, unsupported
       partial moves and formatter refusals. The scan fell from 62 internal references to zero.
@@ -97,10 +99,11 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
 - [x] DF.4b. Ordinary checking rejects abandoned `<linear T>` values in generic bodies (`98aae0a4e`).
 - [x] Hidden `Result` checks through `3a5f42aab` report E0301 at the offending `Holder<T>.finish` call.
       See L3.7 for associated type projections.
-- [ ] L-OWN.1 (L3.4) Cairn `4c2ca1c68` includes generic scope and snapshot fixes. df5b and p07 pass.
-      The probe snapshot grew 15.2%. Across seven quiet Vortex edit pairs per mode, median CPU and
-      wall time ratios were 1.0044 and 1.0141 in parallel, 1.0053 and 1.0097 in serial. Investigate
-      the parallel wall time increase of 1.41%, above the 1% budget.
+- [x] L-OWN.1 (L3.4) Cairn `4c2ca1c68` includes generic scope and snapshot fixes. df5b and p07 pass.
+      The probe snapshot grew 15.2%. Median wall time rose 1.41% in the first seven quiet parallel
+      edit pairs. The next 21 pairs had a median wall time ratio of 0.9935.
+      All 28 together met the 1% budget with median wall and CPU ratios of 0.9958 and 1.0015
+      (`9615599fa`).
 - [x] LC2 (part of L9.1) Declaration checks cover the reserved std root, literals, builtins, task
       and interface roles, reflection bounds and descriptors (`a494b880d`), ranges and flags
       (`848d49cd0`), `Bencher`, `Vec3A` and `Mat3` (`e970f8df0`), architecture and SIMD
@@ -120,8 +123,13 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
       in normal and forced builds (`99daae13f`). Diagnostics through `119c5bbdd` explain deferred
       field loans and identify a single callback whose inferred `void` result would occupy a field in
       the returned struct. Typed SQL decoders reject hidden fields with E0835 (`2c20516f7`).
-      Finish the A2/A8 cases, including `void` storage inside a nested generic body where
-      checking succeeds but building reports E0102. Test exact diagnostics and negative controls.
+      Imported constants can receive method calls (V-024, `e52dec6f8`). Shared references to
+      borrowed records keep their loans across generic wrappers (`b5d1e9a68`). The s26 regression
+      passes with explicit `&*` reborrows. Its original variant still needs L-DX.1. Direct calls
+      through `&&I` work (`43455a6f0`). Tests cover target-specific ABI imports and E0611 for
+      conflicting `bind` declarations (`3246ccd95`). Finish the `Eq` requirement of `ops::Order`
+      and reject `void` storage in nested generic bodies and composite fields during checking.
+      Compare normal and forced checks with builds and verify exact diagnostics.
 - [x] L6.3 Cairn `b7fa908a1` selects ABI imports by target, checks interface `@fails` tags and documents
       public APIs without changing visibility. `doc-examples-std` passed natively on Windows `888abafd9`
       and Linux `993d1b926`.
@@ -130,26 +138,30 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
 - [x] L-DX.10 Cairn `f71f36773` added 27 scenarios and 22 variants. Keep all 49 fixtures and update exit
       and diagnostic expectations with each fix. s09 now lowers on both backends and s19 accepts a
       handled fallible task.
-- [ ] L4.1 Object counters through `74cc9e17a` distinguish reused bytes, digest hits and streamed bytes.
+- [x] L4.1 Object counters through `74cc9e17a` distinguish reused bytes, digest hits and streamed bytes.
       One-body 10k edits had 20 hits and zero streamed bytes on both hosts. Summary metrics through
       `7ce0eabbe` explain the first blocking effect in `--explain-cache` and cover all seven A6 probes.
       Counters through `19354c40d` split checked bodies, borrow runs, requested and new instances,
-      and partition keys by std and user code. On the 24-module Windows Vortex fixture two edits
-      each raised user instances from 93 to 94. Each restore returned to 93. Std stayed at 13.
-      Record quiet Windows and Linux baselines for default, fastest edit and new-instance builds.
+      and partition keys by std and user code. Cairn `9615599fa` records quiet Windows and Linux
+      baselines for development and resident profiles on 1,500 synthetic Vortex modules.
+      Adding a specialization raised the instance count from 5,825 to 5,826. Restoring the source
+      returned it to 5,825. This edit and the one-body edit each required about 98% of cold borrow work.
 
 Leave phase 0 with both suites green, known false accepts closed and L4.1 measurements recorded.
 
 ### Phase 1 — Contracts, capabilities and migration
 
-- [ ] L6.7 After user approval, add the Complexity and Inference Principle, criteria F1–F8 and the
-      Inference-Publication Rule to the spec. Test the criteria on a fix and a rejected feature.
-- [ ] L11.1 The guide in cairn `docs/migration/language.md` started with L0.4. Add an entry with every
+- [ ] L6.7 Cairn `da9038380` evaluates implicit returns and the rejected last-use proposal.
+      F4 performance evidence remains open. After user approval, add the Complexity and Inference
+      Principle, criteria F1–F8 and the Inference-Publication Rule to the spec.
+- [ ] L11.1 The guide in cairn `docs/migration/language.md` started with L0.4. Through `76359aa13`
+      it covers Phase 0 ownership and callback changes. Add an entry with every
       breaking commit. Record ID, revision, reason, old and new examples, search patterns, rewrite,
       diagnostic and verification.
-- [ ] L3.3 Give diagnostics a kind, rule, origins and fixes. Distinguish a demonstrated conflict (E0202)
-      from insufficient proof (E0902). Offer a legal rewrite and `clynx explain`. Test JSON and LSP actions,
-      replace message parsing and reduce conservative borrow-model failures from two to zero.
+- [ ] L3.3 Cairn `b63415b31` proposes a design. Implement diagnostic kinds, rules, origins and fixes.
+      Distinguish a demonstrated conflict (E0202) from insufficient proof (E0902). Offer a legal
+      rewrite and `clynx explain`. Test JSON and LSP actions, replace message parsing and reduce
+      conservative borrow-model failures from two to zero.
 - [ ] L11.2 Use L3.3 fixes in `clynx fix --migrate <id|all>`. Show a diff by default. Test every mechanical
       rewrite and point judgment calls to the guide.
 - [ ] L11.3 Write `docs/migration/AGENT-BRIEF.md` with a self-contained checklist for pinning the toolchain,
