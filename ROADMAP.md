@@ -170,11 +170,16 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
 ### Phase 1 — Contracts, capabilities and migration
 
 - [ ] L6.7 Cairn `da9038380` evaluates implicit returns and the rejected last-use proposal.
-      F4 performance evidence remains open. After user approval, add the Complexity and Inference
-      Principle, criteria F1–F8 and the Inference-Publication Rule to the spec.
+      The [Windows F4 trial](https://github.com/willramanand/crux/blob/main/docs/architecture/inference-principle-evaluation.md)
+      at `917ea7839` matched work counts and met the 5% borrow-heavy time budget. Contention and spread left
+      the 1% edit budget unresolved. Repeat the paired edits on a quiet host. After user approval, add the
+      Complexity and Inference Principle, criteria F1–F8 and the Inference-Publication Rule to
+      the spec.
 - [ ] L11.1 The [migration guide](https://github.com/willramanand/crux/blob/main/docs/migration/language.md)
       covers Phase 0 ownership and callback changes through `76359aa13` and capability schema 2.0
-      through `3e7c965b4`. Record each break with its ID, revision, reason, old and new examples,
+      through `3e7c965b4`. It also covers closure return origins and checks after calls with empty borrow
+      sources. Through `43c61ddb9`, the checker distinguishes the selected field from a mutable sibling.
+      Record each break with its ID, revision, reason, old and new examples,
       search patterns, rewrite, diagnostic and verification.
 - [ ] L3.3 Through cairn `dcb6ccf7b`, optional JSON 1.2 reports support compiler suggestions
       for consuming arguments. Editors can show loan origins and offer the suggested `move`
@@ -188,7 +193,8 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
       Through `bd2f9c660`, rich output and explicit `--diagnostic-style=plain` show origins
       and advice. Editor hover and `clynx explain` share tested examples for E0202, E0901
       and E0902. Windows review confirmed unchanged short output and JSON 1.1 on all 16
-      programs. Replace English message parsing in editor actions for eight codes. Verify
+      programs. At `5e467e721`, editor actions for E0101, E0110, E0111 and E0412 use typed subjects
+      from the checker. Replace English message parsing for E0301, E0830, E0601 and E0102. Verify
       JSON and editor actions per code and compare direct, cached, daemon and project reports.
 - [ ] L11.2 Use L3.3 fixes in `clynx fix --migrate <id|all>`. Show a diff by default. Test every mechanical
       rewrite and point judgment calls to the guide.
