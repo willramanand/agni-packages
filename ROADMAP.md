@@ -26,8 +26,8 @@ diagnostic numbers and specification text still require review.
 **Decision status.** All twelve decisions LD-030–041 were resolved on 2026-12-12. The checkboxes below
 track implementation. Prototype, measurement and deferral decisions retain their stated limits.
 
-**Order.** L-DX.2 shipped early under revised LD-031. Finish equality and `void` storage checks
-in L3.7, then run the full Windows and Linux suites on the integrated compiler before closing Phase 0.
+**Order.** L-DX.2 shipped early under revised LD-031. Phase 1 is active. Work on structured
+diagnostics (L3.3) and executable examples for documented limits (L6.2) can proceed in parallel.
 G2.7 (`feat/g2.7-p1-deferred-assert`), weft and the std gap sweep stay paused during the language phase.
 
 **Review.** Run up to three builder lanes in separate worktrees. An independent reviewer checks each
@@ -43,10 +43,23 @@ Vortex for new inference or checking unless a task specifies another limit.
 
 ### Phase 0 — Correctness and baselines
 
-At cairn [`b63415b31`](https://github.com/willramanand/crux/commit/b63415b318045ab0d971f12299286edf66f078bb),
-**21 of 22 Phase 0 items are complete.** Only L3.7 remains open. Full suite results apply to
-the named revisions. See the [detailed roadmap](https://github.com/willramanand/crux/blob/main/docs/architecture/language-simplification-roadmap.md)
+**All 22 Phase 0 items are complete** at cairn
+[`87ffbf68d`](https://github.com/willramanand/crux/commit/87ffbf68db1af5cc7dadad92185ea1c6c8692ddf).
+See the [detailed roadmap](https://github.com/willramanand/crux/blob/main/docs/architecture/language-simplification-roadmap.md)
 for design notes and the [migration guide](https://github.com/willramanand/crux/blob/main/docs/migration/language.md) for source changes.
+
+The TLS test waits for server acceptance, the Unix socket test checks EOF after write shutdown
+with both streams open, and the DNS test waits for UDP dispatch before timing cancellation.
+Whether a Windows read can race with shutdown remains a separate question.
+
+At [`cfa524890`](https://github.com/willramanand/crux/actions/runs/49005577683), both hosted Linux jobs passed.
+Full CTest runs excluded the `debugger-ext` and `perf-target` labels. Both hosts skipped
+`editor-grammars` and `perf-gate-timed`. Windows passed 203 tests with zero failures in 2,822.65 s.
+Ubuntu passed 197 tests with one failure in 2,854.18 s. A 1.62-second clock correction on WSL
+exposed a fixed sleep in the library cache test. The unchanged test passed three isolated reruns
+and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py` changed in
+`87ffbf68d`. The test now waits for the archive to reach the required age. All three
+`project-tool` shards and `work-dirs` passed on Windows in 185.76 s and on Ubuntu in 56.20 s.
 
 - [x] L0.4 Retired the Clynx frontend, bootstrap, `--frontend` and comparison tools in cairn `8747b17a8`.
       Verified archive tag `frontend-cx-final` at `16a3fbaf5`. The original 550 cases matched.
@@ -115,7 +128,7 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
 - [x] L10.11a The reactor timer heap through `4932f0084` preserves Windows wakes during mixed waits.
       Focused Windows and Linux tests completed 1,000 concurrent deadlines and 10,000 sleeps.
       Raw Windows wait handles remain capped. Custom reactors need `register_timer` and `waker`.
-- [ ] L3.7 (includes L-DX.5) Earlier fixes covered terminating matches, s09, lookup and s19. New fixes
+- [x] L3.7 (includes L-DX.5) Earlier fixes covered terminating matches, s09, lookup and s19. New fixes
       cover callable `fails`, `own` type arguments, closure results and E0414 through `6e83b5346`,
       wildcard matches and nested cleanup through `a7c75b8cd`, and forced `iter::count` and
       `PgConn.copy_in` loan checks through `053946363`. The checker follows projected results
@@ -127,9 +140,12 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
       borrowed records keep their loans across generic wrappers (`b5d1e9a68`). The s26 regression
       passes with explicit `&*` reborrows. Its original variant still needs L-DX.1. Direct calls
       through `&&I` work (`43455a6f0`). Tests cover target-specific ABI imports and E0611 for
-      conflicting `bind` declarations (`3246ccd95`). Finish the `Eq` requirement of `ops::Order`
-      and reject `void` storage in nested generic bodies and composite fields during checking.
-      Compare normal and forced checks with builds and verify exact diagnostics.
+      conflicting `bind` declarations (`3246ccd95`). Nested generic bodies and composite fields
+      reject `void` storage with E0102 in normal and forced checks, builds and warm imports
+      (`7aae9c7b4`). The checker identifies the callback by its result slot. In s06, `ops::Order`
+      supplies `Eq<Self>`. Each conditional specialization checks its own equality operands
+      after substitution (`e99359f8d`). Snapshot v13 stores each conformance with its conditions
+      and rejects v12. Changes to a public operand invalidate callers.
 - [x] L6.3 Cairn `b7fa908a1` selects ABI imports by target, checks interface `@fails` tags and documents
       public APIs without changing visibility. `doc-examples-std` passed natively on Windows `888abafd9`
       and Linux `993d1b926`.
@@ -146,8 +162,6 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
       baselines for development and resident profiles on 1,500 synthetic Vortex modules.
       Adding a specialization raised the instance count from 5,825 to 5,826. Restoring the source
       returned it to 5,825. This edit and the one-body edit each required about 98% of cold borrow work.
-
-Leave phase 0 with both suites green, known false accepts closed and L4.1 measurements recorded.
 
 ### Phase 1 — Contracts, capabilities and migration
 
