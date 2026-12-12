@@ -11,6 +11,10 @@ registry (`cairn/docs/manual/02-toolchain.md:214`).
 
 ## L — language + compiler (active since 2026-12-11)
 
+Start with the [language handoff](https://github.com/willramanand/crux/blob/main/docs/architecture/language-handoff.md)
+for phase goals, decision boundaries and exit checks. Each checkbox below has the same ID as its detailed
+roadmap row. The initial review publication is outside the eight phase counts.
+
 - [x] Publish the seven review documents and eight evidence notes in cairn `23ef6691c`. The review builds
       on the external assessment of `16a3fbaf5`. See `cairn/docs/architecture/language-review-summary.md`,
       `language-simplification-roadmap.md` for task details and gates, and `language-decision-ledger.md` for decisions.
@@ -69,13 +73,13 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
       Clean Release builds of `cruxc` and `crux` took 77.18 s before and 36.67 s after (one sample each).
       Windows CTest recorded 171 passes, 26 failures and 2 skips. Every failure reproduced on the baseline
       or passed on retry.
-- [x] L0.4 follow-up. Cairn `3aa975caf` covers temporary shared borrows, `char` equality and ordering,
+- [x] L0.4a Frontend follow-up. Cairn `3aa975caf` covers temporary shared borrows, `char` equality and ordering,
       and closure scope in sealed methods from `aff30bc0b`. The parser test passed. All three focused
       cases passed on both fast and LLVM backends.
 - [x] L0.1 Windows Release at cairn `888abafd9` passed 200 tests with zero failures. Only `editor-grammars`
       and `perf-gate-timed` skipped. Both df5b shards and `doc-examples-std` passed. Baseline fixes include
       deterministic debug outputs (`56b7f15e7`) and the SMTP aggregate `match` return correction (`aa3462387`).
-- [x] L0.1 follow-up. Windows Release at `4007a0887` passed 203 tests in 2,711.58 s with zero failures
+- [x] L0.1a Windows follow-up. Windows Release at `4007a0887` passed 203 tests in 2,711.58 s with zero failures
       and two skips. The run included `bench-builds` after the cleanup fix (`ae11a674c`) and HTTP
       shutdown after the readiness fix (`2978543d4`). Windows Release at `3bf981d8c` and `ed14cdf4b`
       also passed 203 tests each with zero failures and two skips.
@@ -107,10 +111,10 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
       preserves Transfer checks. Rhift `809023cf` marks five frame loops `@task::local`.
 - [x] L10.0b Through `8e8acdc7e`, cancellation requires rollback for live linear values before polling
       and at each suspension. Tests check exactly one rollback and storage limits after frame layout.
-- [x] List cleanup through `f64dcaa6d` destroys initialized slots in place. Forced instance rechecking
+- [x] L10.0b-list List cleanup through `f64dcaa6d` destroys initialized slots in place. Forced instance rechecking
       now passes for `ArrayList.drop_range_and_free`.
-- [x] DF.4b. Ordinary checking rejects abandoned `<linear T>` values in generic bodies (`98aae0a4e`).
-- [x] Hidden `Result` checks through `3a5f42aab` report E0301 at the offending `Holder<T>.finish` call.
+- [x] DF.4b Ordinary checking rejects abandoned `<linear T>` values in generic bodies (`98aae0a4e`).
+- [x] L10.0b-result Hidden `Result` checks through `3a5f42aab` report E0301 at the offending `Holder<T>.finish` call.
       See L3.7 for associated type projections.
 - [x] L-OWN.1 (L3.4) Cairn `4c2ca1c68` includes generic scope and snapshot fixes. df5b and p07 pass.
       The probe snapshot grew 15.2%. Median wall time rose 1.41% in the first seven quiet parallel
@@ -273,7 +277,7 @@ then target subsecond edits. Verify every step against clean builds on Vortex, c
 - [ ] L4.9 Extend checked snapshots to packages after L4.2–4.4 and L-OWN.8. Validate each hydrated field.
 - [ ] L4.10 Parallelize body checking with `BodyResult`. Verify identical output at one and many workers under TSan.
 - [ ] L1.4 Generate `--emit-deps` from the no-op manifest after L1.1. Cover every opened input.
-- [ ] Daemon follow-up to L0.4. Restore warm parsed AST reuse lost with the retired codec. Measure reparsing
+- [ ] L0.4-daemon Daemon follow-up to L0.4. Restore warm parsed AST reuse lost with the retired codec. Measure reparsing
       first, then test a bounded C++ codec for complete round trips, invalidation and safe rejection of malformed data.
 
 ### Phase 4 — Callables and cleanup
@@ -293,7 +297,7 @@ then target subsecond edits. Verify every step against clean builds on Vortex, c
       and reject incomplete linear fields.
 - [ ] L-DX.3 Derive Eq, Hash and Order through opt-in `const for` defaults. Test missing field capabilities.
 - [ ] L-DX.6 After LC4a, test owned interface values and `std::any` downcasts for single drop and Transfer safety.
-- [ ] LD-035 Make `BufWriter` linear. On failure, `finish` must return the writer and unwritten tail.
+- [ ] LD-035 (D4.6) Make `BufWriter` linear. On failure, `finish` must return the writer and unwritten tail.
       Provide explicit `abort`. Prevent implicit retries on error, cancellation or drop. Test short writes
       and flush failures. Document durability separately from completion.
 - [ ] L7.6 Teach callback lifetimes, allocation and dispatch. Back the design §8 cleanup matrix with traces.
@@ -353,7 +357,7 @@ G5.1 follows L10 when std work resumes.
       (LD-036). Test the losing borrow and a repeatedly ready peer.
 - [ ] L10.6b After L10.5, add `async let` children within the frame. Test loan conflicts, drops at
       every state and allocation counts.
-- [ ] L10.6c Add groups, operation paths and the local ready queue. Test cross-thread wakes under TSan.
+- [ ] L10.6c After L10.5, add groups, operation paths and the local ready queue. Test cross-thread wakes under TSan.
 - [ ] L10.7 Propagate cancellation through `Cx.scope`, root and leaf operations, deadlines, shields and checkpoints.
       Trace cancellation before polling, at each suspension, after partial moves, during `try` and after completion.
 - [ ] L10.8 Shield `defer await` within an executor grace period. Test TLS close notification, synchronous
@@ -361,7 +365,7 @@ G5.1 follows L10 when std work resumes.
 - [ ] L10.9 Reject guards and thread-affine tokens across suspension with `@task::not_across_await` and E0923.
 - [ ] L10.10 Prototype lending Fn with operations tied to the borrowed environment and reject overlapping
       mutable calls. Test reuse after the loan ends. Consider AsyncFn only for demonstrated gaps (LD-037).
-      Async interface methods, explicitly boxed recursion, async main and streams remain proposed.
+      Async interface methods, async closures, explicitly boxed recursion, async main and streams remain proposed.
       Keep generators experimental until streams can share their implementation. Compare frame layouts and
       cleanup at each suspension (LD-030).
 - [ ] L10.11 (L10.11b–d) Move blocking work and DNS off polling threads. Test channel and job wakeups, bounded
@@ -384,8 +388,9 @@ G5.1 follows L10 when std work resumes.
       u8 ASCII imports, long-line formatting and lockfile line endings. Verify repeatability.
 - [ ] L8.2 Measure redundant `discard` use before adding a lint. Test silenced names.
 - [ ] L8.3 Round-trip pointer type arguments through fmt-cx twice without drift.
-- [ ] L11.4 Run the agent pack on clynx-packages, veyl, rhift and vortex-crux in order. Build and test each.
+- [ ] L11.4 Validate the agent pack on clynx-packages, veyl, rhift and vortex-crux in order. Build and test each.
       Repair guide and fix-it gaps before continuing. Include ProjectThoth only if requested.
+      Then inventory and migrate all Clynx packages before resuming framework or library work under Order.
 
 **Long term.** L-SH revisits a single deliberate Clynx port from `frontend-cx-final` after the specification
 is stable and L is complete. Reconsider async destructors only with G5.1 evidence after L10.8. Splitting
