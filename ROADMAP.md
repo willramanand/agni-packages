@@ -26,8 +26,8 @@ diagnostic numbers and specification text still require review.
 **Decision status.** All twelve decisions LD-030–041 were resolved on 2026-12-12. The checkboxes below
 track implementation. Prototype, measurement and deferral decisions retain their stated limits.
 
-**Order.** L-DX.2 shipped early under revised LD-031. Phase 1 is active. Work on structured
-diagnostics (L3.3) and executable examples for documented limits (L6.2) can proceed in parallel.
+**Order.** L-DX.2 shipped early under revised LD-031. Phase 1 is active. Finish structured
+diagnostics (L3.3) before using compiler edits for automatic migrations (L11.2).
 G2.7 (`feat/g2.7-p1-deferred-assert`), weft and the std gap sweep stay paused during the language phase.
 
 **Review.** Run up to three builder lanes in separate worktrees. An independent reviewer checks each
@@ -168,23 +168,33 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
 - [ ] L6.7 Cairn `da9038380` evaluates implicit returns and the rejected last-use proposal.
       F4 performance evidence remains open. After user approval, add the Complexity and Inference
       Principle, criteria F1–F8 and the Inference-Publication Rule to the spec.
-- [ ] L11.1 The guide in cairn `docs/migration/language.md` started with L0.4. Through `76359aa13`
-      it covers Phase 0 ownership and callback changes. Add an entry with every
-      breaking commit. Record ID, revision, reason, old and new examples, search patterns, rewrite,
-      diagnostic and verification.
-- [ ] L3.3 Cairn `b63415b31` proposes a design. Implement diagnostic kinds, rules, origins and fixes.
-      Distinguish a demonstrated conflict (E0202) from insufficient proof (E0902). Offer a legal
-      rewrite and `clynx explain`. Test JSON and LSP actions, replace message parsing and reduce
-      conservative borrow-model failures from two to zero.
+- [ ] L11.1 The [migration guide](https://github.com/willramanand/crux/blob/main/docs/migration/language.md)
+      covers Phase 0 ownership and callback changes through `76359aa13` and capability schema 2.0
+      through `3e7c965b4`. Record each break with its ID, revision, reason, old and new examples,
+      search patterns, rewrite, diagnostic and verification.
+- [ ] L3.3 Through cairn `dcb6ccf7b`, optional JSON 1.2 reports support compiler suggestions
+      for consuming arguments. Editors can show loan origins and offer the suggested `move`
+      for review. Both shared reborrow cases now pass. All 300 fast seeds agreed with the model.
+      The slow tier had 27 disagreements in 20,000 seeds. Neither tier had an unsound acceptance.
+      The [A7 replay](https://github.com/willramanand/crux/blob/main/docs/architecture/diagnostics-a7.md)
+      through `f980035be` recorded 17 errors across 16 programs. Ten met the criteria and
+      `--require-complete` reports seven gaps. Finish distinguishing conflicts from insufficient
+      proof, provide rewrites and `clynx explain`, test JSON and LSP actions and replace message parsing.
 - [ ] L11.2 Use L3.3 fixes in `clynx fix --migrate <id|all>`. Show a diff by default. Test every mechanical
       rewrite and point judgment calls to the guide.
 - [ ] L11.3 Write `docs/migration/AGENT-BRIEF.md` with a self-contained checklist for pinning the toolchain,
       applying fixes in order, building, resolving remaining guide IDs, testing and reporting gaps. Try it on one package.
-- [ ] L6.2 Pair each documented limitation with `expect-error`. Resolve A7 contradictions about `i128`,
-      ArrayList Transfer, return origins, defaults, destructors, README support claims, stage tables and encoding.
-- [ ] L2.3 (L6.1) Map features to compiler stages, snapshots, LSP, diagnostics and passing positive and negative
-      tests in `features.toml`. Generate capabilities JSON, README and spec status tables. Separate edition,
-      compiler version, target, minimum version and feature status. Mark `gen fn` experimental (LD-030).
+- [x] L6.2 Through cairn `113217fe9`, the manual runner checks marked limitations against
+      `expect-error`. Corrections cover `i128`, `ArrayList` transfer, return origins, defaults,
+      destructors, README support claims, stage tables and encoding. Windows passed all 34 new
+      examples. Ubuntu passed 508 of 515 examples with seven existing exclusions. A chapter 12
+      link broke the hosted site build at `3e7c965b4`. After the fix the site passed locally
+      on Windows and Ubuntu.
+- [x] L2.3 (L6.1) Cairn `4e752f1ad` and `405cd3e72` use [features.toml](https://github.com/willramanand/crux/blob/main/features.toml)
+      to map features to compiler stages, snapshots, LSP, diagnostics and tests. The inventory
+      generates capability reports in schema 2.0 and the README and spec tables. Edition, compiler
+      version, target, minimum version and status are distinct. `gen fn` remains experimental
+      (LD-030). Windows and Ubuntu each passed 110 positive cases and 77 exact diagnostic checks.
 - [ ] L6.5 Recover or remove dangling decision references. Check document status headers and links.
 - [ ] L6.6 Standardize user-facing names on Clynx across binaries, environment, cache paths, schemas and
       messages. Document prior aliases and test output.
