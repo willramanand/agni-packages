@@ -177,9 +177,15 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
       for review. Both shared reborrow cases now pass. All 300 fast seeds agreed with the model.
       The slow tier had 27 disagreements in 20,000 seeds. Neither tier had an unsound acceptance.
       The [A7 replay](https://github.com/willramanand/crux/blob/main/docs/architecture/diagnostics-a7.md)
-      through `f980035be` recorded 17 errors across 16 programs. Ten met the criteria and
-      `--require-complete` reports seven gaps. Finish distinguishing conflicts from insufficient
-      proof, provide rewrites and `clynx explain`, test JSON and LSP actions and replace message parsing.
+      passed `--require-complete` on Windows (`424ca4965`) and Ubuntu (`89336185a`).
+      Both `check` and `build` reported the same 17 errors across 16 programs. All 17 met the
+      criteria. The p02 move needs review and leaves a separate error. Only the p14 import
+      is mechanical. It still requires review because other modules can define the same name.
+      Through `bd2f9c660`, rich output and explicit `--diagnostic-style=plain` show origins
+      and advice. Editor hover and `clynx explain` share tested examples for E0202, E0901
+      and E0902. Windows review confirmed unchanged short output and JSON 1.1 on all 16
+      programs. Replace English message parsing in editor actions for eight codes. Verify
+      JSON and editor actions per code and compare direct, cached, daemon and project reports.
 - [ ] L11.2 Use L3.3 fixes in `clynx fix --migrate <id|all>`. Show a diff by default. Test every mechanical
       rewrite and point judgment calls to the guide.
 - [ ] L11.3 Write `docs/migration/AGENT-BRIEF.md` with a self-contained checklist for pinning the toolchain,
@@ -195,7 +201,10 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
       generates capability reports in schema 2.0 and the README and spec tables. Edition, compiler
       version, target, minimum version and status are distinct. `gen fn` remains experimental
       (LD-030). Windows and Ubuntu each passed 110 positive cases and 77 exact diagnostic checks.
-- [ ] L6.5 Recover or remove dangling decision references. Check document status headers and links.
+- [x] L6.5 At cairn `da4baaec1`, the [decision index](https://github.com/willramanand/crux/blob/main/docs/ledger.md)
+      resolves all 1,120 cited IDs among 1,123 entries. The [history](https://github.com/willramanand/crux/blob/main/docs/history.md)
+      pins 62 original documents. All 80 architecture documents state their status and review
+      revision. Offline Fast tests found no broken Markdown links or unresolved decisions.
 - [ ] L6.6 Standardize user-facing names on Clynx across binaries, environment, cache paths, schemas and
       messages. Document prior aliases and test output.
 - [ ] LC1 Replace duplicated type queries with one capability computation, a fixpoint for cycles and
