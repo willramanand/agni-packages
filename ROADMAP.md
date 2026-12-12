@@ -175,7 +175,11 @@ failure. Both skipped `editor-grammars` and `perf-gate-timed`. The Windows
 reactor test in `conformance-2` returned 45 instead of 44. After the
 test fix at `b08bb5cee`, Windows passed 11 targeted tests at `4cd9dd800`,
 including the failed shard. Both [hosted Linux Fast jobs](https://github.com/willramanand/crux/actions/runs/49033410288)
-passed at `d34ae592e`. Full runs on the integrated changes remain pending.
+passed at `d34ae592e`. The Windows suite at `dfcd50a04` passed
+`conformance-2` and is still running. Cairn `be9f323e6` passed 22 smoke
+tests and the performance gate before publication. [Hosted Linux Fast](https://github.com/willramanand/crux/actions/runs/49038810862)
+passed on Clang 23.1.6 and 23.1.7 at that revision. Repeat the full
+suites after integration.
 
 - [ ] L6.7 Cairn `da9038380` evaluates implicit returns and the rejected last-use proposal.
       The [Windows F4 trial](https://github.com/willramanand/crux/blob/main/docs/architecture/inference-principle-evaluation.md)
@@ -205,8 +209,17 @@ passed at `d34ae592e`. Full runs on the integrated changes remain pending.
       programs. At `5e467e721`, editor actions for E0101, E0110, E0111 and E0412 use typed subjects
       from the checker. Through `7280c87c8`, E0301, E0830 and E0601 also use checker facts.
       Independent review applied 27 edits and rechecked each without errors, including
-      `try` edits that preserve precedence. Replace English message parsing for E0102. Verify
-      JSON and editor actions per code and compare direct, cached, daemon and project reports.
+      `try` edits that preserve precedence. At `153726149` the
+      [report comparison](https://github.com/willramanand/crux/blob/main/docs/architecture/structured-diagnostics.md#comparing-reports-across-commands)
+      passed 39 cases across direct, cached, daemon and project commands. Editing and restoring
+      an imported file also passed. The daemon served 328 requests. Examples reached all ten
+      required codes and 36 of 113 named rules. At `bd7ca773f`, E0102 uses compiler facts
+      and offers edits for review. All 66 edits across 36 token-boundary cases rechecked
+      cleanly, as did 33 controls and 99 additional alternatives. A separate legacy run
+      exposed two invalid returned borrows and a second mismatched operand after edits.
+      Coverage is now 36 of 115 rules. Add comparisons for `result.constructor` and
+      `type.mismatch`. Cover the remaining rules and producers. Verify JSON and editor
+      actions per code.
 - [ ] L11.2 Use L3.3 fixes in `clynx fix --migrate <id|all>`. Show a diff by default. Test every mechanical
       rewrite and point judgment calls to the guide.
 - [ ] L11.3 Write `docs/migration/AGENT-BRIEF.md` with a self-contained checklist for pinning the toolchain,
@@ -234,8 +247,12 @@ passed at `d34ae592e`. Full runs on the integrated changes remain pending.
       matched all 682 Windows Release reports. The integrated revision preserved all 682
       verdicts. One JSON 1.2 report gained the intended E0830 safety information. All 28
       focused reports matched. Five CTests and 24 compiler, editor and project tests passed.
-      Extend the solver to instances created in bodies, structural proofs and generic
-      formulas. Serialize capabilities and compare hydrated results with clean builds.
+      At `23763f138` the checker also settles instances created in bodies. This corrects a
+      false Copy decision and a missed destructor call. All 16 failing cases now pass.
+      Before rebase the isolated patch matched all 682 reports. Eight integrated Release
+      CTests passed. Recheck recursive Copy bounds and nested arrays in signatures after
+      traits settle. Finish structural proofs and generic formulas. Serialize capabilities
+      and compare hydrated results with clean builds.
       Require unchanged verdicts and linear work on p06.
 - [ ] LC3 Add `impl not X` and diagnose redundant unsafe assertions. Migrate phantom fields, correct MySql
       safety docs and show explicit opt-outs in E0863.
