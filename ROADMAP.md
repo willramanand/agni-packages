@@ -343,9 +343,14 @@ Use cairn's `docs/architecture/async.md` (`901bb62d2`) with the revised order be
 L10.0b and L10.11a. L10.6 splits into library helpers after L10.0 and borrowing children after frame pinning.
 G5.1 follows L10 when std work resumes.
 
+The Phase 6 sequence in the detailed roadmap guides scheduling. The Deps column, phase gates,
+dated ledger and async safety requirements remain mandatory. Pinning and frame cleanup must
+precede borrowing children. L10.7 needs L10.6a, L10.6b and L10.6c. L10.8 needs L7.7, L10.5 and L10.7.
+
 - [ ] L10.1 Diagnose unsupported async forms with E0901 and give recursion guidance.
-- [ ] L10.2 Park `block_on` by default. Offer explicit spin and custom parking. Test at most three polls
-      in p11, stale wakes under ASan and freestanding linkage. Migrate rhift.
+- [ ] L10.2 Park `block_on` by default. Offer explicit spin and custom parking. In the 500 ms p11 wait,
+      require at most three polls and near-zero CPU time on the waiting thread. Record both measurements.
+      Test stale wakes under ASan and freestanding linkage. Migrate rhift.
 - [ ] L10.3 In parallel with L10.2, migrate `task::Context` to `task::Cx` and split waker support.
 - [ ] L10.4 Track `pin` and `fixed` through moves, swaps, replacement, projections and cancellation.
       Audit std holders and safe slot spawning. Require a proof sketch and at least 25 cases covering both
