@@ -26,9 +26,8 @@ diagnostic numbers and specification text still require review.
 **Decision status.** All twelve decisions LD-030–041 were resolved on 2026-12-12. The checkboxes below
 track implementation. Prototype, measurement and deferral decisions retain their stated limits.
 
-**Order.** Prioritize L-DX.2 under the revised LD-031 decision. Continue declaration checks (LC2),
-projected results and the bug sweep (L3.7), L4.1 counters, quiet clean build timing (L1.1)
-and the parallel edit time investigation (L3.4).
+**Order.** L-DX.2 shipped early under revised LD-031. Finish the bug sweep (L3.7), measure
+clean builds (L1.1) and compiler work (L4.1) on quiet hosts, and investigate parallel edit time (L3.4).
 G2.7 (`feat/g2.7-p1-deferred-assert`), weft and the std gap sweep stay paused during the language phase.
 
 **Review.** Run up to three builder lanes in separate worktrees. An independent reviewer checks each
@@ -44,8 +43,8 @@ Vortex for new inference or checking unless a task specifies another limit.
 
 ### Phase 0 — Correctness and baselines
 
-At cairn [`90106e600`](https://github.com/willramanand/crux/commit/90106e6004abb85f7d8a05e94b17054d0e0851a8),
-**17 of 22 Phase 0 items are complete.** Full suite results apply to
+At cairn [`19354c40d`](https://github.com/willramanand/crux/commit/19354c40dd233aaad7fffc33d1bf9cd4bae1cb48),
+**18 of 22 Phase 0 items are complete.** Full suite results apply to
 the named revisions. See the [detailed roadmap](https://github.com/willramanand/crux/blob/main/docs/architecture/language-simplification-roadmap.md)
 for design notes and the [migration guide](https://github.com/willramanand/crux/blob/main/docs/migration/language.md) for source changes.
 
@@ -65,7 +64,8 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
       deterministic debug outputs (`56b7f15e7`) and the SMTP aggregate `match` return correction (`aa3462387`).
 - [x] L0.1 follow-up. Windows Release at `4007a0887` passed 203 tests in 2,711.58 s with zero failures
       and two skips. The run included `bench-builds` after the cleanup fix (`ae11a674c`) and HTTP
-      shutdown after the readiness fix (`2978543d4`).
+      shutdown after the readiness fix (`2978543d4`). Windows Release at `3bf981d8c` also passed
+      203 tests with zero failures and two skips.
 - [x] L0.2 Native Linux at `961fa087e` passed 198 tests with zero failures. Only `editor-grammars` and
       `perf-gate-timed` skipped. Linux stages eleven vendors offline with platform-specific SQLite
       imports and Linux c-ares configuration.
@@ -96,15 +96,17 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
       now passes for `ArrayList.drop_range_and_free`.
 - [x] DF.4b. Ordinary checking rejects abandoned `<linear T>` values in generic bodies (`98aae0a4e`).
 - [x] Hidden `Result` checks through `3a5f42aab` report E0301 at the offending `Holder<T>.finish` call.
-      Results hidden by associated type projections remain open under L3.7.
+      See L3.7 for associated type projections.
 - [ ] L-OWN.1 (L3.4) Cairn `4c2ca1c68` includes generic scope and snapshot fixes. df5b and p07 pass.
       The probe snapshot grew 15.2%. Across seven quiet Vortex edit pairs per mode, median CPU and
       wall time ratios were 1.0044 and 1.0141 in parallel, 1.0053 and 1.0097 in serial. Investigate
       the parallel wall time increase of 1.41%, above the 1% budget.
-- [ ] LC2 (part of L9.1) Declaration checks now cover the reserved std root, literals, builtins, task
+- [x] LC2 (part of L9.1) Declaration checks cover the reserved std root, literals, builtins, task
       and interface roles, reflection bounds and descriptors (`a494b880d`), ranges and flags
-      (`848d49cd0`), and `Bencher`, `Vec3A` and `Mat3` (`e970f8df0`). Replace remaining name checks,
-      including architecture and SIMD roles. Test an untrusted twin for every role.
+      (`848d49cd0`), `Bencher`, `Vec3A` and `Mat3` (`e970f8df0`), architecture and SIMD
+      (`9c1f0809f`), reflection wrappers and fast math (`fc1ba0672`). Tests cover untrusted
+      lookalikes, aliases, re-exports and snapshot parity. LC5 and LC7 cover the remaining
+      contract and library checks.
 - [x] LC1a Cairn `c8f442d79` visits each shared marker obligation once per query. Depth-24 p06 dropped
       from 6.36 CPU seconds to under 0.3. Verdicts matched on 193 inputs and both std targets.
 - [x] L10.11a The reactor timer heap through `4932f0084` preserves Windows wakes during mixed waits.
@@ -113,9 +115,13 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
 - [ ] L3.7 (includes L-DX.5) Earlier fixes covered terminating matches, s09, lookup and s19. New fixes
       cover callable `fails`, `own` type arguments, closure results and E0414 through `6e83b5346`,
       wildcard matches and nested cleanup through `a7c75b8cd`, and forced `iter::count` and
-      `PgConn.copy_in` loan checks through `053946363`. Check projected results such as `I.Item`
-      and null substitution in normal and forced builds. Finish the A2/A8 bug sweep with exact
-      diagnostics or successful lowering and negative controls.
+      `PgConn.copy_in` loan checks through `053946363`. The checker follows projected results
+      through nested wrappers (`3bf981d8c`). Nested associated types now resolve for `null`
+      in normal and forced builds (`99daae13f`). Diagnostics through `119c5bbdd` explain deferred
+      field loans and identify a single callback whose inferred `void` result would occupy a field in
+      the returned struct. Typed SQL decoders reject hidden fields with E0835 (`2c20516f7`).
+      Finish the A2/A8 cases, including `void` storage inside a nested generic body where
+      checking succeeds but building reports E0102. Test exact diagnostics and negative controls.
 - [x] L6.3 Cairn `b7fa908a1` selects ABI imports by target, checks interface `@fails` tags and documents
       public APIs without changing visibility. `doc-examples-std` passed natively on Windows `888abafd9`
       and Linux `993d1b926`.
@@ -125,10 +131,12 @@ for design notes and the [migration guide](https://github.com/willramanand/crux/
       and diagnostic expectations with each fix. s09 now lowers on both backends and s19 accepts a
       handled fallible task.
 - [ ] L4.1 Object counters through `74cc9e17a` distinguish reused bytes, digest hits and streamed bytes.
-      One-body 10k edits had 20 hits and zero streamed bytes on both hosts. Add counters by std and user
-      code for summary rejects, blocking effects, checked bodies, borrow runs, requested and new instances,
-      and partition keys. Explain the first blocking effect in `--explain-cache`, test all seven A6 cases
-      and record quiet Windows and Linux baselines for default, fastest edit and new-instance builds.
+      One-body 10k edits had 20 hits and zero streamed bytes on both hosts. Summary metrics through
+      `7ce0eabbe` explain the first blocking effect in `--explain-cache` and cover all seven A6 probes.
+      Counters through `19354c40d` split checked bodies, borrow runs, requested and new instances,
+      and partition keys by std and user code. On the 24-module Windows Vortex fixture two edits
+      each raised user instances from 93 to 94. Each restore returned to 93. Std stayed at 13.
+      Record quiet Windows and Linux baselines for default, fastest edit and new-instance builds.
 
 Leave phase 0 with both suites green, known false accepts closed and L4.1 measurements recorded.
 
@@ -173,11 +181,14 @@ Leave phase 0 with both suites green, known false accepts closed and L4.1 measur
 - [ ] L-OWN.4 (L3.2) Keep temporary owners alive through the full expression, including rvalue field access.
       Test destructor order. Reject escaping views with E0902 and suggest binding the owner.
 - [ ] L-DX.1 Permit `&mut T` to reborrow as `&T` only at known non-generic expected types. Reject writes during the loan.
-- [ ] L-DX.2 Revised LD-031 (2026-12-12) permits legal implicit return moves of owned locals, by-value
-      parameters and their fields, including fields of by-value `self`. Cover arrow results, built-in
-      `ok` and `err` payloads and selected `if` and `match` values. Compare with explicit moves for loan
-      checks, deferred reads and remaining-field drops. Keep ordinary arguments, assignments, aggregates,
-      captures, `discard` and block syntax unchanged.
+- [x] L-DX.2 Cairn `343007053` implemented revised LD-031 (2026-12-12) early. Returning a
+      noncopyable owned local, by-value parameter or owned field, including a field of by-value
+      `self`, moves it implicitly wherever the explicit move is legal. Arrow results, built-in `ok` and `err`
+      payloads and selected `if` and `match` values follow the same rule. Explicit moves remain
+      valid. Ordinary call arguments keep their usual checks. All 49 scenarios passed, including
+      s02 and s05. The borrow checker comparison found no unexpected differences across 831
+      programs. Both Linux jobs passed at
+      [`ed14cdf4b`](https://github.com/willramanand/crux/actions/runs/48989856034).
 - [ ] L-OWN.5 After L-OWN.1 and LC4a, infer borrowing per instance. Retain `ref` on public types with
       literal loans, test escapes and merge duplicate reader types.
 - [ ] L-OWN.6 After LC4a and L-OWN.5, prototype borrowed generic arguments with `Owned` at escapes
