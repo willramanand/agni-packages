@@ -185,8 +185,8 @@ Leave phase 0 with both suites green, known false accepts closed and L4.1 measur
       noncopyable owned local, by-value parameter or owned field, including a field of by-value
       `self`, moves it implicitly wherever the explicit move is legal. Arrow results, built-in `ok` and `err`
       payloads and selected `if` and `match` values follow the same rule. Explicit moves remain
-      valid. Ordinary call arguments keep their usual checks. All 49 scenarios passed, including
-      s02 and s05. The borrow checker comparison found no unexpected differences across 831
+      valid. Ordinary call arguments keep their usual checks. All 49 checks across 27 scenarios passed.
+      The borrow checker comparison found no unexpected differences across 831
       programs. Both Linux jobs passed at
       [`ed14cdf4b`](https://github.com/willramanand/crux/actions/runs/48989856034).
 - [ ] L-OWN.5 After L-OWN.1 and LC4a, infer borrowing per instance. Retain `ref` on public types with
