@@ -1,0 +1,494 @@
+/// Typed `meta::Record` row mapping, metadata reflection, and `SqlExecutor` query helpers.
+module query;
+
+import std::collection::array_list::ArrayList;
+import std::meta;
+import std::sql::conn::SqlExecutor;
+import std::sql::dialect::Dialect;
+import std::sql::error::SqlError;
+import std::sql::error::SqlErrorKind;
+import std::sql::value::AutoIncrement;
+import std::sql::value::Column;
+import std::sql::value::PrimaryKey;
+import std::sql::value::Row;
+import std::sql::value::SqlEncode;
+import std::sql::value::SqlParam;
+import std::sql::value::SqlStatement;
+import std::sql::value::Table;
+import std::sql::value::decode_row_take;
+import std::string::String;
+import std::string::StringView;
+import std::time::instant::Instant;
+import sql_table;
+import diag::WarpTelemetry;
+
+fn digit_u8(rem: u64): u8 {
+    return match rem {
+        0 => 48,
+        1 => 49,
+        2 => 50,
+        3 => 51,
+        4 => 52,
+        5 => 53,
+        6 => 54,
+        7 => 55,
+        8 => 56,
+        _ => 57,
+    };
+}
+
+/// Appends an unsigned 64-bit decimal integer directly into `out`.
+pub fn append_u64(out: &mut String, n: u64) {
+    if (n == 0) {
+        out.push('0');
+        return;
+    }
+    var buf: u8[24] = [0; 24];
+    var pos: usize = 24;
+    var val = n;
+    while (val > 0) {
+        pos -= 1;
+        buf[pos] = digit_u8(val % 10);
+        val /= 10;
+    }
+    out.push_utf8_lossy(&buf[pos..24]);
+}
+
+/// Appends an unsigned pointer-sized decimal integer directly into `out`.
+pub fn append_usize(out: &mut String, n: usize) {
+    append_u64(out, n as u64);
+}
+
+/// Appends the dialect-appropriate parameter placeholder (`?`, `$N`, `@pN`) for 1-based `index`.
+pub fn append_placeholder(out: &mut String, dialect: Dialect, index: usize) {
+    match dialect {
+        .sqlite => {
+            out.push('?');
+        },
+        .mysql => {
+            out.push('?');
+        },
+        .postgres => {
+            out.push('$');
+            append_usize(out, index);
+        },
+        .mssql => {
+            out.push_str("@p");
+            append_usize(out, index);
+        },
+    }
+}
+
+/// Verifies that `T` exposes all fields (`!meta::has_hidden<T>()`) and carries `@sql::Table`.
+/// @fails SqlError with `missing_table_metadata` if missing `@sql::Table` or hidden fields exist.
+pub fn table_name<T: meta::Record>(): StringView fails SqlError {
+    if (meta::has_hidden<T>()) {
+        return err(SqlError.of(.missing_table_metadata));
+    }
+    if let tbl = meta::of<T>().annotation<Table>() {
+        if (tbl.name.is_empty()) {
+            return err(SqlError.with_detail(.missing_table_metadata, 0, "empty @sql::Table name"));
+        }
+        return ok(tbl.name);
+    }
+    return err(SqlError.of(.missing_table_metadata));
+}
+
+/// Returns the `@sql::Column` override or field name of the sole `@sql::PrimaryKey` field on `T`.
+/// @fails SqlError with `missing_table_metadata` if missing or multiple `@sql::PrimaryKey` fields exist.
+pub fn primary_key_column<T: meta::Record>(): StringView fails SqlError {
+    if (meta::has_hidden<T>()) {
+        return err(SqlError.of(.missing_table_metadata));
+    }
+    var pk: StringView? = null;
+    const for <F>(f in meta::fields<T>()) {
+        if (f.has<PrimaryKey>()) {
+            if (pk != null) {
+                return err(
+                    SqlError.with_detail(
+                        .missing_table_metadata,
+                        0,
+                        "multiple @sql::PrimaryKey fields"
+                    )
+                );
+            }
+            var cname = f.name();
+            if let ca = f.annotation<Column>() {
+                cname = ca.name;
+            }
+            pk = cname;
+        }
+    }
+    if let found = pk {
+        return ok(found);
+    }
+    return err(SqlError.of(.missing_table_metadata));
+}
+
+/// Resolves either a struct field name or its `@sql::Column` name on `T` to the SQL column name.
+/// @fails SqlError with `unknown_field` when no matching field exists on `T`.
+pub fn resolve_column<T: meta::Record>(field_or_col: StringView): StringView fails SqlError {
+    if (field_or_col.is_empty()) {
+        return err(SqlError.with_detail(.invalid_argument, 0, "column name must not be empty"));
+    }
+    if (meta::has_hidden<T>()) {
+        return err(SqlError.of(.missing_table_metadata));
+    }
+    var resolved: StringView? = null;
+    const for <F>(f in meta::fields<T>()) {
+        if (resolved == null) {
+            var cname = f.name();
+            if let ca = f.annotation<Column>() {
+                cname = ca.name;
+            }
+            if (f.name() == field_or_col || cname == field_or_col) {
+                resolved = cname;
+            }
+        }
+    }
+    if let col = resolved {
+        return ok(col);
+    }
+    return err(SqlError.for_column(.unknown_field, field_or_col));
+}
+
+/// Appends the dialect-quoted select column list of `T` onto `out`.
+/// @fails SqlError with `missing_table_metadata` when `T` has hidden fields or zero columns.
+pub fn append_select_columns<T: meta::Record>(out: &mut String, dialect: Dialect) fails SqlError {
+    if (meta::has_hidden<T>()) {
+        return err(SqlError.of(.missing_table_metadata));
+    }
+    var count: usize = 0;
+    const for <F>(f in meta::fields<T>()) {
+        var cname = f.name();
+        if let ca = f.annotation<Column>() {
+            cname = ca.name;
+        }
+        if (count > 0) {
+            out.push_str(", ");
+        }
+        let quoted = dialect.quote_ident(cname);
+        out.push_str(quoted.view());
+        count += 1;
+    }
+    if (count == 0) {
+        return err(SqlError.with_detail(.missing_table_metadata, 0, "record has no fields"));
+    }
+    return ok();
+}
+
+/// Executes a parameterized SQL statement (`INSERT`/`UPDATE`/`DELETE`/DDL) and returns affected rows.
+/// @fails SqlError on SQL execution failure.
+pub fn exec<ref E: SqlExecutor>(
+    conn: &mut E,
+    sql: StringView,
+    params: Slice<SqlParam>
+): u64 fails SqlError {
+    return (*conn).exec_sv(sql, params);
+}
+
+/// Executes a built `SqlStatement` and returns affected rows.
+/// @fails SqlError on SQL execution failure.
+pub fn exec_stmt<ref E: SqlExecutor>(conn: &mut E, stmt: &SqlStatement): u64 fails SqlError {
+    return (*conn).exec_sv(stmt.sql.view(), stmt.params.as_slice());
+}
+
+/// Executes a parameterized SQL statement with `std::diag` span and metrics recording.
+/// @fails SqlError on SQL execution failure.
+pub fn exec_traced<ref E: SqlExecutor>(
+    conn: &mut E,
+    tel: &WarpTelemetry,
+    op: StringView,
+    sql: StringView,
+    params: Slice<SqlParam>
+): u64 fails SqlError {
+    let dialect = (*conn).dialect();
+    let started = Instant.now();
+    var span = tel.start_query_span(op, dialect, sql);
+    match (*conn).exec_sv(sql, params) {
+        ok(rows) => {
+            tel.finish_query_ok(move span, started, op, dialect, rows);
+            return ok(rows);
+        },
+        err(e) => {
+            tel.finish_query_err(move span, started, op, dialect, &e);
+            return err(move e);
+        },
+    }
+}
+
+/// Executes a built `SqlStatement` with `std::diag` span and metrics recording.
+/// @fails SqlError on SQL execution failure.
+pub fn exec_stmt_traced<ref E: SqlExecutor>(
+    conn: &mut E,
+    tel: &WarpTelemetry,
+    op: StringView,
+    stmt: &SqlStatement
+): u64 fails SqlError {
+    return exec_traced(conn, tel, op, stmt.sql.view(), stmt.params.as_slice());
+}
+
+fn decode_rows<T: meta::Record>(var rows: ArrayList<Row>): ArrayList<T> fails SqlError {
+    var out = ArrayList<T>.with_capacity(rows.len());
+    var i: usize = 0;
+    while (i < rows.len()) {
+        out.push(try decode_row_take<T>(&mut rows[i]));
+        i += 1;
+    }
+    return ok(move out);
+}
+
+/// Queries SQL and decodes every returned row into `T` via `meta::Record`.
+/// @fails SqlError on SQL failure or row-to-struct mapping failure.
+pub fn query_as<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    sql: StringView,
+    params: Slice<SqlParam>
+): ArrayList<T> fails SqlError {
+    let rows = try (*conn).query_rows_sv(sql, params);
+    return decode_rows<T>(move rows);
+}
+
+/// Executes a `SqlStatement` query and decodes every returned row into `T`.
+/// @fails SqlError on SQL failure or row-to-struct mapping failure.
+pub fn query_stmt<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    stmt: &SqlStatement
+): ArrayList<T> fails SqlError {
+    return query_as<T, E>(conn, stmt.sql.view(), stmt.params.as_slice());
+}
+
+/// Queries SQL with `std::diag` span and metrics recording and decodes rows into `T`.
+/// @fails SqlError on SQL failure or row-to-struct mapping failure.
+pub fn query_as_traced<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    tel: &WarpTelemetry,
+    op: StringView,
+    sql: StringView,
+    params: Slice<SqlParam>
+): ArrayList<T> fails SqlError {
+    let dialect = (*conn).dialect();
+    let started = Instant.now();
+    var span = tel.start_query_span(op, dialect, sql);
+    match query_as<T, E>(conn, sql, params) {
+        ok(items) => {
+            tel.finish_query_ok(move span, started, op, dialect, items.len() as u64);
+            return ok(move items);
+        },
+        err(e) => {
+            tel.finish_query_err(move span, started, op, dialect, &e);
+            return err(move e);
+        },
+    }
+}
+
+/// Executes a `SqlStatement` query with `std::diag` tracing and decodes rows into `T`.
+/// @fails SqlError on SQL failure or row-to-struct mapping failure.
+pub fn query_stmt_traced<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    tel: &WarpTelemetry,
+    op: StringView,
+    stmt: &SqlStatement
+): ArrayList<T> fails SqlError {
+    return query_as_traced<T, E>(conn, tel, op, stmt.sql.view(), stmt.params.as_slice());
+}
+
+/// Queries SQL expecting at most one row, returning `null` when zero rows match.
+/// @fails SqlError with `multiple_rows` if more than one row matches, or on SQL/mapping errors.
+pub fn query_opt<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    sql: StringView,
+    params: Slice<SqlParam>
+): T? fails SqlError {
+    var items = try query_as<T, E>(conn, sql, params);
+    if (items.is_empty()) {
+        return ok(null);
+    }
+    if (items.len() > 1) {
+        return err(SqlError.of(.multiple_rows));
+    }
+    return ok(items.pop());
+}
+
+/// Queries SQL expecting at most one row with `std::diag` telemetry.
+/// @fails SqlError with `multiple_rows` if more than one row matches, or on SQL/mapping errors.
+pub fn query_opt_traced<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    tel: &WarpTelemetry,
+    op: StringView,
+    sql: StringView,
+    params: Slice<SqlParam>
+): T? fails SqlError {
+    let dialect = (*conn).dialect();
+    let started = Instant.now();
+    var span = tel.start_query_span(op, dialect, sql);
+    match query_opt<T, E>(conn, sql, params) {
+        ok(opt_item) => {
+            let count: u64 = if (opt_item != null) { 1 } else { 0 };
+            tel.finish_query_ok(move span, started, op, dialect, count);
+            return ok(move opt_item);
+        },
+        err(e) => {
+            tel.finish_query_err(move span, started, op, dialect, &e);
+            return err(move e);
+        },
+    }
+}
+
+/// Queries SQL expecting exactly one row.
+/// @fails SqlError with `not_found` for 0 rows, `multiple_rows` for >1 rows, or SQL/mapping errors.
+pub fn query_one<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    sql: StringView,
+    params: Slice<SqlParam>
+): T fails SqlError {
+    if let item = try query_opt<T, E>(conn, sql, params) {
+        return ok(move item);
+    }
+    return err(SqlError.of(.not_found));
+}
+
+/// Queries SQL expecting exactly one row with `std::diag` telemetry.
+/// @fails SqlError with `not_found` for 0 rows, `multiple_rows` for >1 rows, or SQL/mapping errors.
+pub fn query_one_traced<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    tel: &WarpTelemetry,
+    op: StringView,
+    sql: StringView,
+    params: Slice<SqlParam>
+): T fails SqlError {
+    let dialect = (*conn).dialect();
+    let started = Instant.now();
+    var span = tel.start_query_span(op, dialect, sql);
+    match query_one<T, E>(conn, sql, params) {
+        ok(item) => {
+            tel.finish_query_ok(move span, started, op, dialect, 1);
+            return ok(move item);
+        },
+        err(e) => {
+            tel.finish_query_err(move span, started, op, dialect, &e);
+            return err(move e);
+        },
+    }
+}
+
+/// Generates a dialect-aware `INSERT INTO ... VALUES (...)` statement from `@sql::Table` record `T`.
+/// When `skip_auto_inc` is true, fields annotated with `@sql::AutoIncrement` are skipped.
+/// @fails SqlError with `missing_table_metadata` or `invalid_argument` if zero columns are insertable.
+pub fn insert_sql<T: meta::Record>(
+    dialect: Dialect,
+    value: &T,
+    skip_auto_inc: bool
+): SqlStatement fails SqlError {
+    let tbl = try table_name<T>();
+    var cols = String.new();
+    var placeholders = String.new();
+    var params = ArrayList<SqlParam>.new();
+    var count: usize = 0;
+    const for <F: SqlEncode>(f in meta::fields<T>()) {
+        if (!skip_auto_inc || !f.has<AutoIncrement>()) {
+            var cname = f.name();
+            if let ca = f.annotation<Column>() {
+                cname = ca.name;
+            }
+            if (count > 0) {
+                cols.push_str(", ");
+                placeholders.push_str(", ");
+            }
+            let quoted = dialect.quote_ident(cname);
+            cols.push_str(quoted.view());
+            append_placeholder(&mut placeholders, dialect, count + 1);
+            params.push(try f.get(value).to_sql_param());
+            count += 1;
+        }
+    }
+    if (count == 0) {
+        return err(
+            SqlError.with_detail(.invalid_argument, 0, "record has no insertable fields")
+        );
+    }
+    var sql = String.from("INSERT INTO ");
+    let qtbl = dialect.quote_ident(tbl);
+    sql.push_str(qtbl.view());
+    sql.push_str(" (");
+    sql.push_str(cols.view());
+    sql.push_str(") VALUES (");
+    sql.push_str(placeholders.view());
+    sql.push_str(")");
+    return ok(SqlStatement { sql: move sql, params: move params });
+}
+
+/// Inserts all fields of `value` into its `@sql::Table`.
+/// @fails SqlError on metadata, encode, or database error.
+pub fn insert<T: meta::Record, ref E: SqlExecutor>(conn: &mut E, value: &T): u64 fails SqlError {
+    let stmt = try insert_sql<T>((*conn).dialect(), value, false);
+    return exec_stmt(conn, &stmt);
+}
+
+/// Inserts `value` into its `@sql::Table`, omitting `@sql::AutoIncrement` fields.
+/// @fails SqlError on metadata, encode, or database error.
+pub fn insert_auto<T: meta::Record, ref E: SqlExecutor>(conn: &mut E, value: &T): u64 fails SqlError {
+    let stmt = try insert_sql<T>((*conn).dialect(), value, true);
+    return exec_stmt(conn, &stmt);
+}
+
+/// Inserts all fields of `value` with `std::diag` telemetry.
+/// @fails SqlError on metadata, encode, or database error.
+pub fn insert_traced<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    tel: &WarpTelemetry,
+    value: &T
+): u64 fails SqlError {
+    let stmt = try insert_sql<T>((*conn).dialect(), value, false);
+    return exec_stmt_traced(conn, tel, "INSERT", &stmt);
+}
+
+/// Inserts `value` omitting `@sql::AutoIncrement` fields with `std::diag` telemetry.
+/// @fails SqlError on metadata, encode, or database error.
+pub fn insert_auto_traced<T: meta::Record, ref E: SqlExecutor>(
+    conn: &mut E,
+    tel: &WarpTelemetry,
+    value: &T
+): u64 fails SqlError {
+    let stmt = try insert_sql<T>((*conn).dialect(), value, true);
+    return exec_stmt_traced(conn, tel, "INSERT", &stmt);
+}
+
+/// Finds a `@sql::Table` row by `@sql::PrimaryKey` value `key`.
+/// @fails SqlError on metadata, encode, decode, or database error.
+pub fn find<T: meta::Record, ref E: SqlExecutor, ref K: SqlEncode>(
+    conn: &mut E,
+    key: K
+): T? fails SqlError {
+    let p = try key.to_sql_param();
+    return sql_table::find<T, E>(conn, move p);
+}
+
+/// Finds a `@sql::Table` row by `i64` `@sql::PrimaryKey`.
+/// @fails SqlError on metadata, decode, or database error.
+pub fn find_i64<T: meta::Record, ref E: SqlExecutor>(conn: &mut E, key: i64): T? fails SqlError {
+    return sql_table::find_i64<T, E>(conn, key);
+}
+
+test "append_placeholder formats all dialects" {
+    var sqlite_out = String.new();
+    append_placeholder(&mut sqlite_out, .sqlite, 1);
+    append_placeholder(&mut sqlite_out, .sqlite, 2);
+    assert(sqlite_out == "??", "sqlite placeholders mismatch");
+
+    var mysql_out = String.new();
+    append_placeholder(&mut mysql_out, .mysql, 1);
+    assert(mysql_out == "?", "mysql placeholder mismatch");
+
+    var pg_out = String.new();
+    append_placeholder(&mut pg_out, .postgres, 1);
+    pg_out.push(',');
+    append_placeholder(&mut pg_out, .postgres, 12);
+    assert(pg_out == "$1,$12", "postgres placeholders mismatch");
+
+    var mssql_out = String.new();
+    append_placeholder(&mut mssql_out, .mssql, 1);
+    mssql_out.push(',');
+    append_placeholder(&mut mssql_out, .mssql, 3);
+    assert(mssql_out == "@p1,@p3", "mssql placeholders mismatch");
+}

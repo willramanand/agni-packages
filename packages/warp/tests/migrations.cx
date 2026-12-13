@@ -1,0 +1,160 @@
+module main;
+
+import sql_sqlite;
+import std::atomic::Atomic;
+import std::diag::listener::MetricListener;
+import std::diag::listener::register_metric_listener;
+import std::diag::metric::InstrumentInfo;
+import std::diag::metric::MetricValue;
+import std::diag::value::Tag;
+import std::sql::error::SqlError;
+import std::sql::value as sql_val;
+import std::string::String;
+import std::sync::arc::AtomicShared;
+import warp;
+
+@sql_val::Table { name: "notes" }
+struct Note {
+    @sql_val::PrimaryKey
+    pub id: i64;
+    pub body: String;
+}
+
+struct MigCounter impl MetricListener {
+    applied: AtomicShared<Atomic<u64>>;
+}
+
+pub fn MigCounter.on_metric(
+    self: &Self,
+    info: &InstrumentInfo,
+    value: MetricValue,
+    tags: Slice<Tag>
+) {
+    let _v = &value;
+    let _t = tags;
+    if (info.meter_name.view() == "warp-mig-test" && info.name.view() == "warp.db.migrations_applied") {
+        self.applied.get().fetch_add_wrapping_explicit(1, .relaxed);
+    }
+}
+
+fn check_validation(mgr: &mut warp::Migrator) fails SqlError {
+    match mgr.add(warp::Migration.new(0, "zero", "SELECT 1")) {
+        ok() => {
+            assert(false, "version 0 should fail");
+        },
+        err(e) => {
+            assert(e.kind == .invalid_argument, "expected invalid_argument for version 0");
+        },
+    }
+    match mgr.add(warp::Migration.new(1, "", "SELECT 1")) {
+        ok() => {
+            assert(false, "empty name should fail");
+        },
+        err(e) => {
+            assert(e.kind == .invalid_argument, "expected invalid_argument for empty name");
+        },
+    }
+    return ok();
+}
+
+fn main() fails SqlError {
+    let mig_count = AtomicShared.new(Atomic<u64>.new(0));
+    let guard = register_metric_listener(MigCounter { applied: mig_count.clone() });
+    let _g = &guard;
+    let tel = warp::WarpTelemetry.with_name("warp-mig-test");
+
+    var conn = try sql_sqlite::open_memory();
+    var mgr = warp::Migrator.new();
+    try check_validation(&mut mgr);
+
+    // Add out of order (v2, v1, v3) to verify sorting by version ascending.
+    try mgr.add(
+        warp::Migration.new(
+            2,
+            "seed_notes",
+            "-- insert initial row with semicolon inside string\nINSERT INTO notes (id, body) VALUES (1, 'hello; world');\nINSERT INTO notes (id, body) VALUES (2, 'second');"
+        )
+    );
+    try mgr.add(
+        warp::Migration.new(
+            1,
+            "create_notes",
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);"
+        )
+    );
+    try mgr.add(
+        warp::Migration.reversible(
+            3,
+            "add_extra_note",
+            "INSERT INTO notes (id, body) VALUES (3, 'reversible');",
+            "DELETE FROM notes WHERE id = 3;"
+        )
+    );
+
+    // Duplicate version must fail.
+    match mgr.add(warp::Migration.new(2, "dup", "SELECT 1")) {
+        ok() => {
+            assert(false, "duplicate version must fail");
+        },
+        err(e) => {
+            assert(e.kind == .invalid_argument, "expected invalid_argument for dup");
+        },
+    }
+
+    let before_status = try mgr.status(&mut conn);
+    assert(before_status.len() == 3, "expected 3 status entries");
+    assert(before_status[0].version == 1 && before_status[0].state == .pending, "v1 pending");
+    assert(before_status[1].version == 2 && before_status[1].state == .pending, "v2 pending");
+    assert(before_status[2].version == 3 && before_status[2].state == .pending, "v3 pending");
+
+    let applied_first = try mgr.migrate_up_traced(&mut conn, &tel);
+    assert(applied_first == 3, "expected 3 applied migrations");
+    assert(mig_count.get().load_explicit(.relaxed) == 3, "expected 3 telemetry migration increments");
+
+    // Re-running must be idempotent.
+    assert(try mgr.migrate_up(&mut conn) == 0, "second migrate_up should apply 0");
+
+    let after_status = try mgr.status(&mut conn);
+    assert(after_status[0].state == .applied, "v1 applied");
+    assert(after_status[1].state == .applied, "v2 applied");
+    assert(after_status[2].state == .applied, "v3 applied");
+
+    var sel = try warp::Select<Note>.new();
+    assert(try sel.count(&mut conn) == 3, "expected 3 seeded notes");
+
+    // Roll back v3 via down_sql and re-apply cleanly.
+    if let rb = try mgr.rollback_last(&mut conn) {
+        assert(rb.version == 3, "rolled back version must be 3");
+    } else {
+        assert(false, "expected rollback_last to remove v3");
+    }
+    assert(try sel.count(&mut conn) == 2, "expected 2 notes after rollback");
+    assert(try mgr.migrate_up(&mut conn) == 1, "re-applying v3 should apply 1");
+    assert(try sel.count(&mut conn) == 3, "expected 3 notes after re-apply");
+
+    // Mutated v2 checksum must be detected and block further migrations.
+    var tampered = warp::Migrator.new();
+    try tampered.add(
+        warp::Migration.new(
+            1,
+            "create_notes",
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);"
+        )
+    );
+    try tampered.add(warp::Migration.new(2, "seed_notes", "SELECT 42;"));
+    try tampered.add(warp::Migration.new(4, "future", "CREATE TABLE extra (id INTEGER);"));
+
+    let t_status = try tampered.status(&mut conn);
+    assert(t_status[1].state == .checksum_mismatch, "v2 must report checksum_mismatch");
+    assert(t_status[2].version == 4 && t_status[2].state == .pending, "v4 pending");
+
+    match tampered.migrate_up(&mut conn) {
+        ok(_) => {
+            assert(false, "checksum mismatch must abort migrate_up");
+        },
+        err(e) => {
+            assert(e.kind == .invalid_argument, "expected invalid_argument on checksum mismatch");
+        },
+    }
+    return ok();
+}

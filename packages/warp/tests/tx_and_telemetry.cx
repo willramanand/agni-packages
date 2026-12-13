@@ -1,0 +1,190 @@
+module main;
+
+import sql_sqlite;
+import std::atomic::Atomic;
+import std::diag::listener::MetricListener;
+import std::diag::listener::TraceListener;
+import std::diag::listener::register_metric_listener;
+import std::diag::listener::register_trace_listener;
+import std::diag::metric::InstrumentInfo;
+import std::diag::metric::MetricValue;
+import std::diag::trace::SpanRecord;
+import std::diag::value::Tag;
+import std::sql::conn::Connection;
+import std::sql::conn::Tx;
+import std::sql::error::SqlError;
+import std::sql::value as sql_val;
+import std::sql::value::SqlParam;
+import std::sql::value::TxOptions;
+import std::string::String;
+import std::sync::arc::AtomicShared;
+import warp;
+
+@sql_val::Table { name: "ledger" }
+struct LedgerEntry {
+    @sql_val::PrimaryKey
+    pub id: i64;
+    pub amount: i64;
+}
+
+struct TelemetryStats {
+    pub spans: Atomic<u64>;
+    pub queries: Atomic<u64>;
+    pub errors: Atomic<u64>;
+    pub txs: Atomic<u64>;
+    pub durations: Atomic<u64>;
+}
+
+struct TestListener impl TraceListener, MetricListener {
+    stats: AtomicShared<TelemetryStats>;
+}
+
+pub fn TestListener.on_span_end(self: &Self, span: &SpanRecord) {
+    if (span.tracer_name.view() == "warp-test") {
+        self.stats.get().spans.fetch_add_wrapping_explicit(1, .relaxed);
+    }
+}
+
+pub fn TestListener.on_metric(
+    self: &Self,
+    info: &InstrumentInfo,
+    value: MetricValue,
+    tags: Slice<Tag>
+) {
+    let _v = &value;
+    let _t = tags;
+    if (info.meter_name.view() != "warp-test") {
+        return;
+    }
+    let st = self.stats.get();
+    let name = info.name.view();
+    if (name == "warp.db.queries") {
+        st.queries.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "warp.db.errors") {
+        st.errors.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "warp.db.tx") {
+        st.txs.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "warp.db.query_duration") {
+        st.durations.fetch_add_wrapping_explicit(1, .relaxed);
+    }
+}
+
+fn main() fails SqlError {
+    let stats = AtomicShared.new(
+        TelemetryStats {
+            spans: Atomic<u64>.new(0),
+            queries: Atomic<u64>.new(0),
+            errors: Atomic<u64>.new(0),
+            txs: Atomic<u64>.new(0),
+            durations: Atomic<u64>.new(0),
+        }
+    );
+    let trace_guard = register_trace_listener(TestListener { stats: stats.clone() });
+    let metric_guard = register_metric_listener(TestListener { stats: stats.clone() });
+    let _tg = &trace_guard;
+    let _mg = &metric_guard;
+
+    let tel = warp::WarpTelemetry.with_name("warp-test");
+    var conn = try sql_sqlite::open_memory();
+    let empty: SqlParam[0] = [];
+    try warp::exec_traced(
+        &mut conn,
+        &tel,
+        "DDL",
+        "CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL)",
+        &empty[..]
+    );
+
+    // 1. Committed with_tx persists data.
+    let e1 = LedgerEntry { id: 1, amount: 500 };
+    let inserted = try warp::with_tx(
+        &mut conn,
+        fn(tx: &mut Tx): Result<u64, SqlError> {
+            let stmt = try warp::insert_sql<LedgerEntry>(tx.dialect(), &e1, false);
+            return warp::exec_stmt(tx, &stmt);
+        }
+    );
+    assert(inserted == 1, "committed insert count");
+
+    // 2. Rolled back with_tx reverts partial writes when closure returns err.
+    let e2 = LedgerEntry { id: 2, amount: 750 };
+    match warp::with_tx(
+        &mut conn,
+        fn(tx: &mut Tx): Result<u64, SqlError> {
+            let stmt = try warp::insert_sql<LedgerEntry>(tx.dialect(), &e2, false);
+            let n = try warp::exec_stmt(tx, &stmt);
+            assert(n == 1, "expected 1 inserted row before abort");
+            return err(SqlError.with_detail(.invalid_argument, 0, "abort tx"));
+        }
+    ) {
+        ok(_) => {
+            assert(false, "expected rollback error");
+        },
+        err(e) => {
+            assert(e.kind == .invalid_argument, "expected invalid_argument from closure");
+        },
+    }
+
+    assert(try warp::find_i64<LedgerEntry, Connection>(&mut conn, 1) != null, "row 1 should survive");
+    assert(try warp::find_i64<LedgerEntry, Connection>(&mut conn, 2) == null, "row 2 must be rolled back");
+
+    // 3. with_tx_traced + traced queries + intentional SQL error telemetry.
+    let opts = TxOptions.default();
+    let total_rows = try warp::with_tx_traced(
+        &mut conn,
+        &tel,
+        &opts,
+        fn(tx: &mut Tx): Result<usize, SqlError> {
+            let e3 = LedgerEntry { id: 3, amount: 900 };
+            let stmt = try warp::insert_sql<LedgerEntry>(tx.dialect(), &e3, false);
+            try warp::exec_stmt_traced(tx, &tel, "INSERT", &stmt);
+            let rows = try warp::query_as_traced<LedgerEntry, Tx>(
+                tx,
+                &tel,
+                "SELECT",
+                "SELECT id, amount FROM ledger ORDER BY id ASC",
+                &empty[..]
+            );
+            return ok(rows.len());
+        }
+    );
+    assert(total_rows == 2, "expected 2 rows in traced tx");
+
+    match warp::query_one_traced<LedgerEntry, Connection>(
+        &mut conn,
+        &tel,
+        "SELECT",
+        "SELECT id, amount FROM ledger WHERE id = 999",
+        &empty[..]
+    ) {
+        ok(_) => {
+            assert(false, "expected not_found error");
+        },
+        err(e) => {
+            assert(e.kind == .not_found, "expected not_found");
+        },
+    }
+
+    // 4. Isolation level helper + read_only enforcement on SQLite.
+    let count_ro = try warp::with_tx_iso(
+        &mut conn,
+        .serializable,
+        fn(tx: &mut Tx): Result<usize, SqlError> {
+            let rows = try warp::query_as<LedgerEntry, Tx>(
+                tx,
+                "SELECT id, amount FROM ledger",
+                &empty[..]
+            );
+            return ok(rows.len());
+        }
+    );
+    assert(count_ro == 2, "iso tx row count mismatch");
+
+    let st = stats.get();
+    assert(st.spans.load_explicit(.relaxed) >= 4, "expected >=4 spans recorded");
+    assert(st.queries.load_explicit(.relaxed) >= 3, "expected >=3 query metrics recorded");
+    assert(st.errors.load_explicit(.relaxed) == 1, "expected 1 error metric recorded");
+    assert(st.txs.load_explicit(.relaxed) == 1, "expected 1 tx metric recorded");
+    assert(st.durations.load_explicit(.relaxed) >= 4, "expected >=4 latency histogram samples");
+    return ok();
+}

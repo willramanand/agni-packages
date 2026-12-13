@@ -1,0 +1,599 @@
+/// Versioned transactional schema migration runner with SHA-256 checksum verification.
+module migrate;
+
+import std::collection::array_list::ArrayList;
+import std::crypto::sha2;
+import std::encoding::hex;
+import std::ops::Eq;
+import std::sql::conn::Connection;
+import std::sql::conn::Tx;
+import std::sql::dialect::Dialect;
+import std::sql::error::SqlError;
+import std::sql::value::SqlParam;
+import std::sql::value::decode_row_take;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import std::time::instant::Instant;
+import diag::WarpTelemetry;
+import query;
+import tx;
+
+/// Computes lowercase SHA-256 hex digest of `sql`.
+pub fn checksum_sql<ref S: Text>(sql: S): String {
+    let digest = sha2::sha256(sql.view().bytes());
+    var out = String.with_capacity(64);
+    hex::encode_to_string(&mut out, &digest[..]);
+    return move out;
+}
+
+fn trim_ascii_whitespace(s: StringView): StringView {
+    let b = s.bytes();
+    var start: usize = 0;
+    var end = b.len();
+    while (start < end) {
+        let ch = b[start];
+        if (ch == (' ' as u8) || ch == ('\t' as u8) || ch == ('\n' as u8) || ch == ('\r' as u8)) {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    while (end > start) {
+        let ch = b[end - 1];
+        if (ch == (' ' as u8) || ch == ('\t' as u8) || ch == ('\n' as u8) || ch == ('\r' as u8)) {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(start, end);
+}
+
+/// Splits a migration script on `;` separators while respecting quotes and SQL comments.
+pub fn split_sql_statements<ref S: Text>(script: S): ArrayList<String> {
+    let raw = script.view();
+    let b = raw.bytes();
+    var out = ArrayList<String>.new();
+    var start: usize = 0;
+    var i: usize = 0;
+    var in_single = false;
+    var in_double = false;
+    var in_backtick = false;
+    var in_line_comment = false;
+    var in_block_comment = false;
+
+    while (i < b.len()) {
+        let c = b[i];
+        let next: u8 = if (i + 1 < b.len()) { b[i + 1] } else { 0 };
+        if (in_line_comment) {
+            if (c == ('\n' as u8)) {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_block_comment) {
+            if (c == ('*' as u8) && next == ('/' as u8)) {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_single) {
+            if (c == ('\'' as u8)) {
+                if (next == ('\'' as u8)) {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_double) {
+            if (c == ('"' as u8)) {
+                if (next == ('"' as u8)) {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_backtick) {
+            if (c == ('`' as u8)) {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (c == ('-' as u8) && next == ('-' as u8)) {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if (c == ('/' as u8) && next == ('*' as u8)) {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if (c == ('\'' as u8)) {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if (c == ('"' as u8)) {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if (c == ('`' as u8)) {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if (c == (';' as u8)) {
+            let chunk = trim_ascii_whitespace(raw.slice(start, i));
+            if (!chunk.is_empty()) {
+                out.push(String.from(chunk));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+
+    if (start < b.len()) {
+        let tail = trim_ascii_whitespace(raw.slice(start, b.len()));
+        if (!tail.is_empty()) {
+            out.push(String.from(tail));
+        }
+    }
+    return move out;
+}
+
+/// Definition of a versioned SQL schema migration.
+pub struct Migration {
+    /// Positive monotonically increasing migration version number.
+    pub version: i64;
+    /// Human-readable migration name.
+    pub name: String;
+    /// Forward DDL/DML SQL script (may contain multiple `;`-separated statements).
+    pub up_sql: String;
+    /// Optional rollback SQL script used by `Migrator.rollback_last`.
+    pub down_sql: String?;
+    /// Lowercase SHA-256 hex digest of `up_sql`.
+    pub checksum: String;
+}
+
+/// Constructs a forward-only `Migration` and computes its SHA-256 checksum.
+pub fn Migration.new<ref N: Text, ref U: Text>(version: i64, name: N, up_sql: U): Migration {
+    let csum = checksum_sql(up_sql.view());
+    return Migration {
+        version: version,
+        name: String.from(name.view()),
+        up_sql: String.from(up_sql.view()),
+        down_sql: null,
+        checksum: move csum,
+    };
+}
+
+/// Constructs a reversible `Migration` with `up_sql` and `down_sql`.
+pub fn Migration.reversible<ref N: Text, ref U: Text, ref D: Text>(
+    version: i64,
+    name: N,
+    up_sql: U,
+    down_sql: D
+): Migration {
+    let csum = checksum_sql(up_sql.view());
+    return Migration {
+        version: version,
+        name: String.from(name.view()),
+        up_sql: String.from(up_sql.view()),
+        down_sql: String.from(down_sql.view()),
+        checksum: move csum,
+    };
+}
+
+/// Persisted record from the schema migration tracking table.
+pub struct MigrationRecord {
+    /// Applied migration version.
+    pub version: i64;
+    /// Recorded migration name.
+    pub name: String;
+    /// Recorded SHA-256 hex digest of `up_sql` at apply time.
+    pub checksum: String;
+}
+
+/// State of a registered migration compared to database history.
+pub enum MigrationState: u8 impl Eq, Copy {
+    /// Not yet applied to the target database.
+    pending = 0,
+    /// Applied cleanly with matching checksum.
+    applied = 1,
+    /// Applied in database, but local `up_sql` checksum differs from recorded history.
+    checksum_mismatch = 2,
+}
+
+/// Equality check for `MigrationState`.
+pub fn MigrationState.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Combined status entry produced by `Migrator.status`.
+pub struct MigrationStatus {
+    /// Registered migration version.
+    pub version: i64;
+    /// Registered migration name.
+    pub name: String;
+    /// Current local SHA-256 checksum.
+    pub checksum: String;
+    /// Checksum recorded in database when applied, or `null` if pending.
+    pub applied_checksum: String?;
+    /// Resolution state (`pending`, `applied`, or `checksum_mismatch`).
+    pub state: MigrationState;
+}
+
+/// Registered, checksum-verified schema migration runner.
+pub struct Migrator {
+    table_name: String;
+    migrations: ArrayList<Migration>;
+}
+
+/// Creates a `Migrator` storing history in `"_warp_migrations"`.
+pub fn Migrator.new(): Migrator {
+    return Migrator.with_table("_warp_migrations");
+}
+
+/// Creates a `Migrator` storing history in `table`.
+pub fn Migrator.with_table<ref T: Text>(table: T): Migrator {
+    return Migrator {
+        table_name: String.from(table.view()),
+        migrations: ArrayList<Migration>.new(),
+    };
+}
+
+/// Registers a migration, rejecting non-positive versions, empty names/SQL, or duplicate versions.
+/// @fails SqlError with `invalid_argument` on invalid or duplicate migration definitions.
+pub fn Migrator.add(self: &mut Self, m: Migration) fails SqlError {
+    if (m.version <= 0) {
+        return err(SqlError.with_detail(.invalid_argument, 0, "migration version must be > 0"));
+    }
+    if (m.name.is_empty() || m.up_sql.is_empty()) {
+        return err(SqlError.with_detail(.invalid_argument, 0, "migration name and up_sql required"));
+    }
+    var i: usize = 0;
+    while (i < self.migrations.len()) {
+        if (self.migrations[i].version == m.version) {
+            return err(SqlError.with_detail(.invalid_argument, 0, "duplicate migration version"));
+        }
+        i += 1;
+    }
+    self.migrations.push(move m);
+    return ok();
+}
+
+fn sorted_indices(migrations: &ArrayList<Migration>): ArrayList<usize> {
+    var order = ArrayList<usize>.with_capacity(migrations.len());
+    var i: usize = 0;
+    while (i < migrations.len()) {
+        order.push(i);
+        i += 1;
+    }
+    var a: usize = 1;
+    while (a < order.len()) {
+        let key = order[a];
+        var j = a;
+        while (j > 0 && migrations[order[j - 1]].version > migrations[key].version) {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = key;
+        a += 1;
+    }
+    return move order;
+}
+
+fn find_applied(applied: &ArrayList<MigrationRecord>, version: i64): &MigrationRecord? {
+    var i: usize = 0;
+    while (i < applied.len()) {
+        if (applied[i].version == version) {
+            return &applied[i];
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn create_table_sql(dialect: Dialect, table: StringView): String {
+    let qtbl = dialect.quote_ident(table);
+    var sql = String.new();
+    if (dialect == .mssql) {
+        sql.push_str("IF OBJECT_ID('");
+        sql.push_str(table);
+        sql.push_str("', 'U') IS NULL CREATE TABLE ");
+    } else {
+        sql.push_str("CREATE TABLE IF NOT EXISTS ");
+    }
+    sql.push_str(qtbl.view());
+    sql.push_str(" (version ");
+    if (dialect == .sqlite) {
+        sql.push_str("INTEGER PRIMARY KEY, ");
+    } else {
+        sql.push_str("BIGINT PRIMARY KEY, ");
+    }
+    if (dialect == .mssql) {
+        sql.push_str("name NVARCHAR(255) NOT NULL, checksum NVARCHAR(64) NOT NULL)");
+    } else {
+        sql.push_str("name TEXT NOT NULL, checksum TEXT NOT NULL)");
+    }
+    return move sql;
+}
+
+/// Ensures the migration history table exists on `conn`.
+/// @fails SqlError on empty table name or DDL execution error.
+pub fn Migrator.ensure_table(self: &Self, conn: &mut Connection) fails SqlError {
+    if (self.table_name.is_empty()) {
+        return err(SqlError.with_detail(.invalid_argument, 0, "migration table name must not be empty"));
+    }
+    let ddl = create_table_sql(conn.dialect(), self.table_name.view());
+    let empty: SqlParam[0] = [];
+    try conn.exec_sv(ddl.view(), &empty[..]);
+    return ok();
+}
+
+/// Returns all applied migration records ordered by `version ASC`.
+/// @fails SqlError on database or decode failure.
+pub fn Migrator.applied(self: &Self, conn: &mut Connection): ArrayList<MigrationRecord> fails SqlError {
+    try self.ensure_table(conn);
+    let dialect = conn.dialect();
+    let qtbl = dialect.quote_ident(self.table_name.view());
+    var sql = String.from("SELECT version, name, checksum FROM ");
+    sql.push_str(qtbl.view());
+    sql.push_str(" ORDER BY version ASC");
+    let empty: SqlParam[0] = [];
+    var rows = try conn.query_rows_sv(sql.view(), &empty[..]);
+    var out = ArrayList<MigrationRecord>.with_capacity(rows.len());
+    var i: usize = 0;
+    while (i < rows.len()) {
+        out.push(try decode_row_take<MigrationRecord>(&mut rows[i]));
+        i += 1;
+    }
+    return ok(move out);
+}
+
+/// Returns status of every registered migration sorted by `version ASC`.
+/// @fails SqlError on database failure.
+pub fn Migrator.status(self: &Self, conn: &mut Connection): ArrayList<MigrationStatus> fails SqlError {
+    let history = try self.applied(conn);
+    let order = sorted_indices(&self.migrations);
+    var out = ArrayList<MigrationStatus>.with_capacity(order.len());
+    var i: usize = 0;
+    while (i < order.len()) {
+        let m = &self.migrations[order[i]];
+        var st: MigrationState = .pending;
+        var applied_csum: String? = null;
+        if let rec = find_applied(&history, m.version) {
+            applied_csum = String.from(rec.checksum.view());
+            if (rec.checksum == m.checksum) {
+                st = .applied;
+            } else {
+                st = .checksum_mismatch;
+            }
+        }
+        out.push(
+            MigrationStatus {
+                version: m.version,
+                name: String.from(m.name.view()),
+                checksum: String.from(m.checksum.view()),
+                applied_checksum: move applied_csum,
+                state: st,
+            }
+        );
+        i += 1;
+    }
+    return ok(move out);
+}
+
+fn insert_history_sql(dialect: Dialect, table: StringView): String {
+    let qtbl = dialect.quote_ident(table);
+    var sql = String.from("INSERT INTO ");
+    sql.push_str(qtbl.view());
+    sql.push_str(" (version, name, checksum) VALUES (");
+    query::append_placeholder(&mut sql, dialect, 1);
+    sql.push_str(", ");
+    query::append_placeholder(&mut sql, dialect, 2);
+    sql.push_str(", ");
+    query::append_placeholder(&mut sql, dialect, 3);
+    sql.push(')');
+    return move sql;
+}
+
+fn delete_history_sql(dialect: Dialect, table: StringView): String {
+    let qtbl = dialect.quote_ident(table);
+    var sql = String.from("DELETE FROM ");
+    sql.push_str(qtbl.view());
+    sql.push_str(" WHERE version = ");
+    query::append_placeholder(&mut sql, dialect, 1);
+    return move sql;
+}
+
+fn run_migration_up(
+    m: &Migration,
+    table_name: StringView,
+    conn: &mut Connection,
+    tel: &WarpTelemetry?
+) fails SqlError {
+    let started = Instant.now();
+    let dialect = conn.dialect();
+    let stmts = split_sql_statements(m.up_sql.view());
+    let record_sql = insert_history_sql(dialect, table_name);
+    let ver = m.version;
+    let mname = m.name.view();
+    let mcsum = m.checksum.view();
+
+    try tx::with_tx(
+        conn,
+        fn(tx: &mut Tx): Result<u64, SqlError> {
+            let empty: SqlParam[0] = [];
+            var j: usize = 0;
+            while (j < stmts.len()) {
+                try tx.exec_sv(stmts[j].view(), &empty[..]);
+                j += 1;
+            }
+            let params: SqlParam[3] = [
+                SqlParam.of_i64(ver),
+                SqlParam.of_text(mname),
+                SqlParam.of_text(mcsum),
+            ];
+            try tx.exec_sv(record_sql.view(), &params[..]);
+            return ok(0 as u64);
+        }
+    );
+
+    if let t = tel {
+        let elapsed = (started.elapsed().as_micros() as f64) / 1000.0;
+        t.record_migration(dialect, m.version, m.name.view(), elapsed);
+    }
+    return ok();
+}
+
+fn migrate_up_impl(
+    mgr: &Migrator,
+    conn: &mut Connection,
+    tel: &WarpTelemetry?
+): usize fails SqlError {
+    let history = try mgr.applied(conn);
+    let order = sorted_indices(&mgr.migrations);
+
+    // Check every already-applied migration's SHA-256 digest before executing pending work.
+    var i: usize = 0;
+    while (i < order.len()) {
+        let m = &mgr.migrations[order[i]];
+        if let rec = find_applied(&history, m.version) {
+            if (rec.checksum != m.checksum) {
+                return err(
+                    SqlError.with_detail(
+                        .invalid_argument,
+                        0,
+                        "applied migration checksum mismatch"
+                    )
+                );
+            }
+        }
+        i += 1;
+    }
+
+    var applied_count: usize = 0;
+    i = 0;
+    while (i < order.len()) {
+        let m = &mgr.migrations[order[i]];
+        if (find_applied(&history, m.version) == null) {
+            try run_migration_up(m, mgr.table_name.view(), conn, tel);
+            applied_count += 1;
+        }
+        i += 1;
+    }
+    return ok(applied_count);
+}
+
+/// Applies all pending migrations in version order inside individual transactions.
+/// Verifies SHA-256 checksums of all previously applied migrations before making changes.
+/// Returns the number of newly applied migrations.
+/// @fails SqlError on checksum mismatch, DDL error, or history table failure.
+pub fn Migrator.migrate_up(self: &Self, conn: &mut Connection): usize fails SqlError {
+    return migrate_up_impl(self, conn, null);
+}
+
+/// Applies all pending migrations while recording `std::diag` migration metrics and latency.
+/// @fails SqlError on checksum mismatch, DDL error, or history table failure.
+pub fn Migrator.migrate_up_traced(
+    self: &Self,
+    conn: &mut Connection,
+    tel: &WarpTelemetry
+): usize fails SqlError {
+    return migrate_up_impl(self, conn, tel);
+}
+
+/// Rolls back the highest-version applied migration using its registered `down_sql`.
+/// Returns `null` when no migrations have been applied yet.
+/// @fails SqlError with `invalid_argument` if the latest applied migration has no `down_sql` or is unregistered.
+pub fn Migrator.rollback_last(self: &Self, conn: &mut Connection): MigrationRecord? fails SqlError {
+    var history = try self.applied(conn);
+    let last = if let rec = history.pop() {
+        move rec
+    } else {
+        return ok(null);
+    };
+    var target: &Migration? = null;
+    var i: usize = 0;
+    while (i < self.migrations.len()) {
+        if (self.migrations[i].version == last.version) {
+            target = &self.migrations[i];
+            break;
+        }
+        i += 1;
+    }
+    let m = if let found = target {
+        found
+    } else {
+        return err(
+            SqlError.with_detail(
+                .invalid_argument,
+                0,
+                "cannot rollback unregistered migration version"
+            )
+        );
+    };
+    let down = if let sql = &m.down_sql {
+        sql.view()
+    } else {
+        return err(
+            SqlError.with_detail(
+                .invalid_argument,
+                0,
+                "migration does not define down_sql"
+            )
+        );
+    };
+
+    let stmts = split_sql_statements(down);
+    let del_sql = delete_history_sql(conn.dialect(), self.table_name.view());
+    let ver = last.version;
+
+    try tx::with_tx(
+        conn,
+        fn(tx: &mut Tx): Result<u64, SqlError> {
+            let empty: SqlParam[0] = [];
+            var j: usize = 0;
+            while (j < stmts.len()) {
+                try tx.exec_sv(stmts[j].view(), &empty[..]);
+                j += 1;
+            }
+            let params: SqlParam[1] = [SqlParam.of_i64(ver)];
+            try tx.exec_sv(del_sql.view(), &params[..]);
+            return ok(0 as u64);
+        }
+    );
+
+    return ok(move last);
+}
+
+test "split_sql handles quotes and comments and sha256 checksums" {
+    let script = "-- lead comment\nCREATE TABLE \"t;1\" (id INTEGER, note TEXT DEFAULT 'a;b');\n/* block ; comment */\nINSERT INTO \"t;1\" VALUES (1, 'x''y;z');";
+    let stmts = split_sql_statements(script);
+    assert(stmts.len() == 2, "expected exactly 2 split statements");
+    assert(stmts[0] == "-- lead comment\nCREATE TABLE \"t;1\" (id INTEGER, note TEXT DEFAULT 'a;b')", "stmt 0 mismatch");
+    assert(stmts[1] == "/* block ; comment */\nINSERT INTO \"t;1\" VALUES (1, 'x''y;z')", "stmt 1 mismatch");
+
+    let h1 = checksum_sql("SELECT 1;");
+    let h2 = checksum_sql("SELECT 1;");
+    let h3 = checksum_sql("SELECT 2;");
+    assert(h1.len() == 64, "sha256 hex length mismatch");
+    assert(h1 == h2, "deterministic checksum failed");
+    assert(h1 != h3, "distinct SQL produced same checksum");
+}

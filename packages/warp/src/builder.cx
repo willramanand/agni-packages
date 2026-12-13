@@ -1,0 +1,1075 @@
+/// Dialect-aware parameterized SQL builders (`Select`, `Insert`, `Update`, `Delete`).
+module builder;
+
+import std::collection::array_list::ArrayList;
+import std::meta;
+import std::ops::Eq;
+import std::sql::conn::SqlExecutor;
+import std::sql::dialect::Dialect;
+import std::sql::error::SqlError;
+import std::sql::value as sql_val;
+import std::sql::value::SqlDecode;
+import std::sql::value::SqlEncode;
+import std::sql::value::SqlParam;
+import std::sql::value::SqlStatement;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import sql_table::SortDir;
+import diag::WarpTelemetry;
+import query;
+
+const I64_MAX_U64: u64 = 9223372036854775807;
+
+enum WhereOp: u8 impl Eq {
+    eq = 0,
+    ne = 1,
+    lt = 2,
+    lte = 3,
+    gt = 4,
+    gte = 5,
+    like = 6,
+    is_null = 7,
+    is_not_null = 8,
+    in_list = 9,
+}
+
+fn WhereOp.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+struct FilterPred {
+    col: String;
+    op: WhereOp;
+    values: ArrayList<SqlParam>;
+}
+
+struct WhereClause {
+    preds: ArrayList<FilterPred>;
+}
+
+fn WhereClause.new(): WhereClause {
+    return WhereClause { preds: ArrayList<FilterPred>.new() };
+}
+
+fn WhereClause.is_empty(self: &Self): bool {
+    return self.preds.is_empty();
+}
+
+fn WhereClause.add_param<T: meta::Record>(
+    self: &mut Self,
+    field: StringView,
+    op: WhereOp,
+    param: SqlParam
+) fails SqlError {
+    let col = try query::resolve_column<T>(field);
+    var vals = ArrayList<SqlParam>.with_capacity(1);
+    vals.push(move param);
+    self.preds.push(FilterPred { col: String.from(col), op: op, values: move vals });
+    return ok();
+}
+
+fn WhereClause.add_null<T: meta::Record>(
+    self: &mut Self,
+    field: StringView,
+    is_null: bool
+) fails SqlError {
+    let col = try query::resolve_column<T>(field);
+    let op: WhereOp = if (is_null) { .is_null } else { .is_not_null };
+    self.preds.push(FilterPred { col: String.from(col), op: op, values: ArrayList<SqlParam>.new() });
+    return ok();
+}
+
+fn WhereClause.add_in<T: meta::Record, ref V: SqlEncode>(
+    self: &mut Self,
+    field: StringView,
+    items: Slice<V>
+) fails SqlError {
+    let col = try query::resolve_column<T>(field);
+    var vals = ArrayList<SqlParam>.with_capacity(items.len());
+    var i: usize = 0;
+    while (i < items.len()) {
+        vals.push(try items[i].to_sql_param());
+        i += 1;
+    }
+    self.preds.push(FilterPred { col: String.from(col), op: .in_list, values: move vals });
+    return ok();
+}
+
+fn WhereClause.append_sql(
+    self: &Self,
+    sql: &mut String,
+    params: &mut ArrayList<SqlParam>,
+    dialect: Dialect,
+    next_idx: &mut usize
+) {
+    if (self.preds.is_empty()) {
+        return;
+    }
+    sql.push_str(" WHERE ");
+    var i: usize = 0;
+    while (i < self.preds.len()) {
+        if (i > 0) {
+            sql.push_str(" AND ");
+        }
+        let pred = &self.preds[i];
+        if (pred.op == .in_list && pred.values.is_empty()) {
+            sql.push_str("1 = 0");
+            i += 1;
+            continue;
+        }
+        let quoted = dialect.quote_ident(pred.col.view());
+        sql.push_str(quoted.view());
+        match pred.op {
+            .is_null => {
+                sql.push_str(" IS NULL");
+            },
+            .is_not_null => {
+                sql.push_str(" IS NOT NULL");
+            },
+            .eq => {
+                sql.push_str(" = ");
+                query::append_placeholder(sql, dialect, *next_idx);
+                *next_idx += 1;
+                params.push(pred.values[0].clone_param());
+            },
+            .ne => {
+                sql.push_str(" <> ");
+                query::append_placeholder(sql, dialect, *next_idx);
+                *next_idx += 1;
+                params.push(pred.values[0].clone_param());
+            },
+            .lt => {
+                sql.push_str(" < ");
+                query::append_placeholder(sql, dialect, *next_idx);
+                *next_idx += 1;
+                params.push(pred.values[0].clone_param());
+            },
+            .lte => {
+                sql.push_str(" <= ");
+                query::append_placeholder(sql, dialect, *next_idx);
+                *next_idx += 1;
+                params.push(pred.values[0].clone_param());
+            },
+            .gt => {
+                sql.push_str(" > ");
+                query::append_placeholder(sql, dialect, *next_idx);
+                *next_idx += 1;
+                params.push(pred.values[0].clone_param());
+            },
+            .gte => {
+                sql.push_str(" >= ");
+                query::append_placeholder(sql, dialect, *next_idx);
+                *next_idx += 1;
+                params.push(pred.values[0].clone_param());
+            },
+            .like => {
+                sql.push_str(" LIKE ");
+                query::append_placeholder(sql, dialect, *next_idx);
+                *next_idx += 1;
+                params.push(pred.values[0].clone_param());
+            },
+            .in_list => {
+                sql.push_str(" IN (");
+                var j: usize = 0;
+                while (j < pred.values.len()) {
+                    if (j > 0) {
+                        sql.push_str(", ");
+                    }
+                    query::append_placeholder(sql, dialect, *next_idx);
+                    *next_idx += 1;
+                    params.push(pred.values[j].clone_param());
+                    j += 1;
+                }
+                sql.push(')');
+            },
+        }
+        i += 1;
+    }
+}
+
+struct OrderByItem {
+    col: String;
+    dir: SortDir;
+}
+
+struct SetAssign {
+    col: String;
+    val: SqlParam;
+}
+
+/// Composable dialect-aware `SELECT` query builder bound to `@sql::Table` model `T`.
+pub struct Select<T: meta::Record> {
+    table: String;
+    where_clause: WhereClause;
+    orders: ArrayList<OrderByItem>;
+    limit_val: u64?;
+    offset_val: u64?;
+}
+
+/// Constructs a `Select<T>` builder after verifying `@sql::Table` metadata on `T`.
+/// @fails SqlError with `missing_table_metadata` when `T` lacks `@sql::Table` or has hidden fields.
+pub fn Select.new(): Select<T> fails SqlError {
+    let tbl = try query::table_name<T>();
+    return ok(
+        Select<T> {
+            table: String.from(tbl),
+            where_clause: WhereClause.new(),
+            orders: ArrayList<OrderByItem>.new(),
+            limit_val: null,
+            offset_val: null,
+        }
+    );
+}
+
+/// Adds `col = <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding errors.
+pub fn Select.where_eq<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .eq, try val.to_sql_param());
+}
+
+/// Adds `col <> <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding errors.
+pub fn Select.where_ne<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .ne, try val.to_sql_param());
+}
+
+/// Adds `col < <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding errors.
+pub fn Select.where_lt<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .lt, try val.to_sql_param());
+}
+
+/// Adds `col <= <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding errors.
+pub fn Select.where_lte<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .lte, try val.to_sql_param());
+}
+
+/// Adds `col > <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding errors.
+pub fn Select.where_gt<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .gt, try val.to_sql_param());
+}
+
+/// Adds `col >= <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding errors.
+pub fn Select.where_gte<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .gte, try val.to_sql_param());
+}
+
+/// Adds `col LIKE <pattern>`.
+/// @fails SqlError with `unknown_field` or parameter encoding errors.
+pub fn Select.where_like<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    pattern: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .like, try pattern.to_sql_param());
+}
+
+/// Adds `col IN (...)` (renders `1 = 0` when `items` is empty).
+/// @fails SqlError with `unknown_field` or parameter encoding errors.
+pub fn Select.where_in<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    items: Slice<V>
+) fails SqlError {
+    return self.where_clause.add_in<T, V>(field.view(), items);
+}
+
+/// Adds `col IS NULL`.
+/// @fails SqlError with `unknown_field`.
+pub fn Select.where_is_null<ref S: Text>(self: &mut Self, field: S) fails SqlError {
+    return self.where_clause.add_null<T>(field.view(), true);
+}
+
+/// Adds `col IS NOT NULL`.
+/// @fails SqlError with `unknown_field`.
+pub fn Select.where_not_null<ref S: Text>(self: &mut Self, field: S) fails SqlError {
+    return self.where_clause.add_null<T>(field.view(), false);
+}
+
+/// Appends an `ORDER BY col ASC|DESC` clause.
+/// @fails SqlError with `unknown_field`.
+pub fn Select.order_by<ref S: Text>(self: &mut Self, field: S, dir: SortDir) fails SqlError {
+    let col = try query::resolve_column<T>(field.view());
+    self.orders.push(OrderByItem { col: String.from(col), dir: dir });
+    return ok();
+}
+
+/// Sets the maximum number of returned rows.
+pub fn Select.limit(self: &mut Self, n: u64) {
+    self.limit_val = n;
+}
+
+/// Sets the pagination offset.
+pub fn Select.offset(self: &mut Self, n: u64) {
+    self.offset_val = n;
+}
+
+fn checked_i64_param(n: u64): SqlParam fails SqlError {
+    if (n > I64_MAX_U64) {
+        return err(SqlError.of(.unsupported_dialect_feature));
+    }
+    return ok(SqlParam.of_i64(n as i64)); // ffi: range checked <= i64::MAX above
+}
+
+fn append_pagination(
+    sql: &mut String,
+    params: &mut ArrayList<SqlParam>,
+    dialect: Dialect,
+    next_idx: &mut usize,
+    has_order_by: bool,
+    limit_val: u64?,
+    offset_val: u64?
+) fails SqlError {
+    if (limit_val == null && offset_val == null) {
+        return ok();
+    }
+    if (dialect == .mssql) {
+        if (offset_val == null) {
+            return ok(); // Handled via SELECT TOP n.
+        }
+        if (!has_order_by) {
+            return err(
+                SqlError.with_detail(
+                    .unsupported_dialect_feature,
+                    0,
+                    "SQL Server OFFSET requires ORDER BY"
+                )
+            );
+        }
+        if let off = offset_val {
+            let p = try checked_i64_param(off);
+            sql.push_str(" OFFSET ");
+            query::append_placeholder(sql, dialect, *next_idx);
+            *next_idx += 1;
+            params.push(move p);
+            sql.push_str(" ROWS");
+        }
+        if let lim = limit_val {
+            let p = try checked_i64_param(lim);
+            sql.push_str(" FETCH NEXT ");
+            query::append_placeholder(sql, dialect, *next_idx);
+            *next_idx += 1;
+            params.push(move p);
+            sql.push_str(" ROWS ONLY");
+        }
+        return ok();
+    }
+    if let lim = limit_val {
+        let lp = try checked_i64_param(lim);
+        sql.push_str(" LIMIT ");
+        query::append_placeholder(sql, dialect, *next_idx);
+        *next_idx += 1;
+        params.push(move lp);
+        if let off = offset_val {
+            let op = try checked_i64_param(off);
+            sql.push_str(" OFFSET ");
+            query::append_placeholder(sql, dialect, *next_idx);
+            *next_idx += 1;
+            params.push(move op);
+        }
+        return ok();
+    }
+    if let off = offset_val {
+        let p = try checked_i64_param(off);
+        if (dialect == .sqlite) {
+            sql.push_str(" LIMIT -1 OFFSET ");
+        } else if (dialect == .mysql) {
+            sql.push_str(" LIMIT 18446744073709551615 OFFSET ");
+        } else {
+            sql.push_str(" OFFSET ");
+        }
+        query::append_placeholder(sql, dialect, *next_idx);
+        *next_idx += 1;
+        params.push(move p);
+    }
+    return ok();
+}
+
+/// Renders a dialect-parameterized `SqlStatement` for this `SELECT` query.
+/// @fails SqlError on invalid metadata or unsupported dialect pagination.
+pub fn Select.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
+    var sql = String.from("SELECT ");
+    if (dialect == .mssql && self.offset_val == null) {
+        if let lim = self.limit_val {
+            if (lim > I64_MAX_U64) {
+                return err(SqlError.of(.unsupported_dialect_feature));
+            }
+            sql.push_str("TOP ");
+            query::append_u64(&mut sql, lim);
+            sql.push(' ');
+        }
+    }
+    try query::append_select_columns<T>(&mut sql, dialect);
+    sql.push_str(" FROM ");
+    let qtbl = dialect.quote_ident(self.table.view());
+    sql.push_str(qtbl.view());
+
+    var params = ArrayList<SqlParam>.new();
+    var next_idx: usize = 1;
+    self.where_clause.append_sql(&mut sql, &mut params, dialect, &mut next_idx);
+
+    if (!self.orders.is_empty()) {
+        sql.push_str(" ORDER BY ");
+        var i: usize = 0;
+        while (i < self.orders.len()) {
+            if (i > 0) {
+                sql.push_str(", ");
+            }
+            let qcol = dialect.quote_ident(self.orders[i].col.view());
+            sql.push_str(qcol.view());
+            match self.orders[i].dir {
+                .asc => {
+                    sql.push_str(" ASC");
+                },
+                .desc => {
+                    sql.push_str(" DESC");
+                },
+            }
+            i += 1;
+        }
+    }
+
+    try append_pagination(
+        &mut sql,
+        &mut params,
+        dialect,
+        &mut next_idx,
+        !self.orders.is_empty(),
+        self.limit_val,
+        self.offset_val
+    );
+    return ok(SqlStatement { sql: move sql, params: move params });
+}
+
+/// Renders a `SELECT COUNT(*)` statement preserving the `WHERE` predicates of this builder.
+/// @fails SqlError never unless statement formatting fails.
+pub fn Select.to_count_sql(self: &Self, dialect: Dialect): SqlStatement {
+    var sql = String.from("SELECT COUNT(*) FROM ");
+    let qtbl = dialect.quote_ident(self.table.view());
+    sql.push_str(qtbl.view());
+    var params = ArrayList<SqlParam>.new();
+    var next_idx: usize = 1;
+    self.where_clause.append_sql(&mut sql, &mut params, dialect, &mut next_idx);
+    return SqlStatement { sql: move sql, params: move params };
+}
+
+/// Executes the `SELECT` query and decodes all matching rows into `T`.
+/// @fails SqlError on SQL execution or row mapping failure.
+pub fn Select.all<ref E: SqlExecutor>(self: &Self, conn: &mut E): ArrayList<T> fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::query_stmt<T, E>(conn, &stmt);
+}
+
+/// Executes the `SELECT` query with `std::diag` tracing and decodes all rows into `T`.
+/// @fails SqlError on SQL execution or row mapping failure.
+pub fn Select.all_traced<ref E: SqlExecutor>(
+    self: &Self,
+    conn: &mut E,
+    tel: &WarpTelemetry
+): ArrayList<T> fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::query_stmt_traced<T, E>(conn, tel, "SELECT", &stmt);
+}
+
+/// Executes the `SELECT` query expecting zero or one row.
+/// @fails SqlError with `multiple_rows` if >1 rows match, or SQL/mapping error.
+pub fn Select.opt<ref E: SqlExecutor>(self: &Self, conn: &mut E): T? fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::query_opt<T, E>(conn, stmt.sql.view(), stmt.params.as_slice());
+}
+
+/// Executes the `SELECT` query expecting exactly one row.
+/// @fails SqlError with `not_found` for 0 rows, `multiple_rows` for >1 rows, or SQL/mapping error.
+pub fn Select.one<ref E: SqlExecutor>(self: &Self, conn: &mut E): T fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::query_one<T, E>(conn, stmt.sql.view(), stmt.params.as_slice());
+}
+
+fn count_stmt<ref E: SqlExecutor>(conn: &mut E, stmt: &SqlStatement): u64 fails SqlError {
+    var rows = try (*conn).query_rows_sv(stmt.sql.view(), stmt.params.as_slice());
+    if (rows.is_empty()) {
+        return ok(0);
+    }
+    let n = try i64.from_sql(rows[0].get_at(0));
+    if (n <= 0) {
+        return ok(0);
+    }
+    return ok(n as u64); // ffi: non-negative COUNT(*) result checked above
+}
+
+/// Executes `SELECT COUNT(*)` for this builder's `WHERE` predicates.
+/// @fails SqlError on SQL or integer decode failure.
+pub fn Select.count<ref E: SqlExecutor>(self: &Self, conn: &mut E): u64 fails SqlError {
+    let stmt = self.to_count_sql((*conn).dialect());
+    return count_stmt(conn, &stmt);
+}
+
+/// Returns `true` when at least one row matches this builder's `WHERE` predicates.
+/// @fails SqlError on SQL failure.
+pub fn Select.exists<ref E: SqlExecutor>(self: &Self, conn: &mut E): bool fails SqlError {
+    let stmt = self.to_count_sql((*conn).dialect());
+    let n = try count_stmt(conn, &stmt);
+    return ok(n > 0);
+}
+
+/// Composable dialect-aware `INSERT` builder bound to `@sql::Table` model `T`.
+pub struct Insert<T: meta::Record> {
+    table: String;
+    sets: ArrayList<SetAssign>;
+}
+
+/// Constructs an empty `Insert<T>` builder after verifying `@sql::Table` metadata on `T`.
+/// @fails SqlError with `missing_table_metadata` when `T` lacks `@sql::Table` or has hidden fields.
+pub fn Insert.new(): Insert<T> fails SqlError {
+    let tbl = try query::table_name<T>();
+    return ok(Insert<T> { table: String.from(tbl), sets: ArrayList<SetAssign>.new() });
+}
+
+/// Adds or replaces a `(column, value)` pair to insert.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Insert.set<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    let col = try query::resolve_column<T>(field.view());
+    let encoded = try val.to_sql_param();
+    var i: usize = 0;
+    while (i < self.sets.len()) {
+        if (self.sets[i].col.view() == col) {
+            self.sets[i].val = move encoded;
+            return ok();
+        }
+        i += 1;
+    }
+    self.sets.push(SetAssign { col: String.from(col), val: move encoded });
+    return ok();
+}
+
+/// Renders a dialect-parameterized `INSERT INTO ... VALUES (...)` statement.
+/// @fails SqlError with `invalid_argument` when no columns were set.
+pub fn Insert.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
+    if (self.sets.is_empty()) {
+        return err(SqlError.with_detail(.invalid_argument, 0, "insert requires at least one column"));
+    }
+    var cols = String.new();
+    var placeholders = String.new();
+    var params = ArrayList<SqlParam>.with_capacity(self.sets.len());
+    var i: usize = 0;
+    while (i < self.sets.len()) {
+        if (i > 0) {
+            cols.push_str(", ");
+            placeholders.push_str(", ");
+        }
+        let qcol = dialect.quote_ident(self.sets[i].col.view());
+        cols.push_str(qcol.view());
+        query::append_placeholder(&mut placeholders, dialect, i + 1);
+        params.push(self.sets[i].val.clone_param());
+        i += 1;
+    }
+    var sql = String.from("INSERT INTO ");
+    let qtbl = dialect.quote_ident(self.table.view());
+    sql.push_str(qtbl.view());
+    sql.push_str(" (");
+    sql.push_str(cols.view());
+    sql.push_str(") VALUES (");
+    sql.push_str(placeholders.view());
+    sql.push_str(")");
+    return ok(SqlStatement { sql: move sql, params: move params });
+}
+
+/// Executes this `INSERT` builder and returns affected rows.
+/// @fails SqlError on validation or database error.
+pub fn Insert.exec<ref E: SqlExecutor>(self: &Self, conn: &mut E): u64 fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::exec_stmt(conn, &stmt);
+}
+
+/// Executes this `INSERT` builder with `std::diag` tracing.
+/// @fails SqlError on validation or database error.
+pub fn Insert.exec_traced<ref E: SqlExecutor>(
+    self: &Self,
+    conn: &mut E,
+    tel: &WarpTelemetry
+): u64 fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::exec_stmt_traced(conn, tel, "INSERT", &stmt);
+}
+
+/// Guarded, dialect-aware `UPDATE` builder bound to `@sql::Table` model `T`.
+pub struct Update<T: meta::Record> {
+    table: String;
+    sets: ArrayList<SetAssign>;
+    where_clause: WhereClause;
+}
+
+/// Constructs an `Update<T>` builder after verifying `@sql::Table` metadata on `T`.
+/// @fails SqlError with `missing_table_metadata` when `T` lacks `@sql::Table` or has hidden fields.
+pub fn Update.new(): Update<T> fails SqlError {
+    let tbl = try query::table_name<T>();
+    return ok(
+        Update<T> {
+            table: String.from(tbl),
+            sets: ArrayList<SetAssign>.new(),
+            where_clause: WhereClause.new(),
+        }
+    );
+}
+
+/// Sets `col = <param>` in the `SET` clause.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Update.set<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    let col = try query::resolve_column<T>(field.view());
+    let encoded = try val.to_sql_param();
+    var i: usize = 0;
+    while (i < self.sets.len()) {
+        if (self.sets[i].col.view() == col) {
+            self.sets[i].val = move encoded;
+            return ok();
+        }
+        i += 1;
+    }
+    self.sets.push(SetAssign { col: String.from(col), val: move encoded });
+    return ok();
+}
+
+/// Adds `col = <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Update.where_eq<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .eq, try val.to_sql_param());
+}
+
+/// Adds `col <> <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Update.where_ne<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .ne, try val.to_sql_param());
+}
+
+/// Adds `col < <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Update.where_lt<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .lt, try val.to_sql_param());
+}
+
+/// Adds `col <= <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Update.where_lte<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .lte, try val.to_sql_param());
+}
+
+/// Adds `col > <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Update.where_gt<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .gt, try val.to_sql_param());
+}
+
+/// Adds `col >= <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Update.where_gte<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .gte, try val.to_sql_param());
+}
+
+/// Adds `col LIKE <pattern>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Update.where_like<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    pattern: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .like, try pattern.to_sql_param());
+}
+
+/// Adds `col IN (...)`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Update.where_in<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    items: Slice<V>
+) fails SqlError {
+    return self.where_clause.add_in<T, V>(field.view(), items);
+}
+
+/// Adds `col IS NULL`.
+/// @fails SqlError with `unknown_field`.
+pub fn Update.where_is_null<ref S: Text>(self: &mut Self, field: S) fails SqlError {
+    return self.where_clause.add_null<T>(field.view(), true);
+}
+
+/// Adds `col IS NOT NULL`.
+/// @fails SqlError with `unknown_field`.
+pub fn Update.where_not_null<ref S: Text>(self: &mut Self, field: S) fails SqlError {
+    return self.where_clause.add_null<T>(field.view(), false);
+}
+
+fn render_update<T: meta::Record>(
+    u: &Update<T>,
+    dialect: Dialect,
+    allow_unfiltered: bool
+): SqlStatement fails SqlError {
+    if (u.sets.is_empty()) {
+        return err(SqlError.with_detail(.invalid_argument, 0, "update requires at least one SET column"));
+    }
+    if (!allow_unfiltered && u.where_clause.is_empty()) {
+        return err(SqlError.of(.unfiltered_update));
+    }
+    var sql = String.from("UPDATE ");
+    let qtbl = dialect.quote_ident(u.table.view());
+    sql.push_str(qtbl.view());
+    sql.push_str(" SET ");
+    var params = ArrayList<SqlParam>.new();
+    var next_idx: usize = 1;
+    var i: usize = 0;
+    while (i < u.sets.len()) {
+        if (i > 0) {
+            sql.push_str(", ");
+        }
+        let qcol = dialect.quote_ident(u.sets[i].col.view());
+        sql.push_str(qcol.view());
+        sql.push_str(" = ");
+        query::append_placeholder(&mut sql, dialect, next_idx);
+        next_idx += 1;
+        params.push(u.sets[i].val.clone_param());
+        i += 1;
+    }
+    u.where_clause.append_sql(&mut sql, &mut params, dialect, &mut next_idx);
+    return ok(SqlStatement { sql: move sql, params: move params });
+}
+
+/// Renders a guarded `UPDATE ... SET ... WHERE ...` statement.
+/// @fails SqlError with `unfiltered_update` if no `WHERE` predicate was added, or `invalid_argument` if no `SET` column.
+pub fn Update.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
+    return render_update<T>(self, dialect, false);
+}
+
+/// Renders an explicit unfiltered `UPDATE ... SET ...` statement.
+/// @fails SqlError with `invalid_argument` if no `SET` column was added.
+pub fn Update.to_sql_all(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
+    return render_update<T>(self, dialect, true);
+}
+
+/// Executes this guarded `UPDATE` builder and returns affected rows.
+/// @fails SqlError with `unfiltered_update` if no `WHERE` predicate was added, or database error.
+pub fn Update.exec<ref E: SqlExecutor>(self: &Self, conn: &mut E): u64 fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::exec_stmt(conn, &stmt);
+}
+
+/// Executes this guarded `UPDATE` builder with `std::diag` tracing.
+/// @fails SqlError with `unfiltered_update` if no `WHERE` predicate was added, or database error.
+pub fn Update.exec_traced<ref E: SqlExecutor>(
+    self: &Self,
+    conn: &mut E,
+    tel: &WarpTelemetry
+): u64 fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::exec_stmt_traced(conn, tel, "UPDATE", &stmt);
+}
+
+/// Executes this `UPDATE` builder even when no `WHERE` clause is present.
+/// @fails SqlError with `invalid_argument` if no `SET` column was added, or database error.
+pub fn Update.exec_all<ref E: SqlExecutor>(self: &Self, conn: &mut E): u64 fails SqlError {
+    let stmt = try self.to_sql_all((*conn).dialect());
+    return query::exec_stmt(conn, &stmt);
+}
+
+/// Guarded, dialect-aware `DELETE` builder bound to `@sql::Table` model `T`.
+pub struct Delete<T: meta::Record> {
+    table: String;
+    where_clause: WhereClause;
+}
+
+/// Constructs a `Delete<T>` builder after verifying `@sql::Table` metadata on `T`.
+/// @fails SqlError with `missing_table_metadata` when `T` lacks `@sql::Table` or has hidden fields.
+pub fn Delete.new(): Delete<T> fails SqlError {
+    let tbl = try query::table_name<T>();
+    return ok(Delete<T> { table: String.from(tbl), where_clause: WhereClause.new() });
+}
+
+/// Adds `col = <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Delete.where_eq<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .eq, try val.to_sql_param());
+}
+
+/// Adds `col <> <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Delete.where_ne<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .ne, try val.to_sql_param());
+}
+
+/// Adds `col < <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Delete.where_lt<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .lt, try val.to_sql_param());
+}
+
+/// Adds `col <= <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Delete.where_lte<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .lte, try val.to_sql_param());
+}
+
+/// Adds `col > <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Delete.where_gt<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .gt, try val.to_sql_param());
+}
+
+/// Adds `col >= <param>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Delete.where_gte<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    val: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .gte, try val.to_sql_param());
+}
+
+/// Adds `col LIKE <pattern>`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Delete.where_like<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    pattern: V
+) fails SqlError {
+    return self.where_clause.add_param<T>(field.view(), .like, try pattern.to_sql_param());
+}
+
+/// Adds `col IN (...)`.
+/// @fails SqlError with `unknown_field` or parameter encoding error.
+pub fn Delete.where_in<ref S: Text, ref V: SqlEncode>(
+    self: &mut Self,
+    field: S,
+    items: Slice<V>
+) fails SqlError {
+    return self.where_clause.add_in<T, V>(field.view(), items);
+}
+
+/// Adds `col IS NULL`.
+/// @fails SqlError with `unknown_field`.
+pub fn Delete.where_is_null<ref S: Text>(self: &mut Self, field: S) fails SqlError {
+    return self.where_clause.add_null<T>(field.view(), true);
+}
+
+/// Adds `col IS NOT NULL`.
+/// @fails SqlError with `unknown_field`.
+pub fn Delete.where_not_null<ref S: Text>(self: &mut Self, field: S) fails SqlError {
+    return self.where_clause.add_null<T>(field.view(), false);
+}
+
+fn render_delete<T: meta::Record>(
+    d: &Delete<T>,
+    dialect: Dialect,
+    allow_unfiltered: bool
+): SqlStatement fails SqlError {
+    if (!allow_unfiltered && d.where_clause.is_empty()) {
+        return err(SqlError.of(.unfiltered_delete));
+    }
+    var sql = String.from("DELETE FROM ");
+    let qtbl = dialect.quote_ident(d.table.view());
+    sql.push_str(qtbl.view());
+    var params = ArrayList<SqlParam>.new();
+    var next_idx: usize = 1;
+    d.where_clause.append_sql(&mut sql, &mut params, dialect, &mut next_idx);
+    return ok(SqlStatement { sql: move sql, params: move params });
+}
+
+/// Renders a guarded `DELETE FROM ... WHERE ...` statement.
+/// @fails SqlError with `unfiltered_delete` if no `WHERE` predicate was added.
+pub fn Delete.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
+    return render_delete<T>(self, dialect, false);
+}
+
+/// Renders an explicit unfiltered `DELETE FROM ...` statement.
+/// @fails SqlError never.
+pub fn Delete.to_sql_all(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
+    return render_delete<T>(self, dialect, true);
+}
+
+/// Executes this guarded `DELETE` builder and returns affected rows.
+/// @fails SqlError with `unfiltered_delete` if no `WHERE` predicate was added, or database error.
+pub fn Delete.exec<ref E: SqlExecutor>(self: &Self, conn: &mut E): u64 fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::exec_stmt(conn, &stmt);
+}
+
+/// Executes this guarded `DELETE` builder with `std::diag` tracing.
+/// @fails SqlError with `unfiltered_delete` if no `WHERE` predicate was added, or database error.
+pub fn Delete.exec_traced<ref E: SqlExecutor>(
+    self: &Self,
+    conn: &mut E,
+    tel: &WarpTelemetry
+): u64 fails SqlError {
+    let stmt = try self.to_sql((*conn).dialect());
+    return query::exec_stmt_traced(conn, tel, "DELETE", &stmt);
+}
+
+/// Executes this `DELETE` builder even when no `WHERE` clause is present.
+/// @fails SqlError on database error.
+pub fn Delete.exec_all<ref E: SqlExecutor>(self: &Self, conn: &mut E): u64 fails SqlError {
+    let stmt = try self.to_sql_all((*conn).dialect());
+    return query::exec_stmt(conn, &stmt);
+}
+
+@sql_val::Table { name: "items" }
+struct BuilderTestItem {
+    @sql_val::PrimaryKey
+    pub id: i64;
+    @sql_val::Column { name: "item_name" }
+    pub name: String;
+    pub active: bool;
+}
+
+test "dialect placeholders and mutation guards" {
+    var sel = match Select<BuilderTestItem>.new() {
+        ok(v) => move v,
+        err(e) => {
+            let msg = e.description();
+            assert(msg.is_empty() && false, "Select.new failed");
+            return;
+        },
+    };
+    discard sel.where_eq("name", "bolt");
+    discard sel.where_eq("active", true);
+    discard sel.order_by("id", .desc);
+    sel.limit(5);
+    sel.offset(10);
+
+    let pg = match sel.to_sql(.postgres) {
+        ok(s) => move s,
+        err(e) => {
+            let msg = e.description();
+            assert(msg.is_empty() && false, "to_sql(.postgres) failed");
+            return;
+        },
+    };
+    assert(
+        pg.sql == "SELECT \"id\", \"item_name\", \"active\" FROM \"items\" WHERE \"item_name\" = $1 AND \"active\" = $2 ORDER BY \"id\" DESC LIMIT $3 OFFSET $4",
+        "postgres select SQL mismatch"
+    );
+    assert(pg.params.len() == 4, "postgres select param count mismatch");
+
+    let ms = match sel.to_sql(.mssql) {
+        ok(s) => move s,
+        err(e) => {
+            let msg = e.description();
+            assert(msg.is_empty() && false, "to_sql(.mssql) failed");
+            return;
+        },
+    };
+    assert(
+        ms.sql == "SELECT [id], [item_name], [active] FROM [items] WHERE [item_name] = @p1 AND [active] = @p2 ORDER BY [id] DESC OFFSET @p3 ROWS FETCH NEXT @p4 ROWS ONLY",
+        "mssql select SQL mismatch"
+    );
+
+    var upd = match Update<BuilderTestItem>.new() {
+        ok(u) => move u,
+        err(e) => {
+            let msg = e.description();
+            assert(msg.is_empty() && false, "Update.new failed");
+            return;
+        },
+    };
+    discard upd.set("name", "nut");
+    match upd.to_sql(.sqlite) {
+        ok(_) => {
+            assert(false, "expected unfiltered_update error");
+        },
+        err(e) => {
+            assert(e.kind == .unfiltered_update, "expected unfiltered_update kind");
+        },
+    }
+
+    var del = match Delete<BuilderTestItem>.new() {
+        ok(d) => move d,
+        err(e) => {
+            let msg = e.description();
+            assert(msg.is_empty() && false, "Delete.new failed");
+            return;
+        },
+    };
+    match del.to_sql(.sqlite) {
+        ok(_) => {
+            assert(false, "expected unfiltered_delete error");
+        },
+        err(e) => {
+            assert(e.kind == .unfiltered_delete, "expected unfiltered_delete kind");
+        },
+    }
+}
