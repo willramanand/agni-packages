@@ -2,18 +2,22 @@
 module jwt;
 
 import error::KnotError;
+import jwks::JwksCache;
 import jws::JwsAlg;
+import jws::JwsHeader;
+pub import jws::JwtKeyEntry;
 import jws::SigningKey;
 import jws::VerifyKey;
 import jws::decode_jws_unverified;
 import std::collection::ArrayList;
 import std::crypto::ed25519;
 import std::io::buffered::ByteWriter;
-import std::io::error::IoError;
+import std::json::Error as JsonError;
 import std::json::document as jdoc;
-import std::json::document::Kind as JKind;
+import std::json::error::Options as JsonOptions;
+import std::json::document::ValueKind as JKind;
+import std::json::typed as jtyped;
 import std::json::writer::Format;
-import std::json::writer::WriteError;
 import std::json::writer::Writer;
 import std::string::String;
 import std::string::StringView;
@@ -68,45 +72,6 @@ fn split_ws_trimmed(raw: StringView): ArrayList<String> {
                 out.push(String.from(StringView.from_utf8_unchecked(b[s..i])));
             }
         }
-    }
-    return move out;
-}
-
-fn i64_to_string(v: i64): String {
-    if (v == 0) {
-        return String.from("0");
-    }
-    var buf: u8[24] = [0; 24];
-    var pos: usize = 0;
-    let neg = v < 0;
-    var rem: i128 = if (neg) { -(v as i128) } else { v as i128 };
-    while (rem > 0) {
-        let d = rem % 10;
-        var ch: u8 = b'0';
-        while (d > ((ch - b'0') as i128)) {
-            ch += 1;
-        }
-        buf[pos] = ch;
-        pos += 1;
-        rem /= 10;
-    }
-    if (neg) {
-        buf[pos] = b'-';
-        pos += 1;
-    }
-    var out = ArrayList<u8>.with_capacity(pos);
-    while (pos > 0) {
-        pos -= 1;
-        out.push(buf[pos]);
-    }
-    return String.from_utf8_lossy(out.as_slice());
-}
-
-fn clone_str_list(src: &ArrayList<String>): ArrayList<String> {
-    var out = ArrayList<String>.new();
-    out.reserve(src.len());
-    for (i in 0..src.len()) {
-        out.push(String.from(src[i].view()));
     }
     return move out;
 }
@@ -182,9 +147,9 @@ pub fn JwtClaims.clone(self: &Self): Self {
         nonce: move nonce_c,
         at_hash: move at_hash_c,
         authorized_party: move azp_c,
-        audiences: clone_str_list(&self.audiences),
-        roles: clone_str_list(&self.roles),
-        scopes: clone_str_list(&self.scopes),
+        audiences: self.audiences.clone(),
+        roles: self.roles.clone(),
+        scopes: self.scopes.clone(),
         custom: move out_custom,
         issued_at: self.issued_at,
         not_before: self.not_before,
@@ -312,12 +277,6 @@ pub fn JwtClaims.claim(self: &Self, key: StringView): StringView? {
     return null;
 }
 
-/// Registered static `(kid, VerifyKey)` entry for `JwtVerifyOptions`.
-pub struct JwtKeyEntry {
-    pub kid: String?;
-    pub key: VerifyKey;
-}
-
 struct ResolvedKey {
     key: VerifyKey?;
 }
@@ -326,11 +285,12 @@ type KeyResolverFn = own Fn(StringView?, JwsAlg): ResolvedKey;
 
 /// Validation options configuring `JwtVerifier`.
 ///
-/// SAFETY(owner): Owns option lists, strings, scalars, and thread-safe resolver closure.
+/// SAFETY(owner): Owns option lists, strings, scalars, thread-safe resolver closure, and `JwksCache`.
 pub struct JwtVerifyOptions impl unsafe Share, unsafe Transfer {
     pub allowed_algs: ArrayList<JwsAlg>;
     pub keys: ArrayList<JwtKeyEntry>;
     key_resolver: KeyResolverFn?;
+    jwks_cache: JwksCache?;
     pub expected_issuer: String?;
     pub expected_audience: String?;
     pub allow_unvalidated_audience: bool;
@@ -349,6 +309,7 @@ pub fn JwtVerifyOptions.new(): Self {
         allowed_algs: ArrayList<JwsAlg>.new(),
         keys: ArrayList<JwtKeyEntry>.new(),
         key_resolver: null,
+        jwks_cache: null,
         expected_issuer: null,
         expected_audience: null,
         allow_unvalidated_audience: false,
@@ -405,6 +366,13 @@ pub fn JwtVerifyOptions.with_key_resolver<F: Fn(StringView?, JwsAlg): VerifyKey?
         return ResolvedKey { key: null };
     };
     next.key_resolver = move boxed;
+    return move next;
+}
+
+/// Attaches a rotated `JwksCache` (typically via `jwks.clone()`) as the dynamic key source.
+pub fn JwtVerifyOptions.with_jwks_cache(self: Self, cache: JwksCache): Self {
+    var next = move self;
+    next.jwks_cache = move cache;
     return move next;
 }
 
@@ -472,8 +440,8 @@ pub fn JwtVerifier.new(opts: JwtVerifyOptions): Self fails KnotError {
     if (opts.allowed_algs.is_empty()) {
         return err(KnotError.of(.invalid_request, "JwtVerifyOptions.allowed_algs must not be empty"));
     }
-    if (opts.keys.is_empty() && opts.key_resolver == null) {
-        return err(KnotError.of(.invalid_request, "JwtVerifyOptions requires at least one key or key_resolver"));
+    if (opts.keys.is_empty() && opts.key_resolver == null && opts.jwks_cache == null) {
+        return err(KnotError.of(.invalid_request, "JwtVerifyOptions requires at least one key, key_resolver, or jwks_cache"));
     }
     return ok(JwtVerifier { opts: move opts });
 }
@@ -483,18 +451,10 @@ fn parse_jwt_claims_object(
     role_claim: StringView,
     scope_claim: StringView,
 ): JwtClaims fails KnotError {
-    let p_bytes = ArrayList<u8>.with_capacity(payload_bytes.len());
-    var owned = move p_bytes;
-    owned.extend_from_slice(payload_bytes);
-    let p_str = match String.from_utf8(move owned) {
-        ok(s) => move s,
-        // ignore: mapped to KnotError.invalid_payload
-        err(_) => { return err(KnotError.of(.invalid_payload, "JWT payload is not valid UTF-8")); },
-    };
-    let p_doc = match jdoc::parse(p_str.view()) {
+    let p_doc = match jdoc::parse_bytes(payload_bytes, &JsonOptions.default()) {
         ok(d) => move d,
         // ignore: mapped to KnotError.invalid_payload
-        err(_) => { return err(KnotError.of(.invalid_payload, "JWT payload is not valid JSON")); },
+        err(_) => { return err(KnotError.of(.invalid_payload, "JWT payload is not valid JSON/UTF-8")); },
     };
     let root = p_doc.root();
     if (root.kind() != JKind.object) {
@@ -654,7 +614,7 @@ fn parse_jwt_claims_object(
         if let vs = mem.value.as_str() {
             custom.push(JwtClaim { key: String.from(mem.key), value: String.from(vs) });
         } else if let vi = mem.value.as_i64() {
-            custom.push(JwtClaim { key: String.from(mem.key), value: i64_to_string(vi) });
+            custom.push(JwtClaim { key: String.from(mem.key), value: String.format($"{vi}") });
         } else if let vb = mem.value.as_bool() {
             custom.push(
                 JwtClaim {
@@ -686,14 +646,59 @@ fn parse_jwt_claims_object(
     );
 }
 
+/// Unverified decoded JWT payload + header returned by `decode_unverified`.
+/// Intentionally distinct from `VerifiedJwt` so callers cannot pass unverified tokens into verified APIs.
+pub struct UnverifiedJwt {
+    pub header: JwsHeader;
+    pub unverified_claims: JwtClaims;
+}
+
+/// Verified JWT result returned by `JwtVerifier.verify*` containing validated claims and raw payload bytes
+/// for typed custom claim decoding via `VerifiedJwt.decode<T>()`.
+pub struct VerifiedJwt {
+    pub claims: JwtClaims;
+    payload_bytes: ArrayList<u8>;
+}
+
+/// Decodes custom claims directly from verified JWT payload bytes into any `std::json::typed::Decode` struct.
+pub fn VerifiedJwt.decode<T: jtyped::Decode>(self: &Self): T fails KnotError {
+    match jtyped::decode_bytes<T>(self.payload_bytes.as_slice(), &JsonOptions.default()) {
+        ok(v) => { return ok(move v); },
+        err(e) => {
+            return err(KnotError.of(.invalid_payload, &String.format($"typed JWT claim decode failed: {e}")));
+        },
+    }
+}
+
 /// Decodes header and payload claims WITHOUT verifying signature or claims constraints.
 /// NEVER use returned claims for authorization decisions without `JwtVerifier.verify*`.
-pub fn decode_unverified(token: StringView): JwtClaims fails KnotError {
+pub fn decode_unverified(token: StringView): UnverifiedJwt fails KnotError {
     let dec = try decode_jws_unverified(token, 65536);
     var claims = try parse_jwt_claims_object(dec.payload.as_slice(), "roles", "scope");
     claims.alg = dec.header.alg;
-    claims.kid = move dec.header.kid;
-    return ok(move claims);
+    if let k = &dec.header.kid {
+        claims.kid = String.from(k);
+    }
+    return ok(
+        UnverifiedJwt {
+            header: move dec.header,
+            unverified_claims: move claims,
+        }
+    );
+}
+
+fn check_resolved_key(
+    dyn_key: VerifyKey,
+    alg: JwsAlg,
+    signing_input: Slice<u8>,
+    signature: Slice<u8>,
+    matched_key_count: &mut usize,
+): bool fails KnotError {
+    if (dyn_key.alg() != alg) {
+        return err(KnotError.of(.algorithm_mismatch, "resolved key algorithm mismatch"));
+    }
+    *matched_key_count += 1;
+    return ok(dyn_key.verify_signature(signing_input, signature));
 }
 
 fn verify_signature_for_token(
@@ -702,6 +707,7 @@ fn verify_signature_for_token(
     kid_opt: StringView?,
     signing_input: Slice<u8>,
     signature: Slice<u8>,
+    now_unix: i64,
 ) fails KnotError {
     var alg_allowed = false;
     for (i in 0..opts.allowed_algs.len()) {
@@ -741,11 +747,15 @@ fn verify_signature_for_token(
     if let resolver = &opts.key_resolver {
         var res = resolver(kid_opt, alg);
         if let dyn_key = move res.key {
-            if (dyn_key.alg() != alg) {
-                return err(KnotError.of(.algorithm_mismatch, "resolved key algorithm mismatch"));
+            if (try check_resolved_key(move dyn_key, alg, signing_input, signature, &mut matched_key_count)) {
+                return ok();
             }
-            matched_key_count += 1;
-            if (dyn_key.verify_signature(signing_input, signature)) {
+        }
+    }
+
+    if let cache = &opts.jwks_cache {
+        if let cache_key = cache.resolve_at(kid_opt, alg, now_unix) {
+            if (try check_resolved_key(move cache_key, alg, signing_input, signature, &mut matched_key_count)) {
                 return ok();
             }
         }
@@ -758,24 +768,25 @@ fn verify_signature_for_token(
 }
 
 /// Verifies `token` against `now_unix` (`SystemTime.now().unix_secs()` in production).
-pub fn JwtVerifier.verify_at(self: &Self, token: StringView, now_unix: i64): JwtClaims fails KnotError {
-    let dec = try decode_jws_unverified(token, self.opts.max_token_bytes);
+pub fn JwtVerifier.verify_at(self: &Self, token: StringView, now_unix: i64): VerifiedJwt fails KnotError {
+    var dec = try decode_jws_unverified(token, self.opts.max_token_bytes);
     var kid_sv: StringView? = null;
     if let k = &dec.header.kid {
-        kid_sv = (*k).view();
+        kid_sv = k;
     }
     try verify_signature_for_token(
         &self.opts,
         dec.header.alg,
         kid_sv,
-        dec.signing_input.as_slice(),
+        dec.signing_input(token),
         dec.signature.as_slice(),
+        now_unix,
     );
 
     var claims = try parse_jwt_claims_object(
         dec.payload.as_slice(),
-        self.opts.role_claim.view(),
-        self.opts.scope_claim.view(),
+        &self.opts.role_claim,
+        &self.opts.scope_claim,
     );
     claims.alg = dec.header.alg;
     claims.kid = move dec.header.kid;
@@ -794,7 +805,7 @@ pub fn JwtVerifier.verify_at(self: &Self, token: StringView, now_unix: i64): Jwt
             return err(KnotError.of(.expired_token, "JWT has expired"));
         }
     } else if (self.opts.require_exp) {
-        return err(KnotError.of(.expired_token, "JWT missing required 'exp' claim"));
+        return err(KnotError.of(.missing_exp, "JWT missing required 'exp' claim"));
     }
 
     if let nbf = claims.not_before {
@@ -817,7 +828,7 @@ pub fn JwtVerifier.verify_at(self: &Self, token: StringView, now_unix: i64): Jwt
         return err(KnotError.of(.invalid_audience, "JWT carries 'aud' without configured expected_audience"));
     }
     if let want_aud = &self.opts.expected_audience {
-        if (!claims.has_audience((*want_aud).view())) {
+        if (!claims.has_audience(want_aud)) {
             return err(KnotError.of(.invalid_audience, "JWT audience mismatch"));
         }
     }
@@ -826,11 +837,16 @@ pub fn JwtVerifier.verify_at(self: &Self, token: StringView, now_unix: i64): Jwt
         return err(KnotError.of(.missing_subject, "JWT missing required 'sub' claim"));
     }
 
-    return ok(move claims);
+    return ok(
+        VerifiedJwt {
+            claims: move claims,
+            payload_bytes: move dec.payload,
+        }
+    );
 }
 
 /// Verifies `token` against current wall clock (`SystemTime.now()`).
-pub fn JwtVerifier.verify(self: &Self, token: StringView): JwtClaims fails KnotError {
+pub fn JwtVerifier.verify(self: &Self, token: StringView): VerifiedJwt fails KnotError {
     return self.verify_at(token, SystemTime.now().unix_secs());
 }
 
@@ -886,13 +902,13 @@ fn serialize_claims_json(
     var ok_write = true;
     {
         var w = Writer.new(&mut sink, Format.compact());
-        let res: Result<void, WriteError<IoError>> = (fn(
+        let res: Result<void, JsonError> = (fn(
             wr: &mut Writer,
             c: &JwtClaims,
             i_at: i64,
             e_xp: i64,
             n_bf: i64?,
-        ): void fails WriteError<IoError> {
+        ): void fails JsonError {
             try wr.begin_object();
             if (!c.subject.is_empty()) {
                 try wr.key_view("sub");
@@ -976,7 +992,7 @@ fn serialize_claims_json(
     }
 }
 
-/// Signs `claims` with explicit `(iat_unix, exp_unix, nbf_unix)` timestamps.
+/// Signs `claims` with explicit `(iat_unix, exp_unix, nbf_unix)` timestamps (falling back to `claims.not_before` when `nbf_unix == null`).
 pub fn JwtSigner.sign_at(
     self: &Self,
     claims: &JwtClaims,
@@ -984,18 +1000,26 @@ pub fn JwtSigner.sign_at(
     exp_unix: i64,
     nbf_unix: i64?,
 ): String fails KnotError {
-    let payload_json = try serialize_claims_json(claims, iat_unix, exp_unix, nbf_unix);
+    let nbf: i64? = if let nb = nbf_unix { nb } else { claims.not_before };
+    let payload_json = try serialize_claims_json(claims, iat_unix, exp_unix, nbf);
     return self.key.sign_compact("JWT", payload_json.view().bytes());
 }
 
-/// Signs `claims` with `iat = now` and `exp = now + ttl`.
+/// Signs `claims`, honoring `claims.issued_at`, `claims.expires_at`, and `claims.not_before`
+/// and defaulting omitted `iat`/`exp` to `now` and `now + ttl`.
 pub fn JwtSigner.sign(self: &Self, claims: &JwtClaims, ttl: Duration): String fails KnotError {
     let now = SystemTime.now();
-    let exp_time = if let t = now.checked_add(ttl) { t.unix_secs() } else { I64_MAX_VAL };
-    return self.sign_at(claims, now.unix_secs(), exp_time, null);
+    let iat = if let iv = claims.issued_at { iv } else { now.unix_secs() };
+    var exp_time = I64_MAX_VAL;
+    if let ev = claims.expires_at {
+        exp_time = ev;
+    } else if let t = now.checked_add(ttl) {
+        exp_time = t.unix_secs();
+    }
+    return self.sign_at(claims, iat, exp_time, claims.not_before);
 }
 
-test "jwt sign verify basic" {
+test "jwt sign verify basic and builder timestamps" {
     let secret = "0123456789abcdef0123456789abcdef".bytes();
     let signer = match JwtSigner.hs256("k1", secret) {
         ok(s) => move s,
@@ -1022,18 +1046,39 @@ test "jwt sign verify basic" {
         // ignore: test fails on unexpected verifier error
         err(_) => { assert(false); return; },
     };
-    let out = match verifier.verify_at(tok.view(), 1500) {
+    let out = match verifier.verify_at(&tok, 1500) {
         ok(c) => move c,
         // ignore: test fails on unexpected verify error
         err(_) => { assert(false); return; },
     };
-    assert(out.subject.view() == "user-42");
-    assert(out.has_role("admin"));
-    assert(out.has_scope("read"));
-    assert(out.has_scope("write"));
-    if let tv = out.claim("tenant") {
+    assert(&out.claims.subject == "user-42");
+    assert(out.claims.has_role("admin"));
+    assert(out.claims.has_scope("read"));
+    assert(out.claims.has_scope("write"));
+    if let tv = out.claims.claim("tenant") {
         assert(tv == "t1");
     } else {
         assert(false);
     }
+
+    // Verify JwtSigner.sign honors with_issued_at / with_not_before / with_expires_at.
+    let timed = JwtClaims.new("timed-user")
+        .with_issuer("https://auth.example")
+        .with_audience("api")
+        .with_issued_at(5000)
+        .with_not_before(5100)
+        .with_expires_at(5500);
+    let timed_tok = match signer.sign(&timed, Duration.from_secs(60)) {
+        ok(t) => move t,
+        // ignore: test fails on unexpected sign error
+        err(_) => { assert(false); return; },
+    };
+    let verified_timed = match verifier.verify_at(&timed_tok, 5200) {
+        ok(c) => move c,
+        // ignore: test fails on unexpected verify error
+        err(_) => { assert(false); return; },
+    };
+    assert((verified_timed.claims.issued_at ?? -1) == 5000);
+    assert((verified_timed.claims.not_before ?? -1) == 5100);
+    assert((verified_timed.claims.expires_at ?? -1) == 5500);
 }

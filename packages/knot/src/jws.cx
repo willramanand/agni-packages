@@ -11,12 +11,13 @@ import std::crypto::rsa;
 import std::encoding::base64;
 import std::fmt;
 import std::io::buffered::ByteWriter;
-import std::io::error::IoError;
+import std::json::Error as JsonError;
 import std::json::document as jdoc;
-import std::json::document::Kind as JKind;
+import std::json::error::Options as JsonOptions;
+import std::json::document::ValueKind as JKind;
 import std::json::writer::Format;
-import std::json::writer::WriteError;
 import std::json::writer::Writer;
+import std::memory::secret::SecretBytes;
 import std::ops::Eq;
 import std::string::String;
 import std::string::StringView;
@@ -95,22 +96,6 @@ pub fn min_hmac_key_bytes(alg: JwsAlg): usize {
     };
 }
 
-/// Secret byte buffer scrubbed on drop via `std::crypto::cleanse`.
-///
-struct SecretBytes {
-    bytes: ArrayList<u8>;
-}
-
-drop fn SecretBytes(self: &mut SecretBytes) {
-    crypto::cleanse(self.bytes.as_mut_slice());
-}
-
-fn SecretBytes.from_slice(src: Slice<u8>): Self {
-    var list = ArrayList<u8>.with_capacity(src.len());
-    list.extend_from_slice(src);
-    return SecretBytes { bytes: move list };
-}
-
 fn to_hmac_alg(alg: JwsAlg): hmac::Algorithm {
     return match alg {
         .hs256 => hmac::Algorithm.sha256,
@@ -160,6 +145,12 @@ pub struct VerifyKey {
 /// Clones a shared handle to this verifying key in O(1).
 pub fn VerifyKey.clone(self: &Self): Self {
     return VerifyKey { inner: self.inner.clone() };
+}
+
+/// Registered static `(kid, VerifyKey)` entry for `JwtVerifyOptions` and `Jwks.to_key_entries`.
+pub struct JwtKeyEntry {
+    pub kid: String?;
+    pub key: VerifyKey;
 }
 
 /// Constructs an HMAC verifying key bound to `alg` (`HS256`/`HS384`/`HS512`), enforcing
@@ -244,7 +235,7 @@ pub fn VerifyKey.alg(self: &Self): JwsAlg {
 pub fn VerifyKey.verify_signature(self: &Self, signing_input: Slice<u8>, sig: Slice<u8>): bool {
     match self.inner.get() {
         .hmac { alg, secret } => {
-            return constant_time_hmac_verify(*alg, secret.bytes.as_slice(), signing_input, sig);
+            return constant_time_hmac_verify(*alg, secret.expose(), signing_input, sig);
         },
         .ed25519 { key } => {
             if (sig.len() != 64) {
@@ -364,7 +355,7 @@ pub fn SigningKey.verify_key(self: &Self): VerifyKey {
             inner: AtomicShared<VerifyKeyInner>.new(
                 VerifyKeyInner.hmac {
                     alg: *alg,
-                    secret: SecretBytes.from_slice(secret.bytes.as_slice()),
+                    secret: SecretBytes.from_slice(secret.expose()),
                 }
             ),
         },
@@ -377,12 +368,12 @@ fn encode_jws_header(alg: JwsAlg, kid: StringView?, typ: StringView?): String fa
     var ok_write = true;
     {
         var w = Writer.new(&mut sink, Format.compact());
-        let res: Result<void, WriteError<IoError>> = (fn(
+        let res: Result<void, JsonError> = (fn(
             wr: &mut Writer,
             a: JwsAlg,
             k: StringView?,
             t: StringView?,
-        ): void fails WriteError<IoError> {
+        ): void fails JsonError {
             try wr.begin_object();
             try wr.key_view("alg");
             try wr.string_view(a.as_str());
@@ -420,15 +411,13 @@ pub fn SigningKey.sign_compact(self: &Self, typ: StringView?, payload: Slice<u8>
     let hdr_b64 = base64::encode_url_nopad(hdr_json.view().bytes());
     let pay_b64 = base64::encode_url_nopad(payload);
     var signing = String.with_capacity(hdr_b64.len() + 1 + pay_b64.len());
-    signing.push_str(hdr_b64.view());
-    signing.push_str(".");
-    signing.push_str(pay_b64.view());
+    signing.write($"{hdr_b64}.{pay_b64}");
 
     var sig_bytes = ArrayList<u8>.new();
     match &self.inner {
         .hmac { alg, secret } => {
             var tag: u8[64] = [0; 64];
-            let written = match hmac::mac(to_hmac_alg(*alg), secret.bytes.as_slice(), signing.view().bytes(), &mut tag[..]) {
+            let written = match hmac::mac(to_hmac_alg(*alg), secret.expose(), signing.view().bytes(), &mut tag[..]) {
                 ok(n) => n,
                 // ignore: mapped to KnotError.crypto_error
                 err(_) => {
@@ -444,9 +433,8 @@ pub fn SigningKey.sign_compact(self: &Self, typ: StringView?, payload: Slice<u8>
             sig_bytes.extend_from_slice(&sig.as_bytes()[..]);
         },
     }
-    let sig_b64 = base64::encode_url_nopad(sig_bytes.as_slice());
-    signing.push_str(".");
-    signing.push_str(sig_b64.view());
+    let sig_b64 = base64::encode_url_nopad(&sig_bytes);
+    signing.write($".{sig_b64}");
     return ok(move signing);
 }
 
@@ -454,15 +442,22 @@ pub fn SigningKey.sign_compact(self: &Self, typ: StringView?, payload: Slice<u8>
 pub struct JwsHeader {
     pub alg: JwsAlg;
     pub kid: String?;
-    pub typ: String?;
 }
 
 /// Decoded unverified compact JWS parts before signature checking.
+/// `signing_len` records the byte length of `header.payload` inside the caller's token so
+/// verification borrows `&token.bytes()[0..signing_len]` without allocating or copying the token.
 pub struct DecodedJws {
     pub header: JwsHeader;
-    pub signing_input: ArrayList<u8>;
+    pub signing_len: usize;
     pub payload: ArrayList<u8>;
     pub signature: ArrayList<u8>;
+}
+
+/// Zero-copy slice of `header.payload` borrowed from the original compact `token`.
+pub fn DecodedJws.signing_input(self: &Self, token: StringView): Slice<u8> from token {
+    let b = token.bytes();
+    return &b[0..self.signing_len];
 }
 
 /// Splits a compact JWS string (`header.payload.signature`) into three non-empty segments.
@@ -498,10 +493,9 @@ pub fn split_compact_jws(token: StringView): (StringView, StringView, StringView
     return null;
 }
 
-/// Parses and validates a JWS protected header JSON object without verifying signature.
-/// Unconditionally rejects `alg: "none"`, missing/non-string `alg`, and unsupported `crit` headers.
-pub fn parse_jws_header(header_json: StringView): JwsHeader fails KnotError {
-    let h_doc = match jdoc::parse(header_json) {
+/// Parses and validates JWS protected header JSON bytes without allocating unused `typ` strings.
+pub fn parse_jws_header_bytes(header_bytes: Slice<u8>): JwsHeader fails KnotError {
+    let h_doc = match jdoc::parse_bytes(header_bytes, &JsonOptions.default()) {
         ok(d) => move d,
         // ignore: mapped to KnotError.invalid_header
         err(_) => {
@@ -540,21 +534,21 @@ pub fn parse_jws_header(header_json: StringView): JwsHeader fails KnotError {
         }
     }
     let typ_node = h_root.get("typ");
-    var typ_out: String? = null;
-    if (typ_node.kind() != JKind.missing) {
-        if let ts = typ_node.as_str() {
-            typ_out = String.from(ts);
-        } else {
-            return err(KnotError.of(.invalid_header, "JWS 'typ' header must be a string"));
-        }
+    if (typ_node.kind() != JKind.missing && typ_node.as_str() == null) {
+        return err(KnotError.of(.invalid_header, "JWS 'typ' header must be a string"));
     }
     return ok(
         JwsHeader {
             alg: alg,
             kid: move kid_out,
-            typ: move typ_out,
         }
     );
+}
+
+/// Parses and validates a JWS protected header JSON object without verifying signature.
+/// Unconditionally rejects `alg: "none"`, missing/non-string `alg`, and unsupported `crit` headers.
+pub fn parse_jws_header(header_json: StringView): JwsHeader fails KnotError {
+    return parse_jws_header_bytes(header_json.bytes());
 }
 
 /// Decodes a compact JWS (`header.payload.signature`) without verifying the signature.
@@ -576,12 +570,7 @@ pub fn decode_jws_unverified(token: StringView, max_bytes: usize): DecodedJws fa
         // ignore: mapped to KnotError.invalid_header
         err(_) => { return err(KnotError.of(.invalid_header, "invalid Base64URL encoding in JWS header")); },
     };
-    let h_sv = match String.from_utf8(move h_bytes) {
-        ok(s) => move s,
-        // ignore: mapped to KnotError.invalid_header
-        err(_) => { return err(KnotError.of(.invalid_header, "JWS header is not valid UTF-8")); },
-    };
-    let header = try parse_jws_header(h_sv.view());
+    let header = try parse_jws_header_bytes(&h_bytes);
 
     let payload = match base64::decode_url_nopad(segs.1) {
         ok(v) => move v,
@@ -595,20 +584,17 @@ pub fn decode_jws_unverified(token: StringView, max_bytes: usize): DecodedJws fa
     };
 
     let signing_len = segs.0.byte_len() + 1 + segs.1.byte_len();
-    var signing_input = ArrayList<u8>.with_capacity(signing_len);
-    signing_input.extend_from_slice(token.bytes()[0..signing_len]);
-
     return ok(
         DecodedJws {
             header: move header,
-            signing_input: move signing_input,
+            signing_len: signing_len,
             payload: move payload,
             signature: move signature,
         }
     );
 }
 
-test "jws hs256 eddsa roundtrip and tamper" {
+test "jws hs256 eddsa roundtrip, tamper, and header rejection" {
     let secret = "0123456789abcdef0123456789abcdef".bytes();
     let signer = match SigningKey.hs256("k1", secret) {
         ok(s) => move s,
@@ -620,16 +606,25 @@ test "jws hs256 eddsa roundtrip and tamper" {
         // ignore: test fails on unexpected sign error
         err(_) => { assert(false); return; },
     };
-    let dec = match decode_jws_unverified(tok.view(), 4096) {
+    let dec = match decode_jws_unverified(&tok, 4096) {
         ok(d) => move d,
         // ignore: test fails on unexpected decode error
         err(_) => { assert(false); return; },
     };
     assert(dec.header.alg == JwsAlg.hs256);
-    assert(signer.verify_key().verify_signature(dec.signing_input.as_slice(), dec.signature.as_slice()));
+    assert(signer.verify_key().verify_signature(dec.signing_input(&tok), &dec.signature));
 
-    var bad_sig = ArrayList<u8>.with_capacity(dec.signature.len());
-    bad_sig.extend_from_slice(dec.signature.as_slice());
+    var bad_sig = dec.signature.clone();
     bad_sig[0] = bad_sig[0] ^ 0xFF;
-    assert(!signer.verify_key().verify_signature(dec.signing_input.as_slice(), bad_sig.as_slice()));
+    assert(!signer.verify_key().verify_signature(dec.signing_input(&tok), &bad_sig));
+    assert(!constant_time_hmac_verify(.hs256, secret, "msg".bytes(), "bad".bytes()));
+
+    match parse_jws_header("{\"alg\":\"none\"}") {
+        ok(_) => { assert(false); },
+        err(e) => { assert(e.kind == .unsupported_algorithm); },
+    }
+    match parse_jws_header("{\"alg\":\"HS256\",\"crit\":[\"exp\"]}") {
+        ok(_) => { assert(false); },
+        err(e) => { assert(e.kind == .critical_header_unsupported); },
+    }
 }

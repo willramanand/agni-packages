@@ -3,20 +3,23 @@ module jwks;
 
 import error::KnotError;
 import jws::JwsAlg;
+import jws::JwtKeyEntry;
 import jws::VerifyKey;
-import jwt::JwtKeyEntry;
 import std::collection::ArrayList;
 import std::crypto::ecdsa;
 import std::crypto::ed25519;
 import std::crypto::rsa;
 import std::encoding::base64;
 import std::json::document as jdoc;
-import std::json::document::Kind as JKind;
 import std::json::document::Value;
+import std::json::document::ValueKind as JKind;
 import std::string::String;
 import std::string::StringView;
+import std::sync::AtomicShared;
 import std::sync::Mutex;
+import std::sync::RwLock;
 import std::time::duration::Duration;
+import std::time::system::SystemTime;
 
 /// Parsed JWK entry binding optional metadata (`kid`, `use`, `alg`) to an algorithm-pinned `VerifyKey`.
 pub struct JwkEntry {
@@ -256,7 +259,7 @@ fn parse_jwk_value(node: &Value): JwkEntry fails KnotError {
         );
     }
 
-    return err(KnotError.of(.invalid_jwks, "unsupported JWK 'kty'"));
+    return err(KnotError.of(.unsupported_algorithm, "unsupported JWK 'kty'"));
 }
 
 /// Parses a single public JWK JSON document.
@@ -318,8 +321,15 @@ pub fn Jwks.from_json(json: StringView): Self fails KnotError {
                 continue;
             }
         }
-        let parsed = try parse_jwk_value(&item);
-        out.push(move parsed);
+        match parse_jwk_value(&item) {
+            ok(parsed) => { out.push(move parsed); },
+            err(e) => {
+                // Skip keys using unsupported curves, algorithms, or future kty values (e.g. P-384).
+                if (e.kind != .unsupported_algorithm) {
+                    return err(move e);
+                }
+            },
+        }
     }
     return ok(Jwks { keys: move out });
 }
@@ -398,31 +408,154 @@ struct JwksCacheState {
     last_refresh_attempt: i64?;
 }
 
-/// Thread-safe rotated JWKS cache suitable for sharing across worker threads and `JwtVerifyOptions.with_key_resolver`.
-pub struct JwksCache {
+type JwksFetcherFn = own Fn(): Result<String, KnotError>;
+
+/// SAFETY(sync): `fetcher` is immutable and enforced `Share + Transfer` at construction;
+/// `state` is protected by `RwLock` and single-flight refresh by `refresh_lock`.
+struct JwksCacheInner impl unsafe Share, unsafe Transfer {
     ttl_secs: u64;
     min_refresh_secs: u64;
-    state: Mutex<JwksCacheState>;
+    max_stale_secs: u64;
+    fetcher: JwksFetcherFn?;
+    refresh_lock: Mutex<u8>;
+    state: RwLock<JwksCacheState>;
+}
+
+/// Thread-safe rotated JWKS cache suitable for sharing across worker threads and `JwtVerifyOptions.with_jwks_cache`.
+/// Concurrent key lookups acquire a shared `RwLock` read guard; remote refreshes are serialized by a single-flight mutex.
+pub struct JwksCache {
+    inner: AtomicShared<JwksCacheInner>;
+}
+
+fn within_window(start: i64?, window_secs: u64, now_unix: i64): bool {
+    if let t0 = start {
+        let elapsed = (now_unix as i128) - (t0 as i128);
+        return elapsed < (window_secs as i128);
+    }
+    return false;
 }
 
 /// Creates an empty `JwksCache` with cache TTL `ttl` and `min_refresh_interval` rate limit on `kid` misses.
 pub fn JwksCache.new(ttl: Duration, min_refresh_interval: Duration): Self {
     return JwksCache {
-        ttl_secs: ttl.as_secs(),
-        min_refresh_secs: min_refresh_interval.as_secs(),
-        state: Mutex<JwksCacheState>.new(
-            JwksCacheState {
-                jwks: Jwks.empty(),
-                fetched_at: null,
-                last_refresh_attempt: null,
+        inner: AtomicShared<JwksCacheInner>.new(
+            JwksCacheInner {
+                ttl_secs: ttl.as_secs(),
+                min_refresh_secs: min_refresh_interval.as_secs(),
+                max_stale_secs: 0,
+                fetcher: null,
+                refresh_lock: Mutex<u8>.new(0),
+                state: RwLock<JwksCacheState>.new(
+                    JwksCacheState {
+                        jwks: Jwks.empty(),
+                        fetched_at: null,
+                        last_refresh_attempt: null,
+                    }
+                ),
             }
         ),
     };
 }
 
+/// Creates a remote-backed `JwksCache` with single-flight refresh and cooldown rate-limiting.
+pub fn JwksCache.remote<F: Fn(): Result<String, KnotError> + Share + Transfer>(
+    ttl: Duration,
+    refresh_cooldown: Duration,
+    fetcher: F,
+): Self {
+    let boxed: JwksFetcherFn = new fn [move fetcher](): Result<String, KnotError> {
+        return fetcher();
+    };
+    return JwksCache {
+        inner: AtomicShared<JwksCacheInner>.new(
+            JwksCacheInner {
+                ttl_secs: ttl.as_secs(),
+                min_refresh_secs: refresh_cooldown.as_secs(),
+                max_stale_secs: 0,
+                fetcher: move boxed,
+                refresh_lock: Mutex<u8>.new(0),
+                state: RwLock<JwksCacheState>.new(
+                    JwksCacheState {
+                        jwks: Jwks.empty(),
+                        fetched_at: null,
+                        last_refresh_attempt: null,
+                    }
+                ),
+            }
+        ),
+    };
+}
+
+/// Configures maximum grace duration past TTL where cached keys remain usable if remote refresh fails.
+/// Must be called while configuring the cache before sharing across threads.
+pub fn JwksCache.with_max_stale(self: Self, max_stale: Duration): Self {
+    var inner = self.inner.get();
+    var stale_snapshot = Jwks.empty();
+    var fetched_at: i64? = null;
+    var last_attempt: i64? = null;
+    {
+        let g = inner.state.read();
+        let st = g.get();
+        stale_snapshot = st.jwks.clone();
+        fetched_at = st.fetched_at;
+        last_attempt = st.last_refresh_attempt;
+    }
+    if (inner.fetcher != null) {
+        // Re-wrap immutable remote fetcher handle alongside max_stale configuration.
+        let inner_ref = self.inner.clone();
+        let wrapper: JwksFetcherFn = new fn [move inner_ref](): Result<String, KnotError> {
+            if let orig = &inner_ref.get().fetcher {
+                return orig();
+            }
+            return err(KnotError.of(.invalid_jwks, "JWKS fetcher unavailable"));
+        };
+        return JwksCache {
+            inner: AtomicShared<JwksCacheInner>.new(
+                JwksCacheInner {
+                    ttl_secs: inner.ttl_secs,
+                    min_refresh_secs: inner.min_refresh_secs,
+                    max_stale_secs: max_stale.as_secs(),
+                    fetcher: move wrapper,
+                    refresh_lock: Mutex<u8>.new(0),
+                    state: RwLock<JwksCacheState>.new(
+                        JwksCacheState {
+                            jwks: move stale_snapshot,
+                            fetched_at: fetched_at,
+                            last_refresh_attempt: last_attempt,
+                        }
+                    ),
+                }
+            ),
+        };
+    }
+    return JwksCache {
+        inner: AtomicShared<JwksCacheInner>.new(
+            JwksCacheInner {
+                ttl_secs: inner.ttl_secs,
+                min_refresh_secs: inner.min_refresh_secs,
+                max_stale_secs: max_stale.as_secs(),
+                fetcher: null,
+                refresh_lock: Mutex<u8>.new(0),
+                state: RwLock<JwksCacheState>.new(
+                    JwksCacheState {
+                        jwks: move stale_snapshot,
+                        fetched_at: fetched_at,
+                        last_refresh_attempt: last_attempt,
+                    }
+                ),
+            }
+        ),
+    };
+}
+
+/// Clones a thread-safe shared handle to this `JwksCache` in O(1).
+pub fn JwksCache.clone(self: &Self): Self {
+    return JwksCache { inner: self.inner.clone() };
+}
+
 /// Replaces cached JWKS snapshot with `jwks` fetched at `now_unix`.
 pub fn JwksCache.update(self: &Self, jwks: Jwks, now_unix: i64) {
-    var g = self.state.lock();
+    var g = self.inner.get().state.write();
     let st = g.get_mut();
     st.jwks = move jwks;
     st.fetched_at = now_unix;
@@ -438,23 +571,19 @@ pub fn JwksCache.update_from_json(self: &Self, json: StringView, now_unix: i64) 
 
 /// Returns `true` when the cache has never been populated or its TTL expired at `now_unix`.
 pub fn JwksCache.is_stale(self: &Self, now_unix: i64): bool {
-    let g = self.state.lock();
-    let st = g.get();
-    if let fetched = st.fetched_at {
-        return (now_unix as i128) - (fetched as i128) >= (self.ttl_secs as i128);
-    }
-    return true;
+    let inner = self.inner.get();
+    let g = inner.state.read();
+    return !within_window(g.get().fetched_at, inner.ttl_secs, now_unix);
 }
 
 /// Returns `true` when an unknown `kid` miss should trigger a refresh at `now_unix` (respecting `min_refresh_secs` cooldown)
 /// and records the refresh attempt timestamp to prevent stampedes.
 pub fn JwksCache.try_begin_refresh(self: &Self, now_unix: i64): bool {
-    var g = self.state.lock();
+    let inner = self.inner.get();
+    var g = inner.state.write();
     let st = g.get_mut();
-    if let last = st.last_refresh_attempt {
-        if ((now_unix as i128) - (last as i128) < (self.min_refresh_secs as i128)) {
-            return false;
-        }
+    if (within_window(st.last_refresh_attempt, inner.min_refresh_secs, now_unix)) {
+        return false;
     }
     st.last_refresh_attempt = now_unix;
     return true;
@@ -462,21 +591,106 @@ pub fn JwksCache.try_begin_refresh(self: &Self, now_unix: i64): bool {
 
 /// Looks up `(kid, alg)` if the cache is populated and not expired at `now_unix`.
 pub fn JwksCache.lookup_at(self: &Self, kid: StringView?, alg: JwsAlg, now_unix: i64): VerifyKey? {
-    let g = self.state.lock();
+    let inner = self.inner.get();
+    let g = inner.state.read();
     let st = g.get();
-    if let fetched = st.fetched_at {
-        if ((now_unix as i128) - (fetched as i128) >= (self.ttl_secs as i128)) {
-            return null;
-        }
+    if (!within_window(st.fetched_at, inner.ttl_secs, now_unix)) {
+        return null;
+    }
+    return st.jwks.find(kid, alg);
+}
+
+/// Looks up `(kid, alg)` from currently cached keys regardless of TTL expiry (fallback lookup).
+pub fn JwksCache.lookup_cached(self: &Self, kid: StringView?, alg: JwsAlg): VerifyKey? {
+    let g = self.inner.get().state.read();
+    return g.get().jwks.find(kid, alg);
+}
+
+fn lookup_within_stale(inner: &JwksCacheInner, kid: StringView?, alg: JwsAlg, now_unix: i64): VerifyKey? {
+    if (inner.max_stale_secs == 0) {
+        return null;
+    }
+    let g = inner.state.read();
+    let st = g.get();
+    let max_u64: u64 = 18446744073709551615;
+    let total_window = if (inner.ttl_secs > max_u64 - inner.max_stale_secs) {
+        max_u64
+    } else {
+        inner.ttl_secs + inner.max_stale_secs
+    };
+    if (within_window(st.fetched_at, total_window, now_unix)) {
         return st.jwks.find(kid, alg);
     }
     return null;
 }
 
-/// Looks up `(kid, alg)` from currently cached keys regardless of TTL expiry (fallback lookup).
-pub fn JwksCache.lookup_cached(self: &Self, kid: StringView?, alg: JwsAlg): VerifyKey? {
-    let g = self.state.lock();
-    return g.get().jwks.find(kid, alg);
+/// Resolves `(kid, alg)` at `now_unix`, reading concurrently when fresh and running single-flight
+/// remote fetch with cooldown + `max_stale` fallback when stale or missing a rotated `kid`.
+pub fn JwksCache.resolve_at(self: &Self, kid: StringView?, alg: JwsAlg, now_unix: i64): VerifyKey? {
+    let inner = self.inner.get();
+    // Fast path: concurrent read lock without blocking other readers.
+    {
+        let g = inner.state.read();
+        let st = g.get();
+        if (within_window(st.fetched_at, inner.ttl_secs, now_unix)) {
+            if let hit = st.jwks.find(kid, alg) {
+                return move hit;
+            }
+            if (inner.fetcher == null ||
+                within_window(st.last_refresh_attempt, inner.min_refresh_secs, now_unix)) {
+                return null;
+            }
+        }
+    }
+    if (inner.fetcher == null) {
+        return lookup_within_stale(inner, kid, alg, now_unix);
+    }
+
+    // Slow path: serialize remote refreshes behind single-flight refresh_lock.
+    let _rf = inner.refresh_lock.lock();
+    {
+        let g = inner.state.read();
+        let st = g.get();
+        if (within_window(st.fetched_at, inner.ttl_secs, now_unix)) {
+            if let hit = st.jwks.find(kid, alg) {
+                return move hit;
+            }
+        }
+        if (within_window(st.last_refresh_attempt, inner.min_refresh_secs, now_unix)) {
+            return lookup_within_stale(inner, kid, alg, now_unix);
+        }
+    }
+    {
+        var wg = inner.state.write();
+        wg.get_mut().last_refresh_attempt = now_unix;
+    }
+
+    if let fetcher = &inner.fetcher {
+        match fetcher() {
+            ok(json) => {
+                match Jwks.from_json(&json) {
+                    ok(parsed) => {
+                        let found = parsed.find(kid, alg);
+                        var wg = inner.state.write();
+                        let st = wg.get_mut();
+                        st.jwks = move parsed;
+                        st.fetched_at = now_unix;
+                        return move found;
+                    },
+                    // ignore: invalid remote JWKS JSON falls back to stale cache within max_stale
+                    err(_) => {},
+                }
+            },
+            // ignore: remote fetch error falls back to stale cache within max_stale
+            err(_) => {},
+        }
+    }
+    return lookup_within_stale(inner, kid, alg, now_unix);
+}
+
+/// Resolves `(kid, alg)` against current wall clock time.
+pub fn JwksCache.resolve(self: &Self, kid: StringView?, alg: JwsAlg): VerifyKey? {
+    return self.resolve_at(kid, alg, SystemTime.now().unix_secs());
 }
 
 test "jwks okp and cache rotation" {

@@ -7,9 +7,11 @@ import knot::JwtClaims;
 import knot::JwtSigner;
 import knot::JwtVerifier;
 import knot::JwtVerifyOptions;
+import knot::KnotError;
 import knot::KnotErrorKind;
 import knot::VerifyKey;
 import knot::parse_jwk;
+import std::atomic::Atomic;
 import std::crypto::ed25519;
 import std::encoding::base64;
 import std::string::String;
@@ -150,7 +152,7 @@ fn test_jwks_cache_rotation_with_verifier() {
         // ignore: test fails on unexpected error
         err(_) => { assert(false); return; },
     };
-    assert(out1.subject.view() == "sub-rot");
+    assert(out1.claims.subject.view() == "sub-rot");
 
     match verifier.verify_at(tok2.view(), 1100) {
         ok(_) => { assert(false); },
@@ -170,11 +172,105 @@ fn test_jwks_cache_rotation_with_verifier() {
         // ignore: test fails on unexpected error
         err(_) => { assert(false); return; },
     };
-    assert(out2.subject.view() == "sub-rot");
+    assert(out2.claims.subject.view() == "sub-rot");
+}
+
+fn test_jwks_skips_unsupported_and_remote_cache_max_stale() {
+    // Supported Ed25519 alongside unsupported P-384 / unknown kty must succeed and load supported key.
+    let mixed_jwks = "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-384\",\"kid\":\"p384-skip\",\"x\":\"AA\",\"y\":\"BB\"},{\"kty\":\"AKP\",\"kid\":\"future-skip\"},{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"kid\":\"k-ok\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}";
+    let mixed = match Jwks.from_json(mixed_jwks) {
+        ok(s) => move s,
+        // ignore: unsupported curves in JWKS must be skipped
+        err(_) => { assert(false); return; },
+    };
+    assert(mixed.len() == 1);
+    assert(mixed.find("k-ok", .eddsa) != null);
+
+    let k1 = gen_ed25519(0x51);
+    let j1 = make_ed25519_jwk("rem-1", &k1, "sig");
+    var jwks_good = String.from("{\"keys\":[");
+    jwks_good.push_str(&j1);
+    jwks_good.push_str("]}");
+
+    let signer = JwtSigner.ed25519("rem-1", move k1);
+    let claims = JwtClaims.new("remote-user")
+        .with_issuer("https://op.example")
+        .with_audience("api");
+    let tok = match signer.sign_at(&claims, 1000, 5000, null) {
+        ok(t) => move t,
+        // ignore: test fails on unexpected error
+        err(_) => { assert(false); return; },
+    };
+
+    let fetch_count = AtomicShared<Atomic<i32>>.new(Atomic<i32>.new(0));
+    let fail_fetches = AtomicShared<Atomic<i32>>.new(Atomic<i32>.new(0));
+    let fc_ref = fetch_count.clone();
+    let ff_ref = fail_fetches.clone();
+    let payload_shared = AtomicShared<String>.new(move jwks_good);
+    let ps_ref = payload_shared.clone();
+
+    let remote_cache = JwksCache.remote(
+        Duration.from_secs(100),
+        Duration.from_secs(20),
+        fn [move fc_ref, move ff_ref, move ps_ref](): Result<String, KnotError> {
+            fc_ref.get().fetch_add_wrapping(1);
+            if (ff_ref.get().load() != 0) {
+                return err(KnotError.of(.invalid_jwks, "upstream timeout"));
+            }
+            return ok(String.from(ps_ref.get()));
+        }
+    ).with_max_stale(Duration.from_secs(50));
+
+    let verifier = match JwtVerifier.new(
+        JwtVerifyOptions.new()
+            .allow_alg(.eddsa)
+            .with_jwks_cache(remote_cache.clone())
+            .with_issuer("https://op.example")
+            .with_audience("api")
+    ) {
+        ok(v) => move v,
+        // ignore: test fails on unexpected error
+        err(_) => { assert(false); return; },
+    };
+
+    // Initial verify populates cache (fetch 1).
+    let r1 = match verifier.verify_at(&tok, 1050) {
+        ok(c) => move c,
+        // ignore: test fails on unexpected verify error
+        err(_) => { assert(false); return; },
+    };
+    assert(&r1.claims.subject == "remote-user");
+    assert(fetch_count.get().load() == 1);
+
+    // Within TTL (1050 + 50 < 1150): served directly from RwLock read path without fetching.
+    match verifier.verify_at(&tok, 1100) {
+        ok(_) => {},
+        // ignore: test expects verify within TTL to succeed
+        err(_) => assert(false),
+    }
+    assert(fetch_count.get().load() == 1);
+
+    // Past TTL (1050 + 100 = 1150) while upstream fails, still within max_stale (1150..1200):
+    // single refresh fails, stale cache key serves verify fallback!
+    fail_fetches.get().store(1);
+    match verifier.verify_at(&tok, 1175) {
+        ok(_) => {},
+        // ignore: test expects verify within max_stale to succeed
+        err(_) => assert(false),
+    }
+    assert(fetch_count.get().load() == 2);
+
+    // Beyond ttl + max_stale (1050 + 150 = 1200): rejected when upstream stays down.
+    match verifier.verify_at(&tok, 1200) {
+        ok(_) => assert(false),
+        // ignore: test expects expired cache + failed refresh error
+        err(_) => {},
+    }
 }
 
 fn main(): i32 {
     test_jwks_multi_key_parsing();
     test_jwks_cache_rotation_with_verifier();
+    test_jwks_skips_unsupported_and_remote_cache_max_stale();
     return 0;
 }
