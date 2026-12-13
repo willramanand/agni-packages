@@ -126,7 +126,14 @@ struct RegisteredProbe {
     name: String;
     kind: HealthKind;
     timeout: Duration;
-    run: own Fn(&Context): HealthCheckResult;
+    run: AtomicShared<own Fn(&Context): HealthCheckResult>;
+}
+
+struct ProbeSnap {
+    name: String;
+    kind: HealthKind;
+    timeout: Duration;
+    run: AtomicShared<own Fn(&Context): HealthCheckResult>;
 }
 
 /// Thread-safe health & readiness probe registry integrated with graceful draining.
@@ -172,7 +179,7 @@ pub fn HealthRegistry.register<ref N: Text>(
             name: String.from(name.view()),
             kind: kind,
             timeout: timeout,
-            run: move check,
+            run: AtomicShared.new(move check),
         }
     );
 }
@@ -213,34 +220,53 @@ fn run_probes(reg: &HealthRegistry, target: HealthKind): ProbeReport {
     } else {
         .healthy
     };
-    var results = ArrayList<ProbeEntryResult>.new();
-    var guard = reg.probes.lock();
-    let list = guard.get_mut();
-    var i: usize = 0;
-    while (i < list.len()) {
-        let probe = &list[i];
-        if (kind_matches(probe.kind, target)) {
-            let run_ctx = Context.none().with_timeout(probe.timeout);
-            let started = Instant.now();
-            let check_fn = &probe.run;
-            var res = (*check_fn)(&run_ctx);
-            let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
-            if (run_ctx.is_done() && res.status != .unhealthy) {
-                res.status = .unhealthy;
-                res.detail = String.from("health check deadline exceeded");
+
+    // Snapshot matching AtomicShared callbacks under lock, then drop lock before invoking checks.
+    var todo = ArrayList<ProbeSnap>.new();
+    {
+        var guard = reg.probes.lock();
+        let list = guard.get();
+        var i: usize = 0;
+        while (i < list.len()) {
+            let probe = &list[i];
+            if (kind_matches(probe.kind, target)) {
+                todo.push(
+                    ProbeSnap {
+                        name: String.from(probe.name.view()),
+                        kind: probe.kind,
+                        timeout: probe.timeout,
+                        run: probe.run.clone(),
+                    }
+                );
             }
-            overall = worst_status(overall, res.status);
-            results.push(
-                ProbeEntryResult {
-                    name: String.from(probe.name.view()),
-                    kind: probe.kind,
-                    status: res.status,
-                    detail: move res.detail,
-                    elapsed_ms: elapsed_ms,
-                }
-            );
+            i += 1;
         }
-        i += 1;
+    }
+
+    var results = ArrayList<ProbeEntryResult>.with_capacity(todo.len());
+    var j: usize = 0;
+    while (j < todo.len()) {
+        let snap = &todo[j];
+        let run_ctx = Context.none().with_timeout(snap.timeout);
+        let started = Instant.now();
+        let check_fn = snap.run.get();
+        var res = (*check_fn)(&run_ctx);
+        let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
+        if (run_ctx.is_done() && res.status != .unhealthy) {
+            res.status = .unhealthy;
+            res.detail = String.from("health check deadline exceeded");
+        }
+        overall = worst_status(overall, res.status);
+        results.push(
+            ProbeEntryResult {
+                name: String.from(snap.name.view()),
+                kind: snap.kind,
+                status: res.status,
+                detail: move res.detail,
+                elapsed_ms: elapsed_ms,
+            }
+        );
+        j += 1;
     }
     return ProbeReport { status: overall, draining: draining, checks: move results };
 }
@@ -740,25 +766,32 @@ pub fn Host.run_until(self: &mut Self, shutdown_ctx: &Context): void fails LoomE
     return self.stop();
 }
 
-/// Runs the host until `SIGINT` / `SIGTERM` when OS signal handlers are enabled, then stops gracefully.
-/// @fails LoomError on signal installation failure, startup failure, or shutdown failure.
+/// Runs the host until `SIGINT` / `SIGTERM`, then stops gracefully.
+/// Requires `set_signal_handlers(true)` (default); callers disabling signals must use `run_until(&ctx)`.
+/// @fails LoomError with `invalid_argument` if signal handlers are disabled, or signal/startup/shutdown errors.
 pub fn Host.run(self: &mut Self): void fails LoomError {
+    if (!self.install_signals) {
+        return err(
+            LoomError.at(
+                .invalid_argument,
+                self.app_name.view(),
+                "Host.run requires OS signal handlers; use Host.run_until(&ctx) when signal handlers are disabled"
+            )
+        );
+    }
     let src = CancelSource.new();
     let ctx = src.context();
-    if (self.install_signals) {
-        let sigs: Signal[2] = [.interrupt, .terminate];
-        let hook = match signal::cancel_on(&sigs[..], src.canceller()) {
-            ok(h) => move h,
-            err(e) => {
-                let _ec = e; // translated to LoomError.io_error for caller
-                return err(LoomError.at(.io_error, self.app_name.view(), "failed to install OS signal handler"));
-            },
-        };
-        let res = self.run_until(&ctx);
-        discard move hook;
-        return move res;
-    }
-    return self.run_until(&ctx);
+    let sigs: Signal[2] = [.interrupt, .terminate];
+    let hook = match signal::cancel_on(&sigs[..], src.canceller()) {
+        ok(h) => move h,
+        err(e) => {
+            let _ec = e; // translated to LoomError.io_error for caller
+            return err(LoomError.at(.io_error, self.app_name.view(), "failed to install OS signal handler"));
+        },
+    };
+    let res = self.run_until(&ctx);
+    discard move hook;
+    return move res;
 }
 
 test "health registry draining and host build" {
