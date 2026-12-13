@@ -28,7 +28,7 @@ def discover_exports(repo_root: Path) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify [lib] deny-panic-from over all Rhift C ABI exports")
-    ap.add_argument("--crux", help="Path to crux executable (required unless --verify-manifest-only)")
+    ap.add_argument("--clynx", "--crux", dest="clynx", help="Path to clynx executable (required unless --verify-manifest-only)")
     ap.add_argument("--release", action="store_true", help="Run panic gate with release lowering (--release)")
     ap.add_argument(
         "--verify-manifest-only",

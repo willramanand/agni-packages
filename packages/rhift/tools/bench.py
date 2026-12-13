@@ -696,7 +696,7 @@ def run_s3_bench(crux_bin: Path) -> dict[str, object]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Rhift CPU recording & S3 monomorphization benchmarks")
-    ap.add_argument("--crux", type=Path, default=default_crux_bin(), help="Path to crux CLI binary")
+    ap.add_argument("--clynx", "--crux", dest="clynx", type=Path, default=default_crux_bin(), help="Path to clynx CLI binary")
     ap.add_argument("--skip-cpu", action="store_true", help="Skip CPU draw microbenchmark")
     ap.add_argument("--skip-s3", action="store_true", help="Skip S3 compile-time/binary-size benchmark")
     ap.add_argument("--json", type=Path, default=None, help="Optional JSON output file")
