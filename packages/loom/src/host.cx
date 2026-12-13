@@ -1,0 +1,786 @@
+/// Application host builder, paired `HostedService` startup/rollback/LIFO shutdown lifecycle,
+/// liveness/readiness `HealthRegistry`, OS signal integration, and `std::diag` lifecycle telemetry.
+module host;
+
+import config::ConfigBuilder;
+import config::ConfigSnapshot;
+import config::ConfigValue;
+import config::Section;
+import config::collect_secret_paths;
+import di::Options;
+import di::ServiceCollection;
+import di::ServiceProvider;
+import error::LoomError;
+import error::LoomErrorKind;
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::diag::metric::Counter;
+import std::diag::metric::Histogram;
+import std::diag::metric::Meter;
+import std::diag::trace::Span;
+import std::diag::trace::SpanKind;
+import std::diag::trace::Tracer;
+import std::diag::value::Tag;
+import std::meta;
+import std::ops::Eq;
+import std::os::signal;
+import std::os::signal::Signal;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+// --- Health & Readiness Probes ---
+
+/// Aggregated or individual health probe status ordered by severity (`healthy < degraded < unhealthy`).
+pub enum HealthStatus: u8 impl Eq, Copy {
+    healthy = 0,
+    degraded = 1,
+    unhealthy = 2,
+}
+
+/// Equality check for `HealthStatus`.
+pub fn HealthStatus.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Human-readable label for `HealthStatus`.
+pub fn HealthStatus.description(self: &Self): StringView {
+    return match *self {
+        .healthy => "healthy",
+        .degraded => "degraded",
+        .unhealthy => "unhealthy",
+    };
+}
+
+/// Classification of a registered health probe (`liveness`, `readiness`, or `both`).
+pub enum HealthKind: u8 impl Eq, Copy {
+    liveness = 0,
+    readiness = 1,
+    both = 2,
+}
+
+/// Equality check for `HealthKind`.
+pub fn HealthKind.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Outcome returned by an individual health check invocation.
+pub struct HealthCheckResult {
+    /// Reported probe status.
+    pub status: HealthStatus;
+    /// Optional diagnostic detail (must not contain secrets).
+    pub detail: String;
+}
+
+/// Constructs a healthy `HealthCheckResult`.
+pub fn HealthCheckResult.healthy(): HealthCheckResult {
+    return HealthCheckResult { status: .healthy, detail: String.new() };
+}
+
+/// Constructs a degraded `HealthCheckResult` with `detail`.
+pub fn HealthCheckResult.degraded<ref D: Text>(detail: D): HealthCheckResult {
+    return HealthCheckResult { status: .degraded, detail: String.from(detail.view()) };
+}
+
+/// Constructs an unhealthy `HealthCheckResult` with `detail`.
+pub fn HealthCheckResult.unhealthy<ref D: Text>(detail: D): HealthCheckResult {
+    return HealthCheckResult { status: .unhealthy, detail: String.from(detail.view()) };
+}
+
+/// Individual probe execution record included in `ProbeReport`.
+pub struct ProbeEntryResult {
+    /// Registered check name.
+    pub name: String;
+    /// Registered probe kind.
+    pub kind: HealthKind;
+    /// Reported status (`unhealthy` if probe deadline expired).
+    pub status: HealthStatus;
+    /// Diagnostic message.
+    pub detail: String;
+    /// Probe execution duration in milliseconds.
+    pub elapsed_ms: f64;
+}
+
+/// Aggregated result returned by `HealthRegistry.check_liveness` / `check_readiness` / `check_all`.
+pub struct ProbeReport {
+    /// Worst status across evaluated checks (`unhealthy` when readiness checks run while draining).
+    pub status: HealthStatus;
+    /// True when the host is draining / shutting down.
+    pub draining: bool;
+    /// Per-check execution records.
+    pub checks: ArrayList<ProbeEntryResult>;
+}
+
+/// True when `status != .unhealthy`.
+pub fn ProbeReport.is_ok(self: &Self): bool {
+    return self.status != .unhealthy;
+}
+
+struct RegisteredProbe {
+    name: String;
+    kind: HealthKind;
+    timeout: Duration;
+    run: own Fn(&Context): HealthCheckResult;
+}
+
+/// Thread-safe health & readiness probe registry integrated with graceful draining.
+pub struct HealthRegistry {
+    draining: Atomic<bool>;
+    probes: Mutex<ArrayList<RegisteredProbe>>;
+}
+
+/// Creates an empty, non-draining `HealthRegistry`.
+pub fn HealthRegistry.new(): HealthRegistry {
+    return HealthRegistry {
+        draining: Atomic<bool>.new(false),
+        probes: Mutex<ArrayList<RegisteredProbe>>.new(ArrayList<RegisteredProbe>.new()),
+    };
+}
+
+/// Marks the host as draining so readiness probes immediately report `unhealthy`.
+pub fn HealthRegistry.mark_draining(self: &Self) {
+    self.draining.store_explicit(true, .release);
+}
+
+/// Clears the draining flag.
+pub fn HealthRegistry.clear_draining(self: &Self) {
+    self.draining.store_explicit(false, .release);
+}
+
+/// True while graceful draining / shutdown is active.
+pub fn HealthRegistry.is_draining(self: &Self): bool {
+    return self.draining.load_explicit(.acquire);
+}
+
+/// Registers a capturing closure health probe.
+pub fn HealthRegistry.register<ref N: Text>(
+    self: &Self,
+    name: N,
+    kind: HealthKind,
+    timeout: Duration,
+    check: own Fn(&Context): HealthCheckResult
+) {
+    var guard = self.probes.lock();
+    guard.get_mut().push(
+        RegisteredProbe {
+            name: String.from(name.view()),
+            kind: kind,
+            timeout: timeout,
+            run: move check,
+        }
+    );
+}
+
+/// Registers a plain function-pointer health probe.
+pub fn HealthRegistry.register_fn<ref N: Text>(
+    self: &Self,
+    name: N,
+    kind: HealthKind,
+    timeout: Duration,
+    check: fn(&Context): HealthCheckResult
+) {
+    self.register(
+        name.view(),
+        kind,
+        timeout,
+        new fn [move check](ctx: &Context): HealthCheckResult {
+            return check(ctx);
+        }
+    );
+}
+
+fn kind_matches(entry: HealthKind, target: HealthKind): bool {
+    if (entry == .both || target == .both) {
+        return true;
+    }
+    return entry == target;
+}
+
+fn worst_status(a: HealthStatus, b: HealthStatus): HealthStatus {
+    return if (b.raw() > a.raw()) { b } else { a };
+}
+
+fn run_probes(reg: &HealthRegistry, target: HealthKind): ProbeReport {
+    let draining = reg.is_draining();
+    var overall: HealthStatus = if (draining && (target == .readiness || target == .both)) {
+        .unhealthy
+    } else {
+        .healthy
+    };
+    var results = ArrayList<ProbeEntryResult>.new();
+    var guard = reg.probes.lock();
+    let list = guard.get_mut();
+    var i: usize = 0;
+    while (i < list.len()) {
+        let probe = &list[i];
+        if (kind_matches(probe.kind, target)) {
+            let run_ctx = Context.none().with_timeout(probe.timeout);
+            let started = Instant.now();
+            let check_fn = &probe.run;
+            var res = (*check_fn)(&run_ctx);
+            let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
+            if (run_ctx.is_done() && res.status != .unhealthy) {
+                res.status = .unhealthy;
+                res.detail = String.from("health check deadline exceeded");
+            }
+            overall = worst_status(overall, res.status);
+            results.push(
+                ProbeEntryResult {
+                    name: String.from(probe.name.view()),
+                    kind: probe.kind,
+                    status: res.status,
+                    detail: move res.detail,
+                    elapsed_ms: elapsed_ms,
+                }
+            );
+        }
+        i += 1;
+    }
+    return ProbeReport { status: overall, draining: draining, checks: move results };
+}
+
+/// Evaluates all `liveness` and `both` probes (draining alone does not fail liveness).
+pub fn HealthRegistry.check_liveness(self: &Self): ProbeReport {
+    return run_probes(self, .liveness);
+}
+
+/// Evaluates all `readiness` and `both` probes (reports `unhealthy` while draining).
+pub fn HealthRegistry.check_readiness(self: &Self): ProbeReport {
+    return run_probes(self, .readiness);
+}
+
+/// Evaluates all registered probes.
+pub fn HealthRegistry.check_all(self: &Self): ProbeReport {
+    return run_probes(self, .both);
+}
+
+// --- Structured `std::diag` Host Telemetry ---
+
+/// Combined `std::diag` tracer and metric suite for `loom` host lifecycle and probes.
+pub struct HostTelemetry {
+    /// Span tracer (`loom.host.*`, `loom.service.*`).
+    pub tracer: Tracer;
+    /// Counter `loom.host.starts`.
+    pub starts: Counter;
+    /// Counter `loom.host.stops`.
+    pub stops: Counter;
+    /// Counter `loom.host.service_errors`.
+    pub service_errors: Counter;
+    /// Counter `loom.host.probes`.
+    pub probes: Counter;
+    /// Histogram `loom.host.startup_ms`.
+    pub startup_ms: Histogram;
+    /// Histogram `loom.host.shutdown_ms`.
+    pub shutdown_ms: Histogram;
+}
+
+/// Creates a `HostTelemetry` suite scoped to `host_name`.
+pub fn HostTelemetry.new<ref S: Text>(host_name: S): HostTelemetry {
+    let meter = Meter.new(host_name.view(), "0.1.0");
+    return HostTelemetry {
+        tracer: Tracer.new(host_name.view(), "0.1.0"),
+        starts: meter.counter("loom.host.starts", "1", "Host start attempts"),
+        stops: meter.counter("loom.host.stops", "1", "Host stop invocations"),
+        service_errors: meter.counter("loom.host.service_errors", "1", "HostedService start/stop errors"),
+        probes: meter.counter("loom.host.probes", "1", "Health/readiness probe checks"),
+        startup_ms: meter.histogram("loom.host.startup_ms", "ms", "Host startup duration in ms"),
+        shutdown_ms: meter.histogram("loom.host.shutdown_ms", "ms", "Host shutdown duration in ms"),
+    };
+}
+
+fn elapsed_ms(started: Instant): f64 {
+    return (started.elapsed().as_micros() as f64) / 1000.0;
+}
+
+fn finish_host_span(var span: Span, ok_status: bool, err_msg: StringView) {
+    if (ok_status) {
+        span.set_ok();
+    } else {
+        span.set_error(err_msg);
+    }
+    (move span).end();
+}
+
+// --- HostedService Lifecycle Contract ---
+
+/// Long-lived managed component started and stopped gracefully by `Host`.
+pub interface HostedService {
+    /// Human-readable service name emitted on lifecycle spans and error paths.
+    fn name(self: &Self): StringView;
+    /// Starts this component before the host enters its ready state.
+    fn start(self: &mut Self, sp: &ServiceProvider, ctx: &Context): void fails LoomError;
+    /// Gracefully stops this component during reverse-order host shutdown or rollback.
+    fn stop(self: &mut Self, ctx: &Context): void fails LoomError;
+}
+
+struct ClosureHostedService impl HostedService {
+    svc_name: String;
+    on_start: own Fn(&ServiceProvider, &Context): void fails LoomError;
+    on_stop: own Fn(&Context): void fails LoomError;
+}
+
+fn ClosureHostedService.name(self: &Self): StringView {
+    return self.svc_name.view();
+}
+
+fn ClosureHostedService.start(
+    self: &mut Self,
+    sp: &ServiceProvider,
+    ctx: &Context
+): void fails LoomError {
+    let f = &self.on_start;
+    return (*f)(sp, ctx);
+}
+
+fn ClosureHostedService.stop(self: &mut Self, ctx: &Context): void fails LoomError {
+    let f = &self.on_stop;
+    return (*f)(ctx);
+}
+
+// --- HostBuilder & Host ---
+
+/// Composable application host builder unifying `ConfigBuilder`, `ServiceCollection`,
+/// `HealthRegistry`, and `HostedService` lifecycle hooks.
+pub struct HostBuilder {
+    app_name: String;
+    cfg_builder: ConfigBuilder;
+    svc_coll: ServiceCollection;
+    health_reg: AtomicShared<HealthRegistry>;
+    hosted: ArrayList<own HostedService>;
+    section_binders: ArrayList<fn(&ConfigSnapshot, &mut ServiceCollection): void fails LoomError>;
+    shutdown_grace: Duration;
+    install_signals: bool;
+}
+
+/// Creates a `HostBuilder` named `"loom-app"` with a 5s shutdown grace timeout.
+pub fn HostBuilder.new(): HostBuilder {
+    return HostBuilder.named("loom-app");
+}
+
+/// Creates a `HostBuilder` with explicit `app_name`.
+pub fn HostBuilder.named<ref N: Text>(app_name: N): HostBuilder {
+    return HostBuilder {
+        app_name: String.from(app_name.view()),
+        cfg_builder: ConfigBuilder.new(),
+        svc_coll: ServiceCollection.new(),
+        health_reg: AtomicShared.new(HealthRegistry.new()),
+        hosted: ArrayList<own HostedService>.new(),
+        section_binders: ArrayList<fn(&ConfigSnapshot, &mut ServiceCollection): void fails LoomError>.new(),
+        shutdown_grace: Duration.from_secs(5),
+        install_signals: true,
+    };
+}
+
+/// Borrows `&mut ConfigBuilder` for adding TOML/JSON/env/map/CLI configuration layers.
+pub fn HostBuilder.config(self: &mut Self): &mut ConfigBuilder {
+    return &mut self.cfg_builder;
+}
+
+/// Borrows `&mut ServiceCollection` for registering singletons, scoped, or transient services.
+pub fn HostBuilder.services(self: &mut Self): &mut ServiceCollection {
+    return &mut self.svc_coll;
+}
+
+/// Borrows the shared `HealthRegistry` for registering liveness/readiness probes.
+pub fn HostBuilder.health(self: &Self): &HealthRegistry {
+    return self.health_reg.get();
+}
+
+/// Sets the maximum time permitted for reverse-order `HostedService.stop` execution.
+pub fn HostBuilder.set_shutdown_timeout(self: &mut Self, timeout: Duration) {
+    self.shutdown_grace = timeout;
+}
+
+/// Enables or disables automatic OS termination signal handling (`SIGINT` / `SIGTERM`) in `Host.run()`.
+pub fn HostBuilder.set_signal_handlers(self: &mut Self, enabled: bool) {
+    self.install_signals = enabled;
+}
+
+/// Registers an inline TOML layer.
+pub fn HostBuilder.add_toml_str<ref S: Text, ref L: Text>(self: &mut Self, raw: S, label: L) {
+    self.cfg_builder.add_toml_str(raw.view(), label.view());
+}
+
+/// Registers an inline JSON/JSONC layer.
+pub fn HostBuilder.add_json_str<ref S: Text, ref L: Text>(self: &mut Self, raw: S, label: L) {
+    self.cfg_builder.add_json_str(raw.view(), label.view());
+}
+
+/// Registers deterministic environment key/value pairs matching `prefix`.
+pub fn HostBuilder.add_env_pairs<ref P: Text>(
+    self: &mut Self,
+    prefix: P,
+    pairs: Slice<(String, String)>
+) {
+    self.cfg_builder.add_env_pairs(prefix.view(), pairs);
+}
+
+/// Registers an in-memory map layer.
+pub fn HostBuilder.add_map<ref L: Text>(
+    self: &mut Self,
+    entries: Slice<(String, ConfigValue)>,
+    label: L
+) {
+    self.cfg_builder.add_map(entries, label.view());
+}
+
+fn bind_configured_section<T: meta::Record + Owned + Share + Transfer>(
+    snap: &ConfigSnapshot,
+    svcs: &mut ServiceCollection
+) fails LoomError {
+    let bound = try snap.bind<T>();
+    svcs.add_singleton<T>(move bound);
+    return ok();
+}
+
+/// Registers typed `@loom::Section` struct `T` for validation at `build()` and singleton/Options injection.
+pub fn HostBuilder.configure<T: meta::Record + Owned + Share + Transfer>(self: &mut Self) {
+    self.cfg_builder.register_secrets<T>();
+    self.section_binders.push(bind_configured_section<T>);
+}
+
+/// Registers a boxed `HostedService` implementation (`new MyService { ... }`).
+pub fn HostBuilder.add_hosted(self: &mut Self, service: own HostedService) {
+    self.hosted.push(move service);
+}
+
+/// Registers a `HostedService` from paired `on_start` and `on_stop` closures.
+pub fn HostBuilder.add_lifecycle<ref N: Text>(
+    self: &mut Self,
+    name: N,
+    on_start: own Fn(&ServiceProvider, &Context): void fails LoomError,
+    on_stop: own Fn(&Context): void fails LoomError
+) {
+    self.hosted.push(
+        new ClosureHostedService {
+            svc_name: String.from(name.view()),
+            on_start: move on_start,
+            on_stop: move on_stop,
+        }
+    );
+}
+
+/// Built, validated application host managing DI singletons, config snapshot, health probes,
+/// and paired `HostedService` startup/shutdown.
+pub struct Host {
+    app_name: String;
+    cfg_snapshot: ConfigSnapshot;
+    svc_provider: ServiceProvider;
+    health_reg: AtomicShared<HealthRegistry>;
+    tel: HostTelemetry;
+    hosted: ArrayList<own HostedService>;
+    started_count: usize;
+    running: bool;
+    shutdown_grace: Duration;
+    install_signals: bool;
+}
+
+/// Validates and merges all config layers, binds `@Section` configs, validates the DI graph,
+/// and constructs all DI singletons before returning `Host`.
+/// @fails LoomError on config parse/bind/validation errors or DI graph/factory errors.
+pub fn HostBuilder.build(var self: Self): Host fails LoomError {
+    let snap = try self.cfg_builder.build();
+    var i: usize = 0;
+    while (i < self.section_binders.len()) {
+        let binder = self.section_binders[i];
+        try binder(&snap, &mut self.svc_coll);
+        i += 1;
+    }
+    if (!self.svc_coll.has<ConfigSnapshot>()) {
+        self.svc_coll.add_singleton<ConfigSnapshot>(snap.clone());
+    }
+    let sp = try (move self.svc_coll).build();
+    let tel = HostTelemetry.new(self.app_name.view());
+    return ok(
+        Host {
+            app_name: move self.app_name,
+            cfg_snapshot: move snap,
+            svc_provider: move sp,
+            health_reg: move self.health_reg,
+            tel: move tel,
+            hosted: move self.hosted,
+            started_count: 0,
+            running: false,
+            shutdown_grace: self.shutdown_grace,
+            install_signals: self.install_signals,
+        }
+    );
+}
+
+/// Borrows the merged immutable `ConfigSnapshot`.
+pub fn Host.config(self: &Self): &ConfigSnapshot {
+    return &self.cfg_snapshot;
+}
+
+/// Borrows the built `ServiceProvider`.
+pub fn Host.services(self: &Self): &ServiceProvider {
+    return &self.svc_provider;
+}
+
+/// Borrows the `HealthRegistry`.
+pub fn Host.health(self: &Self): &HealthRegistry {
+    return self.health_reg.get();
+}
+
+/// Borrows `HostTelemetry`.
+pub fn Host.telemetry(self: &Self): &HostTelemetry {
+    return &self.tel;
+}
+
+/// Runs liveness probes and records probe telemetry.
+pub fn Host.check_liveness(self: &Self): ProbeReport {
+    let report = self.health_reg.get().check_liveness();
+    let tags: Tag[2] = [
+        Tag.str("probe.kind", "liveness"),
+        Tag.str("probe.status", report.status.description()),
+    ];
+    self.tel.probes.inc(&tags[..]);
+    return move report;
+}
+
+/// Runs readiness probes and records probe telemetry.
+pub fn Host.check_readiness(self: &Self): ProbeReport {
+    let report = self.health_reg.get().check_readiness();
+    let tags: Tag[2] = [
+        Tag.str("probe.kind", "readiness"),
+        Tag.str("probe.status", report.status.description()),
+    ];
+    self.tel.probes.inc(&tags[..]);
+    return move report;
+}
+
+fn stop_range_reverse(
+    hosted: &mut ArrayList<own HostedService>,
+    count: usize,
+    tel: &HostTelemetry,
+    app_name: StringView,
+    stop_ctx: &Context
+): LoomError? {
+    var first_err: LoomError? = null;
+    var k = count;
+    while (k > 0) {
+        k -= 1;
+        let svc = &mut hosted[k];
+        let sname = String.from(svc.name());
+        let span_tags: Tag[2] = [
+            Tag.str("host.name", app_name),
+            Tag.str("service.name", sname.view()),
+        ];
+        var svc_span = tel.tracer.start_span_with_tags(
+            "loom.service.stop",
+            null,
+            .internal,
+            &span_tags[..]
+        );
+        match svc.stop(stop_ctx) {
+            ok() => {
+                finish_host_span(move svc_span, true, "");
+            },
+            err(e) => {
+                let err_tags: Tag[2] = [
+                    Tag.str("service.name", sname.view()),
+                    Tag.str("phase", "stop"),
+                ];
+                tel.service_errors.inc(&err_tags[..]);
+                finish_host_span(move svc_span, false, e.description());
+                if (first_err == null) {
+                    first_err = move e;
+                }
+            },
+        }
+    }
+    return move first_err;
+}
+
+/// Starts all registered `HostedService`s in forward order.
+/// If any service fails to start, marks health draining, rolls back already-started services in
+/// reverse order, and fails with `LoomErrorKind.startup_failed`.
+pub fn Host.start(self: &mut Self, ctx: &Context): void fails LoomError {
+    if (self.running) {
+        return err(LoomError.at(.already_running, self.app_name.view(), "host is already running"));
+    }
+    let t0 = Instant.now();
+    let host_tags: Tag[1] = [Tag.str("host.name", self.app_name.view())];
+    var host_span = self.tel.tracer.start_span_with_tags(
+        "loom.host.start",
+        null,
+        .internal,
+        &host_tags[..]
+    );
+    self.health_reg.get().clear_draining();
+
+    var started: usize = 0;
+    while (started < self.hosted.len()) {
+        if let r = ctx.reason() {
+            let msg = match r {
+                .cancelled => "host startup cancelled",
+                .deadline_exceeded => "host startup deadline exceeded",
+            };
+            self.health_reg.get().mark_draining();
+            let rb_ctx = Context.none().with_timeout(self.shutdown_grace);
+            stop_range_reverse(&mut self.hosted, started, &self.tel, self.app_name.view(), &rb_ctx);
+            let fail_tags: Tag[2] = [Tag.str("host.name", self.app_name.view()), Tag.str("host.status", "error")];
+            self.tel.starts.inc(&fail_tags[..]);
+            self.tel.startup_ms.record(elapsed_ms(t0), &fail_tags[..]);
+            finish_host_span(move host_span, false, msg);
+            return err(LoomError.at(.startup_failed, self.app_name.view(), msg));
+        }
+
+        let sname = String.from(self.hosted[started].name());
+        let stags: Tag[2] = [
+            Tag.str("host.name", self.app_name.view()),
+            Tag.str("service.name", sname.view()),
+        ];
+        var svc_span = self.tel.tracer.start_span_with_tags(
+            "loom.service.start",
+            null,
+            .internal,
+            &stags[..]
+        );
+        match self.hosted[started].start(&self.svc_provider, ctx) {
+            ok() => {
+                finish_host_span(move svc_span, true, "");
+                started += 1;
+            },
+            err(e) => {
+                let err_tags: Tag[2] = [Tag.str("service.name", sname.view()), Tag.str("phase", "start")];
+                self.tel.service_errors.inc(&err_tags[..]);
+                finish_host_span(move svc_span, false, e.description());
+
+                self.health_reg.get().mark_draining();
+                let rb_ctx = Context.none().with_timeout(self.shutdown_grace);
+                stop_range_reverse(&mut self.hosted, started, &self.tel, self.app_name.view(), &rb_ctx);
+
+                let fail_tags: Tag[2] = [Tag.str("host.name", self.app_name.view()), Tag.str("host.status", "error")];
+                self.tel.starts.inc(&fail_tags[..]);
+                self.tel.startup_ms.record(elapsed_ms(t0), &fail_tags[..]);
+                finish_host_span(move host_span, false, e.description());
+                return err(LoomError.at(.startup_failed, sname.view(), e.description()));
+            },
+        }
+    }
+
+    self.started_count = started;
+    self.running = true;
+    let ok_tags: Tag[2] = [Tag.str("host.name", self.app_name.view()), Tag.str("host.status", "ok")];
+    self.tel.starts.inc(&ok_tags[..]);
+    self.tel.startup_ms.record(elapsed_ms(t0), &ok_tags[..]);
+    finish_host_span(move host_span, true, "");
+    return ok();
+}
+
+/// Gracefully marks readiness draining and stops all started `HostedService`s in LIFO order,
+/// bounded by `shutdown_timeout`.
+/// @fails LoomError with `shutdown_timeout` if deadline expires, or service stop failure.
+pub fn Host.stop(self: &mut Self): void fails LoomError {
+    if (!self.running) {
+        return ok();
+    }
+    let t0 = Instant.now();
+    self.health_reg.get().mark_draining();
+    let host_tags: Tag[1] = [Tag.str("host.name", self.app_name.view())];
+    var stop_span = self.tel.tracer.start_span_with_tags(
+        "loom.host.stop",
+        null,
+        .internal,
+        &host_tags[..]
+    );
+
+    let stop_ctx = Context.none().with_timeout(self.shutdown_grace);
+    let stop_err = stop_range_reverse(
+        &mut self.hosted,
+        self.started_count,
+        &self.tel,
+        self.app_name.view(),
+        &stop_ctx
+    );
+    self.started_count = 0;
+    self.running = false;
+
+    var timed_out = false;
+    if let r = stop_ctx.reason() {
+        if (r == .deadline_exceeded) {
+            timed_out = true;
+        }
+    }
+    if (timed_out) {
+        let to_tags: Tag[2] = [Tag.str("host.name", self.app_name.view()), Tag.str("host.status", "timeout")];
+        self.tel.stops.inc(&to_tags[..]);
+        self.tel.shutdown_ms.record(elapsed_ms(t0), &to_tags[..]);
+        finish_host_span(move stop_span, false, "shutdown timeout exceeded");
+        return err(LoomError.at(.shutdown_timeout, self.app_name.view(), "host shutdown timed out"));
+    }
+
+    if let e = move stop_err {
+        let err_tags: Tag[2] = [Tag.str("host.name", self.app_name.view()), Tag.str("host.status", "error")];
+        self.tel.stops.inc(&err_tags[..]);
+        self.tel.shutdown_ms.record(elapsed_ms(t0), &err_tags[..]);
+        finish_host_span(move stop_span, false, e.description());
+        return err(move e);
+    }
+
+    let ok_tags: Tag[2] = [Tag.str("host.name", self.app_name.view()), Tag.str("host.status", "ok")];
+    self.tel.stops.inc(&ok_tags[..]);
+    self.tel.shutdown_ms.record(elapsed_ms(t0), &ok_tags[..]);
+    finish_host_span(move stop_span, true, "");
+    return ok();
+}
+
+/// Starts the host, waits until `shutdown_ctx` is cancelled or times out, and performs graceful shutdown.
+/// @fails LoomError on startup failure or shutdown failure/timeout.
+pub fn Host.run_until(self: &mut Self, shutdown_ctx: &Context): void fails LoomError {
+    try self.start(shutdown_ctx);
+    shutdown_ctx.wait(null);
+    return self.stop();
+}
+
+/// Runs the host until `SIGINT` / `SIGTERM` when OS signal handlers are enabled, then stops gracefully.
+/// @fails LoomError on signal installation failure, startup failure, or shutdown failure.
+pub fn Host.run(self: &mut Self): void fails LoomError {
+    let src = CancelSource.new();
+    let ctx = src.context();
+    if (self.install_signals) {
+        let sigs: Signal[2] = [.interrupt, .terminate];
+        let hook = match signal::cancel_on(&sigs[..], src.canceller()) {
+            ok(h) => move h,
+            err(e) => {
+                let _ec = e; // translated to LoomError.io_error for caller
+                return err(LoomError.at(.io_error, self.app_name.view(), "failed to install OS signal handler"));
+            },
+        };
+        let res = self.run_until(&ctx);
+        discard move hook;
+        return move res;
+    }
+    return self.run_until(&ctx);
+}
+
+test "health registry draining and host build" {
+    var reg = HealthRegistry.new();
+    reg.register_fn("db", .readiness, Duration.from_millis(50), fn(_c: &Context): HealthCheckResult {
+        return HealthCheckResult.healthy();
+    });
+    assert(reg.check_readiness().is_ok(), "readiness should start healthy");
+    reg.mark_draining();
+    let drained = reg.check_readiness();
+    assert(drained.draining && !drained.is_ok(), "draining readiness must report unhealthy");
+    assert(reg.check_liveness().is_ok(), "draining alone must not fail liveness");
+
+    var hb = HostBuilder.named("unit-host");
+    hb.set_signal_handlers(false);
+    let h = match (move hb).build() {
+        ok(v) => move v,
+        err(e) => {
+            let msg = e.description();
+            assert(msg.is_empty() && false, "empty HostBuilder.build failed");
+            return;
+        },
+    };
+    assert(h.services().has<ConfigSnapshot>(), "ConfigSnapshot must be auto-registered");
+}

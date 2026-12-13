@@ -1,0 +1,199 @@
+module main;
+
+import loom;
+import loom::LoomError;
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+
+interface Clock {
+    fn tick(self: &Self): i64;
+}
+
+struct FixedClock impl Clock {
+    pub val: i64;
+}
+
+fn FixedClock.tick(self: &Self): i64 {
+    return self.val;
+}
+
+struct DropLog {
+    events: Mutex<ArrayList<i64>>;
+}
+
+fn DropLog.new(): AtomicShared<DropLog> {
+    return AtomicShared.new(DropLog { events: Mutex<ArrayList<i64>>.new(ArrayList<i64>.new()) });
+}
+
+fn DropLog.record(self: &Self, id: i64) {
+    var g = self.events.lock();
+    g.get_mut().push(id);
+}
+
+struct ScopedA {
+    pub id: i64;
+    log: AtomicShared<DropLog>;
+}
+
+drop fn ScopedA(self: &mut ScopedA) {
+    self.log.get().record(self.id);
+}
+
+struct ScopedB {
+    pub id: i64;
+    pub dep_id: i64;
+    log: AtomicShared<DropLog>;
+}
+
+drop fn ScopedB(self: &mut ScopedB) {
+    self.log.get().record(self.id);
+}
+
+struct AppSettings {
+    pub env: String;
+}
+
+struct OptionalExtra impl loom::InjectField {
+    pub tag: String;
+}
+
+struct AutoService {
+    @loom::Inject
+    pub settings: loom::Options<AppSettings>;
+
+    @loom::InjectOptional
+    pub extra: AtomicShared<OptionalExtra>?;
+}
+
+fn check_graph_validation() fails LoomError {
+    // 1. Missing required dependency.
+    var missing = loom::ServiceCollection.new();
+    missing.add_autowired_transient<AutoService>();
+    match (move missing).build() {
+        ok(_) => {
+            assert(false, "expected missing_service");
+        },
+        err(e) => {
+            assert(e.kind == .missing_service, "expected missing_service error kind");
+        },
+    }
+
+    // 2. Duplicate registration.
+    var dup = loom::ServiceCollection.new();
+    dup.add_singleton<i64>(1);
+    dup.add_singleton<i64>(2);
+    match (move dup).build() {
+        ok(_) => {
+            assert(false, "expected duplicate_service");
+        },
+        err(e) => {
+            assert(e.kind == .duplicate_service, "expected duplicate_service error kind");
+        },
+    }
+
+    // 3. Transitive captive dependency (singleton -> transient -> scoped).
+    var cap = loom::ServiceCollection.new();
+    cap.add_singleton<i32>(10);
+    cap.add_transient_fn<u64>(fn(_s: &mut loom::ServiceScope): Result<u64, LoomError> { return ok(20); });
+    cap.add_scoped_fn<i64>(fn(_s: &mut loom::ServiceScope): Result<i64, LoomError> { return ok(30); });
+    cap.add_dep<i32, u64>(true);
+    cap.add_dep<u64, i64>(true);
+    match (move cap).build() {
+        ok(_) => {
+            assert(false, "expected transitive captive_dependency");
+        },
+        err(e) => {
+            assert(e.kind == .captive_dependency, "expected captive_dependency error kind");
+        },
+    }
+
+    // 4. Multi-hop circular dependency (i32 -> u64 -> i64 -> i32).
+    var cyc = loom::ServiceCollection.new();
+    cyc.add_transient_fn<i32>(fn(_s: &mut loom::ServiceScope): Result<i32, LoomError> { return ok(1); });
+    cyc.add_transient_fn<u64>(fn(_s: &mut loom::ServiceScope): Result<u64, LoomError> { return ok(2); });
+    cyc.add_transient_fn<i64>(fn(_s: &mut loom::ServiceScope): Result<i64, LoomError> { return ok(3); });
+    cyc.add_dep<i32, u64>(true);
+    cyc.add_dep<u64, i64>(true);
+    cyc.add_dep<i64, i32>(true);
+    match (move cyc).build() {
+        ok(_) => {
+            assert(false, "expected circular_dependency");
+        },
+        err(e) => {
+            assert(e.kind == .circular_dependency, "expected circular_dependency error kind");
+            assert(e.path.view().contains("->"), "cycle path must show arrow chain");
+        },
+    }
+    return ok();
+}
+
+fn main() fails LoomError {
+    try check_graph_validation();
+
+    let drop_log = DropLog.new();
+    let transient_calls = AtomicShared.new(Atomic<i64>.new(0));
+
+    var sc = loom::ServiceCollection.new();
+    sc.add_singleton<AppSettings>(AppSettings { env: String.from("prod") });
+    sc.add_shared<DropLog>(drop_log.clone());
+    sc.add_autowired_transient<AutoService>();
+
+    // `own Interface` service boxed in std::any via DI.
+    sc.add_transient_fn<own Clock>(fn(_s: &mut loom::ServiceScope): Result<own Clock, LoomError> {
+        return ok(new FixedClock { val: 777 });
+    });
+
+    // Scoped A created first, then Scoped B depends on Scoped A.
+    sc.add_scoped_fn<ScopedA>(fn(scope: &mut loom::ServiceScope): Result<ScopedA, LoomError> {
+        let log = try scope.resolve_shared<DropLog>();
+        return ok(ScopedA { id: 100, log: move log });
+    });
+    sc.add_scoped_fn<ScopedB>(fn(scope: &mut loom::ServiceScope): Result<ScopedB, LoomError> {
+        let a = try scope.scoped_ref<ScopedA>();
+        let dep_id = a.id;
+        let log = try scope.resolve_shared<DropLog>();
+        return ok(ScopedB { id: 200, dep_id: dep_id, log: move log });
+    });
+
+    // Transient counter increments on each resolution.
+    let tc_cap = transient_calls.clone();
+    sc.add_transient<i64>(
+        new fn [move tc_cap](_s: &mut loom::ServiceScope): Result<i64, LoomError> {
+            return ok(tc_cap.get().fetch_add_wrapping_explicit(1, .relaxed) + 1);
+        }
+    );
+
+    let sp = try (move sc).build();
+
+    // Auto-wired transient with Options<T> and null optional dependency.
+    let auto_svc = try sp.resolve<AutoService>();
+    assert(auto_svc.settings.get().env == "prod", "autowired Options<AppSettings> mismatch");
+    assert(auto_svc.extra == null, "unregistered @InjectOptional must be null");
+
+    // Transient trait object resolution (`own Clock`).
+    let clk = try sp.resolve<own Clock>();
+    assert(clk.tick() == 777, "own Clock tick mismatch");
+
+    // Transient produces fresh instances every time.
+    assert(try sp.resolve<i64>() == 1, "transient call 1");
+    assert(try sp.resolve<i64>() == 2, "transient call 2");
+
+    // Scoped instances reuse within scope and drop in strict LIFO reverse creation order (B then A).
+    {
+        var scope1 = sp.create_scope();
+        let b1 = try scope1.scoped_ref<ScopedB>();
+        assert(b1.dep_id == 100 && b1.id == 200, "ScopedB dependency resolution mismatch");
+        let b2 = try scope1.scoped_mut<ScopedB>();
+        b2.id = 201;
+        assert((try scope1.scoped_ref<ScopedB>()).id == 201, "scoped instance must persist within scope");
+    }
+
+    let g = drop_log.get().events.lock();
+    let events = g.get();
+    assert(events.len() == 2, "expected 2 scoped drops");
+    assert(events[0] == 201 && events[1] == 100, "LIFO drop order violated: expected B(201) before A(100)");
+    return ok();
+}

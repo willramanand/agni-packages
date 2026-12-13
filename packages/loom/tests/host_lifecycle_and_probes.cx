@@ -1,0 +1,252 @@
+module main;
+
+import loom;
+import loom::LoomError;
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::diag::listener::MetricListener;
+import std::diag::listener::TraceListener;
+import std::diag::listener::register_metric_listener;
+import std::diag::listener::register_trace_listener;
+import std::diag::metric::InstrumentInfo;
+import std::diag::metric::MetricValue;
+import std::diag::trace::SpanRecord;
+import std::diag::value::Tag;
+import std::string::String;
+import std::string::StringView;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+import std::thread;
+import std::time::duration::Duration;
+
+@loom::Section { name: "app" }
+struct HostTestCfg {
+    @loom::DefaultStr { value: "loom-svc" }
+    pub title: String;
+}
+
+struct OrderLog {
+    pub mu: Mutex<ArrayList<String>>;
+}
+
+fn OrderLog.new(): AtomicShared<OrderLog> {
+    return AtomicShared.new(OrderLog { mu: Mutex<ArrayList<String>>.new(ArrayList<String>.new()) });
+}
+
+fn OrderLog.push_ev(self: &Self, s: StringView) {
+    var g = self.mu.lock();
+    g.get_mut().push(String.from(s));
+}
+
+struct TrackedSvc impl loom::HostedService {
+    pub label: String;
+    pub log: AtomicShared<OrderLog>;
+    pub fail_start: bool;
+}
+
+fn TrackedSvc.name(self: &Self): StringView {
+    return self.label.view();
+}
+
+fn TrackedSvc.start(
+    self: &mut Self,
+    sp: &loom::ServiceProvider,
+    _ctx: &Context
+): void fails LoomError {
+    let cfg = try sp.borrow<HostTestCfg>();
+    assert(cfg.title == "integration-host", "HostTestCfg singleton missing inside HostedService.start");
+    if (self.fail_start) {
+        self.log.get().push_ev("fail");
+        return err(LoomError.with_detail(.startup_failed, "intentional start error"));
+    }
+    self.log.get().push_ev(self.label.view());
+    return ok();
+}
+
+fn TrackedSvc.stop(self: &mut Self, _ctx: &Context): void fails LoomError {
+    var msg = String.from("stop:");
+    msg.push_str(self.label.view());
+    self.log.get().push_ev(msg.view());
+    return ok();
+}
+
+struct DiagStats {
+    pub spans: Atomic<u64>;
+    pub starts: Atomic<u64>;
+    pub stops: Atomic<u64>;
+    pub errors: Atomic<u64>;
+    pub probes: Atomic<u64>;
+}
+
+struct HostListener impl TraceListener, MetricListener {
+    stats: AtomicShared<DiagStats>;
+}
+
+pub fn HostListener.on_span_end(self: &Self, span: &SpanRecord) {
+    if (span.tracer_name.view() == "telemetry-host") {
+        self.stats.get().spans.fetch_add_wrapping_explicit(1, .relaxed);
+    }
+}
+
+pub fn HostListener.on_metric(
+    self: &Self,
+    info: &InstrumentInfo,
+    value: MetricValue,
+    tags: Slice<Tag>
+) {
+    let _v = &value;
+    let _t = tags;
+    if (info.meter_name.view() != "telemetry-host") {
+        return;
+    }
+    let st = self.stats.get();
+    let name = info.name.view();
+    if (name == "loom.host.starts") {
+        st.starts.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "loom.host.stops") {
+        st.stops.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "loom.host.service_errors") {
+        st.errors.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "loom.host.probes") {
+        st.probes.fetch_add_wrapping_explicit(1, .relaxed);
+    }
+}
+
+fn check_startup_rollback_on_failure(stats: &AtomicShared<DiagStats>) fails LoomError {
+    let log = OrderLog.new();
+    var hb = loom::HostBuilder.named("telemetry-host");
+    hb.set_signal_handlers(false);
+    hb.add_toml_str("[app]\ntitle = \"integration-host\"\n", "app.toml");
+    hb.configure<HostTestCfg>();
+    hb.add_hosted(new TrackedSvc { label: String.from("a"), log: log.clone(), fail_start: false });
+    hb.add_hosted(new TrackedSvc { label: String.from("b"), log: log.clone(), fail_start: true });
+    hb.add_hosted(new TrackedSvc { label: String.from("c"), log: log.clone(), fail_start: false });
+
+    var host = try (move hb).build();
+    match host.start(&Context.none()) {
+        ok() => {
+            assert(false, "expected startup failure when service b fails");
+        },
+        err(e) => {
+            assert(e.kind == .startup_failed, "expected startup_failed");
+        },
+    }
+    let g = log.get().mu.lock();
+    let ev = g.get();
+    assert(ev.len() == 3, "expected a start, b fail, a stop");
+    assert(ev[0] == "a" && ev[1] == "fail" && ev[2] == "stop:a", "startup rollback sequence mismatch");
+    assert(stats.get().errors.load_explicit(.relaxed) >= 1, "expected service error telemetry");
+    return ok();
+}
+
+fn check_shutdown_timeout() fails LoomError {
+    var hb = loom::HostBuilder.named("timeout-host");
+    hb.set_signal_handlers(false);
+    hb.set_shutdown_timeout(Duration.from_millis(15));
+    hb.add_lifecycle(
+        "slow-stop",
+        new fn [](_sp: &loom::ServiceProvider, _ctx: &Context): void fails LoomError {
+            return ok();
+        },
+        new fn [](ctx: &Context): void fails LoomError {
+            // Exceed 15ms stop budget cleanly without hanging long.
+            thread::sleep(Duration.from_millis(40));
+            let _done = ctx.is_done();
+            return ok();
+        }
+    );
+    var host = try (move hb).build();
+    try host.start(&Context.none());
+    match host.stop() {
+        ok() => {
+            assert(false, "expected shutdown_timeout when stop exceeds grace period");
+        },
+        err(e) => {
+            assert(e.kind == .shutdown_timeout, "expected shutdown_timeout kind");
+        },
+    }
+    return ok();
+}
+
+fn main() fails LoomError {
+    let stats = AtomicShared.new(
+        DiagStats {
+            spans: Atomic<u64>.new(0),
+            starts: Atomic<u64>.new(0),
+            stops: Atomic<u64>.new(0),
+            errors: Atomic<u64>.new(0),
+            probes: Atomic<u64>.new(0),
+        }
+    );
+    let tg = register_trace_listener(HostListener { stats: stats.clone() });
+    let mg = register_metric_listener(HostListener { stats: stats.clone() });
+    let _t = &tg;
+    let _m = &mg;
+
+    try check_startup_rollback_on_failure(&stats);
+    try check_shutdown_timeout();
+
+    let order_log = OrderLog.new();
+    var hb = loom::HostBuilder.named("telemetry-host");
+    hb.set_signal_handlers(false);
+    hb.add_toml_str("[app]\ntitle = \"integration-host\"\n", "app.toml");
+    hb.configure<HostTestCfg>();
+    hb.health().register_fn("alive", .liveness, Duration.from_millis(50), fn(_c: &Context): loom::HealthCheckResult {
+        return loom::HealthCheckResult.healthy();
+    });
+    hb.health().register_fn("ready", .readiness, Duration.from_millis(50), fn(_c: &Context): loom::HealthCheckResult {
+        return loom::HealthCheckResult.healthy();
+    });
+
+    hb.add_hosted(new TrackedSvc { label: String.from("svc1"), log: order_log.clone(), fail_start: false });
+    hb.add_hosted(new TrackedSvc { label: String.from("svc2"), log: order_log.clone(), fail_start: false });
+    hb.add_hosted(new TrackedSvc { label: String.from("svc3"), log: order_log.clone(), fail_start: false });
+
+    var host = try (move hb).build();
+    assert(host.check_liveness().is_ok(), "liveness must be ok");
+    assert(host.check_readiness().is_ok(), "readiness must be ok");
+
+    // Cancel via CancelSource after short delay inside background worker.
+    let cancel_src = CancelSource.new();
+    let canceller = cancel_src.canceller();
+    let trigger = thread::Builder.new().name("loom-cancel").start(
+        fn [move canceller](): i32 {
+            thread::sleep(Duration.from_millis(20));
+            canceller.cancel();
+            return 0;
+        }
+    );
+    match (move trigger) {
+        ok(h) => {
+            try host.run_until(&cancel_src.context());
+            let join_res = (move h).join();
+            let _jr = &join_res;
+        },
+        err(e) => {
+            let _ec = e;
+            assert(false, "failed to spawn cancel thread");
+        },
+    }
+
+    assert(host.health().is_draining(), "health must stay marked draining after stop");
+    assert(!host.check_readiness().is_ok(), "readiness must be unhealthy while draining");
+    assert(host.check_liveness().is_ok(), "liveness remains healthy while draining");
+
+    let g = order_log.get().mu.lock();
+    let ev = g.get();
+    assert(ev.len() == 6, "expected 3 starts + 3 stops");
+    assert(
+        ev[0] == "svc1" && ev[1] == "svc2" && ev[2] == "svc3" &&
+        ev[3] == "stop:svc3" && ev[4] == "stop:svc2" && ev[5] == "stop:svc1",
+        "start forward + LIFO stop order mismatch"
+    );
+
+    let st = stats.get();
+    assert(st.spans.load_explicit(.relaxed) >= 6, "expected lifecycle spans");
+    assert(st.starts.load_explicit(.relaxed) >= 2, "expected start counter metrics");
+    assert(st.stops.load_explicit(.relaxed) >= 1, "expected stop counter metrics");
+    assert(st.probes.load_explicit(.relaxed) >= 4, "expected probe counter metrics");
+    return ok();
+}
