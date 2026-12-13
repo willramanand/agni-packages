@@ -108,7 +108,7 @@ fn parse_jwk_value(node: &Value): JwkEntry fails KnotError {
             return err(KnotError.of(.invalid_jwks, "JWK 'alg' must be a string"));
         }
         if (alg_sv.eq_ignore_ascii_case("none")) {
-            return err(KnotError.of(.unsupported_algorithm, "JWK 'alg' cannot be 'none'"));
+            return err(KnotError.of(.invalid_jwks, "JWK 'alg' cannot be 'none'"));
         }
         if let parsed_alg = JwsAlg.parse(alg_sv) {
             alg_opt = parsed_alg;
@@ -430,7 +430,7 @@ pub struct JwksCache {
 fn within_window(start: i64?, window_secs: u64, now_unix: i64): bool {
     if let t0 = start {
         let elapsed = (now_unix as i128) - (t0 as i128);
-        return elapsed < (window_secs as i128);
+        return elapsed >= 0 && elapsed < (window_secs as i128);
     }
     return false;
 }
@@ -606,12 +606,16 @@ pub fn JwksCache.lookup_cached(self: &Self, kid: StringView?, alg: JwsAlg): Veri
     return g.get().jwks.find(kid, alg);
 }
 
-fn lookup_within_stale(inner: &JwksCacheInner, kid: StringView?, alg: JwsAlg, now_unix: i64): VerifyKey? {
+fn find_within_stale(
+    inner: &JwksCacheInner,
+    st: &JwksCacheState,
+    kid: StringView?,
+    alg: JwsAlg,
+    now_unix: i64
+): VerifyKey? {
     if (inner.max_stale_secs == 0) {
         return null;
     }
-    let g = inner.state.read();
-    let st = g.get();
     let max_u64: u64 = 18446744073709551615;
     let total_window = if (inner.ttl_secs > max_u64 - inner.max_stale_secs) {
         max_u64
@@ -624,9 +628,23 @@ fn lookup_within_stale(inner: &JwksCacheInner, kid: StringView?, alg: JwsAlg, no
     return null;
 }
 
+fn lookup_within_stale(inner: &JwksCacheInner, kid: StringView?, alg: JwsAlg, now_unix: i64): VerifyKey? {
+    if (inner.max_stale_secs == 0) {
+        return null;
+    }
+    let g = inner.state.read();
+    return find_within_stale(inner, g.get(), kid, alg, now_unix);
+}
+
 /// Resolves `(kid, alg)` at `now_unix`, reading concurrently when fresh and running single-flight
 /// remote fetch with cooldown + `max_stale` fallback when stale or missing a rotated `kid`.
-pub fn JwksCache.resolve_at(self: &Self, kid: StringView?, alg: JwsAlg, now_unix: i64): VerifyKey? {
+/// Propagates remote fetch/parse `KnotError` if refresh fails and no stale fallback entry is valid.
+pub fn JwksCache.resolve_at(
+    self: &Self,
+    kid: StringView?,
+    alg: JwsAlg,
+    now_unix: i64
+): VerifyKey? fails KnotError {
     let inner = self.inner.get();
     // Fast path: concurrent read lock without blocking other readers.
     {
@@ -634,16 +652,16 @@ pub fn JwksCache.resolve_at(self: &Self, kid: StringView?, alg: JwsAlg, now_unix
         let st = g.get();
         if (within_window(st.fetched_at, inner.ttl_secs, now_unix)) {
             if let hit = st.jwks.find(kid, alg) {
-                return move hit;
+                return ok(move hit);
             }
             if (inner.fetcher == null ||
                 within_window(st.last_refresh_attempt, inner.min_refresh_secs, now_unix)) {
-                return null;
+                return ok(null);
             }
         }
     }
     if (inner.fetcher == null) {
-        return lookup_within_stale(inner, kid, alg, now_unix);
+        return ok(lookup_within_stale(inner, kid, alg, now_unix));
     }
 
     // Slow path: serialize remote refreshes behind single-flight refresh_lock.
@@ -653,11 +671,11 @@ pub fn JwksCache.resolve_at(self: &Self, kid: StringView?, alg: JwsAlg, now_unix
         let st = g.get();
         if (within_window(st.fetched_at, inner.ttl_secs, now_unix)) {
             if let hit = st.jwks.find(kid, alg) {
-                return move hit;
+                return ok(move hit);
             }
         }
         if (within_window(st.last_refresh_attempt, inner.min_refresh_secs, now_unix)) {
-            return lookup_within_stale(inner, kid, alg, now_unix);
+            return ok(find_within_stale(inner, st, kid, alg, now_unix));
         }
     }
     {
@@ -671,25 +689,35 @@ pub fn JwksCache.resolve_at(self: &Self, kid: StringView?, alg: JwsAlg, now_unix
                 match Jwks.from_json(&json) {
                     ok(parsed) => {
                         let found = parsed.find(kid, alg);
-                        var wg = inner.state.write();
-                        let st = wg.get_mut();
-                        st.jwks = move parsed;
-                        st.fetched_at = now_unix;
-                        return move found;
+                        {
+                            var wg = inner.state.write();
+                            let st = wg.get_mut();
+                            st.jwks = move parsed;
+                            st.fetched_at = now_unix;
+                        }
+                        return ok(move found);
                     },
-                    // ignore: invalid remote JWKS JSON falls back to stale cache within max_stale
-                    err(_) => {},
+                    err(e) => {
+                        if let fallback = lookup_within_stale(inner, kid, alg, now_unix) {
+                            return ok(move fallback);
+                        }
+                        return err(move e);
+                    },
                 }
             },
-            // ignore: remote fetch error falls back to stale cache within max_stale
-            err(_) => {},
+            err(e) => {
+                if let fallback = lookup_within_stale(inner, kid, alg, now_unix) {
+                    return ok(move fallback);
+                }
+                return err(move e);
+            },
         }
     }
-    return lookup_within_stale(inner, kid, alg, now_unix);
+    return ok(lookup_within_stale(inner, kid, alg, now_unix));
 }
 
 /// Resolves `(kid, alg)` against current wall clock time.
-pub fn JwksCache.resolve(self: &Self, kid: StringView?, alg: JwsAlg): VerifyKey? {
+pub fn JwksCache.resolve(self: &Self, kid: StringView?, alg: JwsAlg): VerifyKey? fails KnotError {
     return self.resolve_at(kid, alg, SystemTime.now().unix_secs());
 }
 
