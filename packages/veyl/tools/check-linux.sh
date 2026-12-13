@@ -18,13 +18,13 @@ printf '[check-linux] crux: %s\n' "$("$crux_bin" --version 2>/dev/null || echo 0
 printf '[check-linux] cruxc: %s\n' "$("$cruxc_bin" --version 2>/dev/null || echo 0.4.1-prototype)"
 
 printf '[check-linux] crux check --offline --locked\n'
-"$crux_bin" check --offline --locked --manifest-path "$repo_root/crux.toml"
+"$crux_bin" check --offline --locked --manifest-path "$repo_root/clynx.toml"
 
 printf '[check-linux] crux test --offline --locked (includes rhift::Vulkan + xvfb XCB + Wayland DesktopHost)\n'
 if [[ -n "${WAYLAND_DISPLAY:-}" && -S "/mnt/wslg/runtime-dir/${WAYLAND_DISPLAY}" ]]; then
-  XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/crux.toml"
+  XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/clynx.toml"
 else
-  xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/crux.toml"
+  xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/clynx.toml"
 fi
 
 work_dir="$(mktemp -d /tmp/veyl_linux_check.XXXXXX)"

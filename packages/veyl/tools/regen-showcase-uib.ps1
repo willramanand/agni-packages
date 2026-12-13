@@ -3,8 +3,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-& $CruxBin build --offline --release --manifest-path (Join-Path $PSScriptRoot '../tools/veyl-showcase/crux.toml')
+& $CruxBin build --offline --release --manifest-path (Join-Path $PSScriptRoot '../tools/veyl-showcase/clynx.toml')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& (Join-Path $PSScriptRoot '../tools/veyl-showcase/.crux/build/release/veyl_showcase.exe') --emit-uib
+& (Join-Path $PSScriptRoot '../tools/veyl-showcase/.clynx/build/release/veyl_showcase.exe') --emit-uib
 exit $LASTEXITCODE
