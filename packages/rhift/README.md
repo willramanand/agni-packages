@@ -77,4 +77,4 @@ Follow the guides in order alongside the runnable tutorials in [`samples/tutoria
 - [`tests/`](tests/) — Integration tests across Null, D3D12 (WARP + HW), and Vulkan 1.3, plus compile-fail fixtures in [`tests/reject/`](tests/reject/).
 - [`tools/`](tools/) — Verification scripts (`check.ps1`, `check-linux.sh`), shader compiler (`compile-shaders.py`), bindings generator (`gen-bindings.py`), and benchmarks (`bench.py`).
 - [`docs/architecture/rhift-design.md`](docs/architecture/rhift-design.md) — Architecture specification; [`docs/crux-friction.md`](docs/crux-friction.md) — Crux compiler feedback & active workarounds.
-- [`reference/c3/`](reference/c3/) — Archived C3 reference implementation (`c3-final`), kept for design/perf comparison only and never linked.
+- Archived C3 reference implementation preserved in git history at tag `c3-final` (live shader pins migrated to [`shaders/dependencies.json`](shaders/dependencies.json)).

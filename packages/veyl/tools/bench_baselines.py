@@ -12,7 +12,7 @@ import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CRUXC = "C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/cruxc.exe"
-C3_BASELINE_PATH = REPO_ROOT / "reference" / "c3" / "docs" / "prototype-idle-baseline.json"
+C3_BASELINE_PATH = REPO_ROOT / "docs" / "prototype-idle-baseline.json"
 OUT_PATH = REPO_ROOT / "docs" / "perf-baselines-p4.json"
 
 
@@ -81,7 +81,7 @@ def main() -> int:
                 },
             },
             "c3_reference_baseline": {
-                "source": "reference/c3/docs/prototype-idle-baseline.json",
+                "source": "docs/prototype-idle-baseline.json",
                 "peak_working_set_bytes": c3_baseline["peak_sampled_working_set_bytes"],
                 "private_bytes": c3_baseline["peak_sampled_private_bytes"],
                 "idle_polls": c3_baseline["observed"]["polls"],

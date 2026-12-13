@@ -10,8 +10,8 @@ Independent native desktop UI engine + language-agnostic framework.
   with generated typed host veneers (first **C**, **C++17**, and **Crux**; extensible to C#, Rust, Python, Zig).
 - **Design & status:** `docs/architecture/veyl-design.md` (G0), `docs/architecture/framework-direction.md`,
   `docs/framework-contract-draft.md`, `ROADMAP.md`, `STATE.md` (keep `<= 40` lines).
-- **Archived C3 tree:** `reference/c3/` (tag `c3-final`) is reference only (behaviors, workbench scenarios, results JSON,
-  perf baselines). Never link it, never port it line-by-line.
+- **Archived C3 history:** Git tag `c3-final` is reference only (behaviors, workbench scenarios, results JSON,
+  perf baselines preserved at `docs/prototype-idle-baseline.json`).
 
 ## Toolchain & Boundaries
 - **Crux compiler (Windows, user refreshes):** `C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/cruxc.exe`.

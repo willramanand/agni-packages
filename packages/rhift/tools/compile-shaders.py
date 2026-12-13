@@ -1,6 +1,6 @@
 """Compile and verify Rhift Slang shaders to DXIL (sm_6_0) + SPIR-V (spirv_1_6 / vulkan1.3).
 
-Reuses the hash-pinned Slang, DXC, and SPIRV-Tools binaries from reference/c3/dependencies.json
+Reuses the hash-pinned Slang, DXC, and SPIRV-Tools binaries from shaders/dependencies.json
 as data (R-G8). Every tool binary is read with a size cap, SHA-256 verified against the pin,
 checked against an exact allowed file list per tool dir (blocking side-loaded DLLs), and copied
 into an isolated per-run snapshot directory before execution (closing verify-to-exec TOCTOU).
@@ -30,7 +30,7 @@ REPO = Path(__file__).resolve().parent.parent
 SHADERS_DIR = REPO / "shaders"
 OUT_DIR = SHADERS_DIR / "out"
 LOCK_FILE = SHADERS_DIR / "shaders.lock.json"
-DEPS_JSON = REPO / "reference" / "c3" / "dependencies.json"
+DEPS_JSON = SHADERS_DIR / "dependencies.json"
 
 WINDOWS = os.name == "nt"
 MAX_BLOB_BYTES = 16 * 1024 * 1024

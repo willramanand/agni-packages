@@ -1,2 +1,0 @@
-import layout_authoring_checks,style_refinement_checks,layout_style_checks,grid_element_checks,uniform_list_checks,variable_list_checks,list_behavior_checks,list_state_checks,manual_element_checks;
-fn void main(){layout_authoring_checks::run();style_refinement_checks::run();layout_style_checks::run();grid_element_checks::run();uniform_list_checks::run();variable_list_checks::run();list_behavior_checks::run();list_state_checks::run();manual_element_checks::run();}

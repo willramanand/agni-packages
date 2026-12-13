@@ -14,7 +14,7 @@ Zig). Desktop applications are first-class; the same engine also covers **Vortex
 2. **Smooth, ergonomic DX** — Razor-flavored `.uix` markup, static reactivity, hot reload, source-mapped diagnostics,
    and clean typed host veneers (generated from component metadata) plus an ergonomic direct Crux API.
 3. **Native performance & low footprint** — retained SoA data layout, fine-grained dirty propagation, zero per-frame
-   FFI, zero idle wakes, GPU-first rendering on Rhift, measured against `reference/c3/` baselines.
+   FFI, zero idle wakes, GPU-first rendering on Rhift, measured against C3 (tag `c3-final`) baselines.
 4. **Language agnostic at the boundary** — one versioned C ABI (`veyl_get_api`), C11 header as ground truth, never-abort
    at the C edge, zero Crux runtime types leaking across the boundary.
 
@@ -26,8 +26,8 @@ Zig). Desktop applications are first-class; the same engine also covers **Vortex
 - `docs/architecture/framework-bundle.md` (`.uib` binary container, sections, expression ISA, load caps)
 - `docs/architecture/framework-abi.md` (framework provider ABI, slots, events, list models, reload, metadata JSON)
 - `docs/architecture/accessibility.md` (F16 engine-owned tree, `a11y-dump/1`, semantic action path)
-- Archived C3 reference: `reference/c3/` (tag `c3-final`; behaviors, workbench scenarios, results JSON, perf baselines —
-  never linked, never ported line-by-line).
+- Archived C3 reference: git tag `c3-final` (behaviors, workbench scenarios, results JSON, perf baselines —
+  live baseline copy at `docs/prototype-idle-baseline.json`).
 
 **Feature legend in paper code & tables:**
 - **[B]** Built in Crux today (`cruxc 0.4.1-prototype` at `C:/repos/cairn/.claude/worktrees/__KEEP_VEYL_CC__/build-release/cruxc.exe`)
@@ -49,7 +49,7 @@ structural friction once the binding framework (F1–F17) was added:
    bolting on `CacheKey` / `CacheRecord` / `PathTable` to recover retention.
 2. **Memory & traffic explosion:** In C3, `NodeData` grew to **53,136 B/node** (6.4–8.4 GB for 100k nodes before 1.5H2
    slimming, still ~2.6–4.5 KB/node after) and `Scene` held fixed 132 B `Quad[8192]` arrays + 1 MiB/line staging buffers
-   (`reference/c3/docs/architecture/node-storage.md`, `scene-capacity.md`).
+   (tag `c3-final` `docs/architecture/node-storage.md`, `scene-capacity.md`).
 3. **FFI & dependency bloat:** C3 linked 7 native DLLs (wgpu, Taffy, Lyon/path, resvg, icu_segmenter, AccessKit,
    image), paying **531 ms** startup and **375–450 MiB** private memory at idle (`prototype-memory-stages.json`,
    `prototype-idle-baseline.json`).
@@ -316,7 +316,7 @@ pub interface LayoutTree {
     never blur.
 - **Verification:** Port the Flexbox & Grid conformance test corpus (CSS WPT / Taffy fixtures, >200 cases covering wrap,
   flex shrink, min/max clamping, aspect-ratio, baseline alignment, grid `fr`/`minmax`/auto-placement, absolute insets,
-  nested caches) and validate against `reference/c3` layout goldens.
+  nested caches) and validate against C3 (tag `c3-final`) layout goldens.
 
 #### (b) C3 / GPUI Choice Kept vs Replaced
 - **Replaced:** Rust `taffy` (`native/layout` DLL) removed completely. Eliminates Rust build dependency, C ABI struct
@@ -371,7 +371,7 @@ pub interface TextBackend {
       and native ClearType / grayscale / COLRv0 glyph rasterization (`IDWriteGlyphRunAnalysis`).
     - Pure-Crux Unicode grapheme cluster & word boundary tables (generated from Unicode 17 UCD data) for caret movement
       and hit-testing, plus DirectWrite cluster/caret alignment.
-- **Phase 2 (before P6 Linux, per `reference/c3/docs/architecture/text-stack.md`):** `PortableShaperBackend`
+- **Phase 2 (before P6 Linux, per tag `c3-final` `docs/architecture/text-stack.md`):** `PortableShaperBackend`
   - One portable shaper (HarfBuzz C / HarfRust via thin C ABI) + `read-fonts`/`skrifa` metrics + ICU4X dictionary line
     breaker (Thai/Lao/Khmer/Myanmar) + `unicode-bidi` so glyph IDs, positions, and line breaks are **bit-identical across
     Windows, Linux, and macOS** for bundled fonts, while glyph rasterization stays native per OS (DirectWrite / FreeType
@@ -695,7 +695,7 @@ Follows `docs/architecture/accessibility.md` faithfully, simplified by the retai
     omits `aria-hidden` subtrees, flattens text into name for name-from-contents roles (`button`, `link`, `list-item`,
     `tab`, `switch`, `check-box`), pins focused virtual-list rows (`A5`), enforces capacity with graceful overflow
     (`UI5301`, scene still commits, `A6`).
-  - Deterministic `a11y-dump/1` text & JSON serializer (identical schema to `reference/c3` A11Y-N1 goldens!).
+  - Deterministic `a11y-dump/1` text & JSON serializer (identical schema to tag `c3-final` A11Y-N1 goldens!).
   - Semantic actions (`CLICK`, `FOCUS`, `BLUR`, `SET_VALUE`, `EXPAND`, `COLLAPSE`, `SCROLL_INTO_VIEW`,
     `SET_TEXT_SELECTION`) enqueue directly into the window's shared `InputEvent` queue (`origin = USER`).
 - **Phase 2 (P5, Windows UIA Provider — Decision D7):**
@@ -706,7 +706,7 @@ Follows `docs/architecture/accessibility.md` faithfully, simplified by the retai
     directly in Crux over `UIAutomationCore.dll`! Eliminates the entire Rust `accesskit_windows` cdylib dependency AND
     directly fixes the `accesskit_windows` limitations (`TextEdit`, `ItemContainer`, `SetValue` BSTR hardening, panic
     safety, 256-node packet cap).
-  - **Fallback option (D7b):** Keep the vendored hardened `accesskit_windows` C bridge (`reference/c3/native/accessibility`)
+  - **Fallback option (D7b):** Keep the vendored hardened `accesskit_windows` C bridge (tag `c3-final` `native/accessibility`)
     if `com::Object<T>` is not ready by P5 or AT matrix testing shows `accesskit_windows` saves substantial effort.
   - Verified by an automated C++ `IUIAutomation` client probe (`uia_slice.cpp`) + explicit manual AT qualification rows
     (Narrator, NVDA, Magnifier, Voice Access — never claimed passed without human run).
@@ -750,13 +750,13 @@ Follows `docs/architecture/accessibility.md` faithfully, simplified by the retai
      radial gradients, Levien shadows, winding-number paths/SVGs, A8 & ClearType & color emoji text, images, clip stacks,
      16 W3C blend modes + group opacity, backdrop blur materials (Frost/Clear Glass + solid fallback), and 100k-quad
      stress frame.
-5. **Workbench Parity (P4, vs `reference/c3` scenarios):**
+5. **Workbench Parity (P4, vs tag `c3-final` scenarios):**
    - Port every C3 workbench & proof scenario: Counter + `@bind` text input + IME composition + 10k-row virtual list +
      theme-token switch + plugin behavior (FW-F slice), plus Lumen Quick Settings / Shelf and Ember & Ash HUD/panel
-     screens, verified against `reference/c3/docs/*-results.json` behavioral expectations.
+     screens, verified against tag `c3-final` `docs/*-results.json` behavioral expectations.
 
 ### 4.2 Performance Targets vs C3 Baselines
-C3 baselines recorded in `reference/c3/docs/prototype-memory-stages.json`, `prototype-idle-baseline.json`,
+C3 baselines recorded in `docs/prototype-idle-baseline.json` and tag `c3-final` (`docs/prototype-memory-stages.json`,
 `architecture/node-storage.md`, and `architecture/engine-startup-idle-budgets.md`:
 
 | Metric | C3 Observed Baseline (wgpu, `-O1 --safe=yes`) | Crux Veyl Target (Rhift, release checks on) | Why It Improves |
@@ -770,7 +770,7 @@ C3 baselines recorded in `reference/c3/docs/prototype-memory-stages.json`, `prot
 | **Shipped binary size (`veyl.dll`)** | 7 DLLs (wgpu + 6 Rust/C kernels) | **≤ 6 MiB** (single DLL, stripped release) | Pure Crux engine + Rhift; no wgpu/Taffy/Lyon bloat |
 
 *Honesty rule:* Targets above are engineering goals, never reported passed until measured with reproducible hardware
-fingerprints on the same machine against `reference/c3` baselines. Platform, IME, and AT qualification rows remain
+fingerprints on the same machine against C3 (tag `c3-final`) baselines. Platform, IME, and AT qualification rows remain
 explicitly tracked and never reported passed without human execution.
 
 ---
@@ -804,8 +804,7 @@ packages/veyl/
 ├── shaders/                        # Slang sources + compiled DXIL/SPIR-V + hash lock
 ├── compiler/                       # `veyl` CLI (.uix -> .uib, CSS/token compiler, LSP, bindgen)
 ├── tests/                          # Unit, headless integration, reject/, abi/, goldens/, perf/
-├── docs/                           # Active design docs + crux-friction.md
-└── reference/c3/                   # Archived C3 tree (tag c3-final; read-only reference)
+└── docs/                           # Active design docs, crux-friction.md, prototype-idle-baseline.json
 ```
 
 ---
@@ -842,7 +841,7 @@ Ordered strictly smallest vertical slice first — proving end-to-end architectu
   - All F11 native primitives (`text-input` + real Windows IME composition, `scroll`, `virtual-list`, `popover`,
     `focus-scope`, `drag-source`/`drop-target`, `tooltip`) + plugin registration.
   - Crux `.uix` / CSS / token compiler (`veyl` CLI) + hot reload + dev error overlay + inspector.
-  - Workbench parity with `reference/c3/` scenarios + Lumen / Ember & Ash screens + full perf comparison vs C3 baselines.
+  - Workbench parity with C3 (tag `c3-final`) scenarios + Lumen / Ember & Ash screens + full perf comparison vs C3 baselines.
 - **P5 — Desktop Integration + Accessibility (Windows):**
   - Native file dialogs, notifications, system tray, custom window chrome (Snap Layouts), dark mode & OS preferences,
     opt-in native menu bar.

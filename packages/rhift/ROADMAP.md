@@ -1,12 +1,12 @@
 # Rhift roadmap (Crux)
 
 Design: `docs/architecture/rhift-design.md` (G0, accepted 2026-11-21; §2 Principle 12 Design bar, §11 U1-U10, §12 Measured Benchmarks).
-Archived C3 tree: `reference/c3/` (reference only, never linked or ported line by line).
+Archived C3 reference history: git tag `c3-final`.
 Friction log: `docs/crux-friction.md`.
 
 ## G1: Direct D3D12 + Vulkan from Crux (window + triangle, Windows + Linux)
 
-- [x] **G1.0 Repo skeleton**: Crux package `rhift` (`crux.toml`, `src/`, `tests/`, gate scripts `tools/check.ps1` and `tools/check-linux.sh`), `.gitignore` clean, C3 stays in `reference/c3/`.
+- [x] **G1.0 Repo skeleton**: Crux package `rhift` (`crux.toml`, `src/`, `tests/`, gate scripts `tools/check.ps1` and `tools/check-linux.sh`), `.gitignore` clean, C3 archived at tag `c3-final`.
 - [x] **G1.1 Bindings**: `crux bind-c` → `bindings/vulkan` (+ Win32 / xcb surface headers, `vk.xml` overlay), COM mode (`--com` + overlay) → `bindings/d3d12` (bundles DXGI for shared nominal types); lock file + regen script; generated layout tests vs clang (`size_of` / `offset_of`).
 - [x] **G1.2 Sample window helpers**: minimal Win32 (`WndProc`) and Linux xcb helpers in `samples/common/` (not Rhift core).
 - [x] **G1.3 Shaders**: Slang shaders (`triangle`, `mesh`, `textured_quad`, `compute_fill`, `ro_storage_quad`) → DXIL + SPIR-V via pinned `slangc` / `dxc` / `spirv-val`, hash lock + `@embed` + Crux reflection codegen (`shaders/src/gen_*.cx`, 28/28 locked).

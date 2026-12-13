@@ -2,7 +2,7 @@
 
 Status: accepted by user 2026-11-21 (walkthrough §11). G0, lane C. Paper only: no Crux code builds, no compiler
 changes. Decisions R-G1..R-G31 in §10, user verdicts U1-U10 in §11 (body below already applies them).
-Inputs: `reference/c3/docs/architecture/rhift-requirements.md` (= `REQ`), `reference/c3/ROADMAP.md` (= `C3R`),
+Inputs: tag `c3-final` (`docs/architecture/rhift-requirements.md` = `REQ`, `ROADMAP.md` = `C3R`),
 C3 m0/m1/m3/m4/h0-h3/never-abort docs (lessons), Vortex RHI (`ProjectVortex/src/Simulation/VortexRHI/public/Vortex/RHI/*.h`
 + `VortexRenderer` use sites, read-only), Crux spec `cairn/docs/Crux_Language_Spec.md` (= `spec`), Crux design docs
 `generics-borrowing.md`, `r4-foundations.md`, `core-ergonomics.md`. The H2-H9 design docs named in the brief
@@ -96,8 +96,7 @@ bindings/ (generated: crux bind-c on vulkan_core.h, COM mode on d3d12.h / dxgi1_
 
 Repo layout (R-G15): `src/rhift/{core,graph,typed,capi}`, `src/rhift/hal/{d3d12,vulkan,null,wrap}`,
 `bindings/{vulkan,d3d12,dxgi,dcomp,xcb,wayland}` (generated, checked in, lock file), `shaders/` (Slang sources +
-manifest), `samples/{triangle,textured,compute,viewer}`, `tests/`, `tools/` (shader tool, binding regen),
-`reference/c3/` (archived, never linked).
+manifest), `samples/{triangle,textured,compute,viewer}`, `tests/`, `tools/` (shader tool, binding regen), with C3 reference archived at tag `c3-final`.
 
 ## 4. Subsystems
 

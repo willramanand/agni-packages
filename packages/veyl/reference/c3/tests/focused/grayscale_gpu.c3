@@ -1,1 +1,0 @@
-import grayscale_pixel_checks;

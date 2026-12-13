@@ -20,5 +20,5 @@
 - Friction log ([docs/crux-friction.md](docs/crux-friction.md)): `P-001..P-011` closed (`P-004`/`P-009`/`P-011` limits noted).
 
 ## Rules
-- Never edit `C:/repos/cairn`, `rhift-cc`, or `../rhift`. Never link or port `reference/c3/`.
+- Never edit `C:/repos/cairn`, `rhift-cc`, or `../rhift`.
 - Focused conventional commits, no attribution trailers. Keep `STATE.md` <= 40 lines.

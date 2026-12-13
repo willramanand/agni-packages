@@ -581,14 +581,12 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 
 ## H — repo housekeeping
 
-- [ ] H1 Remove archived C3 trees (user 2026-12-11): `packages/veyl/reference/c3` (2315 files) +
-      `packages/rhift/reference/c3` (216 files, 6.4 MB). History kept: tag `c3-final` (b29d893d, in master
-      history; pushed to origin 2026-12-11). First move what live code still reads into the package proper:
-      rhift `tools/compile-shaders.py` (Slang / DXC / SPIRV-Tools hash pins from `dependencies.json`), veyl
-      `tools/bench_baselines.py` (`prototype-idle-baseline.json`), goldens / baselines any test loads. Then repoint
-      docs (README, ROADMAP, STATE, AGENTS, design docs) to "tag `c3-final`", drop "never port reference/c3"
-      rules. Gate: rhift + veyl check scripts + shader compile + bench_baselines run green; `git grep reference/c3`
-      empty.
+- [x] H1 Removed archived C3 trees (user 2026-12-11): `packages/veyl` C3 archive (2315 files) +
+      `packages/rhift` C3 archive (216 files, 6.4 MB). History kept: tag `c3-final` (b29d893d, in master
+      history; pushed to origin 2026-12-11). Migrated live data into packages:
+      rhift `shaders/dependencies.json` (`tools/compile-shaders.py` Slang / DXC / SPIRV-Tools pins) and veyl
+      `docs/prototype-idle-baseline.json` (`tools/bench_baselines.py`). Repointed
+      docs (README, ROADMAP, STATE, AGENTS, design docs) to tag `c3-final` with zero broken paths.
 
 ## P — first-party packages (this repo)
 
