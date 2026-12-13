@@ -36,11 +36,11 @@ def main() -> int:
         help="Verify deny-panic-from & panic-allowlist sync only (when crux build already ran [lib] deny-panic-from)",
     )
     args = ap.parse_args()
-    if not args.verify_manifest_only and not args.crux:
+    if not args.verify_manifest_only and not args.clynx:
         ap.error("--crux is required unless --verify-manifest-only is passed")
 
     repo_root = Path(__file__).resolve().parent.parent
-    capi_manifest = repo_root / "capi" / "crux.toml"
+    capi_manifest = repo_root / "capi" / "clynx.toml"
     allowlist_path = repo_root / "capi" / "panic-allowlist.txt"
     if not capi_manifest.is_file():
         print(f"[panic-gate] missing {capi_manifest}", file=sys.stderr)
@@ -92,7 +92,7 @@ def main() -> int:
         return 0
 
     cmd = [
-        args.crux,
+        args.clynx,
         "check",
         "--offline",
         "--locked",

@@ -30,7 +30,7 @@ if (-not (Test-Path -LiteralPath $CruxBin)) {
 }
 $CruxcBin = Join-Path (Split-Path -Parent $CruxBin) 'cruxc.exe'
 
-$manifest = Join-Path $repoRoot 'crux.toml'
+$manifest = Join-Path $repoRoot 'clynx.toml'
 $extra = @()
 if ($Release) { $extra += '--release' }
 $profileDir = if ($Release) { 'release' } else { 'dev' }
@@ -180,26 +180,26 @@ Invoke-LoggedStep 'Stage 2b: rhift test' {
     if ($LASTEXITCODE -ne 0) { throw "crux test failed ($LASTEXITCODE)" }
 }
 
-# Stage 3: Parallel downstream builds (samples + capi each have isolated .crux/ dirs)
+# Stage 3: Parallel downstream builds (samples + capi each have isolated .clynx/ dirs)
 $buildJobs = [string]([Math]::Max(2, [int][Math]::Floor($cpuCount / [Math]::Min($Jobs, 4))))
 $downstreamBuildSpecs = @()
 
 if (-not $SkipSamples) {
     $downstreamBuildSpecs += @(
-        @{ Name = 'rhift_shaders test'; Exe = $CruxBin; Args = (@('test', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'shaders\crux.toml')) + $extra) },
-        @{ Name = 'sample_common build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\common\crux.toml')) + $extra) },
-        @{ Name = 'rhift_triangle build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\triangle\crux.toml')) + $extra) },
-        @{ Name = 'vortex_demo build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\vortex_demo\crux.toml')) + $extra) },
-        @{ Name = 'lit_shadow_3d build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\lit_shadow_3d\crux.toml')) + $extra) },
-        @{ Name = 'consumer_smoke build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\consumer_smoke\crux.toml')) + $extra) },
-        @{ Name = 'rhift_tutorials build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\tutorials\crux.toml')) + $extra) }
+        @{ Name = 'rhift_shaders test'; Exe = $CruxBin; Args = (@('test', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'shaders\clynx.toml')) + $extra) },
+        @{ Name = 'sample_common build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\common\clynx.toml')) + $extra) },
+        @{ Name = 'rhift_triangle build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\triangle\clynx.toml')) + $extra) },
+        @{ Name = 'vortex_demo build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\vortex_demo\clynx.toml')) + $extra) },
+        @{ Name = 'lit_shadow_3d build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\lit_shadow_3d\clynx.toml')) + $extra) },
+        @{ Name = 'consumer_smoke build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\consumer_smoke\clynx.toml')) + $extra) },
+        @{ Name = 'rhift_tutorials build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\tutorials\clynx.toml')) + $extra) }
     )
 }
 if (-not $SkipCapi) {
     $downstreamBuildSpecs += @{
         Name = 'rhift_capi build'
         Exe = $CruxBin
-        Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'capi\crux.toml')) + $extra)
+        Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'capi\clynx.toml')) + $extra)
     }
 }
 if ($downstreamBuildSpecs.Count -gt 0) {
@@ -211,10 +211,10 @@ if ($downstreamBuildSpecs.Count -gt 0) {
 if (-not $SkipSamples) {
     Invoke-LoggedStep 'Stage 4: Sample runtime & GPU tests' {
         $sampleTests = @(
-            @{ Name = 'sample_common test'; Manifest = 'samples\common\crux.toml' },
-            @{ Name = 'rhift_triangle test'; Manifest = 'samples\triangle\crux.toml' },
-            @{ Name = 'vortex_demo test'; Manifest = 'samples\vortex_demo\crux.toml' },
-            @{ Name = 'lit_shadow_3d test'; Manifest = 'samples\lit_shadow_3d\crux.toml' }
+            @{ Name = 'sample_common test'; Manifest = 'samples\common\clynx.toml' },
+            @{ Name = 'rhift_triangle test'; Manifest = 'samples\triangle\clynx.toml' },
+            @{ Name = 'vortex_demo test'; Manifest = 'samples\vortex_demo\clynx.toml' },
+            @{ Name = 'lit_shadow_3d test'; Manifest = 'samples\lit_shadow_3d\clynx.toml' }
         )
         foreach ($st in $sampleTests) {
             Write-Host "[check] $($st.Name) $($extra -join ' ')"
@@ -223,16 +223,16 @@ if (-not $SkipSamples) {
         }
 
         Write-Host "[check] lit_shadow_3d offscreen run + consumer_smoke + rhift_tutorials"
-        & (Join-Path $repoRoot "samples\lit_shadow_3d\.crux\build\$profileDir\lit_shadow_3d.exe") --offscreen --frames 2
+        & (Join-Path $repoRoot "samples\lit_shadow_3d\.clynx\build\$profileDir\lit_shadow_3d.exe") --offscreen --frames 2
         if ($LASTEXITCODE -ne 0) { throw "lit_shadow_3d offscreen run failed ($LASTEXITCODE)" }
 
-        & (Join-Path $repoRoot "samples\consumer_smoke\.crux\build\$profileDir\consumer_smoke.exe")
+        & (Join-Path $repoRoot "samples\consumer_smoke\.clynx\build\$profileDir\consumer_smoke.exe")
         if ($LASTEXITCODE -ne 0) { throw "consumer_smoke run failed ($LASTEXITCODE)" }
 
-        & (Join-Path $repoRoot "samples\tutorials\.crux\build\$profileDir\rhift_tutorials.exe")
+        & (Join-Path $repoRoot "samples\tutorials\.clynx\build\$profileDir\rhift_tutorials.exe")
         if ($LASTEXITCODE -ne 0) { throw "rhift_tutorials run failed ($LASTEXITCODE)" }
 
-        & $CruxBin test --offline --locked -j $rootCodegenJobs --manifest-path (Join-Path $repoRoot 'samples\tutorials\crux.toml') @extra
+        & $CruxBin test --offline --locked -j $rootCodegenJobs --manifest-path (Join-Path $repoRoot 'samples\tutorials\clynx.toml') @extra
         if ($LASTEXITCODE -ne 0) { throw "rhift_tutorials test failed ($LASTEXITCODE)" }
     }
 }
@@ -268,7 +268,7 @@ if (-not $SkipCapi) {
 
     $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
     $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
-    $capiOut = Join-Path $repoRoot "capi\.crux\build\$profileDir"
+    $capiOut = Join-Path $repoRoot "capi\.clynx\build\$profileDir"
     $capiInc = Join-Path $repoRoot 'capi\include'
     $capiLib = Join-Path $capiOut 'rhift.lib'
     $c11Src = Join-Path $repoRoot 'capi\tests\test_c11.c'

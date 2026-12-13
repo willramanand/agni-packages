@@ -577,7 +577,7 @@ fn main(): i32 {
 def write_pkg(pkg_dir: Path, name: str, main_src: str) -> Path:
     src_dir = pkg_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
-    manifest = pkg_dir / "crux.toml"
+    manifest = pkg_dir / "clynx.toml"
     manifest.write_text(
         f'[package]\nname = "{name}"\nversion = "0.1.0"\nentry = "src/main.cx"\n\n'
         f'[dependencies]\n'
@@ -602,7 +602,7 @@ def run_build(crux_bin: Path, manifest: Path) -> tuple[float, Path]:
         sys.stderr.write(f"[bench] build failed for {manifest}:\n{proc.stdout}\n{proc.stderr}\n")
         raise RuntimeError(f"crux build failed ({proc.returncode})")
     exe_name = manifest.parent.name + (".exe" if platform.system() == "Windows" else "")
-    exe = manifest.parent / ".crux" / "build" / "release" / exe_name
+    exe = manifest.parent / ".clynx" / "build" / "release" / exe_name
     if not exe.is_file():
         raise RuntimeError(f"expected output binary missing: {exe}")
     return elapsed, exe
@@ -702,15 +702,15 @@ def main() -> int:
     ap.add_argument("--json", type=Path, default=None, help="Optional JSON output file")
     args = ap.parse_args()
 
-    if not args.crux.is_file():
-        sys.stderr.write(f"[bench] crux binary not found: {args.crux}\n")
+    if not args.clynx.is_file():
+        sys.stderr.write(f"[bench] crux binary not found: {args.clynx}\n")
         return 1
 
     out: dict[str, object] = {"platform": platform.system().lower()}
     if not args.skip_cpu:
-        out["cpu_recording"] = run_cpu_bench(args.crux)
+        out["cpu_recording"] = run_cpu_bench(args.clynx)
     if not args.skip_s3:
-        out["s3_monomorphization"] = run_s3_bench(args.crux)
+        out["s3_monomorphization"] = run_s3_bench(args.clynx)
     if args.json:
         args.json.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     return 0

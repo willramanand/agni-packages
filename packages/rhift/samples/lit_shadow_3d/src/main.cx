@@ -26,6 +26,7 @@ import rhift::Buffer;
 import rhift::BufferDesc;
 import rhift::BufferUsage;
 import rhift::ColorAttachment;
+import rhift::CommandPool;
 import rhift::CompareOp;
 import rhift::CullMode;
 import rhift::DebugLevel;
@@ -36,6 +37,7 @@ import rhift::DeviceDesc;
 import rhift::DrawIndexedArgs;
 import rhift::FilterMode;
 import rhift::Format;
+import rhift::FrameImage;
 import rhift::FrontFace;
 import rhift::GpuError;
 import rhift::GraphicsPipeline;
@@ -844,6 +846,271 @@ fn to_native_window(nh: NativeHandles): NativeWindow {
     };
 }
 
+fn poll_lit_window_events<B: Backend>(
+    win: &mut Window,
+    dev: &mut Device<B>,
+    sc: &mut Swapchain<B>,
+    depth: &mut DepthTarget,
+    cur_w: &mut u32,
+    cur_h: &mut u32,
+): bool fails GpuError {
+    var ev = win.poll_event();
+    while (true) {
+        match ev {
+            .none => { break; },
+            .close_requested => { return ok(true); },
+            .resized { width, height } => {
+                *cur_w = width;
+                *cur_h = height;
+                if (width > 0 && height > 0) {
+                    try dev.wait_idle();
+                    try sc.resize(&dev.core, &mut dev.graphics, width, height);
+                    let idle_r = rhift::Submission { queue: dev.graphics.id(), serial: dev.graphics.last_submitted() };
+                    try depth.resize(&dev.core, width, height, idle_r);
+                }
+            },
+        }
+        ev = win.poll_event();
+    }
+    return ok(false);
+}
+
+fn present_lit_frame<B: Backend>(
+    dev: &mut Device<B>,
+    pool: &mut CommandPool<B>,
+    image: FrameImage<B>,
+    rendered: u32,
+    ubo: &mut Buffer,
+    shadow_tex: &Texture,
+    shadow_view: &TextureView,
+    depth: &mut DepthTarget,
+    shadow_ready: &mut bool,
+    shadow_pipe: &GraphicsPipeline,
+    lit_pipe: &GraphicsPipeline,
+    shadow_bg: &BindGroup,
+    lit_bg: &BindGroup,
+    vb: &Buffer,
+    ib: &Buffer,
+    geom: &SceneGeometryData,
+) fails GpuError {
+    let ext = image.extent();
+    let t: f32 = (rendered as f32) * (1.0 / 60.0);
+    let aspect = (ext.width as f32) / (ext.height as f32);
+    let scene = build_frame_scene(t, aspect);
+    try dev.core.write_buffer(ubo, 0, (&scene.ubo_bytes)[0..256]);
+
+    var cl = try pool.begin(&dev.core);
+    cl.frame_image_barrier(&image, ResourceState.undefined, ResourceState.render_target);
+    record_shadow_and_scene(
+        &mut cl,
+        shadow_tex, shadow_view,
+        depth,
+        shadow_ready,
+        shadow_pipe, lit_pipe,
+        shadow_bg, lit_bg,
+        vb, ib,
+        geom.floor_range, geom.cube_range, geom.crystal_range, geom.bulb_range,
+        &scene, image.view_key(), ext.width, ext.height,
+    );
+    cl.frame_image_barrier(&image, ResourceState.render_target, ResourceState.present);
+    let sub = try dev.graphics.submit_and_present(&dev.core, move cl, move image);
+    assert(try dev.core.wait(sub, WAIT_NS), "windowed frame wait");
+    discard try dev.core.collect_retired(dev.graphics.id());
+    return ok();
+}
+
+fn run_windowed_loop<B: Backend>(
+    win: &mut Window,
+    dev: &mut Device<B>,
+    sc: &mut Swapchain<B>,
+    pool: &mut CommandPool<B>,
+    ubo: &mut Buffer,
+    shadow_tex: &Texture,
+    shadow_view: &TextureView,
+    depth: &mut DepthTarget,
+    shadow_pipe: &GraphicsPipeline,
+    lit_pipe: &GraphicsPipeline,
+    shadow_bg: &BindGroup,
+    lit_bg: &BindGroup,
+    vb: &Buffer,
+    ib: &Buffer,
+    geom: &SceneGeometryData,
+    init_w: u32,
+    init_h: u32,
+    frames: u32,
+    visible: bool,
+): u32 fails GpuError {
+    var cur_w = init_w;
+    var cur_h = init_h;
+    var rendered: u32 = 0;
+    var quit = false;
+    var ood_streak: u32 = 0;
+    var occluded_polls: u32 = 0;
+    var shadow_ready = false;
+
+    while (!quit && (frames == 0 || rendered < frames)) {
+        if (try poll_lit_window_events<B>(win, dev, sc, depth, &mut cur_w, &mut cur_h)) {
+            quit = true;
+            break;
+        }
+        if (cur_w == 0 || cur_h == 0) {
+            continue;
+        }
+
+        let acq = try sc.acquire(&dev.core, &mut dev.graphics, WAIT_NS);
+        match move acq {
+            .ready { image } => {
+                ood_streak = 0;
+                occluded_polls = 0;
+                try present_lit_frame<B>(
+                    dev, pool, move image, rendered, ubo,
+                    shadow_tex, shadow_view, depth, &mut shadow_ready,
+                    shadow_pipe, lit_pipe, shadow_bg, lit_bg, vb, ib, geom,
+                );
+                rendered += 1;
+            },
+            .suboptimal { image } => {
+                ood_streak = 0;
+                occluded_polls = 0;
+                try present_lit_frame<B>(
+                    dev, pool, move image, rendered, ubo,
+                    shadow_tex, shadow_view, depth, &mut shadow_ready,
+                    shadow_pipe, lit_pipe, shadow_bg, lit_bg, vb, ib, geom,
+                );
+                rendered += 1;
+            },
+            .out_of_date => {
+                ood_streak += 1;
+                if (ood_streak > 8) {
+                    break;
+                }
+                let rw = win.width();
+                let rh = win.height();
+                if (rw > 0 && rh > 0) {
+                    try dev.wait_idle();
+                    try sc.resize(&dev.core, &mut dev.graphics, rw, rh);
+                    cur_w = rw;
+                    cur_h = rh;
+                    let idle_r = rhift::Submission { queue: dev.graphics.id(), serial: dev.graphics.last_submitted() };
+                    try depth.resize(&dev.core, rw, rh, idle_r);
+                }
+            },
+            .occluded => {
+                occluded_polls += 1;
+                if (!visible || occluded_polls > 64) { break; }
+            },
+        }
+    }
+    return ok(rendered);
+}
+
+fn run_windowed_scene<B: Backend>(
+    win: &mut Window,
+    dev: &mut Device<B>,
+    sc_in: Swapchain<B>,
+    init_w: u32,
+    init_h: u32,
+    frames: u32,
+    visible: bool,
+): u32 fails GpuError {
+    var sc = move sc_in;
+    var cur_w = init_w;
+    var cur_h = init_h;
+    let sc_fmt = sc.format();
+    var pool = try dev.core.create_command_pool(QueueKind.graphics);
+    let geom = try build_scene_geometry();
+
+    var vb_u = Flags<BufferUsage>.empty(); vb_u.insert(.vertex);
+    var ib_u = Flags<BufferUsage>.empty(); ib_u.insert(.index);
+    var ubo_u = Flags<BufferUsage>.empty(); ubo_u.insert(.uniform);
+
+    var vb = try dev.core.create_buffer(BufferDesc { size: geom.verts.len() as u64, usage: vb_u, memory: MemoryUsage.upload });
+    try dev.core.write_buffer(&mut vb, 0, geom.verts.as_slice());
+    var ib = try dev.core.create_buffer(BufferDesc { size: geom.indices.len() as u64, usage: ib_u, memory: MemoryUsage.upload });
+    try dev.core.write_buffer(&mut ib, 0, geom.indices.as_slice());
+    var ubo = try dev.core.create_buffer(BufferDesc { size: SCENE_UBO_BUF_BYTES, usage: ubo_u, memory: MemoryUsage.upload });
+    var depth = try DepthTarget.create_d32(&dev.core, cur_w, cur_h);
+
+    var sh_u = Flags<TextureUsage>.empty(); sh_u.insert(.depth_stencil); sh_u.insert(.sampled);
+    let shadow_tex = try dev.core.create_texture(TextureDesc {
+        width: SHADOW_SIZE,
+        height: SHADOW_SIZE,
+        format: Format.d32_float,
+        usage: sh_u,
+        clear_depth: 1.0,
+        ..
+    });
+    let shadow_view = try dev.core.create_texture_view(&shadow_tex, TextureViewDesc { .. });
+    let shadow_samp = try create_shadow_sampler(dev);
+
+    var vs_f = Flags<ShaderStage>.empty(); vs_f.insert(.vertex);
+    var ps_f = Flags<ShaderStage>.empty(); ps_f.insert(.fragment);
+    var vs_ps_f = Flags<ShaderStage>.empty(); vs_ps_f.insert(.vertex); vs_ps_f.insert(.fragment);
+
+    let shadow_bgl_entries: BindGroupLayoutEntry[1] = [
+        BindGroupLayoutEntry { binding: 0, kind: BindingKind.uniform_buffer, stages: vs_f },
+    ];
+    let shadow_bgl_desc = BindGroupLayoutDesc { entries: (&shadow_bgl_entries)[0..1] };
+    let shadow_bgl = try dev.core.create_bind_group_layout(&shadow_bgl_desc);
+    let shadow_bg_entries: BindGroupEntry[1] = [
+        BindGroupEntry { binding: 0, resource: BindResource.buffer { key: ubo.key(), offset: 0, size: SCENE_UBO_BUF_BYTES } },
+    ];
+    let shadow_bg_desc = BindGroupDesc { layout: shadow_bgl.key(), entries: (&shadow_bg_entries)[0..1] };
+    let shadow_bg = try dev.core.create_bind_group(&shadow_bg_desc);
+
+    let lit_bgl_entries: BindGroupLayoutEntry[3] = [
+        BindGroupLayoutEntry { binding: 0, kind: BindingKind.uniform_buffer, stages: vs_ps_f },
+        BindGroupLayoutEntry { binding: 1, kind: BindingKind.sampled_texture, stages: ps_f },
+        BindGroupLayoutEntry { binding: 2, kind: BindingKind.sampler, stages: ps_f },
+    ];
+    let lit_bgl_desc = BindGroupLayoutDesc { entries: (&lit_bgl_entries)[0..3] };
+    let lit_bgl = try dev.core.create_bind_group_layout(&lit_bgl_desc);
+    let lit_bg_entries: BindGroupEntry[3] = [
+        BindGroupEntry { binding: 0, resource: BindResource.buffer { key: ubo.key(), offset: 0, size: SCENE_UBO_BUF_BYTES } },
+        BindGroupEntry { binding: 1, resource: BindResource.texture_view { key: shadow_view.key() } },
+        BindGroupEntry { binding: 2, resource: BindResource.sampler { key: shadow_samp.key() } },
+    ];
+    let lit_bg_desc = BindGroupDesc { layout: lit_bgl.key(), entries: (&lit_bg_entries)[0..3] };
+    let lit_bg = try dev.core.create_bind_group(&lit_bg_desc);
+
+    let shadow_pipe = try create_shadow_pipeline(dev, &shadow_bgl);
+    let lit_pipe = try create_lit_pipeline(dev, &lit_bgl, sc_fmt);
+
+    let rendered = try run_windowed_loop<B>(
+        win, dev, &mut sc, &mut pool, &mut ubo,
+        &shadow_tex, &shadow_view, &mut depth,
+        &shadow_pipe, &lit_pipe, &shadow_bg, &lit_bg,
+        &vb, &ib, &geom, cur_w, cur_h, frames, visible,
+    );
+
+    try dev.wait_idle();
+    let idle = rhift::Submission { queue: dev.graphics.id(), serial: dev.graphics.last_submitted() };
+    try dev.core.retire_graphics_pipeline(move lit_pipe, idle);
+    try dev.core.retire_graphics_pipeline(move shadow_pipe, idle);
+    try dev.core.retire_bind_group(move lit_bg, idle);
+    try dev.core.retire_bind_group(move shadow_bg, idle);
+    try dev.core.retire_bind_group_layout(move lit_bgl, idle);
+    try dev.core.retire_bind_group_layout(move shadow_bgl, idle);
+    try dev.core.retire_sampler(move shadow_samp, idle);
+    try dev.core.retire_texture_view(move shadow_view, idle);
+    try dev.core.retire_texture(move shadow_tex, idle);
+    try (move depth).retire(&dev.core, idle);
+    try dev.core.retire_buffer(move ubo, idle);
+    try dev.core.retire_buffer(move ib, idle);
+    try dev.core.retire_buffer(move vb, idle);
+    assert(try dev.core.wait(idle, WAIT_NS), "windowed idle wait");
+    discard try dev.core.collect_retired(dev.graphics.id());
+    assert(dev.core.pending_retire_count() == 0, "windowed retire queue empty");
+
+    let dbg = dev.core.debug_message_count();
+    discard move pool;
+    discard move sc;
+    if (dbg != 0) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    return ok(rendered);
+}
+
 fn run_windowed<B: Backend>(
     inst: &Instance<B>,
     adapter_idx: usize,
@@ -890,206 +1157,10 @@ fn run_windowed<B: Backend>(
             }
 
             if let sc_val = move sc_opt {
-                var sc = move sc_val;
-                let sc_fmt = sc.format();
-                var pool = try dev.core.create_command_pool(QueueKind.graphics);
-                let geom = try build_scene_geometry();
-
-                var vb_u = Flags<BufferUsage>.empty(); vb_u.insert(.vertex);
-                var ib_u = Flags<BufferUsage>.empty(); ib_u.insert(.index);
-                var ubo_u = Flags<BufferUsage>.empty(); ubo_u.insert(.uniform);
-
-                var vb = try dev.core.create_buffer(BufferDesc { size: geom.verts.len() as u64, usage: vb_u, memory: MemoryUsage.upload });
-                try dev.core.write_buffer(&mut vb, 0, geom.verts.as_slice());
-                var ib = try dev.core.create_buffer(BufferDesc { size: geom.indices.len() as u64, usage: ib_u, memory: MemoryUsage.upload });
-                try dev.core.write_buffer(&mut ib, 0, geom.indices.as_slice());
-                var ubo = try dev.core.create_buffer(BufferDesc { size: SCENE_UBO_BUF_BYTES, usage: ubo_u, memory: MemoryUsage.upload });
-                var depth = try DepthTarget.create_d32(&dev.core, cur_w, cur_h);
-
-                var sh_u = Flags<TextureUsage>.empty(); sh_u.insert(.depth_stencil); sh_u.insert(.sampled);
-                let shadow_tex = try dev.core.create_texture(TextureDesc {
-                    width: SHADOW_SIZE,
-                    height: SHADOW_SIZE,
-                    format: Format.d32_float,
-                    usage: sh_u,
-                    clear_depth: 1.0,
-                    ..
-                });
-                let shadow_view = try dev.core.create_texture_view(&shadow_tex, TextureViewDesc { .. });
-                let shadow_samp = try create_shadow_sampler(&dev);
-
-                var vs_f = Flags<ShaderStage>.empty(); vs_f.insert(.vertex);
-                var ps_f = Flags<ShaderStage>.empty(); ps_f.insert(.fragment);
-                var vs_ps_f = Flags<ShaderStage>.empty(); vs_ps_f.insert(.vertex); vs_ps_f.insert(.fragment);
-
-                let shadow_bgl_entries: BindGroupLayoutEntry[1] = [
-                    BindGroupLayoutEntry { binding: 0, kind: BindingKind.uniform_buffer, stages: vs_f },
-                ];
-                let shadow_bgl_desc = BindGroupLayoutDesc { entries: (&shadow_bgl_entries)[0..1] };
-                let shadow_bgl = try dev.core.create_bind_group_layout(&shadow_bgl_desc);
-                let shadow_bg_entries: BindGroupEntry[1] = [
-                    BindGroupEntry { binding: 0, resource: BindResource.buffer { key: ubo.key(), offset: 0, size: SCENE_UBO_BUF_BYTES } },
-                ];
-                let shadow_bg_desc = BindGroupDesc { layout: shadow_bgl.key(), entries: (&shadow_bg_entries)[0..1] };
-                let shadow_bg = try dev.core.create_bind_group(&shadow_bg_desc);
-
-                let lit_bgl_entries: BindGroupLayoutEntry[3] = [
-                    BindGroupLayoutEntry { binding: 0, kind: BindingKind.uniform_buffer, stages: vs_ps_f },
-                    BindGroupLayoutEntry { binding: 1, kind: BindingKind.sampled_texture, stages: ps_f },
-                    BindGroupLayoutEntry { binding: 2, kind: BindingKind.sampler, stages: ps_f },
-                ];
-                let lit_bgl_desc = BindGroupLayoutDesc { entries: (&lit_bgl_entries)[0..3] };
-                let lit_bgl = try dev.core.create_bind_group_layout(&lit_bgl_desc);
-                let lit_bg_entries: BindGroupEntry[3] = [
-                    BindGroupEntry { binding: 0, resource: BindResource.buffer { key: ubo.key(), offset: 0, size: SCENE_UBO_BUF_BYTES } },
-                    BindGroupEntry { binding: 1, resource: BindResource.texture_view { key: shadow_view.key() } },
-                    BindGroupEntry { binding: 2, resource: BindResource.sampler { key: shadow_samp.key() } },
-                ];
-                let lit_bg_desc = BindGroupDesc { layout: lit_bgl.key(), entries: (&lit_bg_entries)[0..3] };
-                let lit_bg = try dev.core.create_bind_group(&lit_bg_desc);
-
-                let shadow_pipe = try create_shadow_pipeline(&dev, &shadow_bgl);
-                let lit_pipe = try create_lit_pipeline(&dev, &lit_bgl, sc_fmt);
-
-                var rendered: u32 = 0;
-                var quit = false;
-                var ood_streak: u32 = 0;
-                var occluded_polls: u32 = 0;
-                var shadow_ready = false;
-
-                while (!quit && (frames == 0 || rendered < frames)) {
-                    var ev = win.poll_event();
-                    while (true) {
-                        match ev {
-                            .none => { break; },
-                            .close_requested => { quit = true; break; },
-                            .resized { width, height } => {
-                                cur_w = width;
-                                cur_h = height;
-                                if (width > 0 && height > 0) {
-                                    try dev.wait_idle();
-                                    try sc.resize(&dev.core, &mut dev.graphics, width, height);
-                                    let idle_r = rhift::Submission { queue: dev.graphics.id(), serial: dev.graphics.last_submitted() };
-                                    try depth.resize(&dev.core, width, height, idle_r);
-                                }
-                            },
-                        }
-                        ev = win.poll_event();
-                    }
-                    if (quit) { break; }
-                    if (cur_w == 0 || cur_h == 0) {
-                        continue;
-                    }
-
-                    let acq = try sc.acquire(&dev.core, &mut dev.graphics, WAIT_NS);
-                    match move acq {
-                        .ready { image } => {
-                            ood_streak = 0;
-                            occluded_polls = 0;
-                            let ext = image.extent();
-                            let t: f32 = (rendered as f32) * (1.0 / 60.0);
-                            let aspect = (ext.width as f32) / (ext.height as f32);
-                            let scene = build_frame_scene(t, aspect);
-                            try dev.core.write_buffer(&mut ubo, 0, (&scene.ubo_bytes)[0..256]);
-
-                            var cl = try pool.begin(&dev.core);
-                            cl.frame_image_barrier(&image, ResourceState.undefined, ResourceState.render_target);
-                            record_shadow_and_scene(
-                                &mut cl,
-                                &shadow_tex, &shadow_view,
-                                &mut depth,
-                                &mut shadow_ready,
-                                &shadow_pipe, &lit_pipe,
-                                &shadow_bg, &lit_bg,
-                                &vb, &ib,
-                                geom.floor_range, geom.cube_range, geom.crystal_range, geom.bulb_range,
-                                &scene, image.view_key(), ext.width, ext.height,
-                            );
-                            cl.frame_image_barrier(&image, ResourceState.render_target, ResourceState.present);
-                            let sub = try dev.graphics.submit_and_present(&dev.core, move cl, move image);
-                            assert(try dev.core.wait(sub, WAIT_NS), "windowed frame wait");
-                            discard try dev.core.collect_retired(dev.graphics.id());
-                            rendered += 1;
-                        },
-                        .suboptimal { image } => {
-                            ood_streak = 0;
-                            occluded_polls = 0;
-                            let ext = image.extent();
-                            let t: f32 = (rendered as f32) * (1.0 / 60.0);
-                            let aspect = (ext.width as f32) / (ext.height as f32);
-                            let scene = build_frame_scene(t, aspect);
-                            try dev.core.write_buffer(&mut ubo, 0, (&scene.ubo_bytes)[0..256]);
-
-                            var cl = try pool.begin(&dev.core);
-                            cl.frame_image_barrier(&image, ResourceState.undefined, ResourceState.render_target);
-                            record_shadow_and_scene(
-                                &mut cl,
-                                &shadow_tex, &shadow_view,
-                                &mut depth,
-                                &mut shadow_ready,
-                                &shadow_pipe, &lit_pipe,
-                                &shadow_bg, &lit_bg,
-                                &vb, &ib,
-                                geom.floor_range, geom.cube_range, geom.crystal_range, geom.bulb_range,
-                                &scene, image.view_key(), ext.width, ext.height,
-                            );
-                            cl.frame_image_barrier(&image, ResourceState.render_target, ResourceState.present);
-                            let sub = try dev.graphics.submit_and_present(&dev.core, move cl, move image);
-                            assert(try dev.core.wait(sub, WAIT_NS), "windowed suboptimal wait");
-                            discard try dev.core.collect_retired(dev.graphics.id());
-                            rendered += 1;
-                        },
-                        .out_of_date => {
-                            ood_streak += 1;
-                            if (ood_streak > 8) {
-                                break;
-                            }
-                            let rw = win.width();
-                            let rh = win.height();
-                            if (rw > 0 && rh > 0) {
-                                try dev.wait_idle();
-                                try sc.resize(&dev.core, &mut dev.graphics, rw, rh);
-                                cur_w = rw;
-                                cur_h = rh;
-                                let idle_r = rhift::Submission { queue: dev.graphics.id(), serial: dev.graphics.last_submitted() };
-                                try depth.resize(&dev.core, rw, rh, idle_r);
-                            }
-                        },
-                        .occluded => {
-                            occluded_polls += 1;
-                            if (!visible || occluded_polls > 64) { break; }
-                        },
-                    }
-                }
-
-                try dev.wait_idle();
-                let idle = rhift::Submission { queue: dev.graphics.id(), serial: dev.graphics.last_submitted() };
-                try dev.core.retire_graphics_pipeline(move lit_pipe, idle);
-                try dev.core.retire_graphics_pipeline(move shadow_pipe, idle);
-                try dev.core.retire_bind_group(move lit_bg, idle);
-                try dev.core.retire_bind_group(move shadow_bg, idle);
-                try dev.core.retire_bind_group_layout(move lit_bgl, idle);
-                try dev.core.retire_bind_group_layout(move shadow_bgl, idle);
-                try dev.core.retire_sampler(move shadow_samp, idle);
-                try dev.core.retire_texture_view(move shadow_view, idle);
-                try dev.core.retire_texture(move shadow_tex, idle);
-                try (move depth).retire(&dev.core, idle);
-                try dev.core.retire_buffer(move ubo, idle);
-                try dev.core.retire_buffer(move ib, idle);
-                try dev.core.retire_buffer(move vb, idle);
-                assert(try dev.core.wait(idle, WAIT_NS), "windowed idle wait");
-                discard try dev.core.collect_retired(dev.graphics.id());
-                assert(dev.core.pending_retire_count() == 0, "windowed retire queue empty");
-
-                let dbg = dev.core.debug_message_count();
-                discard move pool;
-                discard move sc;
+                let res = run_windowed_scene<B>(&mut win, &mut dev, move sc_val, cur_w, cur_h, frames, visible);
                 discard move dev;
                 discard move win;
-                if (dbg != 0) {
-                    return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                }
-                return ok(rendered);
+                return res;
             }
         }
         discard move dev;

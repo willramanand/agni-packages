@@ -117,7 +117,7 @@ run_parallel_stage "Stage 1: Pre-flight (parallel)" "$jobs" \
   "check-reject.py" "python3 -I \"$repo_root/tools/check-reject.py\" --cruxc \"$cruxc_bin\""
 
 # Stage 2: Root rhift build + integration tests
-manifest="$repo_root/crux.toml"
+manifest="$repo_root/clynx.toml"
 t0="$(date +%s)"
 printf '[check-linux] crux build --offline --locked %s\n' "${extra[*]:-}"
 "$crux_bin" build --offline --locked -j "$cpu_count" --manifest-path "$manifest" "${extra[@]}"
@@ -132,23 +132,23 @@ else
 fi
 record_timing "Stage 2b: rhift test" "$t0"
 
-# Stage 3: Parallel downstream builds (isolated .crux/ dirs)
+# Stage 3: Parallel downstream builds (isolated .clynx/ dirs)
 extra_str="${extra[*]:-}"
 build_pairs=()
 if [[ "$skip_samples" -eq 0 ]]; then
   build_pairs+=(
-    "rhift_shaders test" "\"$crux_bin\" test --offline --locked -j $build_jobs --manifest-path \"$repo_root/shaders/crux.toml\" $extra_str"
-    "sample_common build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/common/crux.toml\" $extra_str"
-    "rhift_triangle build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/triangle/crux.toml\" $extra_str"
-    "vortex_demo build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/vortex_demo/crux.toml\" $extra_str"
-    "lit_shadow_3d build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/lit_shadow_3d/crux.toml\" $extra_str"
-    "consumer_smoke build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/consumer_smoke/crux.toml\" $extra_str"
-    "rhift_tutorials build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/tutorials/crux.toml\" $extra_str"
+    "rhift_shaders test" "\"$crux_bin\" test --offline --locked -j $build_jobs --manifest-path \"$repo_root/shaders/clynx.toml\" $extra_str"
+    "sample_common build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/common/clynx.toml\" $extra_str"
+    "rhift_triangle build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/triangle/clynx.toml\" $extra_str"
+    "vortex_demo build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/vortex_demo/clynx.toml\" $extra_str"
+    "lit_shadow_3d build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/lit_shadow_3d/clynx.toml\" $extra_str"
+    "consumer_smoke build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/consumer_smoke/clynx.toml\" $extra_str"
+    "rhift_tutorials build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/tutorials/clynx.toml\" $extra_str"
   )
 fi
 if [[ "$skip_capi" -eq 0 ]]; then
   build_pairs+=(
-    "rhift_capi build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/capi/crux.toml\" $extra_str"
+    "rhift_capi build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/capi/clynx.toml\" $extra_str"
   )
 fi
 if [[ ${#build_pairs[@]} -gt 0 ]]; then
@@ -169,15 +169,15 @@ if [[ "$skip_samples" -eq 0 ]]; then
       "$crux_bin" test --offline --locked -j "$cpu_count" --manifest-path "$mf" "${extra[@]}"
     fi
   }
-  run_sample_test "sample_common test" "$repo_root/samples/common/crux.toml"
-  run_sample_test "rhift_triangle test" "$repo_root/samples/triangle/crux.toml"
-  run_sample_test "vortex_demo test" "$repo_root/samples/vortex_demo/crux.toml"
-  run_sample_test "lit_shadow_3d test" "$repo_root/samples/lit_shadow_3d/crux.toml"
+  run_sample_test "sample_common test" "$repo_root/samples/common/clynx.toml"
+  run_sample_test "rhift_triangle test" "$repo_root/samples/triangle/clynx.toml"
+  run_sample_test "vortex_demo test" "$repo_root/samples/vortex_demo/clynx.toml"
+  run_sample_test "lit_shadow_3d test" "$repo_root/samples/lit_shadow_3d/clynx.toml"
 
   printf '[check-linux] consumer_smoke + rhift_tutorials\n'
-  "$repo_root/samples/consumer_smoke/.crux/build/$profile_dir/consumer_smoke"
-  "$repo_root/samples/tutorials/.crux/build/$profile_dir/rhift_tutorials"
-  run_sample_test "rhift_tutorials test" "$repo_root/samples/tutorials/crux.toml"
+  "$repo_root/samples/consumer_smoke/.clynx/build/$profile_dir/consumer_smoke"
+  "$repo_root/samples/tutorials/.clynx/build/$profile_dir/rhift_tutorials"
+  run_sample_test "rhift_tutorials test" "$repo_root/samples/tutorials/clynx.toml"
   record_timing "Stage 4: Sample runtime & GPU tests" "$t0"
 fi
 
@@ -196,7 +196,7 @@ if [[ "$skip_capi" -eq 0 ]]; then
   python3 -I "$repo_root/tools/check-capi-panic.py" --verify-manifest-only "${extra[@]}"
   record_timing "Stage 5a: C ABI panic manifest verify" "$t0"
 
-  capi_out="$repo_root/capi/.crux/build/$profile_dir"
+  capi_out="$repo_root/capi/.clynx/build/$profile_dir"
   printf '[check-linux] Stage 5b: parallel C11 + C++20 + C++23 + fuzz compiles (%s)\n' "$profile_dir"
   run_parallel_stage "Stage 5b: C/C++ compiles (parallel)" 4 \
     "compile test_c11" "clang -std=c11 -pthread -Wall -Wextra -Werror -pedantic -I\"$repo_root/capi/include\" \"$repo_root/capi/tests/test_c11.c\" -L\"$capi_out\" -lrhift -Wl,-rpath,\"$capi_out\" -o \"$capi_out/test_c11\"" \
