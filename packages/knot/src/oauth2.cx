@@ -1,0 +1,549 @@
+/// OAuth 2.0 client primitives (`RFC 6749` & `RFC 7636` PKCE S256): authorization URLs, PKCE, state/nonce CSRF helpers, and token models.
+module oauth2;
+
+import error::KnotError;
+import std::collection::ArrayList;
+import std::crypto;
+import std::crypto::sha2;
+import std::encoding::base64;
+import std::http::types::QueryParam;
+import std::http::types::form_urlencode;
+import std::json::document as jdoc;
+import std::json::document::Kind as JKind;
+import std::random::os;
+import std::string::String;
+import std::string::StringView;
+
+fn is_pkce_unreserved(ch: u8): bool {
+    return (ch >= b'A' && ch <= b'Z')
+        || (ch >= b'a' && ch <= b'z')
+        || (ch >= b'0' && ch <= b'9')
+        || ch == b'-'
+        || ch == b'.'
+        || ch == b'_'
+        || ch == b'~';
+}
+
+/// Validates RFC 7636 §4.1 code verifier syntax: length 43..=128 of `[A-Za-z0-9\-._~]`.
+pub fn is_valid_pkce_verifier(verifier: StringView): bool {
+    let b = verifier.bytes();
+    if (b.len() < 43 || b.len() > 128) {
+        return false;
+    }
+    for (i in 0..b.len()) {
+        if (!is_pkce_unreserved(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// PKCE `S256` verifier / challenge pair (`RFC 7636`).
+pub struct PkceChallenge {
+    pub verifier: String;
+    pub challenge: String;
+    pub method: String;
+}
+
+/// Computes an RFC 7636 `S256` challenge (`BASE64URL-NOPAD(SHA256(ASCII(verifier)))`).
+pub fn PkceChallenge.from_verifier(verifier: StringView): Self fails KnotError {
+    if (!is_valid_pkce_verifier(verifier)) {
+        return err(
+            KnotError.of(.invalid_request, "PKCE verifier must be 43..=128 RFC 7636 unreserved ASCII characters")
+        );
+    }
+    let digest = sha2::sha256(verifier.bytes());
+    let challenge = base64::encode_url_nopad(&digest[..]);
+    return ok(
+        PkceChallenge {
+            verifier: String.from(verifier),
+            challenge: move challenge,
+            method: String.from("S256"),
+        }
+    );
+}
+
+/// Generates a fresh 256-bit OS-random PKCE verifier (43 Base64URL chars) and its `S256` challenge.
+pub fn PkceChallenge.generate(): Self fails KnotError {
+    var raw: u8[32] = [0; 32];
+    match os::try_fill(&mut raw[..]) {
+        ok() => {},
+        // ignore: mapped to KnotError.crypto_error
+        err(_) => {
+            crypto::cleanse(&mut raw[..]);
+            return err(KnotError.of(.crypto_error, "OS RNG failed while generating PKCE verifier"));
+        },
+    }
+    let verifier = base64::encode_url_nopad(&raw[..]);
+    crypto::cleanse(&mut raw[..]);
+    return PkceChallenge.from_verifier(verifier.view());
+}
+
+/// Verifies `verifier` against an expected `S256` `challenge` in constant time.
+pub fn verify_pkce_s256(verifier: StringView, challenge: StringView): bool {
+    if (!is_valid_pkce_verifier(verifier)) {
+        return false;
+    }
+    let digest = sha2::sha256(verifier.bytes());
+    let expected = base64::encode_url_nopad(&digest[..]);
+    return crypto::constant_time_eq(expected.view().bytes(), challenge.bytes());
+}
+
+/// Generates a 256-bit cryptographically random URL-safe CSRF `state` token.
+pub fn random_state(): String fails KnotError {
+    var raw: u8[32] = [0; 32];
+    match os::try_fill(&mut raw[..]) {
+        ok() => {},
+        // ignore: mapped to KnotError.crypto_error
+        err(_) => {
+            crypto::cleanse(&mut raw[..]);
+            return err(KnotError.of(.crypto_error, "OS RNG failed while generating state"));
+        },
+    }
+    let token = base64::encode_url_nopad(&raw[..]);
+    crypto::cleanse(&mut raw[..]);
+    return ok(move token);
+}
+
+/// Generates a 256-bit cryptographically random URL-safe OIDC `nonce`.
+pub fn random_nonce(): String fails KnotError {
+    return random_state();
+}
+
+/// Compares expected vs received CSRF `state` in constant time (rejects empty tokens).
+pub fn verify_state(expected: StringView, received: StringView): bool {
+    if (expected.is_empty() || received.is_empty()) {
+        return false;
+    }
+    return crypto::constant_time_eq(expected.bytes(), received.bytes());
+}
+
+/// OAuth 2.0 client endpoint configuration.
+pub struct OAuth2Config {
+    pub client_id: String;
+    pub client_secret: String?;
+    pub authorization_endpoint: String;
+    pub token_endpoint: String;
+    pub redirect_uri: String?;
+}
+
+/// Constructs an `OAuth2Config` with required endpoints and optional `client_secret` / `redirect_uri`.
+pub fn OAuth2Config.new(
+    client_id: StringView,
+    authorization_endpoint: StringView,
+    token_endpoint: StringView,
+): Self {
+    return OAuth2Config {
+        client_id: String.from(client_id),
+        client_secret: null,
+        authorization_endpoint: String.from(authorization_endpoint),
+        token_endpoint: String.from(token_endpoint),
+        redirect_uri: null,
+    };
+}
+
+pub fn OAuth2Config.with_client_secret(self: Self, secret: StringView): Self {
+    var next = move self;
+    next.client_secret = String.from(secret);
+    return move next;
+}
+
+pub fn OAuth2Config.with_redirect_uri(self: Self, uri: StringView): Self {
+    var next = move self;
+    next.redirect_uri = String.from(uri);
+    return move next;
+}
+
+/// Extra key/value parameter attached to an OAuth2 authorization or token request.
+pub struct OAuth2Param {
+    pub key: String;
+    pub value: String;
+}
+
+/// Authorization Code flow URL parameters (`response_type=code`).
+pub struct AuthorizationUrlRequest {
+    pub state: String;
+    pub nonce: String?;
+    pub redirect_uri: String?;
+    pub scopes: ArrayList<String>;
+    pub pkce_challenge: String?;
+    pub pkce_method: String?;
+    pub prompt: String?;
+    pub extra: ArrayList<OAuth2Param>;
+}
+
+/// Initializes an authorization URL request with mandatory CSRF `state`.
+pub fn AuthorizationUrlRequest.new(state: StringView): Self {
+    return AuthorizationUrlRequest {
+        state: String.from(state),
+        nonce: null,
+        redirect_uri: null,
+        scopes: ArrayList<String>.new(),
+        pkce_challenge: null,
+        pkce_method: null,
+        prompt: null,
+        extra: ArrayList<OAuth2Param>.new(),
+    };
+}
+
+pub fn AuthorizationUrlRequest.with_nonce(self: Self, nonce: StringView): Self {
+    var next = move self;
+    next.nonce = String.from(nonce);
+    return move next;
+}
+
+pub fn AuthorizationUrlRequest.with_redirect_uri(self: Self, uri: StringView): Self {
+    var next = move self;
+    next.redirect_uri = String.from(uri);
+    return move next;
+}
+
+pub fn AuthorizationUrlRequest.with_scope(self: Self, scope: StringView): Self {
+    var next = move self;
+    next.scopes.push(String.from(scope));
+    return move next;
+}
+
+pub fn AuthorizationUrlRequest.with_pkce(self: Self, pkce: &PkceChallenge): Self {
+    var next = move self;
+    next.pkce_challenge = String.from(pkce.challenge.view());
+    next.pkce_method = String.from(pkce.method.view());
+    return move next;
+}
+
+pub fn AuthorizationUrlRequest.with_prompt(self: Self, prompt: StringView): Self {
+    var next = move self;
+    next.prompt = String.from(prompt);
+    return move next;
+}
+
+pub fn AuthorizationUrlRequest.with_param(self: Self, key: StringView, value: StringView): Self {
+    var next = move self;
+    next.extra.push(OAuth2Param { key: String.from(key), value: String.from(value) });
+    return move next;
+}
+
+fn push_qp(params: &mut ArrayList<QueryParam>, key: StringView, value: StringView) {
+    params.push(QueryParam { key: String.from(key), value: String.from(value) });
+}
+
+/// Builds an RFC 6749 §4.1.1 authorization redirect URL using strict URL query encoding.
+pub fn build_authorization_url(
+    cfg: &OAuth2Config,
+    req: &AuthorizationUrlRequest,
+): String fails KnotError {
+    if (cfg.client_id.is_empty() || cfg.authorization_endpoint.is_empty()) {
+        return err(KnotError.of(.invalid_request, "client_id and authorization_endpoint must be non-empty"));
+    }
+    if (req.state.is_empty()) {
+        return err(KnotError.of(.invalid_request, "OAuth2 authorization request requires non-empty CSRF state"));
+    }
+
+    var params = ArrayList<QueryParam>.new();
+    push_qp(&mut params, "response_type", "code");
+    push_qp(&mut params, "client_id", cfg.client_id.view());
+
+    if let redir = &req.redirect_uri {
+        push_qp(&mut params, "redirect_uri", (*redir).view());
+    } else if let cfg_redir = &cfg.redirect_uri {
+        push_qp(&mut params, "redirect_uri", (*cfg_redir).view());
+    }
+
+    if (!req.scopes.is_empty()) {
+        var joined = String.new();
+        for (i in 0..req.scopes.len()) {
+            if (i > 0) { joined.push_str(" "); }
+            joined.push_str(req.scopes[i].view());
+        }
+        push_qp(&mut params, "scope", joined.view());
+    }
+
+    push_qp(&mut params, "state", req.state.view());
+    if let n = &req.nonce {
+        push_qp(&mut params, "nonce", (*n).view());
+    }
+    if let ch = &req.pkce_challenge {
+        push_qp(&mut params, "code_challenge", (*ch).view());
+        let meth = if let m = &req.pkce_method { (*m).view() } else { "S256" };
+        push_qp(&mut params, "code_challenge_method", meth);
+    }
+    if let pr = &req.prompt {
+        push_qp(&mut params, "prompt", (*pr).view());
+    }
+    for (i in 0..req.extra.len()) {
+        push_qp(&mut params, req.extra[i].key.view(), req.extra[i].value.view());
+    }
+
+    let query = form_urlencode(params.as_slice());
+    let base = cfg.authorization_endpoint.view();
+    var out = String.with_capacity(base.byte_len() + 1 + query.len());
+    out.push_str(base);
+    if (base.contains("?")) {
+        if (!base.ends_with("?") && !base.ends_with("&")) {
+            out.push_str("&");
+        }
+    } else {
+        out.push_str("?");
+    }
+    out.push_str(query.view());
+    return ok(move out);
+}
+
+/// Supported OAuth 2.0 token endpoint grant types.
+pub enum TokenGrantKind: u8 impl Copy {
+    authorization_code = 0,
+    refresh_token = 1,
+    client_credentials = 2,
+}
+
+/// OAuth 2.0 token exchange / refresh / client-credentials request body builder.
+pub struct TokenRequest {
+    pub grant: TokenGrantKind;
+    pub client_id: String;
+    pub client_secret: String?;
+    pub code: String?;
+    pub redirect_uri: String?;
+    pub code_verifier: String?;
+    pub refresh_token: String?;
+    pub scope: String?;
+}
+
+/// Creates an `authorization_code` grant token request.
+pub fn TokenRequest.authorization_code(
+    cfg: &OAuth2Config,
+    code: StringView,
+    code_verifier: StringView?,
+): Self {
+    let sec_c: String? = if let s = &cfg.client_secret { String.from((*s).view()) } else { null };
+    let redir_c: String? = if let r = &cfg.redirect_uri { String.from((*r).view()) } else { null };
+    let ver_c: String? = if let v = code_verifier { String.from(v) } else { null };
+    return TokenRequest {
+        grant: .authorization_code,
+        client_id: String.from(cfg.client_id.view()),
+        client_secret: move sec_c,
+        code: String.from(code),
+        redirect_uri: move redir_c,
+        code_verifier: move ver_c,
+        refresh_token: null,
+        scope: null,
+    };
+}
+
+/// Creates a `refresh_token` grant request.
+pub fn TokenRequest.refresh(cfg: &OAuth2Config, refresh_token: StringView): Self {
+    let sec_c: String? = if let s = &cfg.client_secret { String.from((*s).view()) } else { null };
+    return TokenRequest {
+        grant: .refresh_token,
+        client_id: String.from(cfg.client_id.view()),
+        client_secret: move sec_c,
+        code: null,
+        redirect_uri: null,
+        code_verifier: null,
+        refresh_token: String.from(refresh_token),
+        scope: null,
+    };
+}
+
+/// Creates a `client_credentials` grant request.
+pub fn TokenRequest.client_credentials(cfg: &OAuth2Config, scope: StringView?): Self {
+    let sec_c: String? = if let s = &cfg.client_secret { String.from((*s).view()) } else { null };
+    let sc_c: String? = if let sc = scope { String.from(sc) } else { null };
+    return TokenRequest {
+        grant: .client_credentials,
+        client_id: String.from(cfg.client_id.view()),
+        client_secret: move sec_c,
+        code: null,
+        redirect_uri: null,
+        code_verifier: null,
+        refresh_token: null,
+        scope: move sc_c,
+    };
+}
+
+pub fn TokenRequest.with_redirect_uri(self: Self, uri: StringView): Self {
+    var next = move self;
+    next.redirect_uri = String.from(uri);
+    return move next;
+}
+
+/// Serializes `self` as `application/x-www-form-urlencoded` body per RFC 6749.
+pub fn TokenRequest.to_form_body(self: &Self): String fails KnotError {
+    if (self.client_id.is_empty()) {
+        return err(KnotError.of(.invalid_request, "TokenRequest requires non-empty client_id"));
+    }
+    var params = ArrayList<QueryParam>.new();
+    match self.grant {
+        .authorization_code => {
+            var code_sv = "";
+            if let s = &self.code {
+                code_sv = (*s).view();
+            } else {
+                return err(KnotError.of(.invalid_request, "authorization_code grant requires 'code'"));
+            }
+            push_qp(&mut params, "grant_type", "authorization_code");
+            push_qp(&mut params, "code", code_sv);
+            push_qp(&mut params, "client_id", self.client_id.view());
+            if let r = &self.redirect_uri {
+                push_qp(&mut params, "redirect_uri", (*r).view());
+            }
+            if let v = &self.code_verifier {
+                if (!is_valid_pkce_verifier((*v).view())) {
+                    return err(KnotError.of(.invalid_request, "invalid PKCE code_verifier"));
+                }
+                push_qp(&mut params, "code_verifier", (*v).view());
+            }
+        },
+        .refresh_token => {
+            var rt_sv = "";
+            if let s = &self.refresh_token {
+                rt_sv = (*s).view();
+            } else {
+                return err(KnotError.of(.invalid_request, "refresh_token grant requires 'refresh_token'"));
+            }
+            push_qp(&mut params, "grant_type", "refresh_token");
+            push_qp(&mut params, "refresh_token", rt_sv);
+            push_qp(&mut params, "client_id", self.client_id.view());
+            if let sc = &self.scope {
+                push_qp(&mut params, "scope", (*sc).view());
+            }
+        },
+        .client_credentials => {
+            if (self.client_secret == null) {
+                return err(KnotError.of(.invalid_request, "client_credentials grant requires client_secret"));
+            }
+            push_qp(&mut params, "grant_type", "client_credentials");
+            push_qp(&mut params, "client_id", self.client_id.view());
+            if let sc = &self.scope {
+                push_qp(&mut params, "scope", (*sc).view());
+            }
+        },
+    }
+    if let sec = &self.client_secret {
+        push_qp(&mut params, "client_secret", (*sec).view());
+    }
+    return ok(form_urlencode(params.as_slice()));
+}
+
+/// Parsed OAuth 2.0 / OIDC token endpoint JSON success response (`RFC 6749` §5.1).
+pub struct TokenResponse {
+    pub access_token: String;
+    pub token_type: String;
+    pub expires_in: i64?;
+    pub refresh_token: String?;
+    pub id_token: String?;
+    pub scope: String?;
+}
+
+/// Parses an OAuth 2.0 JSON token response, rejecting payloads missing `access_token` or `token_type`.
+pub fn TokenResponse.from_json(json: StringView): Self fails KnotError {
+    let doc = match jdoc::parse(json) {
+        ok(d) => move d,
+        // ignore: mapped to KnotError.invalid_response
+        err(_) => { return err(KnotError.of(.invalid_response, "token response is not valid JSON")); },
+    };
+    let root = doc.root();
+    if (root.kind() != JKind.object) {
+        return err(KnotError.of(.invalid_response, "token response must be a JSON object"));
+    }
+    var at = "";
+    if let s = root.get("access_token").as_str() {
+        at = s;
+    } else {
+        return err(KnotError.of(.invalid_response, "token response missing 'access_token'"));
+    }
+    var tt = "";
+    if let s = root.get("token_type").as_str() {
+        tt = s;
+    } else {
+        return err(KnotError.of(.invalid_response, "token response missing 'token_type'"));
+    }
+    var exp_opt: i64? = null;
+    let exp_node = root.get("expires_in");
+    if (exp_node.kind() != JKind.missing) {
+        if let v = exp_node.as_i64() {
+            exp_opt = v;
+        } else {
+            return err(KnotError.of(.invalid_response, "token response 'expires_in' must be an integer"));
+        }
+    }
+    var rt_opt: String? = null;
+    if let s = root.get("refresh_token").as_str() {
+        rt_opt = String.from(s);
+    }
+    var id_opt: String? = null;
+    if let s = root.get("id_token").as_str() {
+        id_opt = String.from(s);
+    }
+    var sc_opt: String? = null;
+    if let s = root.get("scope").as_str() {
+        sc_opt = String.from(s);
+    }
+    return ok(
+        TokenResponse {
+            access_token: String.from(at),
+            token_type: String.from(tt),
+            expires_in: exp_opt,
+            refresh_token: move rt_opt,
+            id_token: move id_opt,
+            scope: move sc_opt,
+        }
+    );
+}
+
+/// Parsed OAuth 2.0 JSON error payload (`RFC 6749` §5.2).
+pub struct OAuth2ErrorResponse {
+    pub error: String;
+    pub error_description: String?;
+    pub error_uri: String?;
+}
+
+/// Parses an OAuth 2.0 error JSON response (`{"error": "...", ...}`).
+pub fn OAuth2ErrorResponse.from_json(json: StringView): Self fails KnotError {
+    let doc = match jdoc::parse(json) {
+        ok(d) => move d,
+        // ignore: mapped to KnotError.invalid_response
+        err(_) => { return err(KnotError.of(.invalid_response, "OAuth2 error response is not valid JSON")); },
+    };
+    let root = doc.root();
+    if (root.kind() != JKind.object) {
+        return err(KnotError.of(.invalid_response, "OAuth2 error response must be a JSON object"));
+    }
+    var code = "";
+    if let s = root.get("error").as_str() {
+        code = s;
+    } else {
+        return err(KnotError.of(.invalid_response, "OAuth2 error response missing 'error'"));
+    }
+    var desc: String? = null;
+    if let s = root.get("error_description").as_str() {
+        desc = String.from(s);
+    }
+    var uri: String? = null;
+    if let s = root.get("error_uri").as_str() {
+        uri = String.from(s);
+    }
+    return ok(
+        OAuth2ErrorResponse {
+            error: String.from(code),
+            error_description: move desc,
+            error_uri: move uri,
+        }
+    );
+}
+
+test "oauth2 pkce rfc7636 vector and state" {
+    // RFC 7636 Appendix B test vector:
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let pkce = match PkceChallenge.from_verifier(verifier) {
+        ok(p) => move p,
+        // ignore: test fails on unexpected PKCE error
+        err(_) => { assert(false); return; },
+    };
+    assert(pkce.challenge.view() == expected);
+    assert(pkce.method.view() == "S256");
+    assert(verify_pkce_s256(verifier, expected));
+    assert(!verify_pkce_s256("too-short", expected));
+    assert(verify_state("abc123", "abc123"));
+    assert(!verify_state("abc123", "abc124"));
+}

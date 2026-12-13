@@ -1,0 +1,1028 @@
+/// JSON Web Tokens (`RFC 7519` / `RFC 8725`): claims modeling, signing, decoding, and strict validation.
+module jwt;
+
+import error::KnotError;
+import jws::JwsAlg;
+import jws::SigningKey;
+import jws::VerifyKey;
+import jws::decode_jws_unverified;
+import std::collection::ArrayList;
+import std::crypto::ed25519;
+import std::io::buffered::ByteWriter;
+import std::io::error::IoError;
+import std::json::document as jdoc;
+import std::json::document::Kind as JKind;
+import std::json::writer::Format;
+import std::json::writer::WriteError;
+import std::json::writer::Writer;
+import std::string::String;
+import std::string::StringView;
+import std::time::duration::Duration;
+import std::time::system::SystemTime;
+
+const I64_MAX_VAL: i64 = 9223372036854775807;
+const U64_I64_MAX: u64 = 9223372036854775807;
+
+fn trim_ows(raw: StringView): StringView {
+    let b = raw.bytes();
+    var s: usize = 0;
+    var e = b.len();
+    while (s < e && (b[s] == b' ' || b[s] == b'\t' || b[s] == b'\r' || b[s] == b'\n')) {
+        s += 1;
+    }
+    while (e > s && (b[e - 1] == b' ' || b[e - 1] == b'\t' || b[e - 1] == b'\r' || b[e - 1] == b'\n')) {
+        e -= 1;
+    }
+    /// SAFETY(pun): `s <= e <= b.len()` step over ASCII whitespace only, so bounds align on UTF-8 codepoint boundaries.
+    unsafe {
+        return StringView.from_utf8_unchecked(b[s..e]);
+    }
+}
+
+fn split_csv_trimmed(raw: StringView): ArrayList<String> {
+    var out = ArrayList<String>.new();
+    for (piece in raw.split(",")) {
+        let seg = trim_ows(piece);
+        if (!seg.is_empty()) {
+            out.push(String.from(seg));
+        }
+    }
+    return move out;
+}
+
+fn split_ws_trimmed(raw: StringView): ArrayList<String> {
+    var out = ArrayList<String>.new();
+    let b = raw.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        while (i < b.len() && (b[i] == b' ' || b[i] == b'\t')) {
+            i += 1;
+        }
+        let s = i;
+        while (i < b.len() && b[i] != b' ' && b[i] != b'\t') {
+            i += 1;
+        }
+        if (i > s) {
+            /// SAFETY(pun): `s <= i <= b.len()` delimiters are ASCII `' '` / `'\t'`, preserving UTF-8 boundaries.
+            unsafe {
+                out.push(String.from(StringView.from_utf8_unchecked(b[s..i])));
+            }
+        }
+    }
+    return move out;
+}
+
+fn i64_to_string(v: i64): String {
+    if (v == 0) {
+        return String.from("0");
+    }
+    var buf: u8[24] = [0; 24];
+    var pos: usize = 0;
+    let neg = v < 0;
+    var rem: i128 = if (neg) { -(v as i128) } else { v as i128 };
+    while (rem > 0) {
+        let d = rem % 10;
+        var ch: u8 = b'0';
+        while (d > ((ch - b'0') as i128)) {
+            ch += 1;
+        }
+        buf[pos] = ch;
+        pos += 1;
+        rem /= 10;
+    }
+    if (neg) {
+        buf[pos] = b'-';
+        pos += 1;
+    }
+    var out = ArrayList<u8>.with_capacity(pos);
+    while (pos > 0) {
+        pos -= 1;
+        out.push(buf[pos]);
+    }
+    return String.from_utf8_lossy(out.as_slice());
+}
+
+fn clone_str_list(src: &ArrayList<String>): ArrayList<String> {
+    var out = ArrayList<String>.new();
+    out.reserve(src.len());
+    for (i in 0..src.len()) {
+        out.push(String.from(src[i].view()));
+    }
+    return move out;
+}
+
+/// Custom stringified JWT claim (`key`, `value`).
+pub struct JwtClaim {
+    pub key: String;
+    pub value: String;
+}
+
+/// Standard + custom claims extracted from or signed into a JWT payload.
+pub struct JwtClaims {
+    pub subject: String;
+    pub issuer: String?;
+    pub token_id: String?;
+    pub nonce: String?;
+    pub at_hash: String?;
+    pub authorized_party: String?;
+    pub audiences: ArrayList<String>;
+    pub roles: ArrayList<String>;
+    pub scopes: ArrayList<String>;
+    pub custom: ArrayList<JwtClaim>;
+    pub issued_at: i64?;
+    pub not_before: i64?;
+    pub expires_at: i64?;
+    pub alg: JwsAlg?;
+    pub kid: String?;
+}
+
+/// Creates a `JwtClaims` builder for `subject`.
+pub fn JwtClaims.new(subject: StringView): Self {
+    return JwtClaims {
+        subject: String.from(subject),
+        issuer: null,
+        token_id: null,
+        nonce: null,
+        at_hash: null,
+        authorized_party: null,
+        audiences: ArrayList<String>.new(),
+        roles: ArrayList<String>.new(),
+        scopes: ArrayList<String>.new(),
+        custom: ArrayList<JwtClaim>.new(),
+        issued_at: null,
+        not_before: null,
+        expires_at: null,
+        alg: null,
+        kid: null,
+    };
+}
+
+/// Deeply clones `self`.
+pub fn JwtClaims.clone(self: &Self): Self {
+    var out_custom = ArrayList<JwtClaim>.new();
+    out_custom.reserve(self.custom.len());
+    for (i in 0..self.custom.len()) {
+        out_custom.push(
+            JwtClaim {
+                key: String.from(self.custom[i].key.view()),
+                value: String.from(self.custom[i].value.view()),
+            }
+        );
+    }
+    let issuer_c: String? = if let v = &self.issuer { String.from((*v).view()) } else { null };
+    let token_id_c: String? = if let v = &self.token_id { String.from((*v).view()) } else { null };
+    let nonce_c: String? = if let v = &self.nonce { String.from((*v).view()) } else { null };
+    let at_hash_c: String? = if let v = &self.at_hash { String.from((*v).view()) } else { null };
+    let azp_c: String? = if let v = &self.authorized_party { String.from((*v).view()) } else { null };
+    let kid_c: String? = if let v = &self.kid { String.from((*v).view()) } else { null };
+    return JwtClaims {
+        subject: String.from(self.subject.view()),
+        issuer: move issuer_c,
+        token_id: move token_id_c,
+        nonce: move nonce_c,
+        at_hash: move at_hash_c,
+        authorized_party: move azp_c,
+        audiences: clone_str_list(&self.audiences),
+        roles: clone_str_list(&self.roles),
+        scopes: clone_str_list(&self.scopes),
+        custom: move out_custom,
+        issued_at: self.issued_at,
+        not_before: self.not_before,
+        expires_at: self.expires_at,
+        alg: self.alg,
+        kid: move kid_c,
+    };
+}
+
+pub fn JwtClaims.with_issuer(self: Self, iss: StringView): Self {
+    var next = move self;
+    next.issuer = String.from(iss);
+    return move next;
+}
+
+pub fn JwtClaims.with_token_id(self: Self, jti: StringView): Self {
+    var next = move self;
+    next.token_id = String.from(jti);
+    return move next;
+}
+
+pub fn JwtClaims.with_nonce(self: Self, nonce: StringView): Self {
+    var next = move self;
+    next.nonce = String.from(nonce);
+    return move next;
+}
+
+pub fn JwtClaims.with_at_hash(self: Self, at_hash: StringView): Self {
+    var next = move self;
+    next.at_hash = String.from(at_hash);
+    return move next;
+}
+
+pub fn JwtClaims.with_authorized_party(self: Self, azp: StringView): Self {
+    var next = move self;
+    next.authorized_party = String.from(azp);
+    return move next;
+}
+
+pub fn JwtClaims.with_audience(self: Self, aud: StringView): Self {
+    var next = move self;
+    next.audiences.push(String.from(aud));
+    return move next;
+}
+
+pub fn JwtClaims.with_role(self: Self, role: StringView): Self {
+    var next = move self;
+    if (!next.has_role(role)) {
+        next.roles.push(String.from(role));
+    }
+    return move next;
+}
+
+pub fn JwtClaims.with_scope(self: Self, scope: StringView): Self {
+    var next = move self;
+    if (!next.has_scope(scope)) {
+        next.scopes.push(String.from(scope));
+    }
+    return move next;
+}
+
+pub fn JwtClaims.with_claim(self: Self, key: StringView, value: StringView): Self {
+    var next = move self;
+    for (i in 0..next.custom.len()) {
+        if (next.custom[i].key.view() == key) {
+            next.custom[i].value = String.from(value);
+            return move next;
+        }
+    }
+    next.custom.push(JwtClaim { key: String.from(key), value: String.from(value) });
+    return move next;
+}
+
+pub fn JwtClaims.with_issued_at(self: Self, iat: i64): Self {
+    var next = move self;
+    next.issued_at = iat;
+    return move next;
+}
+
+pub fn JwtClaims.with_not_before(self: Self, nbf: i64): Self {
+    var next = move self;
+    next.not_before = nbf;
+    return move next;
+}
+
+pub fn JwtClaims.with_expires_at(self: Self, exp: i64): Self {
+    var next = move self;
+    next.expires_at = exp;
+    return move next;
+}
+
+pub fn JwtClaims.has_role(self: &Self, role: StringView): bool {
+    for (i in 0..self.roles.len()) {
+        if (self.roles[i].view() == role) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn JwtClaims.has_scope(self: &Self, scope: StringView): bool {
+    for (i in 0..self.scopes.len()) {
+        if (self.scopes[i].view() == scope) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn JwtClaims.has_audience(self: &Self, aud: StringView): bool {
+    for (i in 0..self.audiences.len()) {
+        if (self.audiences[i].view() == aud) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn JwtClaims.claim(self: &Self, key: StringView): StringView? {
+    for (i in 0..self.custom.len()) {
+        if (self.custom[i].key.view() == key) {
+            return self.custom[i].value.view();
+        }
+    }
+    return null;
+}
+
+/// Registered static `(kid, VerifyKey)` entry for `JwtVerifyOptions`.
+pub struct JwtKeyEntry {
+    pub kid: String?;
+    pub key: VerifyKey;
+}
+
+struct ResolvedKey {
+    key: VerifyKey?;
+}
+
+type KeyResolverFn = own Fn(StringView?, JwsAlg): ResolvedKey;
+
+/// Validation options configuring `JwtVerifier`.
+///
+/// SAFETY(owner): Owns option lists, strings, scalars, and thread-safe resolver closure.
+pub struct JwtVerifyOptions impl unsafe Share, unsafe Transfer {
+    pub allowed_algs: ArrayList<JwsAlg>;
+    pub keys: ArrayList<JwtKeyEntry>;
+    key_resolver: KeyResolverFn?;
+    pub expected_issuer: String?;
+    pub expected_audience: String?;
+    pub allow_unvalidated_audience: bool;
+    pub clock_skew: Duration;
+    pub require_exp: bool;
+    pub require_sub: bool;
+    pub max_token_bytes: usize;
+    pub role_claim: String;
+    pub scope_claim: String;
+}
+
+/// Default strict verification options (60s clock skew, `exp` & `sub` required, 16 KiB cap,
+/// rejects unexpected `aud` unless `expected_audience` or `allow_unvalidated_audience` is set).
+pub fn JwtVerifyOptions.new(): Self {
+    return JwtVerifyOptions {
+        allowed_algs: ArrayList<JwsAlg>.new(),
+        keys: ArrayList<JwtKeyEntry>.new(),
+        key_resolver: null,
+        expected_issuer: null,
+        expected_audience: null,
+        allow_unvalidated_audience: false,
+        clock_skew: Duration.from_secs(60),
+        require_exp: true,
+        require_sub: true,
+        max_token_bytes: 16384,
+        role_claim: String.from("roles"),
+        scope_claim: String.from("scope"),
+    };
+}
+
+/// Adds `alg` to the verifier's explicit algorithm allowlist.
+pub fn JwtVerifyOptions.allow_alg(self: Self, alg: JwsAlg): Self {
+    var next = move self;
+    for (i in 0..next.allowed_algs.len()) {
+        if (next.allowed_algs[i] == alg) {
+            return move next;
+        }
+    }
+    next.allowed_algs.push(alg);
+    return move next;
+}
+
+/// Registers a verification key `(kid, key)` and adds `key.alg()` to `allowed_algs`.
+pub fn JwtVerifyOptions.with_key(self: Self, kid: StringView?, key: VerifyKey): Self {
+    var next = move self;
+    let alg = key.alg();
+    var has_alg = false;
+    for (i in 0..next.allowed_algs.len()) {
+        if (next.allowed_algs[i] == alg) {
+            has_alg = true;
+            break;
+        }
+    }
+    if (!has_alg) {
+        next.allowed_algs.push(alg);
+    }
+    let kid_owned: String? = if let k = kid { String.from(k) } else { null };
+    next.keys.push(JwtKeyEntry { kid: move kid_owned, key: move key });
+    return move next;
+}
+
+/// Registers a dynamic `(kid, alg) -> VerifyKey?` resolver (for example backed by `JwksCache`).
+pub fn JwtVerifyOptions.with_key_resolver<F: Fn(StringView?, JwsAlg): VerifyKey? + Share + Transfer>(
+    self: Self,
+    resolver: F,
+): Self {
+    var next = move self;
+    let boxed: KeyResolverFn = new fn [move resolver](kid: StringView?, alg: JwsAlg): ResolvedKey {
+        if let k = resolver(kid, alg) {
+            return ResolvedKey { key: move k };
+        }
+        return ResolvedKey { key: null };
+    };
+    next.key_resolver = move boxed;
+    return move next;
+}
+
+pub fn JwtVerifyOptions.with_issuer(self: Self, iss: StringView): Self {
+    var next = move self;
+    next.expected_issuer = String.from(iss);
+    return move next;
+}
+
+pub fn JwtVerifyOptions.with_audience(self: Self, aud: StringView): Self {
+    var next = move self;
+    next.expected_audience = String.from(aud);
+    return move next;
+}
+
+pub fn JwtVerifyOptions.with_allow_unvalidated_audience(self: Self, allow: bool): Self {
+    var next = move self;
+    next.allow_unvalidated_audience = allow;
+    return move next;
+}
+
+pub fn JwtVerifyOptions.with_clock_skew(self: Self, skew: Duration): Self {
+    var next = move self;
+    next.clock_skew = skew;
+    return move next;
+}
+
+pub fn JwtVerifyOptions.with_require_exp(self: Self, req: bool): Self {
+    var next = move self;
+    next.require_exp = req;
+    return move next;
+}
+
+pub fn JwtVerifyOptions.with_require_sub(self: Self, req: bool): Self {
+    var next = move self;
+    next.require_sub = req;
+    return move next;
+}
+
+pub fn JwtVerifyOptions.with_max_token_bytes(self: Self, max_bytes: usize): Self {
+    var next = move self;
+    next.max_token_bytes = max_bytes;
+    return move next;
+}
+
+pub fn JwtVerifyOptions.with_role_claim(self: Self, claim: StringView): Self {
+    var next = move self;
+    next.role_claim = String.from(claim);
+    return move next;
+}
+
+pub fn JwtVerifyOptions.with_scope_claim(self: Self, claim: StringView): Self {
+    var next = move self;
+    next.scope_claim = String.from(claim);
+    return move next;
+}
+
+/// Verified JWT parser and validator.
+pub struct JwtVerifier {
+    opts: JwtVerifyOptions;
+}
+
+/// Builds a `JwtVerifier`, rejecting empty `allowed_algs` or missing key sources.
+pub fn JwtVerifier.new(opts: JwtVerifyOptions): Self fails KnotError {
+    if (opts.allowed_algs.is_empty()) {
+        return err(KnotError.of(.invalid_request, "JwtVerifyOptions.allowed_algs must not be empty"));
+    }
+    if (opts.keys.is_empty() && opts.key_resolver == null) {
+        return err(KnotError.of(.invalid_request, "JwtVerifyOptions requires at least one key or key_resolver"));
+    }
+    return ok(JwtVerifier { opts: move opts });
+}
+
+fn parse_jwt_claims_object(
+    payload_bytes: Slice<u8>,
+    role_claim: StringView,
+    scope_claim: StringView,
+): JwtClaims fails KnotError {
+    let p_bytes = ArrayList<u8>.with_capacity(payload_bytes.len());
+    var owned = move p_bytes;
+    owned.extend_from_slice(payload_bytes);
+    let p_str = match String.from_utf8(move owned) {
+        ok(s) => move s,
+        // ignore: mapped to KnotError.invalid_payload
+        err(_) => { return err(KnotError.of(.invalid_payload, "JWT payload is not valid UTF-8")); },
+    };
+    let p_doc = match jdoc::parse(p_str.view()) {
+        ok(d) => move d,
+        // ignore: mapped to KnotError.invalid_payload
+        err(_) => { return err(KnotError.of(.invalid_payload, "JWT payload is not valid JSON")); },
+    };
+    let root = p_doc.root();
+    if (root.kind() != JKind.object) {
+        return err(KnotError.of(.invalid_payload, "JWT payload must be a JSON object"));
+    }
+
+    var exp_opt: i64? = null;
+    let exp_node = root.get("exp");
+    if (exp_node.kind() != JKind.missing) {
+        if let v = exp_node.as_i64() {
+            exp_opt = v;
+        } else {
+            return err(KnotError.of(.invalid_payload, "JWT 'exp' claim must be an integer"));
+        }
+    }
+
+    var nbf_opt: i64? = null;
+    let nbf_node = root.get("nbf");
+    if (nbf_node.kind() != JKind.missing) {
+        if let v = nbf_node.as_i64() {
+            nbf_opt = v;
+        } else {
+            return err(KnotError.of(.invalid_payload, "JWT 'nbf' claim must be an integer"));
+        }
+    }
+
+    var iat_opt: i64? = null;
+    let iat_node = root.get("iat");
+    if (iat_node.kind() != JKind.missing) {
+        if let v = iat_node.as_i64() {
+            iat_opt = v;
+        } else {
+            return err(KnotError.of(.invalid_payload, "JWT 'iat' claim must be an integer"));
+        }
+    }
+
+    var iss_opt: String? = null;
+    let iss_node = root.get("iss");
+    if (iss_node.kind() != JKind.missing) {
+        if let sv = iss_node.as_str() {
+            iss_opt = String.from(sv);
+        } else {
+            return err(KnotError.of(.invalid_issuer, "JWT 'iss' claim must be a string"));
+        }
+    }
+
+    var auds = ArrayList<String>.new();
+    let aud_node = root.get("aud");
+    if (aud_node.kind() == JKind.string) {
+        if let sv = aud_node.as_str() {
+            auds.push(String.from(sv));
+        }
+    } else if (aud_node.kind() == JKind.array) {
+        for (item in aud_node.items()) {
+            if let sv = item.as_str() {
+                auds.push(String.from(sv));
+            } else {
+                return err(KnotError.of(.invalid_audience, "JWT 'aud' array entries must be strings"));
+            }
+        }
+    } else if (aud_node.kind() != JKind.missing) {
+        return err(KnotError.of(.invalid_audience, "JWT 'aud' claim must be a string or string array"));
+    }
+
+    var sub = String.new();
+    let sub_node = root.get("sub");
+    if (sub_node.kind() != JKind.missing) {
+        if let sv = sub_node.as_str() {
+            sub = String.from(sv);
+        } else {
+            return err(KnotError.of(.invalid_payload, "JWT 'sub' claim must be a string"));
+        }
+    }
+
+    var jti_opt: String? = null;
+    let jti_node = root.get("jti");
+    if (jti_node.kind() != JKind.missing) {
+        if let sv = jti_node.as_str() {
+            jti_opt = String.from(sv);
+        } else {
+            return err(KnotError.of(.invalid_payload, "JWT 'jti' claim must be a string"));
+        }
+    }
+
+    var nonce_opt: String? = null;
+    let nonce_node = root.get("nonce");
+    if (nonce_node.kind() != JKind.missing) {
+        if let sv = nonce_node.as_str() {
+            nonce_opt = String.from(sv);
+        } else {
+            return err(KnotError.of(.invalid_nonce, "JWT 'nonce' claim must be a string"));
+        }
+    }
+
+    var at_hash_opt: String? = null;
+    let ah_node = root.get("at_hash");
+    if (ah_node.kind() != JKind.missing) {
+        if let sv = ah_node.as_str() {
+            at_hash_opt = String.from(sv);
+        } else {
+            return err(KnotError.of(.invalid_at_hash, "JWT 'at_hash' claim must be a string"));
+        }
+    }
+
+    var azp_opt: String? = null;
+    let azp_node = root.get("azp");
+    if (azp_node.kind() != JKind.missing) {
+        if let sv = azp_node.as_str() {
+            azp_opt = String.from(sv);
+        } else {
+            return err(KnotError.of(.invalid_audience, "JWT 'azp' claim must be a string"));
+        }
+    }
+
+    var roles = ArrayList<String>.new();
+    let role_node = root.get(role_claim);
+    if (role_node.kind() == JKind.array) {
+        for (item in role_node.items()) {
+            if let rv = item.as_str() {
+                let t = trim_ows(rv);
+                if (!t.is_empty()) {
+                    roles.push(String.from(t));
+                }
+            }
+        }
+    } else if (role_node.kind() == JKind.string) {
+        if let rv = role_node.as_str() {
+            roles = split_csv_trimmed(rv);
+        }
+    }
+
+    var scopes = ArrayList<String>.new();
+    let scope_node = root.get(scope_claim);
+    if (scope_node.kind() == JKind.array) {
+        for (item in scope_node.items()) {
+            if let sv = item.as_str() {
+                let t = trim_ows(sv);
+                if (!t.is_empty()) {
+                    scopes.push(String.from(t));
+                }
+            }
+        }
+    } else if (scope_node.kind() == JKind.string) {
+        if let sv = scope_node.as_str() {
+            scopes = split_ws_trimmed(sv);
+        }
+    }
+
+    var custom = ArrayList<JwtClaim>.new();
+    for (mem in root.members()) {
+        if (mem.key == "sub" || mem.key == "iss" || mem.key == "aud"
+            || mem.key == "jti" || mem.key == "exp" || mem.key == "nbf"
+            || mem.key == "iat" || mem.key == "nonce" || mem.key == "at_hash"
+            || mem.key == "azp" || mem.key == role_claim || mem.key == scope_claim) {
+            continue;
+        }
+        if let vs = mem.value.as_str() {
+            custom.push(JwtClaim { key: String.from(mem.key), value: String.from(vs) });
+        } else if let vi = mem.value.as_i64() {
+            custom.push(JwtClaim { key: String.from(mem.key), value: i64_to_string(vi) });
+        } else if let vb = mem.value.as_bool() {
+            custom.push(
+                JwtClaim {
+                    key: String.from(mem.key),
+                    value: String.from(if (vb) { "true" } else { "false" }),
+                }
+            );
+        }
+    }
+
+    return ok(
+        JwtClaims {
+            subject: move sub,
+            issuer: move iss_opt,
+            token_id: move jti_opt,
+            nonce: move nonce_opt,
+            at_hash: move at_hash_opt,
+            authorized_party: move azp_opt,
+            audiences: move auds,
+            roles: move roles,
+            scopes: move scopes,
+            custom: move custom,
+            issued_at: iat_opt,
+            not_before: nbf_opt,
+            expires_at: exp_opt,
+            alg: null,
+            kid: null,
+        }
+    );
+}
+
+/// Decodes header and payload claims WITHOUT verifying signature or claims constraints.
+/// NEVER use returned claims for authorization decisions without `JwtVerifier.verify*`.
+pub fn decode_unverified(token: StringView): JwtClaims fails KnotError {
+    let dec = try decode_jws_unverified(token, 65536);
+    var claims = try parse_jwt_claims_object(dec.payload.as_slice(), "roles", "scope");
+    claims.alg = dec.header.alg;
+    claims.kid = move dec.header.kid;
+    return ok(move claims);
+}
+
+fn verify_signature_for_token(
+    opts: &JwtVerifyOptions,
+    alg: JwsAlg,
+    kid_opt: StringView?,
+    signing_input: Slice<u8>,
+    signature: Slice<u8>,
+) fails KnotError {
+    var alg_allowed = false;
+    for (i in 0..opts.allowed_algs.len()) {
+        if (opts.allowed_algs[i] == alg) {
+            alg_allowed = true;
+            break;
+        }
+    }
+    if (!alg_allowed) {
+        return err(KnotError.of(.unsupported_algorithm, "JWT algorithm is not in allowlist"));
+    }
+
+    var matched_key_count: usize = 0;
+    for (ki in 0..opts.keys.len()) {
+        let entry = &opts.keys[ki];
+        if (entry.key.alg() != alg) {
+            continue;
+        }
+        var kid_ok = false;
+        if let want_kid = kid_opt {
+            if let ek = &entry.kid {
+                if ((*ek).view() == want_kid) {
+                    kid_ok = true;
+                }
+            }
+        } else if (entry.kid == null) {
+            kid_ok = true;
+        }
+        if (kid_ok) {
+            matched_key_count += 1;
+            if (entry.key.verify_signature(signing_input, signature)) {
+                return ok();
+            }
+        }
+    }
+
+    if let resolver = &opts.key_resolver {
+        var res = resolver(kid_opt, alg);
+        if let dyn_key = move res.key {
+            if (dyn_key.alg() != alg) {
+                return err(KnotError.of(.algorithm_mismatch, "resolved key algorithm mismatch"));
+            }
+            matched_key_count += 1;
+            if (dyn_key.verify_signature(signing_input, signature)) {
+                return ok();
+            }
+        }
+    }
+
+    if (kid_opt != null && matched_key_count == 0) {
+        return err(KnotError.of(.unknown_key_id, "unknown JWT key id"));
+    }
+    return err(KnotError.of(.invalid_signature, "JWT signature verification failed"));
+}
+
+/// Verifies `token` against `now_unix` (`SystemTime.now().unix_secs()` in production).
+pub fn JwtVerifier.verify_at(self: &Self, token: StringView, now_unix: i64): JwtClaims fails KnotError {
+    let dec = try decode_jws_unverified(token, self.opts.max_token_bytes);
+    var kid_sv: StringView? = null;
+    if let k = &dec.header.kid {
+        kid_sv = (*k).view();
+    }
+    try verify_signature_for_token(
+        &self.opts,
+        dec.header.alg,
+        kid_sv,
+        dec.signing_input.as_slice(),
+        dec.signature.as_slice(),
+    );
+
+    var claims = try parse_jwt_claims_object(
+        dec.payload.as_slice(),
+        self.opts.role_claim.view(),
+        self.opts.scope_claim.view(),
+    );
+    claims.alg = dec.header.alg;
+    claims.kid = move dec.header.kid;
+
+    // Overflow-safe i128 timestamp comparison with configurable clock skew.
+    let now_128 = now_unix as i128;
+    let skew_u64 = self.opts.clock_skew.as_secs();
+    let skew_128: i128 = if (skew_u64 > U64_I64_MAX) {
+        I64_MAX_VAL as i128
+    } else {
+        skew_u64 as i128
+    };
+
+    if let exp = claims.expires_at {
+        if (now_128 - skew_128 >= (exp as i128)) {
+            return err(KnotError.of(.expired_token, "JWT has expired"));
+        }
+    } else if (self.opts.require_exp) {
+        return err(KnotError.of(.expired_token, "JWT missing required 'exp' claim"));
+    }
+
+    if let nbf = claims.not_before {
+        if (now_128 + skew_128 < (nbf as i128)) {
+            return err(KnotError.of(.not_yet_valid, "JWT is not yet valid"));
+        }
+    }
+
+    if let want_iss = &self.opts.expected_issuer {
+        if let got_iss = &claims.issuer {
+            if ((*got_iss).view() != (*want_iss).view()) {
+                return err(KnotError.of(.invalid_issuer, "JWT issuer mismatch"));
+            }
+        } else {
+            return err(KnotError.of(.invalid_issuer, "JWT missing required 'iss' claim"));
+        }
+    }
+
+    if (self.opts.expected_audience == null && !claims.audiences.is_empty() && !self.opts.allow_unvalidated_audience) {
+        return err(KnotError.of(.invalid_audience, "JWT carries 'aud' without configured expected_audience"));
+    }
+    if let want_aud = &self.opts.expected_audience {
+        if (!claims.has_audience((*want_aud).view())) {
+            return err(KnotError.of(.invalid_audience, "JWT audience mismatch"));
+        }
+    }
+
+    if (self.opts.require_sub && claims.subject.is_empty()) {
+        return err(KnotError.of(.missing_subject, "JWT missing required 'sub' claim"));
+    }
+
+    return ok(move claims);
+}
+
+/// Verifies `token` against current wall clock (`SystemTime.now()`).
+pub fn JwtVerifier.verify(self: &Self, token: StringView): JwtClaims fails KnotError {
+    return self.verify_at(token, SystemTime.now().unix_secs());
+}
+
+/// Signed compact JWT builder (`HS256`/`HS384`/`HS512`/`EdDSA`).
+pub struct JwtSigner {
+    key: SigningKey;
+}
+
+/// Wraps a `SigningKey` for compact JWT issuance.
+pub fn JwtSigner.new(key: SigningKey): Self {
+    return JwtSigner { key: move key };
+}
+
+pub fn JwtSigner.hs256(kid: StringView?, secret: Slice<u8>): Self fails KnotError {
+    return ok(JwtSigner { key: try SigningKey.hs256(kid, secret) });
+}
+
+pub fn JwtSigner.hs384(kid: StringView?, secret: Slice<u8>): Self fails KnotError {
+    return ok(JwtSigner { key: try SigningKey.hs384(kid, secret) });
+}
+
+pub fn JwtSigner.hs512(kid: StringView?, secret: Slice<u8>): Self fails KnotError {
+    return ok(JwtSigner { key: try SigningKey.hs512(kid, secret) });
+}
+
+pub fn JwtSigner.ed25519(kid: StringView?, key: ed25519::SigningKey): Self {
+    return JwtSigner { key: SigningKey.ed25519(kid, move key) };
+}
+
+/// Returns the matching `VerifyKey` for verification tests or local symmetry.
+pub fn JwtSigner.verify_key(self: &Self): VerifyKey {
+    return self.key.verify_key();
+}
+
+fn serialize_claims_json(
+    claims: &JwtClaims,
+    iat: i64,
+    exp: i64,
+    nbf: i64?,
+): String fails KnotError {
+    var sink = ByteWriter.new();
+    var ok_write = true;
+    {
+        var w = Writer.new(&mut sink, Format.compact());
+        let res: Result<void, WriteError<IoError>> = (fn(
+            wr: &mut Writer,
+            c: &JwtClaims,
+            i_at: i64,
+            e_xp: i64,
+            n_bf: i64?,
+        ): void fails WriteError<IoError> {
+            try wr.begin_object();
+            if (!c.subject.is_empty()) {
+                try wr.key_view("sub");
+                try wr.string_view(c.subject.view());
+            }
+            if let v = &c.issuer {
+                try wr.key_view("iss");
+                try wr.string_view((*v).view());
+            }
+            if let v = &c.token_id {
+                try wr.key_view("jti");
+                try wr.string_view((*v).view());
+            }
+            if let v = &c.nonce {
+                try wr.key_view("nonce");
+                try wr.string_view((*v).view());
+            }
+            if let v = &c.at_hash {
+                try wr.key_view("at_hash");
+                try wr.string_view((*v).view());
+            }
+            if let v = &c.authorized_party {
+                try wr.key_view("azp");
+                try wr.string_view((*v).view());
+            }
+            if (c.audiences.len() == 1) {
+                try wr.key_view("aud");
+                try wr.string_view(c.audiences[0].view());
+            } else if (c.audiences.len() > 1) {
+                try wr.key_view("aud");
+                try wr.begin_array();
+                for (ai in 0..c.audiences.len()) {
+                    try wr.string_view(c.audiences[ai].view());
+                }
+                try wr.end_array();
+            }
+            try wr.key_view("iat");
+            try wr.int(i_at);
+            if let nb = n_bf {
+                try wr.key_view("nbf");
+                try wr.int(nb);
+            }
+            try wr.key_view("exp");
+            try wr.int(e_xp);
+            if (!c.roles.is_empty()) {
+                try wr.key_view("roles");
+                try wr.begin_array();
+                for (ri in 0..c.roles.len()) {
+                    try wr.string_view(c.roles[ri].view());
+                }
+                try wr.end_array();
+            }
+            if (!c.scopes.is_empty()) {
+                var sc = String.new();
+                for (si in 0..c.scopes.len()) {
+                    if (si > 0) { sc.push_str(" "); }
+                    sc.push_str(c.scopes[si].view());
+                }
+                try wr.key_view("scope");
+                try wr.string_view(sc.view());
+            }
+            for (ci in 0..c.custom.len()) {
+                try wr.key_view(c.custom[ci].key.view());
+                try wr.string_view(c.custom[ci].value.view());
+            }
+            try wr.end_object();
+            return wr.finish();
+        })(&mut w, claims, iat, exp, nbf);
+        // ignore: mapped to KnotError.invalid_payload below via ok_write
+        if let err(_) = res {
+            ok_write = false;
+        }
+    }
+    if (!ok_write) {
+        return err(KnotError.of(.invalid_payload, "failed to serialize JWT claims"));
+    }
+    match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => { return ok(move s); },
+        // ignore: mapped to KnotError.invalid_payload
+        err(_) => { return err(KnotError.of(.invalid_payload, "JWT serialization produced invalid UTF-8")); },
+    }
+}
+
+/// Signs `claims` with explicit `(iat_unix, exp_unix, nbf_unix)` timestamps.
+pub fn JwtSigner.sign_at(
+    self: &Self,
+    claims: &JwtClaims,
+    iat_unix: i64,
+    exp_unix: i64,
+    nbf_unix: i64?,
+): String fails KnotError {
+    let payload_json = try serialize_claims_json(claims, iat_unix, exp_unix, nbf_unix);
+    return self.key.sign_compact("JWT", payload_json.view().bytes());
+}
+
+/// Signs `claims` with `iat = now` and `exp = now + ttl`.
+pub fn JwtSigner.sign(self: &Self, claims: &JwtClaims, ttl: Duration): String fails KnotError {
+    let now = SystemTime.now();
+    let exp_time = if let t = now.checked_add(ttl) { t.unix_secs() } else { I64_MAX_VAL };
+    return self.sign_at(claims, now.unix_secs(), exp_time, null);
+}
+
+test "jwt sign verify basic" {
+    let secret = "0123456789abcdef0123456789abcdef".bytes();
+    let signer = match JwtSigner.hs256("k1", secret) {
+        ok(s) => move s,
+        // ignore: test fails on unexpected signer error
+        err(_) => { assert(false); return; },
+    };
+    let claims = JwtClaims.new("user-42")
+        .with_issuer("https://auth.example")
+        .with_audience("api")
+        .with_role("admin")
+        .with_scope("read write")
+        .with_claim("tenant", "t1");
+    let tok = match signer.sign_at(&claims, 1000, 2000, null) {
+        ok(t) => move t,
+        // ignore: test fails on unexpected sign error
+        err(_) => { assert(false); return; },
+    };
+    let opts = JwtVerifyOptions.new()
+        .with_key("k1", signer.verify_key())
+        .with_issuer("https://auth.example")
+        .with_audience("api");
+    let verifier = match JwtVerifier.new(move opts) {
+        ok(v) => move v,
+        // ignore: test fails on unexpected verifier error
+        err(_) => { assert(false); return; },
+    };
+    let out = match verifier.verify_at(tok.view(), 1500) {
+        ok(c) => move c,
+        // ignore: test fails on unexpected verify error
+        err(_) => { assert(false); return; },
+    };
+    assert(out.subject.view() == "user-42");
+    assert(out.has_role("admin"));
+    assert(out.has_scope("read"));
+    assert(out.has_scope("write"));
+    if let tv = out.claim("tenant") {
+        assert(tv == "t1");
+    } else {
+        assert(false);
+    }
+}

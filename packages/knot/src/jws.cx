@@ -1,0 +1,635 @@
+/// JOSE / JWS algorithms, key material, compact JWS framing, signing, and signature verification.
+module jws;
+
+import error::KnotError;
+import std::collection::ArrayList;
+import std::crypto;
+import std::crypto::ecdsa;
+import std::crypto::ed25519;
+import std::crypto::hmac;
+import std::crypto::rsa;
+import std::encoding::base64;
+import std::fmt;
+import std::io::buffered::ByteWriter;
+import std::io::error::IoError;
+import std::json::document as jdoc;
+import std::json::document::Kind as JKind;
+import std::json::writer::Format;
+import std::json::writer::WriteError;
+import std::json::writer::Writer;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+
+/// Minimum RSA modulus length in bits accepted by JWS (`RFC 7518` §3.3).
+pub const MIN_RSA_KEY_BITS: usize = 2048;
+
+/// Supported JWS signature / MAC algorithms.
+/// `alg: "none"` is intentionally excluded and unconditionally rejected.
+pub enum JwsAlg: u8 impl Copy, Eq, fmt::Describe {
+    hs256 = 0,
+    hs384 = 1,
+    hs512 = 2,
+    eddsa = 3,
+    es256 = 4,
+    rs256 = 5,
+    rs384 = 6,
+    rs512 = 7,
+}
+
+/// Value equality for `JwsAlg`.
+pub fn JwsAlg.Eq.eq(self: &Self, other: &Self): bool {
+    return (*self).raw() == (*other).raw();
+}
+
+/// Canonical JOSE header string for `self`.
+pub fn JwsAlg.as_str(self: &Self): StringView {
+    return match *self {
+        .hs256 => "HS256",
+        .hs384 => "HS384",
+        .hs512 => "HS512",
+        .eddsa => "EdDSA",
+        .es256 => "ES256",
+        .rs256 => "RS256",
+        .rs384 => "RS384",
+        .rs512 => "RS512",
+    };
+}
+
+/// `fmt::Describe` implementation returning the JOSE `alg` identifier.
+pub fn JwsAlg.description(self: &Self): StringView {
+    return self.as_str();
+}
+
+/// Parses a JWS `alg` header string. Rejects `"none"` and unknown values by returning `null`.
+pub fn JwsAlg.parse(raw: StringView): Self? {
+    if (raw == "HS256") { return .hs256; }
+    if (raw == "HS384") { return .hs384; }
+    if (raw == "HS512") { return .hs512; }
+    if (raw == "EdDSA") { return .eddsa; }
+    if (raw == "ES256") { return .es256; }
+    if (raw == "RS256") { return .rs256; }
+    if (raw == "RS384") { return .rs384; }
+    if (raw == "RS512") { return .rs512; }
+    return null;
+}
+
+/// Returns `true` when `self` is a symmetric HMAC algorithm (`HS256`/`HS384`/`HS512`).
+pub fn JwsAlg.is_hmac(self: &Self): bool {
+    return match *self {
+        .hs256 => true,
+        .hs384 => true,
+        .hs512 => true,
+        _ => false,
+    };
+}
+
+/// Minimum HMAC secret length in bytes required by RFC 7518 §3.2 (`32`/`48`/`64`, `0` otherwise).
+pub fn min_hmac_key_bytes(alg: JwsAlg): usize {
+    return match alg {
+        .hs256 => 32,
+        .hs384 => 48,
+        .hs512 => 64,
+        _ => 0,
+    };
+}
+
+/// Secret byte buffer scrubbed on drop via `std::crypto::cleanse`.
+///
+struct SecretBytes {
+    bytes: ArrayList<u8>;
+}
+
+drop fn SecretBytes(self: &mut SecretBytes) {
+    crypto::cleanse(self.bytes.as_mut_slice());
+}
+
+fn SecretBytes.from_slice(src: Slice<u8>): Self {
+    var list = ArrayList<u8>.with_capacity(src.len());
+    list.extend_from_slice(src);
+    return SecretBytes { bytes: move list };
+}
+
+fn to_hmac_alg(alg: JwsAlg): hmac::Algorithm {
+    return match alg {
+        .hs256 => hmac::Algorithm.sha256,
+        .hs384 => hmac::Algorithm.sha384,
+        _ => hmac::Algorithm.sha512,
+    };
+}
+
+/// Computes an HMAC tag and compares in constant time against `sig`.
+pub fn constant_time_hmac_verify(
+    alg: JwsAlg,
+    secret: Slice<u8>,
+    signing_input: Slice<u8>,
+    sig: Slice<u8>,
+): bool {
+    if (!alg.is_hmac()) {
+        return false;
+    }
+    var computed: u8[64] = [0; 64];
+    match hmac::mac(to_hmac_alg(alg), secret, signing_input, &mut computed[..]) {
+        ok(n) => {
+            let eq = crypto::constant_time_eq(&computed[0..n], sig);
+            crypto::cleanse(&mut computed[..]);
+            return eq;
+        },
+        // ignore: HMAC computation failure returns false
+        err(_) => {
+            crypto::cleanse(&mut computed[..]);
+            return false;
+        },
+    }
+}
+
+enum VerifyKeyInner {
+    hmac { alg: JwsAlg, secret: SecretBytes },
+    ed25519 { key: ed25519::VerifyingKey },
+    p256 { key: ecdsa::P256PublicKey },
+    rsa { alg: JwsAlg, key: rsa::RsaPublicKey },
+}
+
+/// Algorithm-pinned JWS verification key (prevents key-type / algorithm confusion).
+/// Shared immutably via `AtomicShared` so `clone()` is O(1) across JWKS caches and verifiers.
+pub struct VerifyKey {
+    inner: AtomicShared<VerifyKeyInner>;
+}
+
+/// Clones a shared handle to this verifying key in O(1).
+pub fn VerifyKey.clone(self: &Self): Self {
+    return VerifyKey { inner: self.inner.clone() };
+}
+
+/// Constructs an HMAC verifying key bound to `alg` (`HS256`/`HS384`/`HS512`), enforcing
+/// RFC 7518 §3.2 minimum secret lengths (`32`/`48`/`64` bytes).
+pub fn VerifyKey.hmac(alg: JwsAlg, secret: Slice<u8>): Self fails KnotError {
+    let min_len = min_hmac_key_bytes(alg);
+    if (min_len == 0) {
+        return err(KnotError.of(.invalid_key, "HMAC key requires HS256, HS384, or HS512 algorithm"));
+    }
+    if (secret.len() < min_len) {
+        return err(
+            KnotError.of(.invalid_key, "HMAC key shorter than RFC 7518 minimum length (32/48/64 bytes)")
+        );
+    }
+    return ok(
+        VerifyKey {
+            inner: AtomicShared<VerifyKeyInner>.new(
+                VerifyKeyInner.hmac {
+                    alg: alg,
+                    secret: SecretBytes.from_slice(secret),
+                }
+            ),
+        }
+    );
+}
+
+/// Shorthand for `VerifyKey.hmac(.hs256, secret)`.
+pub fn VerifyKey.hs256(secret: Slice<u8>): Self fails KnotError {
+    return VerifyKey.hmac(.hs256, secret);
+}
+
+/// Shorthand for `VerifyKey.hmac(.hs384, secret)`.
+pub fn VerifyKey.hs384(secret: Slice<u8>): Self fails KnotError {
+    return VerifyKey.hmac(.hs384, secret);
+}
+
+/// Shorthand for `VerifyKey.hmac(.hs512, secret)`.
+pub fn VerifyKey.hs512(secret: Slice<u8>): Self fails KnotError {
+    return VerifyKey.hmac(.hs512, secret);
+}
+
+/// Constructs an `EdDSA` verifying key from an Ed25519 public key.
+pub fn VerifyKey.ed25519(key: ed25519::VerifyingKey): Self {
+    return VerifyKey {
+        inner: AtomicShared<VerifyKeyInner>.new(VerifyKeyInner.ed25519 { key: key }),
+    };
+}
+
+/// Constructs an `ES256` verifying key from a NIST P-256 public key.
+pub fn VerifyKey.p256(key: ecdsa::P256PublicKey): Self {
+    return VerifyKey {
+        inner: AtomicShared<VerifyKeyInner>.new(VerifyKeyInner.p256 { key: move key }),
+    };
+}
+
+/// Constructs an `RS256`/`RS384`/`RS512` verifying key enforcing >= 2048-bit modulus.
+pub fn VerifyKey.rsa(alg: JwsAlg, key: rsa::RsaPublicKey): Self fails KnotError {
+    if (alg != .rs256 && alg != .rs384 && alg != .rs512) {
+        return err(KnotError.of(.invalid_key, "RSA key requires RS256, RS384, or RS512 algorithm"));
+    }
+    if (key.bits() < MIN_RSA_KEY_BITS) {
+        return err(KnotError.of(.invalid_key, "RSA key modulus must be at least 2048 bits (RFC 7518 3.3)"));
+    }
+    return ok(
+        VerifyKey {
+            inner: AtomicShared<VerifyKeyInner>.new(VerifyKeyInner.rsa { alg: alg, key: move key }),
+        }
+    );
+}
+
+/// Returns the single `JwsAlg` bound to this verifying key.
+pub fn VerifyKey.alg(self: &Self): JwsAlg {
+    return match self.inner.get() {
+        .hmac { alg, secret: _ } => *alg,
+        .ed25519 { key: _ } => .eddsa,
+        .p256 { key: _ } => .es256,
+        .rsa { alg, key: _ } => *alg,
+    };
+}
+
+/// Verifies `sig` over `signing_input` (`header_b64 || "." || payload_b64`).
+pub fn VerifyKey.verify_signature(self: &Self, signing_input: Slice<u8>, sig: Slice<u8>): bool {
+    match self.inner.get() {
+        .hmac { alg, secret } => {
+            return constant_time_hmac_verify(*alg, secret.bytes.as_slice(), signing_input, sig);
+        },
+        .ed25519 { key } => {
+            if (sig.len() != 64) {
+                return false;
+            }
+            var raw64: u8[64] = [0; 64];
+            for (i in 0 as usize..64 as usize) {
+                raw64[i] = sig[i];
+            }
+            let signature = ed25519::Signature.from_bytes(&raw64);
+            match key.verify(signing_input, &signature) {
+                ok() => { return true; },
+                // ignore: signature mismatch returns bool false
+                err(_) => { return false; },
+            }
+        },
+        .p256 { key } => {
+            match key.verify_es256(signing_input, sig) {
+                ok(v) => { return v; },
+                // ignore: malformed DER/ECDSA input fails verification as false
+                err(_) => { return false; },
+            }
+        },
+        .rsa { alg, key } => {
+            let r_alg = match *alg {
+                .rs256 => rsa::RsaSigHash.sha256,
+                .rs384 => rsa::RsaSigHash.sha384,
+                _ => rsa::RsaSigHash.sha512,
+            };
+            match key.verify_pkcs1v15(r_alg, signing_input, sig) {
+                ok(v) => { return v; },
+                // ignore: RSA verification failure returns bool false
+                err(_) => { return false; },
+            }
+        },
+    }
+}
+
+enum SigningKeyInner {
+    hmac { alg: JwsAlg, secret: SecretBytes },
+    ed25519 { key: ed25519::SigningKey },
+}
+
+/// JWS compact signing key (`HS256`, `HS384`, `HS512`, or `EdDSA`).
+pub struct SigningKey {
+    key_id: String?;
+    inner: SigningKeyInner;
+}
+
+/// Constructs an HMAC signing key for `HS256`/`HS384`/`HS512`, enforcing RFC 7518 §3.2 lengths.
+pub fn SigningKey.hmac(alg: JwsAlg, kid: StringView?, secret: Slice<u8>): Self fails KnotError {
+    let min_len = min_hmac_key_bytes(alg);
+    if (min_len == 0) {
+        return err(KnotError.of(.invalid_key, "HMAC signing key requires HS256, HS384, or HS512"));
+    }
+    if (secret.len() < min_len) {
+        return err(
+            KnotError.of(.invalid_key, "HMAC signing secret shorter than RFC 7518 minimum (32/48/64 bytes)")
+        );
+    }
+    let kid_owned: String? = if let k = kid { String.from(k) } else { null };
+    return ok(
+        SigningKey {
+            key_id: move kid_owned,
+            inner: SigningKeyInner.hmac {
+                alg: alg,
+                secret: SecretBytes.from_slice(secret),
+            },
+        }
+    );
+}
+
+/// Shorthand for `SigningKey.hmac(.hs256, kid, secret)`.
+pub fn SigningKey.hs256(kid: StringView?, secret: Slice<u8>): Self fails KnotError {
+    return SigningKey.hmac(.hs256, kid, secret);
+}
+
+/// Shorthand for `SigningKey.hmac(.hs384, kid, secret)`.
+pub fn SigningKey.hs384(kid: StringView?, secret: Slice<u8>): Self fails KnotError {
+    return SigningKey.hmac(.hs384, kid, secret);
+}
+
+/// Shorthand for `SigningKey.hmac(.hs512, kid, secret)`.
+pub fn SigningKey.hs512(kid: StringView?, secret: Slice<u8>): Self fails KnotError {
+    return SigningKey.hmac(.hs512, kid, secret);
+}
+
+/// Constructs an `EdDSA` signing key from an Ed25519 private key.
+pub fn SigningKey.ed25519(kid: StringView?, key: ed25519::SigningKey): Self {
+    let kid_owned: String? = if let k = kid { String.from(k) } else { null };
+    return SigningKey {
+        key_id: move kid_owned,
+        inner: SigningKeyInner.ed25519 { key: move key },
+    };
+}
+
+/// Returns the `JwsAlg` produced by `self`.
+pub fn SigningKey.alg(self: &Self): JwsAlg {
+    return match &self.inner {
+        .hmac { alg, secret: _ } => *alg,
+        .ed25519 { key: _ } => .eddsa,
+    };
+}
+
+/// Returns the optional key ID (`kid`) attached to `self`.
+pub fn SigningKey.kid(self: &Self): StringView? {
+    if let k = &self.key_id {
+        return (*k).view();
+    }
+    return null;
+}
+
+/// Produces the matching `VerifyKey` for symmetric or Ed25519 signing keys.
+pub fn SigningKey.verify_key(self: &Self): VerifyKey {
+    return match &self.inner {
+        .hmac { alg, secret } => VerifyKey {
+            inner: AtomicShared<VerifyKeyInner>.new(
+                VerifyKeyInner.hmac {
+                    alg: *alg,
+                    secret: SecretBytes.from_slice(secret.bytes.as_slice()),
+                }
+            ),
+        },
+        .ed25519 { key } => VerifyKey.ed25519(key.verifying_key()),
+    };
+}
+
+fn encode_jws_header(alg: JwsAlg, kid: StringView?, typ: StringView?): String fails KnotError {
+    var sink = ByteWriter.new();
+    var ok_write = true;
+    {
+        var w = Writer.new(&mut sink, Format.compact());
+        let res: Result<void, WriteError<IoError>> = (fn(
+            wr: &mut Writer,
+            a: JwsAlg,
+            k: StringView?,
+            t: StringView?,
+        ): void fails WriteError<IoError> {
+            try wr.begin_object();
+            try wr.key_view("alg");
+            try wr.string_view(a.as_str());
+            if let tv = t {
+                if (!tv.is_empty()) {
+                    try wr.key_view("typ");
+                    try wr.string_view(tv);
+                }
+            }
+            if let kv = k {
+                try wr.key_view("kid");
+                try wr.string_view(kv);
+            }
+            try wr.end_object();
+            return wr.finish();
+        })(&mut w, alg, kid, typ);
+        // ignore: mapped to KnotError.invalid_header below via ok_write
+        if let err(_) = res {
+            ok_write = false;
+        }
+    }
+    if (!ok_write) {
+        return err(KnotError.of(.invalid_header, "failed to serialize JWS header"));
+    }
+    match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => { return ok(move s); },
+        // ignore: mapped to KnotError.invalid_header
+        err(_) => { return err(KnotError.of(.invalid_header, "JWS header serialization produced invalid UTF-8")); },
+    }
+}
+
+/// Encodes and signs raw `payload` bytes into compact JWS serialization (`header.payload.signature`).
+pub fn SigningKey.sign_compact(self: &Self, typ: StringView?, payload: Slice<u8>): String fails KnotError {
+    let hdr_json = try encode_jws_header(self.alg(), self.kid(), typ);
+    let hdr_b64 = base64::encode_url_nopad(hdr_json.view().bytes());
+    let pay_b64 = base64::encode_url_nopad(payload);
+    var signing = String.with_capacity(hdr_b64.len() + 1 + pay_b64.len());
+    signing.push_str(hdr_b64.view());
+    signing.push_str(".");
+    signing.push_str(pay_b64.view());
+
+    var sig_bytes = ArrayList<u8>.new();
+    match &self.inner {
+        .hmac { alg, secret } => {
+            var tag: u8[64] = [0; 64];
+            let written = match hmac::mac(to_hmac_alg(*alg), secret.bytes.as_slice(), signing.view().bytes(), &mut tag[..]) {
+                ok(n) => n,
+                // ignore: mapped to KnotError.crypto_error
+                err(_) => {
+                    crypto::cleanse(&mut tag[..]);
+                    return err(KnotError.of(.crypto_error, "HMAC signing failed"));
+                },
+            };
+            sig_bytes.extend_from_slice(&tag[0..written]);
+            crypto::cleanse(&mut tag[..]);
+        },
+        .ed25519 { key } => {
+            let sig = key.sign(signing.view().bytes());
+            sig_bytes.extend_from_slice(&sig.as_bytes()[..]);
+        },
+    }
+    let sig_b64 = base64::encode_url_nopad(sig_bytes.as_slice());
+    signing.push_str(".");
+    signing.push_str(sig_b64.view());
+    return ok(move signing);
+}
+
+/// Parsed JWS compact header fields.
+pub struct JwsHeader {
+    pub alg: JwsAlg;
+    pub kid: String?;
+    pub typ: String?;
+}
+
+/// Decoded unverified compact JWS parts before signature checking.
+pub struct DecodedJws {
+    pub header: JwsHeader;
+    pub signing_input: ArrayList<u8>;
+    pub payload: ArrayList<u8>;
+    pub signature: ArrayList<u8>;
+}
+
+/// Splits a compact JWS string (`header.payload.signature`) into three non-empty segments.
+pub fn split_compact_jws(token: StringView): (StringView, StringView, StringView)? {
+    let b = token.bytes();
+    var d1: usize? = null;
+    var d2: usize? = null;
+    for (i in 0..b.len()) {
+        if (b[i] == b'.') {
+            if (d1 == null) {
+                d1 = i;
+            } else if (d2 == null) {
+                d2 = i;
+            } else {
+                return null;
+            }
+        }
+    }
+    if let p1 = d1 {
+        if let p2 = d2 {
+            if (p1 == 0 || p2 <= p1 + 1 || p2 + 1 >= b.len()) {
+                return null;
+            }
+            /// SAFETY(pun): `p1` and `p2` are ASCII `.` indices inside valid UTF-8 `token`, so all sub-slices fall on UTF-8 codepoint boundaries.
+            unsafe {
+                let h = StringView.from_utf8_unchecked(b[0..p1]);
+                let p = StringView.from_utf8_unchecked(b[(p1 + 1)..p2]);
+                let s = StringView.from_utf8_unchecked(b[(p2 + 1)..b.len()]);
+                return (h, p, s);
+            }
+        }
+    }
+    return null;
+}
+
+/// Parses and validates a JWS protected header JSON object without verifying signature.
+/// Unconditionally rejects `alg: "none"`, missing/non-string `alg`, and unsupported `crit` headers.
+pub fn parse_jws_header(header_json: StringView): JwsHeader fails KnotError {
+    let h_doc = match jdoc::parse(header_json) {
+        ok(d) => move d,
+        // ignore: mapped to KnotError.invalid_header
+        err(_) => {
+            return err(KnotError.of(.invalid_header, "JWS header is not valid JSON"));
+        },
+    };
+    let h_root = h_doc.root();
+    if (h_root.kind() != JKind.object) {
+        return err(KnotError.of(.invalid_header, "JWS header must be a JSON object"));
+    }
+    if (h_root.get("crit").kind() != JKind.missing) {
+        return err(KnotError.of(.critical_header_unsupported, "unsupported critical JWS header extension"));
+    }
+    var alg_str: StringView = "";
+    if let a = h_root.get("alg").as_str() {
+        alg_str = a;
+    } else {
+        return err(KnotError.of(.unsupported_algorithm, "JWS header missing string 'alg'"));
+    }
+    if (alg_str.eq_ignore_ascii_case("none")) {
+        return err(KnotError.of(.unsupported_algorithm, "JWS algorithm 'none' is prohibited"));
+    }
+    var alg = JwsAlg.hs256;
+    if let parsed = JwsAlg.parse(alg_str) {
+        alg = parsed;
+    } else {
+        return err(KnotError.of(.unsupported_algorithm, "unsupported JWS algorithm"));
+    }
+    let kid_node = h_root.get("kid");
+    var kid_out: String? = null;
+    if (kid_node.kind() != JKind.missing) {
+        if let ks = kid_node.as_str() {
+            kid_out = String.from(ks);
+        } else {
+            return err(KnotError.of(.invalid_header, "JWS 'kid' header must be a string"));
+        }
+    }
+    let typ_node = h_root.get("typ");
+    var typ_out: String? = null;
+    if (typ_node.kind() != JKind.missing) {
+        if let ts = typ_node.as_str() {
+            typ_out = String.from(ts);
+        } else {
+            return err(KnotError.of(.invalid_header, "JWS 'typ' header must be a string"));
+        }
+    }
+    return ok(
+        JwsHeader {
+            alg: alg,
+            kid: move kid_out,
+            typ: move typ_out,
+        }
+    );
+}
+
+/// Decodes a compact JWS (`header.payload.signature`) without verifying the signature.
+pub fn decode_jws_unverified(token: StringView, max_bytes: usize): DecodedJws fails KnotError {
+    if (token.byte_len() == 0) {
+        return err(KnotError.of(.invalid_token, "empty JWS token"));
+    }
+    if (max_bytes > 0 && token.byte_len() > max_bytes) {
+        return err(KnotError.of(.token_too_large, "JWS exceeds maximum allowed byte length"));
+    }
+    var segs: (StringView, StringView, StringView) = ("", "", "");
+    if let s = split_compact_jws(token) {
+        segs = s;
+    } else {
+        return err(KnotError.of(.invalid_token, "malformed compact JWS structure"));
+    }
+    let h_bytes = match base64::decode_url_nopad(segs.0) {
+        ok(v) => move v,
+        // ignore: mapped to KnotError.invalid_header
+        err(_) => { return err(KnotError.of(.invalid_header, "invalid Base64URL encoding in JWS header")); },
+    };
+    let h_sv = match String.from_utf8(move h_bytes) {
+        ok(s) => move s,
+        // ignore: mapped to KnotError.invalid_header
+        err(_) => { return err(KnotError.of(.invalid_header, "JWS header is not valid UTF-8")); },
+    };
+    let header = try parse_jws_header(h_sv.view());
+
+    let payload = match base64::decode_url_nopad(segs.1) {
+        ok(v) => move v,
+        // ignore: mapped to KnotError.invalid_payload
+        err(_) => { return err(KnotError.of(.invalid_payload, "invalid Base64URL encoding in JWS payload")); },
+    };
+    let signature = match base64::decode_url_nopad(segs.2) {
+        ok(v) => move v,
+        // ignore: mapped to KnotError.invalid_signature
+        err(_) => { return err(KnotError.of(.invalid_signature, "invalid Base64URL encoding in JWS signature")); },
+    };
+
+    let signing_len = segs.0.byte_len() + 1 + segs.1.byte_len();
+    var signing_input = ArrayList<u8>.with_capacity(signing_len);
+    signing_input.extend_from_slice(token.bytes()[0..signing_len]);
+
+    return ok(
+        DecodedJws {
+            header: move header,
+            signing_input: move signing_input,
+            payload: move payload,
+            signature: move signature,
+        }
+    );
+}
+
+test "jws hs256 eddsa roundtrip and tamper" {
+    let secret = "0123456789abcdef0123456789abcdef".bytes();
+    let signer = match SigningKey.hs256("k1", secret) {
+        ok(s) => move s,
+        // ignore: test fails on unexpected key error
+        err(_) => { assert(false); return; },
+    };
+    let tok = match signer.sign_compact("JWT", "{\"sub\":\"u1\"}".bytes()) {
+        ok(t) => move t,
+        // ignore: test fails on unexpected sign error
+        err(_) => { assert(false); return; },
+    };
+    let dec = match decode_jws_unverified(tok.view(), 4096) {
+        ok(d) => move d,
+        // ignore: test fails on unexpected decode error
+        err(_) => { assert(false); return; },
+    };
+    assert(dec.header.alg == JwsAlg.hs256);
+    assert(signer.verify_key().verify_signature(dec.signing_input.as_slice(), dec.signature.as_slice()));
+
+    var bad_sig = ArrayList<u8>.with_capacity(dec.signature.len());
+    bad_sig.extend_from_slice(dec.signature.as_slice());
+    bad_sig[0] = bad_sig[0] ^ 0xFF;
+    assert(!signer.verify_key().verify_signature(dec.signing_input.as_slice(), bad_sig.as_slice()));
+}

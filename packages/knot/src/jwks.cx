@@ -1,0 +1,465 @@
+/// JWK / JWKS (`RFC 7517`) parsing, `kid` lookup, and rotated key cache (`JwksCache`).
+module jwks;
+
+import error::KnotError;
+import jws::JwsAlg;
+import jws::VerifyKey;
+import jwt::JwtKeyEntry;
+import std::collection::ArrayList;
+import std::crypto::ecdsa;
+import std::crypto::ed25519;
+import std::crypto::rsa;
+import std::encoding::base64;
+import std::json::document as jdoc;
+import std::json::document::Kind as JKind;
+import std::json::document::Value;
+import std::string::String;
+import std::string::StringView;
+import std::sync::Mutex;
+import std::time::duration::Duration;
+
+/// Parsed JWK entry binding optional metadata (`kid`, `use`, `alg`) to an algorithm-pinned `VerifyKey`.
+pub struct JwkEntry {
+    pub kid: String?;
+    pub kty: String;
+    pub key_use: String?;
+    pub key: VerifyKey;
+}
+
+/// Clones `self` in O(1) for key lookup or export.
+pub fn JwkEntry.clone(self: &Self): Self {
+    let kid_c: String? = if let k = &self.kid { String.from((*k).view()) } else { null };
+    let use_c: String? = if let u = &self.key_use { String.from((*u).view()) } else { null };
+    return JwkEntry {
+        kid: move kid_c,
+        kty: String.from(self.kty.view()),
+        key_use: move use_c,
+        key: self.key.clone(),
+    };
+}
+
+fn parse_jwk_value(node: &Value): JwkEntry fails KnotError {
+    if (node.kind() != JKind.object) {
+        return err(KnotError.of(.invalid_jwks, "JWK entry must be a JSON object"));
+    }
+    var kty = "";
+    if let k = node.get("kty").as_str() {
+        kty = k;
+    } else {
+        return err(KnotError.of(.invalid_jwks, "JWK missing string 'kty'"));
+    }
+    if (kty == "oct") {
+        return err(KnotError.of(.invalid_jwks, "symmetric 'oct' keys are not permitted in public JWKS"));
+    }
+
+    var kid_opt: String? = null;
+    let kid_node = node.get("kid");
+    if (kid_node.kind() != JKind.missing) {
+        if let ks = kid_node.as_str() {
+            kid_opt = String.from(ks);
+        } else {
+            return err(KnotError.of(.invalid_jwks, "JWK 'kid' must be a string"));
+        }
+    }
+
+    var use_opt: String? = null;
+    let use_node = node.get("use");
+    if (use_node.kind() != JKind.missing) {
+        if let us = use_node.as_str() {
+            use_opt = String.from(us);
+        } else {
+            return err(KnotError.of(.invalid_jwks, "JWK 'use' must be a string"));
+        }
+    }
+
+    var alg_opt: JwsAlg? = null;
+    let alg_node = node.get("alg");
+    if (alg_node.kind() != JKind.missing) {
+        var alg_sv = "";
+        if let s = alg_node.as_str() {
+            alg_sv = s;
+        } else {
+            return err(KnotError.of(.invalid_jwks, "JWK 'alg' must be a string"));
+        }
+        if (alg_sv.eq_ignore_ascii_case("none")) {
+            return err(KnotError.of(.unsupported_algorithm, "JWK 'alg' cannot be 'none'"));
+        }
+        if let parsed_alg = JwsAlg.parse(alg_sv) {
+            alg_opt = parsed_alg;
+        } else {
+            return err(KnotError.of(.unsupported_algorithm, "unsupported JWK 'alg'"));
+        }
+    }
+
+    if (kty == "OKP") {
+        var crv = "";
+        if let s = node.get("crv").as_str() {
+            crv = s;
+        } else {
+            return err(KnotError.of(.invalid_jwks, "OKP JWK missing 'crv'"));
+        }
+        if (crv != "Ed25519") {
+            return err(KnotError.of(.unsupported_algorithm, "unsupported OKP curve; only Ed25519 is supported"));
+        }
+        if let a = alg_opt {
+            if (a != .eddsa) {
+                return err(KnotError.of(.algorithm_mismatch, "OKP Ed25519 JWK cannot declare non-EdDSA alg"));
+            }
+        }
+        var x_b64 = "";
+        if let s = node.get("x").as_str() {
+            x_b64 = s;
+        } else {
+            return err(KnotError.of(.invalid_jwks, "OKP JWK missing 'x' coordinate"));
+        }
+        let x_bytes = match base64::decode_url_nopad(x_b64) {
+            ok(v) => move v,
+            // ignore: mapped to KnotError.invalid_jwks
+            err(_) => { return err(KnotError.of(.invalid_jwks, "OKP JWK invalid base64url 'x'")); },
+        };
+        if (x_bytes.len() != 32) {
+            return err(KnotError.of(.invalid_key, "Ed25519 JWK 'x' must decode to 32 bytes"));
+        }
+        var raw32: u8[32] = [0; 32];
+        for (i in 0 as usize..32 as usize) {
+            raw32[i] = x_bytes[i];
+        }
+        let vk = ed25519::VerifyingKey.from_bytes(&raw32);
+        return ok(
+            JwkEntry {
+                kid: move kid_opt,
+                kty: String.from(kty),
+                key_use: move use_opt,
+                key: VerifyKey.ed25519(vk),
+            }
+        );
+    }
+
+    if (kty == "EC") {
+        var crv = "";
+        if let s = node.get("crv").as_str() {
+            crv = s;
+        } else {
+            return err(KnotError.of(.invalid_jwks, "EC JWK missing 'crv'"));
+        }
+        if (crv != "P-256") {
+            return err(KnotError.of(.unsupported_algorithm, "unsupported EC curve; only P-256 is supported"));
+        }
+        if let a = alg_opt {
+            if (a != .es256) {
+                return err(KnotError.of(.algorithm_mismatch, "P-256 JWK cannot declare non-ES256 alg"));
+            }
+        }
+        var x_b64 = "";
+        if let s = node.get("x").as_str() {
+            x_b64 = s;
+        } else {
+            return err(KnotError.of(.invalid_jwks, "EC JWK missing 'x'"));
+        }
+        var y_b64 = "";
+        if let s = node.get("y").as_str() {
+            y_b64 = s;
+        } else {
+            return err(KnotError.of(.invalid_jwks, "EC JWK missing 'y'"));
+        }
+        let x_bytes = match base64::decode_url_nopad(x_b64) {
+            ok(v) => move v,
+            // ignore: mapped to KnotError.invalid_jwks
+            err(_) => { return err(KnotError.of(.invalid_jwks, "EC JWK invalid base64url 'x'")); },
+        };
+        let y_bytes = match base64::decode_url_nopad(y_b64) {
+            ok(v) => move v,
+            // ignore: mapped to KnotError.invalid_jwks
+            err(_) => { return err(KnotError.of(.invalid_jwks, "EC JWK invalid base64url 'y'")); },
+        };
+        let pk = match ecdsa::P256PublicKey.from_coordinates(x_bytes.as_slice(), y_bytes.as_slice()) {
+            ok(p) => move p,
+            // ignore: mapped to KnotError.invalid_key
+            err(_) => { return err(KnotError.of(.invalid_key, "invalid P-256 public coordinates in JWK")); },
+        };
+        return ok(
+            JwkEntry {
+                kid: move kid_opt,
+                kty: String.from(kty),
+                key_use: move use_opt,
+                key: VerifyKey.p256(move pk),
+            }
+        );
+    }
+
+    if (kty == "RSA") {
+        var rsa_alg = JwsAlg.rs256;
+        if let a = alg_opt {
+            if (a != .rs256 && a != .rs384 && a != .rs512) {
+                return err(KnotError.of(.algorithm_mismatch, "RSA JWK cannot declare non-RSA alg"));
+            }
+            rsa_alg = a;
+        }
+        var n_b64 = "";
+        if let s = node.get("n").as_str() {
+            n_b64 = s;
+        } else {
+            return err(KnotError.of(.invalid_jwks, "RSA JWK missing 'n' modulus"));
+        }
+        var e_b64 = "";
+        if let s = node.get("e").as_str() {
+            e_b64 = s;
+        } else {
+            return err(KnotError.of(.invalid_jwks, "RSA JWK missing 'e' exponent"));
+        }
+        let n_bytes = match base64::decode_url_nopad(n_b64) {
+            ok(v) => move v,
+            // ignore: mapped to KnotError.invalid_jwks
+            err(_) => { return err(KnotError.of(.invalid_jwks, "RSA JWK invalid base64url 'n'")); },
+        };
+        let e_bytes = match base64::decode_url_nopad(e_b64) {
+            ok(v) => move v,
+            // ignore: mapped to KnotError.invalid_jwks
+            err(_) => { return err(KnotError.of(.invalid_jwks, "RSA JWK invalid base64url 'e'")); },
+        };
+        let rk = match rsa::RsaPublicKey.from_components(n_bytes.as_slice(), e_bytes.as_slice()) {
+            ok(p) => move p,
+            // ignore: mapped to KnotError.invalid_key
+            err(_) => { return err(KnotError.of(.invalid_key, "invalid RSA modulus/exponent in JWK")); },
+        };
+        let vk = try VerifyKey.rsa(rsa_alg, move rk);
+        return ok(
+            JwkEntry {
+                kid: move kid_opt,
+                kty: String.from(kty),
+                key_use: move use_opt,
+                key: move vk,
+            }
+        );
+    }
+
+    return err(KnotError.of(.invalid_jwks, "unsupported JWK 'kty'"));
+}
+
+/// Parses a single public JWK JSON document.
+pub fn parse_jwk(json: StringView): JwkEntry fails KnotError {
+    let doc = match jdoc::parse(json) {
+        ok(d) => move d,
+        // ignore: mapped to KnotError.invalid_jwks
+        err(_) => { return err(KnotError.of(.invalid_jwks, "JWK is not valid JSON")); },
+    };
+    let root = doc.root();
+    return parse_jwk_value(&root);
+}
+
+/// Parsed JSON Web Key Set (`RFC 7517` §5).
+pub struct Jwks {
+    pub keys: ArrayList<JwkEntry>;
+}
+
+/// Empty `Jwks`.
+pub fn Jwks.empty(): Self {
+    return Jwks { keys: ArrayList<JwkEntry>.new() };
+}
+
+/// Parses a JWKS JSON object (`{"keys": [...]}`). Rejects non-signature (`use != "sig"`) entries cleanly by skipping `"enc"` keys.
+pub fn Jwks.from_json(json: StringView): Self fails KnotError {
+    let doc = match jdoc::parse(json) {
+        ok(d) => move d,
+        // ignore: mapped to KnotError.invalid_jwks
+        err(_) => { return err(KnotError.of(.invalid_jwks, "JWKS is not valid JSON")); },
+    };
+    let root = doc.root();
+    if (root.kind() != JKind.object) {
+        return err(KnotError.of(.invalid_jwks, "JWKS document must be a JSON object"));
+    }
+    let keys_node = root.get("keys");
+    if (keys_node.kind() != JKind.array) {
+        return err(KnotError.of(.invalid_jwks, "JWKS document missing 'keys' array"));
+    }
+    var out = ArrayList<JwkEntry>.new();
+    for (item in keys_node.items()) {
+        // RFC 7517 §4.2: skip encryption-only keys (`"use": "enc"`).
+        if let u = item.get("use").as_str() {
+            if (u != "sig") {
+                continue;
+            }
+        }
+        let parsed = try parse_jwk_value(&item);
+        out.push(move parsed);
+    }
+    return ok(Jwks { keys: move out });
+}
+
+/// Deeply clones this JWKS in O(n) via O(1) key handle sharing.
+pub fn Jwks.clone(self: &Self): Self {
+    var out = ArrayList<JwkEntry>.with_capacity(self.keys.len());
+    for (i in 0..self.keys.len()) {
+        out.push(self.keys[i].clone());
+    }
+    return Jwks { keys: move out };
+}
+
+/// Number of signature-capable keys in this JWKS.
+pub fn Jwks.len(self: &Self): usize {
+    return self.keys.len();
+}
+
+/// Finds a verifying key matching `(kid, alg)`.
+/// When `kid` is non-null, requires exact `kid` match; when `kid` is null, selects only an un-kidded matching key or single-key set match.
+pub fn Jwks.find(self: &Self, kid: StringView?, alg: JwsAlg): VerifyKey? {
+    if let want_kid = kid {
+        for (i in 0..self.keys.len()) {
+            let e = &self.keys[i];
+            if (e.key.alg() != alg) {
+                continue;
+            }
+            if let ek = &e.kid {
+                if ((*ek).view() == want_kid) {
+                    return e.key.clone();
+                }
+            }
+        }
+        return null;
+    }
+
+    var candidate_idx: usize? = null;
+    var matches: usize = 0;
+    for (i in 0..self.keys.len()) {
+        let e = &self.keys[i];
+        if (e.key.alg() == alg) {
+            if (e.kid == null) {
+                return e.key.clone();
+            }
+            candidate_idx = i;
+            matches += 1;
+        }
+    }
+    if (matches == 1) {
+        if let idx = candidate_idx {
+            return self.keys[idx].key.clone();
+        }
+    }
+    return null;
+}
+
+/// Exports entries into `JwtKeyEntry` list for `JwtVerifyOptions`.
+pub fn Jwks.to_key_entries(self: &Self): ArrayList<JwtKeyEntry> {
+    var out = ArrayList<JwtKeyEntry>.with_capacity(self.keys.len());
+    for (i in 0..self.keys.len()) {
+        let e = &self.keys[i];
+        out.push(
+            JwtKeyEntry {
+                kid: if let k = &e.kid { String.from((*k).view()) } else { null },
+                key: e.key.clone(),
+            }
+        );
+    }
+    return move out;
+}
+
+/// Thread-safe rotated JWKS cache tracking TTL freshness and miss-triggered refresh cooldown.
+struct JwksCacheState {
+    jwks: Jwks;
+    fetched_at: i64?;
+    last_refresh_attempt: i64?;
+}
+
+/// Thread-safe rotated JWKS cache suitable for sharing across worker threads and `JwtVerifyOptions.with_key_resolver`.
+pub struct JwksCache {
+    ttl_secs: u64;
+    min_refresh_secs: u64;
+    state: Mutex<JwksCacheState>;
+}
+
+/// Creates an empty `JwksCache` with cache TTL `ttl` and `min_refresh_interval` rate limit on `kid` misses.
+pub fn JwksCache.new(ttl: Duration, min_refresh_interval: Duration): Self {
+    return JwksCache {
+        ttl_secs: ttl.as_secs(),
+        min_refresh_secs: min_refresh_interval.as_secs(),
+        state: Mutex<JwksCacheState>.new(
+            JwksCacheState {
+                jwks: Jwks.empty(),
+                fetched_at: null,
+                last_refresh_attempt: null,
+            }
+        ),
+    };
+}
+
+/// Replaces cached JWKS snapshot with `jwks` fetched at `now_unix`.
+pub fn JwksCache.update(self: &Self, jwks: Jwks, now_unix: i64) {
+    var g = self.state.lock();
+    let st = g.get_mut();
+    st.jwks = move jwks;
+    st.fetched_at = now_unix;
+    st.last_refresh_attempt = now_unix;
+}
+
+/// Parses `json` into a `Jwks` and updates the cache at `now_unix`.
+pub fn JwksCache.update_from_json(self: &Self, json: StringView, now_unix: i64) fails KnotError {
+    let parsed = try Jwks.from_json(json);
+    self.update(move parsed, now_unix);
+    return ok();
+}
+
+/// Returns `true` when the cache has never been populated or its TTL expired at `now_unix`.
+pub fn JwksCache.is_stale(self: &Self, now_unix: i64): bool {
+    let g = self.state.lock();
+    let st = g.get();
+    if let fetched = st.fetched_at {
+        return (now_unix as i128) - (fetched as i128) >= (self.ttl_secs as i128);
+    }
+    return true;
+}
+
+/// Returns `true` when an unknown `kid` miss should trigger a refresh at `now_unix` (respecting `min_refresh_secs` cooldown)
+/// and records the refresh attempt timestamp to prevent stampedes.
+pub fn JwksCache.try_begin_refresh(self: &Self, now_unix: i64): bool {
+    var g = self.state.lock();
+    let st = g.get_mut();
+    if let last = st.last_refresh_attempt {
+        if ((now_unix as i128) - (last as i128) < (self.min_refresh_secs as i128)) {
+            return false;
+        }
+    }
+    st.last_refresh_attempt = now_unix;
+    return true;
+}
+
+/// Looks up `(kid, alg)` if the cache is populated and not expired at `now_unix`.
+pub fn JwksCache.lookup_at(self: &Self, kid: StringView?, alg: JwsAlg, now_unix: i64): VerifyKey? {
+    let g = self.state.lock();
+    let st = g.get();
+    if let fetched = st.fetched_at {
+        if ((now_unix as i128) - (fetched as i128) >= (self.ttl_secs as i128)) {
+            return null;
+        }
+        return st.jwks.find(kid, alg);
+    }
+    return null;
+}
+
+/// Looks up `(kid, alg)` from currently cached keys regardless of TTL expiry (fallback lookup).
+pub fn JwksCache.lookup_cached(self: &Self, kid: StringView?, alg: JwsAlg): VerifyKey? {
+    let g = self.state.lock();
+    return g.get().jwks.find(kid, alg);
+}
+
+test "jwks okp and cache rotation" {
+    let jwks_json = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"kid\":\"k1\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}";
+    let set = match Jwks.from_json(jwks_json) {
+        ok(s) => move s,
+        // ignore: test fails on unexpected parse error
+        err(_) => { assert(false); return; },
+    };
+    assert(set.len() == 1);
+    assert(set.find("k1", .eddsa) != null);
+    assert(set.find("k1", .es256) == null);
+    assert(set.find("missing", .eddsa) == null);
+
+    let cache = JwksCache.new(Duration.from_secs(300), Duration.from_secs(30));
+    assert(cache.is_stale(1000));
+    cache.update(move set, 1000);
+    assert(!cache.is_stale(1200));
+    assert(cache.is_stale(1300));
+    assert(cache.lookup_at("k1", .eddsa, 1200) != null);
+    assert(cache.lookup_at("k1", .eddsa, 1300) == null);
+    assert(!cache.try_begin_refresh(1010));
+    assert(cache.try_begin_refresh(1030));
+}
