@@ -136,6 +136,59 @@ def main() -> int:
         failed += 0 if ok else 1
         print(f"[test]   {'ok  ' if ok else 'FAIL'} clynx test")
 
+    for ex in ("launcher", "cli", "server"):
+        ex_dir = syn_root / "examples" / ex
+        for t in ("windows-x64", "linux-x64"):
+            p = subprocess.run([clynx, "check", "--target", t, "--color=never"], cwd=ex_dir,
+                               capture_output=True, text=True)
+            ok = p.returncode == 0
+            failed += 0 if ok else 1
+            print(f"[example] {'ok  ' if ok else 'FAIL'} examples/{ex} {t}")
+            if not ok:
+                print(p.stdout + p.stderr)
+
+    if not args.no_test:
+        for ex in ("launcher", "cli"):
+            ex_dir = syn_root / "examples" / ex
+            p = subprocess.run([clynx, "run", "--color=never"], cwd=ex_dir, capture_output=True, text=True)
+            ok = p.returncode == 0
+            failed += 0 if ok else 1
+            print(f"[example-run] {'ok  ' if ok else 'FAIL'} examples/{ex}")
+            if not ok:
+                print(p.stdout + p.stderr)
+
+        srv_dir = syn_root / "examples" / "server"
+        bp = subprocess.run([clynx, "build", "--color=never"], cwd=srv_dir, capture_output=True, text=True)
+        if bp.returncode != 0:
+            failed += 1
+            print(f"[example-build] FAIL examples/server\n{bp.stdout}{bp.stderr}")
+        else:
+            exe_name = "syn_server_example" + (".exe" if os.name == "nt" else "")
+            srv_exe = srv_dir / ".clynx" / "build" / "dev" / exe_name
+            with tempfile.TemporaryDirectory(prefix="syn-srv-") as td:
+                tdp = Path(td)
+                p_miss = subprocess.run(
+                    [str(srv_exe), "--credentials-dir", str(tdp)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                lines = [ln for ln in (p_miss.stderr or "").splitlines() if ln.strip()]
+                ok_miss = (p_miss.returncode != 0) and (len(lines) == 1) and ("registration-token" in lines[0])
+                failed += 0 if ok_miss else 1
+                print(f"[example-run] {'ok  ' if ok_miss else 'FAIL'} examples/server missing-token")
+                if not ok_miss:
+                    print(f"rc={p_miss.returncode} stderr={p_miss.stderr!r}")
+
+                (tdp / "registration-token").write_bytes(b"srv-reg-tok\n")
+                p_ok = subprocess.run(
+                    [str(srv_exe), f"--credentials-dir={tdp}"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                ok_hit = (p_ok.returncode == 0)
+                failed += 0 if ok_hit else 1
+                print(f"[example-run] {'ok  ' if ok_hit else 'FAIL'} examples/server present-token")
+                if not ok_hit:
+                    print(p_ok.stdout + p_ok.stderr)
+
     print(f"[syn] {'PASS' if failed == 0 else f'FAIL ({failed})'}")
     return 0 if failed == 0 else 1
 

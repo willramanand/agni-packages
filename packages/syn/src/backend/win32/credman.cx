@@ -26,6 +26,8 @@ import std::atomic::Atomic;
 import std::env;
 @build::test
 import std::io::stdio;
+@build::test
+import std::thread;
 
 // ---- Win32 ABI (wincred.h) ----------------------------------------------------------------
 
@@ -642,47 +644,27 @@ fn read_shape(v: Slice<u8>): u8 {
     return shape;
 }
 
-// Raw Win32 threads for the atomicity test: `std::thread::start` / `scope` currently trip a cairn
-// compiler bug here (thread.cx E0102 "a bounded `&F` as `&Fn` in a generic instance"), so the
-// test drives CreateThread itself. The thread bodies never panic (they only count).
+// Concurrent writer + reader for the atomicity test via `std::thread::scope`.
 @build::test
-extern C fn CreateThread(
-    attributes: c_size,
-    stack: c_size,
-    start: extern C fn(void*): u32,
-    parameter: void*,
-    flags: u32,
-    id: u32*?
-): c_size;
-@build::test
-extern C fn WaitForSingleObject(handle: c_size, millis: u32): u32;
-@build::test
-extern C fn CloseHandle(handle: c_size): c_int;
+struct ReaderCounts {
+    torn: u64;
+    errors: u64;
+    absent: u64;
+    big: u64;
+    small: u64;
+}
 
-/// Shared by the test and both threads. The writer sets `done` after its last write; the reader
-/// keeps reading until then, so the two really overlap (CredReadW is much faster than CredWriteW).
 @build::test
-struct AtomicRun {
-    seed: u64;
-    done: Atomic<bool>;
+struct ReplaceStats {
     failed_writes: u64;
-    torn_reads: u64;
-    error_reads: u64;
-    absent_reads: u64;
-    big_reads: u64;
-    small_reads: u64;
+    reader: ReaderCounts;
 }
 
 @build::test
 const ATOMIC_WRITES: usize = 300;
 
 @build::test
-export C fn syn_credman_test_writer(parameter: void*): u32 {
-    let run = parameter.cast<AtomicRun>();
-    var seed: u64 = 0;
-    unsafe {
-        seed = (*run).seed;
-    }
+fn run_atomic_writer(seed: u64, done: &Atomic<bool>): u64 {
     let ns = namespace_for(seed);
     var big = ArrayList<u8>.new();
     big.resize(CRED_MAX_CREDENTIAL_BLOB_SIZE, 0xAA);
@@ -694,65 +676,44 @@ export C fn syn_credman_test_writer(parameter: void*): u32 {
         let chosen = if (i % 2 == 0) { big.as_slice() } else { tiny.as_slice() };
         match write_raw(ns.view(), "atomic", chosen, 0, CRED_PERSIST_LOCAL_MACHINE) {
             ok() => {},
-            err(e) => {
+            err(_e) => {
                 failed += 1;
             },
         }
         i += 1;
     }
-    unsafe {
-        (*run).failed_writes = failed;
-        (*run).done.store(true);
-    }
-    return 0;
+    done.store(true);
+    return failed;
 }
 
 @build::test
-export C fn syn_credman_test_reader(parameter: void*): u32 {
-    let run = parameter.cast<AtomicRun>();
-    var seed: u64 = 0;
-    unsafe {
-        seed = (*run).seed;
-    }
+fn run_atomic_reader(seed: u64, done: &Atomic<bool>): ReaderCounts {
     let ns = namespace_for(seed);
-    var torn: u64 = 0;
-    var errors: u64 = 0;
-    var absent: u64 = 0;
-    var big: u64 = 0;
-    var small: u64 = 0;
+    var counts = ReaderCounts { torn: 0, errors: 0, absent: 0, big: 0, small: 0 };
     var last = false;
     while (!last) {
-        unsafe {
-            last = (*run).done.load();
-        }
+        last = done.load();
         match read_unlocked(ns.view(), "atomic") {
             ok(found) => {
                 if let value = &found {
                     let shape = read_shape(value.expose());
                     if (shape == 1) {
-                        big += 1;
+                        counts.big += 1;
                     } else if (shape == 2) {
-                        small += 1;
+                        counts.small += 1;
                     } else {
-                        torn += 1;
+                        counts.torn += 1;
                     }
                 } else {
-                    absent += 1;
+                    counts.absent += 1;
                 }
             },
-            err(e) => {
-                errors += 1;
+            err(_e) => {
+                counts.errors += 1;
             },
         }
     }
-    unsafe {
-        (*run).torn_reads = torn;
-        (*run).error_reads = errors;
-        (*run).absent_reads = absent;
-        (*run).big_reads = big;
-        (*run).small_reads = small;
-    }
-    return 0;
+    return counts;
 }
 
 /// `SYN_TEST_STRICT_REPLACE=1` turns the replace test's absent-read count into an assert.
@@ -810,51 +771,34 @@ test "replace is atomic: a concurrent reader sees whole old or new bytes (design
             assert(false, "first put");
         },
     }
-    var run = AtomicRun {
-        seed: seed,
-        done: Atomic<bool>.new(false),
-        failed_writes: 0,
-        torn_reads: 0,
-        error_reads: 0,
-        absent_reads: 0,
-        big_reads: 0,
-        small_reads: 0,
-    };
-    var w: c_size = 0;
-    var r: c_size = 0;
-    unsafe {
-        let shared = (&raw mut run).cast<void>();
-        r = CreateThread(0, 0, syn_credman_test_reader, shared, 0, null);
-        w = CreateThread(0, 0, syn_credman_test_writer, shared, 0, null);
-        if (w == 0) {
-            run.done.store(true);
-        }
-        if (w != 0) {
-            WaitForSingleObject(w, 4294967295);
-            CloseHandle(w);
-        }
-        if (r != 0) {
-            WaitForSingleObject(r, 4294967295);
-            CloseHandle(r);
-        }
-    }
+    let done = Atomic<bool>.new(false);
+    let stats = thread::scope(fn(s: &thread::Scope): ReplaceStats {
+        let wh = s.start(fn(): u64 {
+            return run_atomic_writer(seed, &done);
+        });
+        let rh = s.start(fn(): ReaderCounts {
+            return run_atomic_reader(seed, &done);
+        });
+        let failed = (move wh).join();
+        let rc = (move rh).join();
+        return ReplaceStats { failed_writes: failed, reader: rc };
+    });
     let gone = match remove(ns.view(), "atomic") {
         ok(b) => b,
-        err(e) => false,
+        err(_e) => false,
     };
-    assert(w != 0 && r != 0, "both threads started");
-    assert(run.failed_writes == 0, "every replace succeeds");
-    assert(run.torn_reads == 0, "never a torn / mixed value");
-    assert(run.error_reads == 0, "never an error");
+    assert(stats.failed_writes == 0, "every replace succeeds");
+    assert(stats.reader.torn == 0, "never a torn / mixed value");
+    assert(stats.reader.errors == 0, "never an error");
     // Absent reads: counted and printed; asserted only in strict mode (quiet-machine runs). Seen
     // here during same-key replaces with no other Syn writer; cause unconfirmed (design §14).
     var line = String.from("syn replace test: absent reads = ");
-    push_decimal(&mut line, run.absent_reads);
+    push_decimal(&mut line, stats.reader.absent);
     discard stdio::println(line.view());
     if (strict_replace()) {
-        assert(run.absent_reads == 0, "never absent (SYN_TEST_STRICT_REPLACE=1)");
+        assert(stats.reader.absent == 0, "never absent (SYN_TEST_STRICT_REPLACE=1)");
     }
-    assert(run.big_reads > 0 && run.small_reads > 0, "the reader overlapped writes of both values");
+    assert(stats.reader.big > 0 && stats.reader.small > 0, "the reader overlapped writes of both values");
     assert(gone, "cleanup");
     assert(absent(ns.view(), "atomic"), "entry stays gone after remove");
 }

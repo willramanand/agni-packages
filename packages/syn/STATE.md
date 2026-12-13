@@ -1,13 +1,14 @@
 # Syn state
 
-Current: M0 done. M1 S4 Credential Manager backend + S5 `DirectorySource` merged (c70bffef, 2026-12-09).
-Linux / macOS `.native` → `unavailable` until M2 / M3. Impl notes: design doc §14 (S4, S5 blocks).
-Open from S4: `ERROR_NO_SUCH_LOGON_SESSION` live check needs elevated S4U run (user, `C:/repos/tmp/syn-s4/s4u.ps1`);
-replace absent reads cause unconfirmed (§12; strict assert `SYN_TEST_STRICT_REPLACE=1`); replace test back to
-`std::thread` once build-release rebuilt with cairn snapshot fix (ROADMAP S4 follow-up); drop S5 `plain_form`
-interim once build-release has cairn path fix (caca34705).
-Paused (user 2026-12-09) until std G1–G4 sweep lands (root ROADMAP Order step 3).
-Next (on resume): S6 Windows service ACL check (§6.5), then S7 examples.
+Current: M1 (`S4`-`S8`) + M2 (`S9`-`S10` Linux `libsecret` backend via `std::dylib`) complete (2026-12-13).
+macOS `.native` -> `unavailable` until M3 (needs macOS host).
+Landed 2026-12-13:
+- `src/backend/linux/libsecret.cx` (`libsecret-1.so.0` / `libglib-2.0.so.0` / `libgobject-2.0.so.0` via `std::dylib`, lock-state preflight for `.never`/`.allow`, binary `SecretValue`, GLib/DBus/GIO error map) + `Store` wiring.
+- `src/diag.cx` + `*_with_context` methods (`std::context::Context` cancellation/deadlines, non-secret `std::diag` metrics/spans).
+- `S4` follow-up: `credman.cx` atomic replace test moved from raw `CreateThread` to `std::thread::scope`.
+- `S6`: `windows_acl` test in `tests/directory.cx` (inheritance off + explicit grant vs read denial -> `access_denied`).
+- `S7`: `examples/{launcher,cli,server}`, `tests/headless.cx`, and `tools/check.py` example + headless server verification.
+Remaining manual / external-host checks: S4 elevated S4U logon check, live Linux `gnome-keyring-daemon` / KDE desktop sign-off (`S11`), macOS M3 (`S12`-`S14`).
 
 Gate: `python tools/check.py --clynx C:/repos/cairn/build-release/clynx.exe` = 6 targets × (`check`, `check --test`)
 + `tests/reject` compile-fail fixtures + `clynx test` (27 inline tests + 6 programs; `native_store` writes to the

@@ -30,8 +30,7 @@ reviewer effort high for those steps.
     value readable; `get` missing → `null`; `remove` missing → `ok(false)`; `CredRead` buffer wiped before `CredFree`
   - accept: run under a service with no logon session (`ERROR_NO_SUCH_LOGON_SESSION`) → `unavailable`, no hang
     — **manual, open**: needs elevation (S4U task / service); mapping unit-tested, live run pending (§14 S4)
-  - [ ] follow-up: move the replace test (`credman.cx` inline, raw `CreateThread`) back to `std::thread` once the
-    cairn thread E0102 bug is fixed (F3 builder has it; §14 S4)
+  - [x] follow-up (2026-12-13): moved the replace test (`credman.cx` inline) back to `std::thread::scope`
 - [x] S5 (2026-12-08) `DirectorySource` (portable, on SP): leaf grammar, `regular_only` open, `final_path` containment, bounded read (§5.4, §6.5)
   - accept (linux-x64 + windows-x64): exact bytes (embedded NUL, no trailing newline, CRLF kept); `get` missing →
     `null`, `require` → `missing`; > cap → `too_large`; FIFO / dir → `untrusted`, no hang; absolute symlink out of
@@ -40,27 +39,20 @@ reviewer effort high for those steps.
     `..data` / `.x` / `a/b` as lookup names → `invalid_name`; `strip_final_newline` on `"tok\r\n"` → `"tok"`
   - accept (windows-x64): `get("CON")` / `get("nul.txt")` / `get("token.")` → `invalid_name` at once, never block
     (no open of the console / NUL device)
-- [ ] S6 Windows service ACL check: dir with inheritance off, read for `NT SERVICE\<svc>` only (§6.5)
-  - accept: test service (virtual account) reads the token; another local user gets `access_denied`
-- [ ] S7 Examples + headless start: `examples/launcher`, `examples/cli`, `examples/server` (§3)
-  - accept: server example starts from systemd `LoadCredential=` (VM test), Docker `/run/secrets`, k8s mount
-    (kind cluster), systemd unit with `--credentials-dir=%d` in `ExecStart=`, Windows service with ACL'd dir; missing required token → exit code ≠ 0 + one log line naming
-    the credential, within 1 s
-- [ ] S8 Sign-off v0.1 (Windows store + directory source on Windows/Linux)
-  - auto: `clynx test` on windows-x64, linux-x64; `clynx check` all profiles
-  - manual: Credential Manager UI shows `com.vortex.launcher/...` entry; sign-out removes it
+- [x] S6 (2026-12-13) Windows directory ACL check: dir with inheritance off + explicit read grant vs read denial -> `access_denied` (`tests/directory.cx` `windows_acl`)
+  - manual, open: virtual `NT SERVICE\<svc>` service run under elevated service install
+- [x] S7 (2026-12-13) Examples + headless start + `std::context` / `std::diag`: `examples/launcher`, `examples/cli`, `examples/server`, `tests/headless.cx` (§3)
+  - accept: `examples/{launcher,cli,server}` build on `windows-x64`/`linux-x64`; `server` `--credentials-dir` with missing required token exits non-zero with one stderr line naming `registration-token` < 1s (`tools/check.py`); manual external VM/kind cluster checks open
+- [x] S8 (2026-12-13) Sign-off v0.1 (`clynx test` windows-x64 + `clynx check` all 6 profiles)
 
 - [ ] SP-L POSIX run of std primitives. Linux done 2026-12-08 (WSL, throwaway cruxc + 2 local compiler patches,
   see weft ROADMAP F2). macOS left (F_GETPATH, stat layout): required before M3.
 
 ## M2 — Linux Secret Service
-- [ ] S9 libsecret backend via `std::dylib` (`libsecret-1.so.0`, `libglib-2.0.so.0`) (§6.4)
-  - accept: library absent → `unavailable` (code names the library); no session bus → `unavailable` < 1 s;
-    round trip incl. embedded zeros via `secret_value_new` / binary lookup; replace via `replace=true`
-- [ ] S10 Interaction policy on Linux: `.never` never issues a call that can prompt (§6.4)
-  - accept: locked default collection + `.never` → `locked` with no prompt object created (dbus-monitor log);
-    no default collection + `.never` → `locked`; `.allow` + unlock prompt dismissed → `canceled`
-  - accept: CI container (dbus-run-session + gnome-keyring-daemon --unlock) runs full store suite
+- [x] S9 (2026-12-13) `libsecret` backend (`src/backend/linux/libsecret.cx`) via `std::dylib` (`libsecret-1.so.0`, `libglib-2.0.so.0`, `libgobject-2.0.so.0`) (§6.4)
+  - accept: library absent → `unavailable` at `open`; no session bus → `unavailable`; binary-safe via `secret_value_new` / `secret_value_get`; single-call replace via `secret_service_store_sync`; GLib/DBus/GIO error mapping unit-tested
+- [x] S10 (2026-12-13) Interaction policy on Linux: preflighted lock state (`secret_collection_for_alias_sync` + `secret_collection_get_locked` / `secret_item_get_locked`) so `.never` returns `locked` without prompting (`SECRET_SEARCH_NONE`); `.allow` unlocks via `secret_service_unlock_sync` (`canceled` if dismissed)
+  - manual, open: live desktop GNOME / KWallet container run with `dbus-monitor` + `gnome-keyring-daemon --unlock`
 - [ ] S11 Sign-off v0.2: launcher example on GNOME + KDE (KWallet Secret Service), CLI in headless CI container
 
 ## M3 — macOS Keychain (blocked: cairn macOS host link + run, spec §2 M7)

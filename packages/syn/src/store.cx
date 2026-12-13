@@ -1,17 +1,63 @@
 // Store, StoreOptions, Interaction, Provider (design §3, §4.1, §4.2, §5.3).
 module store;
 
+@target::os("linux")
+import backend::linux::libsecret::LinuxBackend;
 import backend::memory::MemoryBackend;
 @target::os("windows")
 import backend::win32::credman;
+import diag;
 import error::Error;
 import error::ErrorKind;
 import name::key_ok;
 import name::namespace_ok;
 import secret::SecretBytes;
+import std::context::Context;
 import std::ops as ops;
 import std::string::String;
 import std::string::StringView;
+
+@target::os("linux")
+struct NativeSlot {
+    inner: LinuxBackend?;
+}
+
+@target::os("linux")
+fn NativeSlot.empty(): Self {
+    return NativeSlot { inner: null };
+}
+
+@target::os("linux")
+fn NativeSlot.open(): Self fails Error {
+    let backend = try LinuxBackend.open();
+    return ok(NativeSlot { inner: move backend });
+}
+
+@target::os("windows")
+struct NativeSlot {}
+
+@target::os("windows")
+fn NativeSlot.empty(): Self {
+    return NativeSlot {};
+}
+
+@target::os("windows")
+fn NativeSlot.open(): Self fails Error {
+    return ok(NativeSlot {});
+}
+
+@target::os("macos")
+struct NativeSlot {}
+
+@target::os("macos")
+fn NativeSlot.empty(): Self {
+    return NativeSlot {};
+}
+
+@target::os("macos")
+fn NativeSlot.open(): Self fails Error {
+    return err(Error.of(ErrorKind.unavailable));
+}
 
 /// Largest value a store accepts, on every OS (Windows `CRED_MAX_CREDENTIAL_BLOB_SIZE`).
 /// Checked before any native call.
@@ -74,6 +120,8 @@ pub struct Store {
     provider: Provider;
     // Used by `.memory` only (empty map for `.native`).
     memory: MemoryBackend;
+    // Loaded native backend state (libsecret handles on Linux; empty on Windows/macOS).
+    native: NativeSlot;
 }
 
 /// Opens `namespace` in the native store with `Interaction.never`.
@@ -82,29 +130,49 @@ pub fn open(namespace: StringView): Store fails Error {
 }
 
 /// Opens `namespace` with `options`. Validates the namespace; never contacts a daemon and
-/// never prompts. `.native` = Windows Credential Manager on Windows; `unavailable` elsewhere
-/// until M2 (Linux) / M3 (macOS).
+/// never prompts. `.native` loads Windows Credential Manager (Windows) or `libsecret-1` (Linux);
+/// `unavailable` on macOS until M3.
 pub fn open_with(namespace: StringView, options: &StoreOptions): Store fails Error {
+    let prov = if (options.provider == Provider.memory) { "memory" } else { "native" };
+    let span = diag::start_span("store.open", prov);
     if (!namespace_ok(namespace.bytes())) {
-        return err(Error.of(ErrorKind.invalid_name));
+        let e = Error.of(ErrorKind.invalid_name);
+        diag::finish_err(move span, "store.open", prov, e);
+        return err(e);
     }
-    if (options.provider == Provider.native && !native_available()) {
-        return err(Error.of(ErrorKind.unavailable));
+    var native = NativeSlot.empty();
+    if (options.provider == Provider.native) {
+        if (!native_available()) {
+            let e = Error.of(ErrorKind.unavailable);
+            diag::finish_err(move span, "store.open", prov, e);
+            return err(e);
+        }
+        native = match NativeSlot.open() {
+            ok(s) => move s,
+            err(e) => {
+                diag::finish_err(move span, "store.open", prov, e);
+                return err(e);
+            },
+        };
     }
+    diag::finish_ok(move span, "store.open", prov, "ok");
     return ok(
         Store {
             ns: String.from(namespace),
             policy: options.interaction,
             provider: options.provider,
             memory: MemoryBackend.new(),
+            native: move native,
         }
     );
 }
 
-/// True on targets with a native backend. Windows: Credential Manager is part of the OS (advapi32
-/// is linked); a missing logon session shows on the first call (`unavailable`).
+/// True on targets with a native backend.
 fn native_available(): bool {
     @target::os("windows") {
+        return true;
+    }
+    @target::os("linux") {
         return true;
     }
     return false;
@@ -117,25 +185,27 @@ fn check_key(key: StringView) fails Error {
     return ok();
 }
 
-/// The stored value, or `null` when the entry is confirmed absent.
-pub fn Store.get(self: &Self, key: StringView): SecretBytes? fails Error {
-    try check_key(key);
+fn Store.provider_label(self: &Self): StringView {
+    return if (self.provider == Provider.memory) { "memory" } else { "native" };
+}
+
+fn Store.get_backend(self: &Self, key: StringView): SecretBytes? fails Error {
     if (self.provider == Provider.memory) {
         return ok(self.memory.get(key));
     }
     @target::os("windows") {
         return credman::get(self.ns.view(), key);
     }
+    @target::os("linux") {
+        if let b = &self.native.inner {
+            return b.get(self.ns.view(), key, self.policy == Interaction.allow, MAX_VALUE_LEN);
+        }
+        return err(Error.of(ErrorKind.unavailable));
+    }
     return err(Error.of(ErrorKind.unavailable));
 }
 
-/// Creates or replaces the entry with `value` (0..=`MAX_VALUE_LEN` bytes, any byte values).
-/// A failed `put` leaves the old value intact.
-pub fn Store.put(self: &Self, key: StringView, value: Slice<u8>) fails Error {
-    try check_key(key);
-    if (value.len() > MAX_VALUE_LEN) {
-        return err(Error.of(ErrorKind.too_large));
-    }
+fn Store.put_backend(self: &Self, key: StringView, value: Slice<u8>) fails Error {
     if (self.provider == Provider.memory) {
         self.memory.put(key, value);
         return ok();
@@ -143,19 +213,142 @@ pub fn Store.put(self: &Self, key: StringView, value: Slice<u8>) fails Error {
     @target::os("windows") {
         return credman::put(self.ns.view(), key, value);
     }
+    @target::os("linux") {
+        if let b = &self.native.inner {
+            return b.put(self.ns.view(), key, value, self.policy == Interaction.allow, MAX_VALUE_LEN);
+        }
+        return err(Error.of(ErrorKind.unavailable));
+    }
     return err(Error.of(ErrorKind.unavailable));
 }
 
-/// Deletes the entry. `true` = an entry was deleted, `false` = there was none (retry-safe).
-pub fn Store.remove(self: &Self, key: StringView): bool fails Error {
-    try check_key(key);
+fn Store.remove_backend(self: &Self, key: StringView): bool fails Error {
     if (self.provider == Provider.memory) {
         return ok(self.memory.remove(key));
     }
     @target::os("windows") {
         return credman::remove(self.ns.view(), key);
     }
+    @target::os("linux") {
+        if let b = &self.native.inner {
+            return b.remove(self.ns.view(), key, self.policy == Interaction.allow);
+        }
+        return err(Error.of(ErrorKind.unavailable));
+    }
     return err(Error.of(ErrorKind.unavailable));
+}
+
+/// The stored value, or `null` when the entry is confirmed absent.
+pub fn Store.get(self: &Self, key: StringView): SecretBytes? fails Error {
+    return self.get_with_context(&Context.none(), key);
+}
+
+/// Context-aware `get`: checks `ctx` for cancellation or expiry before hitting the backend.
+pub fn Store.get_with_context(self: &Self, ctx: &Context, key: StringView): SecretBytes? fails Error {
+    let prov = self.provider_label();
+    let span = diag::start_span("store.get", prov);
+    match diag::check_ctx(ctx) {
+        ok() => {},
+        err(e) => {
+            diag::finish_err(move span, "store.get", prov, e);
+            return err(e);
+        },
+    }
+    match check_key(key) {
+        ok() => {},
+        err(e) => {
+            diag::finish_err(move span, "store.get", prov, e);
+            return err(e);
+        },
+    }
+    match self.get_backend(key) {
+        ok(found) => {
+            let outcome = if (found == null) { "missing" } else { "ok" };
+            diag::finish_ok(move span, "store.get", prov, outcome);
+            return ok(move found);
+        },
+        err(e) => {
+            diag::finish_err(move span, "store.get", prov, e);
+            return err(e);
+        },
+    }
+}
+
+/// Creates or replaces the entry with `value` (0..=`MAX_VALUE_LEN` bytes, any byte values).
+/// A failed `put` leaves the old value intact.
+pub fn Store.put(self: &Self, key: StringView, value: Slice<u8>) fails Error {
+    return self.put_with_context(&Context.none(), key, value);
+}
+
+/// Context-aware `put`: checks `ctx` for cancellation or expiry before hitting the backend.
+pub fn Store.put_with_context(self: &Self, ctx: &Context, key: StringView, value: Slice<u8>) fails Error {
+    let prov = self.provider_label();
+    let span = diag::start_span("store.put", prov);
+    match diag::check_ctx(ctx) {
+        ok() => {},
+        err(e) => {
+            diag::finish_err(move span, "store.put", prov, e);
+            return err(e);
+        },
+    }
+    match check_key(key) {
+        ok() => {},
+        err(e) => {
+            diag::finish_err(move span, "store.put", prov, e);
+            return err(e);
+        },
+    }
+    if (value.len() > MAX_VALUE_LEN) {
+        let e = Error.of(ErrorKind.too_large);
+        diag::finish_err(move span, "store.put", prov, e);
+        return err(e);
+    }
+    match self.put_backend(key, value) {
+        ok() => {
+            diag::finish_ok(move span, "store.put", prov, "ok");
+            return ok();
+        },
+        err(e) => {
+            diag::finish_err(move span, "store.put", prov, e);
+            return err(e);
+        },
+    }
+}
+
+/// Deletes the entry. `true` = an entry was deleted, `false` = there was none (retry-safe).
+pub fn Store.remove(self: &Self, key: StringView): bool fails Error {
+    return self.remove_with_context(&Context.none(), key);
+}
+
+/// Context-aware `remove`: checks `ctx` for cancellation or expiry before hitting the backend.
+pub fn Store.remove_with_context(self: &Self, ctx: &Context, key: StringView): bool fails Error {
+    let prov = self.provider_label();
+    let span = diag::start_span("store.remove", prov);
+    match diag::check_ctx(ctx) {
+        ok() => {},
+        err(e) => {
+            diag::finish_err(move span, "store.remove", prov, e);
+            return err(e);
+        },
+    }
+    match check_key(key) {
+        ok() => {},
+        err(e) => {
+            diag::finish_err(move span, "store.remove", prov, e);
+            return err(e);
+        },
+    }
+    match self.remove_backend(key) {
+        ok(removed) => {
+            let outcome = if (removed) { "ok" } else { "missing" };
+            diag::finish_ok(move span, "store.remove", prov, outcome);
+            return ok(removed);
+        },
+        err(e) => {
+            diag::finish_err(move span, "store.remove", prov, e);
+            return err(e);
+        },
+    }
 }
 
 /// The validated namespace.
