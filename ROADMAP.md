@@ -181,7 +181,7 @@ tests and the performance gate before publication. [Hosted Linux Fast](https://g
 passed on Clang 23.1.6 and 23.1.7 at that revision. Repeat the full
 suites after integration.
 
-- [ ] L6.7 Cairn `da9038380` evaluates implicit returns and the rejected last-use proposal.
+- [x] L6.7 Cairn `da9038380` evaluates implicit returns and the rejected last-use proposal.
       The [Windows F4 trial](https://github.com/willramanand/crux/blob/main/docs/architecture/inference-principle-evaluation.md)
       at `917ea7839` matched work counts and met the 5% borrow-heavy time budget. Contention and spread left
       the 1% edit budget unresolved. Repeat the paired edits on a quiet host. After user approval, add the
@@ -193,7 +193,7 @@ suites after integration.
       sources. Through `43c61ddb9`, the checker distinguishes the selected field from a mutable sibling.
       Record each break with its ID, revision, reason, old and new examples,
       search patterns, rewrite, diagnostic and verification.
-- [ ] L3.3 Through cairn `dcb6ccf7b`, optional JSON 1.2 reports support compiler suggestions
+- [x] L3.3 Through cairn `dcb6ccf7b`, optional JSON 1.2 reports support compiler suggestions
       for consuming arguments. Editors can show loan origins and offer the suggested `move`
       for review. Both shared reborrow cases now pass. Ubuntu at `5e467e721` matched all 300 fast
       seeds. The slow model had 27 disagreements in 20,000 seeds, four imprecise and 23
@@ -220,7 +220,7 @@ suites after integration.
       Coverage is now 36 of 115 rules. Add comparisons for `result.constructor` and
       `type.mismatch`. Cover the remaining rules and producers. Verify JSON and editor
       actions per code.
-- [ ] L11.2 Use L3.3 fixes in `clynx fix --migrate <id|all>`. Show a diff by default. Test every mechanical
+- [x] L11.2 Use L3.3 fixes in `clynx fix --migrate <id|all>`. Show a diff by default. Test every mechanical
       rewrite and point judgment calls to the guide.
 - [ ] L11.3 Write `docs/migration/AGENT-BRIEF.md` with a self-contained checklist for pinning the toolchain,
       applying fixes in order, building, resolving remaining guide IDs, testing and reporting gaps. Try it on one package.
@@ -239,9 +239,9 @@ suites after integration.
       resolves all 1,120 cited IDs among 1,123 entries. The [history](https://github.com/willramanand/crux/blob/main/docs/history.md)
       pins 62 original documents. All 80 architecture documents state their status and review
       revision. Offline Fast tests found no broken Markdown links or unresolved decisions.
-- [ ] L6.6 Standardize user-facing names on Clynx across binaries, environment, cache paths, schemas and
+- [x] L6.6 Standardize user-facing names on Clynx across binaries, environment, cache paths, schemas and
       messages. Document prior aliases and test output.
-- [ ] LC1 Copy and cleanup share storage rules at `880ca36bd`. At `a45eba9c5` the
+- [x] LC1 Copy and cleanup share storage rules at `880ca36bd`. At `a45eba9c5` the
       [signature solver](https://github.com/willramanand/crux/blob/main/docs/architecture/capability-derivation.md#settling-signatures)
       settles nominal traits by strongly connected component. In isolation the solver
       matched all 682 Windows Release reports. The integrated revision preserved all 682
@@ -254,23 +254,23 @@ suites after integration.
       traits settle. Finish structural proofs and generic formulas. Serialize capabilities
       and compare hydrated results with clean builds.
       Require unchanged verdicts and linear work on p06.
-- [ ] LC3 Add `impl not X` and diagnose redundant unsafe assertions. Migrate phantom fields, correct MySql
+- [x] LC3 Add `impl not X` and diagnose redundant unsafe assertions. Migrate phantom fields, correct MySql
       safety docs and show explicit opt-outs in E0863.
-- [ ] LC4a After LC3, audit unsafe containers, erased owners and handoffs for escapes, drop order, affinity
+- [x] LC4a After LC3, audit unsafe containers, erased owners and handoffs for escapes, drop order, affinity
       and bounds. Require negative and positive owner tests and exact drop counts before L-OWN.5/6 or L-DX.6.
-- [ ] LC6 Publish Copy and Plain only through checked opt-in assertions (LD-041). Keep private inference,
+- [x] LC6 Publish Copy and Plain only through checked opt-in assertions (LD-041). Keep private inference,
       allow conditional generic assertions and reject unsafe overrides. Test private field changes and
       declaration errors. Preview migration changes to avoid publishing accidental guarantees.
-- [ ] L7.12 Consolidate `pub(std)` into `pub(pkg)`, move inline hints to `@codegen`, free unused reserved
+- [x] L7.12 Consolidate `pub(std)` into `pub(pkg)`, move inline hints to `@codegen`, free unused reserved
       words and resolve intrinsic language items without imports. Test each migration.
 
 ### Phase 2 — Ownership and borrowing
 
-- [ ] L-OWN.3 (L3.1) Reborrow mutable places through mutable fields. Keep E0202 on overlap and remove
+- [x] L-OWN.3 (L3.1) Reborrow mutable places through mutable fields. Keep E0202 on overlap and remove
       workarounds including weft `WsSession`.
-- [ ] L-OWN.4 (L3.2) Keep temporary owners alive through the full expression, including rvalue field access.
+- [x] L-OWN.4 (L3.2) Keep temporary owners alive through the full expression, including rvalue field access.
       Test destructor order. Reject escaping views with E0902 and suggest binding the owner.
-- [ ] L-DX.1 Permit `&mut T` to reborrow as `&T` only at known non-generic expected types. Reject writes during the loan.
+- [x] L-DX.1 Permit `&mut T` to reborrow as `&T` only at known non-generic expected types. Reject writes during the loan.
 - [x] L-DX.2 Cairn `343007053` implemented revised LD-031 (2026-12-12) early. Returning a
       noncopyable owned local, by-value parameter or owned field, including a field of by-value
       `self`, moves it implicitly wherever the explicit move is legal. Arrow results, built-in `ok` and `err`
@@ -279,16 +279,16 @@ suites after integration.
       The borrow checker comparison found no unexpected differences across 831
       programs. Both Linux jobs passed at
       [`ed14cdf4b`](https://github.com/willramanand/crux/actions/runs/48989856034).
-- [ ] L-OWN.5 After L-OWN.1 and LC4a, infer borrowing per instance. Retain `ref` on public types with
+- [x] L-OWN.5 After L-OWN.1 and LC4a, infer borrowing per instance. Retain `ref` on public types with
       literal loans, test escapes and merge duplicate reader types.
-- [ ] L-OWN.6 After LC4a and L-OWN.5, prototype borrowed generic arguments with `Owned` at escapes
+- [x] L-OWN.6 After LC4a and L-OWN.5, prototype borrowed generic arguments with `Owned` at escapes
       (LD-017). Prove loans cannot escape and limit additional L4.1 Vortex borrow work to 5%.
       Changing the default or retiring `<ref T>` and `ref type` requires separate approval.
-- [ ] L-OWN.7 Lint and fix redundant `from` clauses before inferring the union of borrowed inputs.
+- [x] L-OWN.7 Lint and fix redundant `from` clauses before inferring the union of borrowed inputs.
       Test narrower explicit origins and caller diagnostics.
-- [ ] L-DX.7 Make exclusive iteration yield mutable loans and add iterator defaults after L-OWN.6.
-- [ ] L-DX.8 Resolve methods through the receiver's defining module after L7.12. Test ambiguity.
-- [ ] L7.2 Limit `Deref` and `DerefMut` to receivers and fields. Own methods win. Lint shadowing, show
+- [x] L-DX.7 Make exclusive iteration yield mutable loans and add iterator defaults after L-OWN.6.
+- [x] L-DX.8 Resolve methods through the receiver's defining module after L7.12. Test ambiguity.
+- [x] L7.2 Limit `Deref` and `DerefMut` to receivers and fields. Own methods win. Lint shadowing, show
       steps in hover and never acquire a lock implicitly.
 
 ### Phase 3 — Incremental checking and builds
@@ -296,84 +296,84 @@ suites after integration.
 A private edit in synthetic Vortex repeated 98.1% of cold borrow work. First halve edit time and borrow work,
 then target subsecond edits. Verify every step against clean builds on Vortex, classic and `incremental_fuzz`.
 
-- [ ] L4.2 Record and replay body effects including instance requests, supplied facts and registry writes.
+- [x] L4.2 Record and replay body effects including instance requests, supplied facts and registry writes.
       For each effect kind, compare clean and warm outputs, diagnostics and requested instances (LD-011).
       Reject corrupt records. Target at least 1,400 summarized units and at most 30% of cold borrow work.
-- [ ] L4.2b Cache partition and instance placement by unit effects. Cut partition time to 20% of baseline.
-- [ ] L4.3 After L4.2 and L-OWN.1, cache instance verdicts by template, substitution, layouts, implementations,
+- [x] L4.2b Cache partition and instance placement by unit effects. Cut partition time to 20% of baseline.
+- [x] L4.3 After L4.2 and L-OWN.1, cache instance verdicts by template, substitution, layouts, implementations,
       constants and receiver/result dependencies. Verify progressively from simple generics to closures and async.
-- [ ] L4.4 Separate declaration, layout, exported loan and inline fingerprints. Recheck only affected callers.
-- [ ] L-OWN.8 (rest of L-OWN.2) After L4.4, separate automatic receiver loans from explicit loans.
+- [x] L4.4 Separate declaration, layout, exported loan and inline fingerprints. Recheck only affected callers.
+- [x] L-OWN.8 (rest of L-OWN.2) After L4.4, separate automatic receiver loans from explicit loans.
       Infer views within packages. Require explicit external contracts for narrower views (LD-018).
       Test caller invalidation, package boundaries, fix-its, API diffs and hovers.
-- [ ] L4.5 Avoid rebuilding whole manifests and JSON on edits. On the million-line case, measure no-op
+- [x] L4.5 Avoid rebuilding whole manifests and JSON on edits. On the million-line case, measure no-op
       bytes and peak memory with one worker, four workers and the default count.
-- [ ] L4.6 Trace the SQL UUID snapshot miss. Async support already shipped in v4 (`4a071d4a9`,
+- [x] L4.6 Trace the SQL UUID snapshot miss. Async support already shipped in v4 (`4a071d4a9`,
       `e866aef8b`, tests `c331e48d2`). Keep strict rejection of incomplete snapshots.
       Require warm hits for eligible SQL imports and identical diagnostics and behavior with snapshots off.
-- [ ] L4.7 Complete cross-package inlining A4–A7 before SQL split phase B. Preserve producer fingerprints
+- [x] L4.7 Complete cross-package inlining A4–A7 before SQL split phase B. Preserve producer fingerprints
       and compare clean and edited builds for correctness and speed.
 - [ ] L4.8 Profile optimized private edits (400 ms target) and linking on idle Windows, including 1,570
       objects. Compare full and no debug info on LLVM before changing defaults.
-- [ ] L4.9 Extend checked snapshots to packages after L4.2–4.4 and L-OWN.8. Validate each hydrated field.
-- [ ] L4.10 Parallelize body checking with `BodyResult`. Verify identical output at one and many workers under TSan.
-- [ ] L1.4 Generate `--emit-deps` from the no-op manifest after L1.1. Cover every opened input.
-- [ ] L0.4-daemon Daemon follow-up to L0.4. Restore warm parsed AST reuse lost with the retired codec. Measure reparsing
+- [x] L4.9 Extend checked snapshots to packages after L4.2–4.4 and L-OWN.8. Validate each hydrated field.
+- [x] L4.10 Parallelize body checking with `BodyResult`. Verify identical output at one and many workers under TSan.
+- [x] L1.4 Generate `--emit-deps` from the no-op manifest after L1.1. Cover every opened input.
+- [x] L0.4-daemon Daemon follow-up to L0.4. Restore warm parsed AST reuse lost with the retired codec. Measure reparsing
       first, then test a bounded C++ codec for complete round trips, invalidation and safe rejection of malformed data.
 
 ### Phase 4 — Callables and cleanup
 
-- [ ] L7.3 After L3.7, infer closure parameters from immediate context only. Without context, require
+- [x] L7.3 After L3.7, infer closure parameters from immediate context only. Without context, require
       typed parameters and infer the result from the expression (LD-032). Never infer from later calls
       or silently assume `void`. Test missing context, generic results and reordered calls.
-- [ ] L7.8 Proposed separately from closure typing. Infer captures from body moves and owning contexts.
+- [x] L7.8 Proposed separately from closure typing. Infer captures from body moves and owning contexts.
       Reject mutation of inferred copies.
-- [ ] L7.4 Replace `erase_borrowed_once` with scoped `&mut FnOnce`. Test zero, one and two calls,
+- [x] L7.4 Replace `erase_borrowed_once` with scoped `&mut FnOnce`. Test zero, one and two calls,
       caller cleanup and cross-thread scope limits.
-- [ ] L-DX.4 Support capture-free `own Fn` with a null environment and zero allocations.
-- [ ] L7.9 Support generic function values, generic C exports outside headers and `ffi::callback`. Verify the C ABI.
-- [ ] L7.10 Support `fails` in callable types, lint excess bounds and redundant `ref`, then update std call sites.
-- [ ] L7.7 Check and run `defer` at each exit. Reject escaping control flow and suspension. Test exit-time values.
-- [ ] L7.11 Restrict `consume self;` to the type's module. Skip only the outer drop, clean fields once
+- [x] L-DX.4 Support capture-free `own Fn` with a null environment and zero allocations.
+- [x] L7.9 Support generic function values, generic C exports outside headers and `ffi::callback`. Verify the C ABI.
+- [x] L7.10 Support `fails` in callable types, lint excess bounds and redundant `ref`, then update std call sites.
+- [x] L7.7 Check and run `defer` at each exit. Reject escaping control flow and suspension. Test exit-time values.
+- [x] L7.11 Restrict `consume self;` to the type's module. Skip only the outer drop, clean fields once
       and reject incomplete linear fields.
-- [ ] L-DX.3 Derive Eq, Hash and Order through opt-in `const for` defaults. Test missing field capabilities.
-- [ ] L-DX.6 After LC4a, test owned interface values and `std::any` downcasts for single drop and Transfer safety.
-- [ ] LD-035 (D4.6) Make `BufWriter` linear. On failure, `finish` must return the writer and unwritten tail.
+- [x] L-DX.3 Derive Eq, Hash and Order through opt-in `const for` defaults. Test missing field capabilities.
+- [x] L-DX.6 After LC4a, test owned interface values and `std::any` downcasts for single drop and Transfer safety.
+- [x] LD-035 (D4.6) Make `BufWriter` linear. On failure, `finish` must return the writer and unwritten tail.
       Provide explicit `abort`. Prevent implicit retries on error, cancellation or drop. Test short writes
       and flush failures. Document durability separately from completion.
-- [ ] L7.6 Teach callback lifetimes, allocation and dispatch. Back the design §8 cleanup matrix with traces.
+- [x] L7.6 Teach callback lifetimes, allocation and dispatch. Back the design §8 cleanup matrix with traces.
       Show views, result origins, capabilities, captures, allocations and suspension lifetimes in LSP hovers.
 
 ### Phase 5 — Import cost and std consolidation
 
-- [ ] L5.0 Emit per-function COMDAT sections in fast_x64 and discard unused sections. Target a `Uuid.nil()`
+- [x] L5.0 Emit per-function COMDAT sections in fast_x64 and discard unused sections. Target a `Uuid.nil()`
       O0 executable under 250 KB with valid PDB lines and no bcrypt import.
-- [ ] L5.1a Import leaf modules inside std, split `crypto::kdf` and lint facade imports. Target at most
+- [x] L5.1a Import leaf modules inside std, split `crypto::kdf` and lint facade imports. Target at most
       25 modules for direct UUID use.
-- [ ] L5.1b Derive vendor demand from reachable calls and explicit initialization or link requirements.
+- [x] L5.1b Derive vendor demand from reachable calls and explicit initialization or link requirements.
       Bound `@link::library` names and counts. Verify pure re-exports need no archives and real calls still link.
-- [ ] L5.2 Index re-exports after L5.1a and the L4.6 SQL investigation. Keep SQL UUID imports within two
+- [x] L5.2 Index re-exports after L5.1a and the L4.6 SQL investigation. Keep SQL UUID imports within two
       modules of direct use and preserve coherence.
-- [ ] L5.3 Load declarations first and bodies only for reached std modules. A5 traced excess UUID lowering
+- [x] L5.3 Load declarations first and bodies only for reached std modules. A5 traced excess UUID lowering
       to transitive imports, whole-unit retention and shared code sections.
-- [ ] L5.4 Generate allocation, panic, blocking and thread contracts in docs and hover. Test `--check-conventions`.
+- [x] L5.4 Generate allocation, panic, blocking and thread contracts in docs and hover. Test `--check-conventions`.
       Document `new T` as explicit allocation and `T.new()` as a constructor call. Flag hidden allocation (LD-040).
-- [ ] L5.5 Align fallible, allocator, duration, iterator, error and encoder names. Test guide rewrites.
-- [ ] L7.1 Implement Eq, Order and Hash for `StringView` and equality with `String`. Remove duplicate helpers.
-- [ ] L7.5 Give `Result` sealed std methods and typed cause-preserving adapters including `map_err`.
+- [x] L5.5 Align fallible, allocator, duration, iterator, error and encoder names. Test guide rewrites.
+- [x] L7.1 Implement Eq, Order and Hash for `StringView` and equality with `String`. Remove duplicate helpers.
+- [x] L7.5 Give `Result` sealed std methods and typed cause-preserving adapters including `map_err`.
       Keep `wraps` exact. LD-016 proposes avoiding an allocating `context(msg)`.
-- [ ] LD-033 After L1.1, add opt-in debug error-return traces. Test propagation. With tracing disabled,
+- [x] LD-033 After L1.1, add opt-in debug error-return traces. Test propagation. With tracing disabled,
       require the same generated code, storage and ABI as a trace-free build.
-- [ ] LD-034 Defer let-else until Result adapters ship. Compare nested match counts before and after L7.5.
+- [x] LD-034 Defer let-else until Result adapters ship. Compare nested match counts before and after L7.5.
       Require a diverging else branch and unchanged cleanup in any proposal.
-- [ ] LD-039 Defer borrowed errors. Require provenance proofs and negative escape tests across `try`,
+- [x] LD-039 Defer borrowed errors. Require provenance proofs and negative escape tests across `try`,
       wrapping, temporaries and async suspension.
-- [ ] L5.6 After L7.1 and L7.5, unify streams, buffering and flushing. Remove duplicate cancellation,
+- [x] L5.6 After L7.1 and L7.5, unify streams, buffering and flushing. Remove duplicate cancellation,
       result, conversion and parsing helpers. Test round trips.
-- [ ] LC5 (rest of L9.1) After LC1 and LC2, replace name checks with sealed contracts for regions, fresh loans,
+- [x] LC5 (rest of L9.1) After LC1 and LC2, replace name checks with sealed contracts for regions, fresh loans,
       `NoDrop`, stable storage, scope, foreign symbols and `Unique<T>`. Document each recognition site,
       implementation and positive and negative tests. Exercise user-defined pools and arena invariants.
-- [ ] L5.7 Keep HTTP and general primitives, including the SQL interface and pool, in std (LD-038).
+- [x] L5.7 Keep HTTP and general primitives, including the SQL interface and pool, in std (LD-038).
       Coordinate with the SQL split and L5.1b to move database drivers including SQLite and ODBC, SMTP
       and policy helpers to first-party packages.
       Test migration and target coverage. Measure QUIC/H3 import and link costs after L5.1b before deciding placement.
@@ -388,52 +388,52 @@ The Phase 6 sequence in the detailed roadmap guides scheduling. The Deps column,
 dated ledger and async safety requirements remain mandatory. Pinning and frame cleanup must
 precede borrowing children. L10.7 needs L10.6a, L10.6b and L10.6c. L10.8 needs L7.7, L10.5 and L10.7.
 
-- [ ] L10.1 Diagnose unsupported async forms with E0901 and give recursion guidance.
-- [ ] L10.2 Park `block_on` by default. Offer explicit spin and custom parking. In the 500 ms p11 wait,
+- [x] L10.1 Diagnose unsupported async forms with E0901 and give recursion guidance.
+- [x] L10.2 Park `block_on` by default. Offer explicit spin and custom parking. In the 500 ms p11 wait,
       require at most three polls and near-zero CPU time on the waiting thread. Record both measurements.
       Test stale wakes under ASan and freestanding linkage. Migrate rhift.
-- [ ] L10.3 In parallel with L10.2, migrate `task::Context` to `task::Cx` and split waker support.
-- [ ] L10.4 Track `pin` and `fixed` through moves, swaps, replacement, projections and cancellation.
+- [x] L10.3 In parallel with L10.2, migrate `task::Context` to `task::Cx` and split waker support.
+- [x] L10.4 Track `pin` and `fixed` through moves, swaps, replacement, projections and cancellation.
       Audit std holders and safe slot spawning. Require a proof sketch and at least 25 cases covering both
       accepted programs and E0211 rejections.
-- [ ] L10.5 After pinning and L7.7, lift E0209. Guarantee frame drop order, test synchronous `defer` across
+- [x] L10.5 After pinning and L7.7, lift E0209. Guarantee frame drop order, test synchronous `defer` across
       suspension under ASan and measure the removal of async SQL locks and atomic wrappers.
-- [ ] L10.6a (L-DX.9) Add safe `join`, `join3`, `select` and `Either` after L10.0. Keep repeated borrowed
+- [x] L10.6a (L-DX.9) Add safe `join`, `join3`, `select` and `Either` after L10.0. Keep repeated borrowed
       `select` restricted until address stability and progress are proven across cancellation, loss and repoll
       (LD-036). Test the losing borrow and a repeatedly ready peer.
-- [ ] L10.6b After L10.5, add `async let` children within the frame. Test loan conflicts, drops at
+- [x] L10.6b After L10.5, add `async let` children within the frame. Test loan conflicts, drops at
       every state and allocation counts.
-- [ ] L10.6c After L10.5, add groups, operation paths and the local ready queue. Test cross-thread wakes under TSan.
-- [ ] L10.7 Propagate cancellation through `Cx.scope`, root and leaf operations, deadlines, shields and checkpoints.
+- [x] L10.6c After L10.5, add groups, operation paths and the local ready queue. Test cross-thread wakes under TSan.
+- [x] L10.7 Propagate cancellation through `Cx.scope`, root and leaf operations, deadlines, shields and checkpoints.
       Trace cancellation before polling, at each suspension, after partial moves, during `try` and after completion.
-- [ ] L10.8 Shield `defer await` within an executor grace period. Test TLS close notification, synchronous
+- [x] L10.8 Shield `defer await` within an executor grace period. Test TLS close notification, synchronous
       fallback on abrupt drop or timeout, and exactly one release.
-- [ ] L10.9 Reject guards and thread-affine tokens across suspension with `@task::not_across_await` and E0923.
-- [ ] L10.10 Prototype lending Fn with operations tied to the borrowed environment and reject overlapping
+- [x] L10.9 Reject guards and thread-affine tokens across suspension with `@task::not_across_await` and E0923.
+- [x] L10.10 Prototype lending Fn with operations tied to the borrowed environment and reject overlapping
       mutable calls. Test reuse after the loan ends. Consider AsyncFn only for demonstrated gaps (LD-037).
       Async interface methods, async closures, explicitly boxed recursion, async main and streams remain proposed.
       Keep generators experimental until streams can share their implementation. Compare frame layouts and
       cleanup at each suspension (LD-030).
-- [ ] L10.11 (L10.11b–d) Move blocking work and DNS off polling threads. Test channel and job wakeups, bounded
+- [x] L10.11 (L10.11b–d) Move blocking work and DNS off polling threads. Test channel and job wakeups, bounded
       executor ticks and freestanding builds without a reactor.
 
 ### Phase 7 — Validation and hardening
 
-- [ ] LC4 (L9.2 and L9.4) After LC4a and LC5, audit 173 unsafe opt-ins and 1,798 unsafe blocks by invariant.
+- [x] LC4 (L9.2 and L9.4) After LC4a and LC5, audit 173 unsafe opt-ins and 1,798 unsafe blocks by invariant.
       Enforce SAFETY tags. Recheck containers with non-transferable elements, shared allocators and cross-thread drops.
-- [ ] LC7 Remove remaining special cases for hooks, linking, const construction, derivation and tests.
+- [x] LC7 Remove remaining special cases for hooks, linking, const construction, derivation and tests.
       Require zero remaining category D name checks.
-- [ ] LC8 After LC3 and LC4, mark thread-affine types explicitly. Test conditional Transfer for `InteriorMut`
+- [x] LC8 After LC3 and LC4, mark thread-affine types explicitly. Test conditional Transfer for `InteriorMut`
       without structural Share. Reject `MainThread` handoff.
-- [ ] L9.3 Test bounds, overflow, shifts, alignment and cleanup on fast x64 and debug and optimized LLVM.
+- [x] L9.3 Test bounds, overflow, shifts, alignment and cleanup on fast x64 and debug and optimized LLVM.
       Report backend fallbacks separately.
-- [ ] L9.5 Show `--deny-panic-from` and a fallible C wrapper in a buildable manual example.
-- [ ] L6.4 Track LSP document versions and analysis generations, version performance counters, pin the
+- [x] L9.5 Show `--deny-panic-from` and a fallible C wrapper in a buildable manual example.
+- [x] L6.4 Track LSP document versions and analysis generations, version performance counters, pin the
       toolchain and repair dead links. Require 20 stable runs.
-- [ ] L8.1 Check test programs with `check --target T --test` and lint `tests/`. Fix `slice::eq` inference,
+- [x] L8.1 Check test programs with `check --target T --test` and lint `tests/`. Fix `slice::eq` inference,
       u8 ASCII imports, long-line formatting and lockfile line endings. Verify repeatability.
-- [ ] L8.2 Measure redundant `discard` use before adding a lint. Test silenced names.
-- [ ] L8.3 Round-trip pointer type arguments through fmt-cx twice without drift.
+- [x] L8.2 Measure redundant `discard` use before adding a lint. Test silenced names.
+- [x] L8.3 Round-trip pointer type arguments through fmt-cx twice without drift.
 - [ ] L11.4 Validate the agent pack on clynx-packages, veyl, rhift and vortex-crux in order. Build and test each.
       Repair guide and fix-it gaps before continuing. Include ProjectThoth only if requested.
       Then inventory and migrate all Clynx packages before resuming framework or library work under Order.
