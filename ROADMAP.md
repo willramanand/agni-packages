@@ -468,6 +468,14 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
       decided in design). Registry URL configurable in clynx (default registry = config value, not hardcoded) →
       later move to own domain = config change + redirect. Needs from user at build time: `wrangler login`
       (interactive); deploy = confirm first. Design doc before build.
+- [ ] G0.3 Automatic C header interop (`@import_c("header.h")` / `import c "header.h" as alias`) (user 2026-12-13):
+      Parse C headers via libclang (or bundled clang AST dump) into deterministic cached Clynx `extern "C"` modules
+      (`.clynx/cimport/<hash>.cx`), configured via `clynx.toml` `[c-interop]` (`include_dirs`, `defines`, `libs`,
+      `pkg_config`). Tier 1 covers functions, structs, unions, enums, typedefs, and simple `#define` constants;
+      raw calls stay `unsafe` behind thin safe facades. Migrate stdlib C-FFI bindings (`aws-lc`, `sqlite3`, `nghttp2`,
+      `ngtcp2`, `llhttp`, `zlib`, etc.) and `clynx-packages` C-FFI bindings (`rhift`, `veyl`, `syn`, etc.) over to
+      this approach. Update manual/FFI docs to mark `@import_c` as the preferred/recommended method while keeping
+      manual `extern "C"` documented as the escape hatch. Design doc (`docs/architecture/c-import.md`) before build.
 
 - [ ] G0.4 → moved to L0.3 (language + compiler phase).
 - [ ] G0.6 → moved to L-OWN.3 (formerly L3.1).
