@@ -34,13 +34,13 @@ import binding::FromQueryAs;
 import binding::FromRoute;
 import binding::FromRouteAs;
 import binding::FromServices;
-import binding::Header;
+import binding::HeaderAttr as Header;
 import binding::JsonBody;
 import binding::MultipartForm;
 import binding::Path;
 import binding::PathAs;
 import binding::Pattern;
-import binding::Query;
+import binding::QueryAttr as Query;
 import binding::QueryAs;
 import binding::Required;
 import describe::ResponseContent;
@@ -64,17 +64,18 @@ import std::http::message::Response;
 import std::http::types::Method;
 import std::io::buffered::ByteWriter;
 import std::io::error::IoError;
+import std::json::Error as JsonError;
 import std::json::typed::Decode;
-import std::json::typed::Member as JsonMember;
-import std::json::typed::Skip as JsonSkip;
+import std::json::typed::Rename as JsonRename;
 import std::json::writer::Format;
-import std::json::writer::WriteError;
 import std::json::writer::Writer;
 import std::memory::core as memory;
 import std::meta;
 import std::ops;
 import std::reflect;
 import std::reflect::TypeId;
+import std::serial::Rename as SerialRename;
+import std::serial::Skip as SerialSkip;
 import std::string;
 import std::string::String;
 import std::string::StringView;
@@ -1033,15 +1034,99 @@ fn scalar_schema_by_id(tid: TypeId): SchemaNode? {
     return null;
 }
 
-/// Schema for a response body type by `TypeId` (audit #24: no type-name parsing): built-in scalar,
-/// else a registered record / wrapper alias `$ref`, else `{}` (any JSON) — response DTOs that are
-/// not also inputs must be registered (`HostBuilder.openapi_register_record<T>()`) to get a `$ref`.
+fn schema_for_field_kind(kind: u32): SchemaNode? {
+    return match kind {
+        0 => SchemaNode.boolean(),
+        1 | 2 | 3 | 5 | 6 | 7 => SchemaNode.integer("int32"),
+        4 | 8 => SchemaNode.integer("int64"),
+        9 => SchemaNode.number("float"),
+        10 => SchemaNode.number("double"),
+        11 => SchemaNode.object(),
+        _ => null,
+    };
+}
+
+/// Resolves a schema by `type_name` (registered record, `Option<...>`, `ArrayList<...>`, or `object`),
+/// returning `null` only when completely unknown.
+pub fn SchemaRegistry.resolve_type_name(self: &Self, full_name: StringView): SchemaNode? {
+    let trimmed = trim_ows_crlf(full_name);
+    if (trimmed.is_empty()) {
+        return null;
+    }
+    var ti: usize = 0;
+    while (ti < self.type_bindings.len()) {
+        let tb = &self.type_bindings[ti];
+        if (tb.full_name.view() == trimmed || tb.short_name.view() == trimmed) {
+            return SchemaNode.ref_schema(tb.short_name.view());
+        }
+        ti += 1;
+    }
+    let sn = short_type_name(trimmed);
+    var si: usize = 0;
+    while (si < self.schemas.len()) {
+        if (self.schemas[si].name.view() == sn.view() || self.schemas[si].name.view() == trimmed) {
+            return SchemaNode.ref_schema(self.schemas[si].name.view());
+        }
+        si += 1;
+    }
+    if (trimmed.ends_with("?")) {
+        let inner_name = slice_sv(trimmed, 0, trimmed.byte_len() - 1);
+        if let inner_s = self.resolve_type_name(inner_name) {
+            return (move inner_s).with_nullable(true);
+        }
+        return SchemaNode.object().with_nullable(true);
+    }
+    if let opt_inner = unwrap_generic_1(trimmed, "Option") {
+        if let inner_s = self.resolve_type_name(opt_inner) {
+            return (move inner_s).with_nullable(true);
+        }
+        return SchemaNode.object().with_nullable(true);
+    }
+    if let arr_inner = unwrap_generic_1(trimmed, "ArrayList") {
+        if let inner_s = self.resolve_type_name(arr_inner) {
+            return SchemaNode.array(move inner_s);
+        }
+        return SchemaNode.array(SchemaNode.object());
+    }
+    if let jb_inner = unwrap_generic_1(trimmed, "JsonBody") {
+        if let inner_s = self.resolve_type_name(jb_inner) {
+            return move inner_s;
+        }
+        return SchemaNode.object();
+    }
+    return null;
+}
+
+/// Schema for a response body type by `TypeId`: built-in scalar, else registered record / wrapper
+/// alias `$ref`, else `{}` (or use `schema_for_response` when `type_name`/`kind_code` is known).
 pub fn SchemaRegistry.schema_for_type_id(self: &Self, tid: TypeId): SchemaNode {
     if let s = scalar_schema_by_id(tid) {
         return move s;
     }
     if let r = self.resolve_alias(tid) {
         return move r;
+    }
+    return SchemaNode.empty("");
+}
+
+/// Schema for a typed response body using `TypeId`, `type_name`, and `reflect_kind` code.
+pub fn SchemaRegistry.schema_for_response(
+    self: &Self,
+    tid: TypeId,
+    type_name: StringView,
+    kind_code: u32
+): SchemaNode {
+    if let s = scalar_schema_by_id(tid) {
+        return move s;
+    }
+    if let r = self.resolve_alias(tid) {
+        return move r;
+    }
+    if let named = self.resolve_type_name(type_name) {
+        return move named;
+    }
+    if let by_kind = schema_for_field_kind(kind_code) {
+        return move by_kind;
     }
     return SchemaNode.empty("");
 }
@@ -1158,20 +1243,42 @@ fn apply_extracted_constraints(
     return (move node, has_default);
 }
 
+fn apply_native_default_schema<ref T>(val: &T, node: &mut SchemaNode) {
+    let tid = reflect::type_id<T>();
+    // SAFETY: `tid` matches `T` identically, so transmuting `&raw *val` to the matched scalar pointer is sound.
+    unsafe {
+        if (tid == reflect::type_id<bool>()) {
+            node.default_bool = *memory::transmute<const bool*>(&raw *val);
+        } else if (tid == reflect::type_id<i32>()) {
+            node.default_int = (*memory::transmute<const i32*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<i64>()) {
+            node.default_int = *memory::transmute<const i64*>(&raw *val);
+        } else if (tid == reflect::type_id<u32>()) {
+            node.default_int = (*memory::transmute<const u32*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<f64>()) {
+            node.default_float = *memory::transmute<const f64*>(&raw *val);
+        } else if (tid == reflect::type_id<String>()) {
+            node.default_str = String.from((*memory::transmute<const String*>(&raw *val)).view());
+        }
+    }
+}
+
 /// Builds an OpenAPI 3.1 `SchemaNode` for record `T` using compile-time `meta::fields<T>()`,
 /// validation attributes (`@Required`, `@Length`, `@TrimmedLength`, `@NonBlank`, `@Range`,
 /// `@FloatRange`, `@Positive`, `@OneOf`, `@Email`, `@Pattern`), and `@Default*`.
 pub fn default_record_schema<T: meta::Record>(reg: &mut SchemaRegistry): SchemaNode {
     var obj = SchemaNode.object();
     const for <ref F>(f in meta::fields<T>()) {
-        if (!f.has<FromServices>() && !f.has<FromPrincipal>() && !f.has<JsonSkip>()) {
-            let wire_name = if let jm = f.annotation<JsonMember>() {
+        if (!f.has<FromServices>() && !f.has<FromPrincipal>() && !f.has<SerialSkip>()) {
+            let wire_name = if let jm = f.annotation<JsonRename>() {
                 jm.name
+            } else if let sm = f.annotation<SerialRename>() {
+                sm.name
             } else {
                 f.name()
             };
             let (raw_node, is_nullable, _known) = scalar_or_builtin_schema<F>(&*reg);
-            let (constrained, has_default) = apply_extracted_constraints(
+            let (constrained, has_attr_default) = apply_extracted_constraints(
                 move raw_node,
                 f.annotation<Length>(),
                 f.annotation<TrimmedLength>(),
@@ -1187,10 +1294,18 @@ pub fn default_record_schema<T: meta::Record>(reg: &mut SchemaRegistry): SchemaN
                 f.annotation<DefaultFloat>(),
                 f.annotation<DefaultBool>()
             );
+            var constrained_node = move constrained;
+            if (!has_attr_default) {
+                if (f.has_default()) {
+                    let dv = f.default();
+                    apply_native_default_schema<F>(&dv, &mut constrained_node);
+                }
+            }
+            let has_default = has_attr_default || f.has_default();
             if ((f.has<Required>() || !is_nullable) && !has_default) {
                 obj.required.push(String.from(wire_name));
             }
-            obj.properties.push(SchemaProp { name: String.from(wire_name), schema: move constrained });
+            obj.properties.push(SchemaProp { name: String.from(wire_name), schema: move constrained_node });
         }
     }
     return move obj;
@@ -1835,11 +1950,45 @@ fn push_form_prop(op: &mut OpenApiOperation, name: StringView, schema: SchemaNod
 /// Inspects an endpoint `Input: meta::Record` struct, extracting path, query, header, cookie,
 /// form, multipart, and body parameters/schemas while skipping `@FromServices` and `@FromPrincipal`.
 pub fn collect_input_openapi<Input: meta::Record>(op: &mut OpenApiOperation, reg: &mut SchemaRegistry) {
+    let input_tname = reflect::type_name<Input>();
+    var is_json_body_extractor = unwrap_generic_1(input_tname, "JsonBody") != null;
+    var is_route_extractor = unwrap_generic_1(input_tname, "Route") != null;
+    const for (im in meta::methods<Input>()) {
+        if (im.name() == "bind_body_from_ctx") {
+            is_json_body_extractor = true;
+        }
+        if (im.name() == "single") {
+            is_route_extractor = true;
+        }
+    }
+    if (is_json_body_extractor) {
+        const for <ref F>(f in meta::fields<Input>()) {
+            if (f.name() == "value") {
+                let (raw_schema, is_nullable, _known) = scalar_or_builtin_schema<F>(&*reg);
+                var content = ArrayList<OpenApiMediaType>.new();
+                content.push(
+                    OpenApiMediaType {
+                        media_type: String.from("application/json"),
+                        schema: move raw_schema,
+                    }
+                );
+                op.request_body = OpenApiRequestBody {
+                    required: !is_nullable,
+                    description: String.new(),
+                    content: move content,
+                };
+            }
+        }
+        return;
+    }
+    if (is_route_extractor) {
+        return;
+    }
     const for <ref F>(f in meta::fields<Input>()) {
         if (!f.has<FromServices>() && !f.has<FromPrincipal>()) {
             let fname = f.name();
             let (raw_schema, is_nullable, _known) = scalar_or_builtin_schema<F>(&*reg);
-            let (schema, has_default) = apply_extracted_constraints(
+            let (schema_raw, has_attr_default) = apply_extracted_constraints(
                 move raw_schema,
                 f.annotation<Length>(),
                 f.annotation<TrimmedLength>(),
@@ -1855,6 +2004,14 @@ pub fn collect_input_openapi<Input: meta::Record>(op: &mut OpenApiOperation, reg
                 f.annotation<DefaultFloat>(),
                 f.annotation<DefaultBool>()
             );
+            var schema = move schema_raw;
+            if (!has_attr_default) {
+                if (f.has_default()) {
+                    let dv = f.default();
+                    apply_native_default_schema<F>(&dv, &mut schema);
+                }
+            }
+            let has_default = has_attr_default || f.has_default();
             let is_req = (f.has<Required>() || !is_nullable) && !has_default;
 
             if (f.has<FromRoute>() || f.has<Path>()) {
@@ -2067,7 +2224,7 @@ fn shape_content_schema(c: &ResponseContent, reg: &mut SchemaRegistry): SchemaNo
         .untyped => {},
         .typed => {
             if let tid = c.type_id {
-                return reg.schema_for_type_id(tid);
+                return reg.schema_for_response(tid, c.type_name.view(), c.kind_code);
             }
         },
         .text => {
@@ -2224,10 +2381,27 @@ pub fn record_controller_action<C: meta::Record, Input: meta::Record>(
             append_usize_dec(&mut code_buf, rdoc.status as usize);
             var content = ArrayList<OpenApiMediaType>.new();
             if (!rdoc.media_type.is_empty()) {
+                var inferred = SchemaNode.empty("");
+                var si: usize = 0;
+                while (si < op.response_shapes.entries.len()) {
+                    if (op.response_shapes.entries[si].status == rdoc.status) {
+                        let sh = &op.response_shapes.entries[si];
+                        var ci: usize = 0;
+                        while (ci < sh.content.len()) {
+                            if (sh.content[ci].media_type.view() == rdoc.media_type) {
+                                inferred = shape_content_schema(&sh.content[ci], &mut oa.schemas);
+                                break;
+                            }
+                            ci += 1;
+                        }
+                        break;
+                    }
+                    si += 1;
+                }
                 content.push(
                     OpenApiMediaType {
                         media_type: String.from(rdoc.media_type),
-                        schema: SchemaNode.empty(""),
+                        schema: move inferred,
                     }
                 );
             }
@@ -2875,7 +3049,7 @@ fn build_openapi_doc_from(app: &App, oa: &OpenApiRegistry): OpenApiDoc? {
 
 // --- JSON Serialization ---
 
-fn write_schema_node(w: &mut Writer, s: &SchemaNode) fails WriteError<IoError> {
+fn write_schema_node(w: &mut Writer, s: &SchemaNode) fails JsonError {
     try w.begin_object();
     if (s.kind.view() == "ref") {
         try w.key_view("$ref");
@@ -3004,7 +3178,7 @@ fn write_schema_node(w: &mut Writer, s: &SchemaNode) fails WriteError<IoError> {
     return ok();
 }
 
-fn write_operation_json(w: &mut Writer, op: &OpenApiOperation) fails WriteError<IoError> {
+fn write_operation_json(w: &mut Writer, op: &OpenApiOperation) fails JsonError {
     try w.begin_object();
     if (!op.tags.is_empty()) {
         try w.key_view("tags");
@@ -3183,7 +3357,7 @@ fn openapi_path_key(pattern: StringView): String {
     return move out;
 }
 
-fn write_openapi_doc(w: &mut Writer, doc: &OpenApiDoc) fails WriteError<IoError> {
+fn write_openapi_doc(w: &mut Writer, doc: &OpenApiDoc) fails JsonError {
     try w.begin_object();
     try w.key_view("openapi");
     try w.string_view("3.1.0");
@@ -3495,64 +3669,10 @@ fn html_escape(raw: StringView): String {
     return escape::escape_attr(raw);
 }
 
-fn push_js_hex_escape(out: &mut String, ch: u8) {
-    let hex = "0123456789ABCDEF".bytes();
-    out.push_str("\\u00");
-    push_ascii_byte(out, hex[(ch >> 4) as usize]);
-    push_ascii_byte(out, hex[(ch & 15) as usize]);
-}
-
 /// Escapes `raw` for a JavaScript string literal (single- or double-quoted) embedded in an
-/// inline HTML `<script>`: `\`, quotes, `<`, `>`, `&` (no `</script>` / `<!--` breakout),
-/// C0 controls + DEL, and U+2028 / U+2029 (line terminators in pre-ES2019 engines) become
-/// `\uXXXX` / `\\`; every other UTF-8 sequence passes through unchanged.
+/// inline HTML `<script>` via `std::encoding::escape::escape_js_string`.
 pub fn js_string_escape(raw: StringView): String {
-    let b = raw.bytes();
-    var out = String.with_capacity(b.len() + 8);
-    var run: usize = 0;
-    var i: usize = 0;
-    while (i < b.len()) {
-        let ch = b[i];
-        var esc: StringView? = null;
-        var esc_len: usize = 1;
-        var hex_byte = false;
-        if (ch == b'\\') {
-            esc = "\\\\";
-        } else if (ch == b'\'') {
-            esc = "\\u0027";
-        } else if (ch == b'"') {
-            esc = "\\u0022";
-        } else if (ch == b'<') {
-            esc = "\\u003C";
-        } else if (ch == b'>') {
-            esc = "\\u003E";
-        } else if (ch == b'&') {
-            esc = "\\u0026";
-        } else if (ch < 32 || ch == 127) {
-            hex_byte = true;
-        } else if (ch == 0xE2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xA8 || b[i + 2] == 0xA9)) {
-            esc_len = 3;
-            if (b[i + 2] == 0xA8) {
-                esc = "\\u2028";
-            } else {
-                esc = "\\u2029";
-            }
-        }
-        if (esc == null && !hex_byte) {
-            i += 1;
-            continue;
-        }
-        out.push_str(slice_sv(raw, run, i));
-        if let e = esc {
-            out.push_str(e);
-        } else {
-            push_js_hex_escape(&mut out, ch);
-        }
-        i += esc_len;
-        run = i;
-    }
-    out.push_str(slice_sv(raw, run, b.len()));
-    return move out;
+    return escape::escape_js_string(raw);
 }
 
 /// CSP source expression `'sha256-<base64>'` pinning one inline `<script>` / `<style>` body.

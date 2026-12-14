@@ -18,6 +18,7 @@ import std::collection::Map;
 import std::context::CancelSource;
 import std::context::Context;
 import std::context::Reason as ContextReason;
+import std::encoding::hex;
 import std::diag::listener;
 import std::diag::metric;
 import std::diag::trace;
@@ -34,8 +35,8 @@ import std::http::types::Status;
 import std::http::types::is_valid_header_value;
 import std::io::buffered::ByteWriter;
 import std::io::error::IoError;
+import std::json::Error as JsonError;
 import std::json::writer::Format;
-import std::json::writer::WriteError;
 import std::json::writer::Writer;
 import std::log::json_logger as jlog;
 import std::math;
@@ -60,24 +61,30 @@ fn push_u64_dec(dst: &mut String, value: u64) {
     dst.push_utf8_lossy((&digits)[start..24]);
 }
 
-fn format_f64_compact(value: f64): String {
+fn format_f64_compact_buf(value: f64, buf: &mut u8[48]): StringView from buf {
     if (value != value) {
-        return String.from("NaN");
+        return "NaN";
     }
     if (value > 1.7976931348623157e308) {
-        return String.from("+Inf");
+        return "+Inf";
     }
     if (value < -1.7976931348623157e308) {
-        return String.from("-Inf");
+        return "-Inf";
     }
-    var buf: u8[48] = [0; 48];
-    var n = sfloat::format_f64(value, (&mut buf)[0..48]);
+    var n = sfloat::format_f64(value, (&mut *buf)[0..48]);
     // Integral values render like Go's FormatFloat('g') / client_golang ("10", not "10.0"), so
     // `le` labels match what other Prometheus exporters emit for the same bounds.
-    if (n > 2 && buf[n - 2] == 0x2E && buf[n - 1] == 0x30) {
+    if (n > 2 && (*buf)[n - 2] == 0x2E && (*buf)[n - 1] == 0x30) {
         n -= 2;
     }
-    return String.from_utf8_lossy((&buf)[0..n]);
+    unsafe {
+        return StringView.from_utf8_unchecked((&*buf)[0..n]);
+    }
+}
+
+fn format_f64_compact(value: f64): String {
+    var buf: u8[48] = [0; 48];
+    return String.from(format_f64_compact_buf(value, &mut buf));
 }
 
 /// D12 observability, metrics, access logging, and health endpoint configuration.
@@ -314,20 +321,57 @@ pub fn OpsMetrics.observe_gauges(self: &Self) {
     self.ws_active_connections_gauge.set(self.ws_active_connections.get().load_explicit(.acquire), empty[..]);
 }
 
-fn sanitize_request_id(raw: StringView): String? {
+fn is_valid_request_id(raw: StringView): bool {
     let b = raw.bytes();
     if (b.len() == 0 || b.len() > 128) {
-        return null;
+        return false;
     }
     var i: usize = 0;
     while (i < b.len()) {
         let ch = b[i];
         if (ch <= 0x20 || ch >= 0x7F) {
-            return null;
+            return false;
         }
         i += 1;
     }
-    return String.from(raw);
+    return true;
+}
+
+fn sv_unchecked(b: Slice<u8>): StringView from b {
+    unsafe {
+        return StringView.from_utf8_unchecked(b);
+    }
+}
+
+fn format_span_name_buf(
+    method_label: StringView,
+    route_label: StringView,
+    buf: &mut u8[256]
+): usize? {
+    let ml = method_label.byte_len();
+    let rl = route_label.byte_len();
+    if (ml + 1 + rl > 256) {
+        return null;
+    }
+    slice::copy_from((&mut *buf)[0..ml], method_label.bytes());
+    (*buf)[ml] = b' ';
+    slice::copy_from((&mut *buf)[(ml + 1)..(ml + 1 + rl)], route_label.bytes());
+    return ml + 1 + rl;
+}
+
+fn format_traceparent_buf(sc: &trace::SpanContext, buf: &mut u8[55]): StringView from buf {
+    (*buf)[0] = b'0';
+    (*buf)[1] = b'0';
+    (*buf)[2] = b'-';
+    discard hex::encode_to((*sc).trace_id.as_bytes(), (&mut *buf)[3..35]);
+    (*buf)[35] = b'-';
+    discard hex::encode_to((*sc).span_id.as_bytes(), (&mut *buf)[36..52]);
+    (*buf)[52] = b'-';
+    let flags_byte: u8[1] = [(*sc).trace_flags];
+    discard hex::encode_to(flags_byte[..], (&mut *buf)[53..55]);
+    unsafe {
+        return StringView.from_utf8_unchecked((&*buf)[0..55]);
+    }
 }
 
 fn is_valid_route_path_match(route_label: StringView, cfg_path: StringView): bool {
@@ -335,6 +379,31 @@ fn is_valid_route_path_match(route_label: StringView, cfg_path: StringView): boo
         return false;
     }
     return route_label == cfg_path;
+}
+
+fn start_ops_span(
+    tracer: &trace::Tracer,
+    cfg: &OpsConfig,
+    method_label: StringView,
+    route_pre: StringView,
+    parent_ref: &trace::SpanContext?
+): trace::Span {
+    if (!cfg.trace_requests) {
+        return tracer.start_span("", parent_ref, .server);
+    }
+    var span_tags: Tag[2] = [
+        Tag.str("http.request.method", method_label),
+        Tag.str("http.route", route_pre),
+    ];
+    var span_buf: u8[256] = [0; 256];
+    if let slen = format_span_name_buf(method_label, route_pre, &mut span_buf) {
+        return tracer.start_span_with_tags(sv_unchecked((&span_buf)[0..slen]), parent_ref, .server, span_tags[..]);
+    }
+    var span_heap = String.with_capacity(method_label.byte_len() + 1 + route_pre.byte_len());
+    span_heap.push_str(method_label);
+    span_heap.push_str(" ");
+    span_heap.push_str(route_pre);
+    return tracer.start_span_with_tags(span_heap.view(), parent_ref, .server, span_tags[..]);
 }
 
 fn run_ops_middleware(
@@ -357,29 +426,18 @@ fn run_ops_middleware(
         }
     }
 
-    let method_owned = String.from(ctx.req.method.as_str());
-    let route_owned = if (ctx.route_pattern.is_empty()) {
-        String.from("_unmatched")
-    } else {
-        String.from(ctx.route_pattern.view())
-    };
-    let method_label = method_owned.view();
-    let route_label = route_owned.view();
+    let req_method = ctx.req.method;
+    let method_label = req_method.as_str();
 
-    var span_name = String.from(method_label);
-    span_name.push_str(" ");
-    span_name.push_str(route_label);
-
-    var span_tags: Tag[2] = [
-        Tag.str("http.request.method", method_label),
-        Tag.str("http.route", route_label),
-    ];
+    let route_pre = if (ctx.route_pattern.is_empty()) { "_unmatched" } else { ctx.route_pattern.view() };
     let parent_ref: &trace::SpanContext? = if let p = &parent_sc { p } else { null };
-    var span = if (cfg.trace_requests) {
-        tracer.start_span_with_tags(span_name.view(), parent_ref, .server, span_tags[..])
-    } else {
-        tracer.start_span(span_name.view(), parent_ref, .server)
-    };
+    var span = start_ops_span(
+        tracer,
+        cfg,
+        method_label,
+        route_pre,
+        parent_ref
+    );
 
     var active_sc = *span.context();
     if (cfg.trace_requests && !span.is_recording()) {
@@ -408,22 +466,25 @@ fn run_ops_middleware(
         ctx.set(active_sc);
     }
 
-    var req_id = String.new();
+    var have_incoming_id = false;
     if (!cfg.request_id_header.is_empty()) {
         if let incoming_id = ctx.req.headers.get(cfg.request_id_header.view()) {
-            if let clean = sanitize_request_id(incoming_id) {
-                req_id = move clean;
+            if (is_valid_request_id(incoming_id)) {
+                ctx.trace_id = String.from(incoming_id);
+                have_incoming_id = true;
             }
         }
     }
-    if (req_id.is_empty()) {
-        if (active_sc.is_valid()) {
-            req_id = active_sc.trace_id.to_hex();
+    if (!have_incoming_id) {
+        var tid_hex: u8[32] = [0; 32];
+        let tid = if (active_sc.is_valid()) {
+            active_sc.trace_id
         } else {
-            req_id = trace::TraceId.random().to_hex();
-        }
+            trace::TraceId.random()
+        };
+        discard hex::encode_to(tid.as_bytes(), (&mut tid_hex)[0..32]);
+        ctx.trace_id = String.from(sv_unchecked((&tid_hex)[0..32]));
     }
-    ctx.trace_id = String.from(req_id.view());
 
     if (cfg.metrics_enabled) {
         // Gauge published at scrape time (`observe_gauges`), never per request.
@@ -435,6 +496,11 @@ fn run_ops_middleware(
     let elapsed_secs = t0.elapsed().as_secs_f64();
     let elapsed_ms = elapsed_secs * 1000.0;
     let status_code = resp.status.code;
+    let route_label = if (ctx.route_pattern.is_empty()) {
+        "_unmatched"
+    } else {
+        ctx.route_pattern.view()
+    };
 
     if (cfg.metrics_enabled) {
         metrics.active_requests.get().fetch_sub_wrapping_explicit(1, .acq_rel);
@@ -449,12 +515,13 @@ fn run_ops_middleware(
         metrics.request_duration.record(elapsed_secs, mtags[..]);
     }
 
-    if (!cfg.request_id_header.is_empty() && is_valid_header_value(req_id.view())) {
-        discard resp.headers.set(cfg.request_id_header.view(), req_id.view());
+    if (!cfg.request_id_header.is_empty() && is_valid_header_value(ctx.trace_id.view())) {
+        discard resp.headers.set(cfg.request_id_header.view(), ctx.trace_id.view());
     }
     if (cfg.emit_traceparent_header && active_sc.is_valid()) {
-        let tp_out = active_sc.format_traceparent();
-        discard resp.headers.set("traceparent", tp_out.view());
+        var tp_buf: u8[55] = [0; 55];
+        let tp_out = format_traceparent_buf(&active_sc, &mut tp_buf);
+        discard resp.headers.set("traceparent", tp_out);
     }
 
     if (cfg.trace_requests) {
@@ -478,42 +545,46 @@ fn run_ops_middleware(
             } else if (is_health) {
                 lvl = .debug;
             }
-            var status_str = String.new();
-            push_u64_dec(&mut status_str, status_code as u64);
-            let dur_str = format_f64_compact(elapsed_ms);
+            var status_digits: u8[24] = [0; 24];
+            let status_start = u64_digits(status_code as u64, &mut status_digits);
+            let status_sv = sv_unchecked((&status_digits)[status_start..24]);
+            var dur_buf: u8[48] = [0; 48];
+            let dur_sv = format_f64_compact_buf(elapsed_ms, &mut dur_buf);
+            var span_hex_buf: u8[16] = [0; 16];
             let span_hex = if (active_sc.is_valid()) {
-                active_sc.span_id.to_hex()
+                discard hex::encode_to(active_sc.span_id.as_bytes(), (&mut span_hex_buf)[0..16]);
+                sv_unchecked((&span_hex_buf)[0..16])
             } else {
-                String.from("0000000000000000")
+                "0000000000000000"
             };
             let ran_str = if (ctx.handler_ran) { "true" } else { "false" };
-            var subject_owned = String.new();
             var has_subject = false;
+            var subj_sv: StringView = "";
             if let p = auth::principal(&*ctx) {
-                subject_owned = String.from(p.subject.view());
+                subj_sv = p.subject.view();
                 has_subject = true;
             }
             if (has_subject) {
                 var fields: jlog::Field[9] = [
                     jlog::Field.of("method", method_label),
                     jlog::Field.of("route", route_label),
-                    jlog::Field.of("status", status_str.view()),
-                    jlog::Field.of("duration_ms", dur_str.view()),
+                    jlog::Field.of("status", status_sv),
+                    jlog::Field.of("duration_ms", dur_sv),
                     jlog::Field.of("trace_id", ctx.trace_id.view()),
-                    jlog::Field.of("span_id", span_hex.view()),
+                    jlog::Field.of("span_id", span_hex),
                     jlog::Field.of("remote_addr", ctx.req.remote_addr.view()),
                     jlog::Field.of("handler_ran", ran_str),
-                    jlog::Field.of("subject", subject_owned.view()),
+                    jlog::Field.of("subject", subj_sv),
                 ];
                 lg.log(lvl, "http.request", fields[..]);
             } else {
                 var fields: jlog::Field[8] = [
                     jlog::Field.of("method", method_label),
                     jlog::Field.of("route", route_label),
-                    jlog::Field.of("status", status_str.view()),
-                    jlog::Field.of("duration_ms", dur_str.view()),
+                    jlog::Field.of("status", status_sv),
+                    jlog::Field.of("duration_ms", dur_sv),
                     jlog::Field.of("trace_id", ctx.trace_id.view()),
-                    jlog::Field.of("span_id", span_hex.view()),
+                    jlog::Field.of("span_id", span_hex),
                     jlog::Field.of("remote_addr", ctx.req.remote_addr.view()),
                     jlog::Field.of("handler_ran", ran_str),
                 ];
@@ -1606,7 +1677,7 @@ fn write_health_report_json(
     w: &mut Writer,
     report: &HealthReport,
     expose_details: bool
-) fails WriteError<IoError> {
+) fails JsonError {
     try w.begin_object();
     try w.key_view("status");
     try w.string_view(report.status.as_str());

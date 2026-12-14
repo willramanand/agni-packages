@@ -13,8 +13,10 @@ import std::hash::SipHash13;
 import std::http::events::ServerEvent;
 import std::http::events::ServerEventFn;
 import std::http::events::ServerEventKind;
+import std::http::h2;
 import std::http::message::Request;
 import std::http::message::Response;
+import std::http::parser::HttpReader;
 import std::http::server::BodySource;
 pub import std::http::server::BodyStream;
 import std::http::server::Exchange;
@@ -36,6 +38,7 @@ import std::net::tls::TlsError;
 import std::reflect;
 import std::string::String;
 import std::string::StringView;
+import std::string::ascii;
 import std::sync::AtomicShared;
 import std::time::Duration;
 
@@ -227,7 +230,7 @@ pub(pkg) fn trim_ows_crlf(s: StringView): StringView from s {
 }
 
 fn is_ows_crlf(b: u8): bool {
-    return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+    return ascii::is_ows(b) || b == b'\r' || b == b'\n';
 }
 
 // Splits a normalized request path (`Uri.path`) into route segments, unescaping the `%2F` /
@@ -1783,6 +1786,14 @@ fn App.run_after_hooks(
     ctx: &RequestContext,
     resp: &Response
 ) {
+    let route_hooks_empty = if let r_idx = matched_idx {
+        self.routes[r_idx].meta.after_hooks.is_empty()
+    } else {
+        true
+    };
+    if (route_hooks_empty && self.after_hooks.is_empty()) {
+        return;
+    }
     let outcome = PipelineOutcome {
         status: resp.status.code,
         stage: ctx.last_stage,
@@ -2037,7 +2048,74 @@ pub fn App.serve_conn<ref S: io::Read + io::Write>(
     remote_addr: StringView,
     ctx: &Context
 ) {
-    transport::serve_conn(self, stream, remote_addr, ctx);
+    if (self.has_server_events()) {
+        let ev = ServerEvent.of(.conn_opened, remote_addr, "http/1.1", 0);
+        self.emit_server_event(&ev);
+    }
+    var reader = HttpReader.new(self.server_limits);
+    var req_count: usize = 0;
+    while (req_count < self.server_limits.max_requests_per_conn && !(*ctx).is_done()) {
+        req_count += 1;
+        match reader.read_head(stream, self.server_limits, remote_addr) {
+            ok(head_opt) => {
+                if let head = move head_opt {
+                    let is_head = head.request.method == Method.head;
+                    let head_ka = head.keep_alive;
+                    var req = move head.request;
+                    if (head.has_body) {
+                        var body_bytes = ArrayList<u8>.new();
+                        match reader.read_body(stream, &mut body_bytes, self.server_limits.max_body_bytes) {
+                            ok() => {
+                                req.body_buf = move body_bytes;
+                                req.body_loaded = true;
+                            },
+                            err(he) => {
+                                let code: u16 = if (he.kind == .body_too_large) { 413 } else { 400 };
+                                if (self.has_server_events()) {
+                                    let ev = ServerEvent.of(.protocol_error, remote_addr, he.description(), code);
+                                    self.emit_server_event(&ev);
+                                }
+                                let title = if (code == 413) { "Payload Too Large" } else { "Bad Request" };
+                                var err_resp = Response.problem(code, title, he.description());
+                                discard err_resp.write_to(stream, false, is_head);
+                                break;
+                            },
+                        }
+                    } else {
+                        req.body_loaded = true;
+                    }
+                    var resp = self.dispatch_with_context(move req, ctx);
+                    let keep_alive = head_ka && !(*ctx).is_done() && (req_count < self.server_limits.max_requests_per_conn);
+                    match resp.write_to(stream, keep_alive, is_head) {
+                        ok() => {},
+                        err(we) => {
+                            if (self.has_server_events()) {
+                                let ev = ServerEvent.of(.write_error, remote_addr, we.description(), 0);
+                                self.emit_server_event(&ev);
+                            }
+                            break;
+                        },
+                    }
+                    if (!keep_alive) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            },
+            err(he) => {
+                if (self.has_server_events()) {
+                    let ev = ServerEvent.of(.protocol_error, remote_addr, he.description(), 0);
+                    self.emit_server_event(&ev);
+                }
+                break;
+            },
+        }
+    }
+    if (self.has_server_events()) {
+        let ev = ServerEvent.of(.conn_closed, remote_addr, "http/1.1", 0);
+        self.emit_server_event(&ev);
+    }
 }
 
 /// Serves multiplexed HTTP/2 (`h2`) requests over `stream` with cooperative `GOAWAY` shutdown
@@ -2052,7 +2130,33 @@ pub fn App.serve_h2_conn<S: io::Read + io::Write>(
     remote_addr: StringView,
     ctx: &Context
 ) {
-    transport::serve_h2_conn(self, stream, remote_addr, ctx);
+    let app_ref = self;
+    let ctx_ref = ctx;
+    if (self.has_server_events()) {
+        let ev = ServerEvent.of(.conn_opened, remote_addr, "h2", 0);
+        self.emit_server_event(&ev);
+    }
+    h2::serve_h2_conn_with_events(
+        stream,
+        self.server_limits,
+        remote_addr,
+        fn(): bool {
+            return (*ctx_ref).is_done();
+        },
+        fn(_s: &mut S): bool {
+            return false;
+        },
+        fn(req: Request): Response {
+            return app_ref.dispatch_with_context(move req, ctx_ref);
+        },
+        fn(ev: &ServerEvent) {
+            app_ref.emit_server_event(ev);
+        }
+    );
+    if (self.has_server_events()) {
+        let ev = ServerEvent.of(.conn_closed, remote_addr, "h2", 0);
+        self.emit_server_event(&ev);
+    }
 }
 
 /// Accepts and serves one plaintext TCP connection (ideal for deterministic integration tests),
