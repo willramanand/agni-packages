@@ -1,6 +1,6 @@
 /// Crash-safe persistent and in-memory settings storage (`SettingsStore`) with key-value
 /// helpers, typed `@serial::*` JSON persistence (`save<T>` / `load<T>`), schema version
-/// migration checks, size limits, and atomic write-temp + rename (`std::fs::write_atomic*`).
+/// migration checks, corrupt-file recovery, O(1) running size budget, and atomic write-temp + rename.
 module storage;
 
 import error::SeamError;
@@ -23,11 +23,14 @@ import std::string::String;
 import std::string::StringView;
 import std::sync::arc::AtomicShared;
 import std::sync::mutex::Mutex;
+import std::time::system::SystemTime;
 
 /// Default maximum serialized settings file size (4 MiB).
 pub const DEFAULT_MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
 
 const ROOT_SETTINGS_KEY: StringView = "$root";
+const ENVELOPE_OVERHEAD_BYTES: usize = 48;
+const ENTRY_OVERHEAD_BYTES: usize = 12;
 
 @serial::DenyUnknown
 struct SettingsEnvelope impl Encode, Decode {
@@ -47,6 +50,9 @@ pub struct SettingsOptions {
     pub auto_flush: bool;
     /// Use fsync + directory sync (`write_atomic_durable`) when flushing to disk.
     pub durable_writes: bool;
+    /// When `true` (default for file-backed stores), move corrupt JSON files aside to
+    /// `<path>.corrupt-<unix_ms>` and initialize a clean store instead of failing startup.
+    pub recover_corrupt: bool;
 }
 
 /// Constructs `SettingsOptions` for a file-backed `SettingsStore`.
@@ -57,6 +63,7 @@ pub fn SettingsOptions.file(path: StringView, schema_version: u32): SettingsOpti
         max_bytes: DEFAULT_MAX_SETTINGS_BYTES,
         auto_flush: true,
         durable_writes: true,
+        recover_corrupt: true,
     };
 }
 
@@ -68,6 +75,7 @@ pub fn SettingsOptions.in_memory(schema_version: u32): SettingsOptions {
         max_bytes: DEFAULT_MAX_SETTINGS_BYTES,
         auto_flush: false,
         durable_writes: false,
+        recover_corrupt: false,
     };
 }
 
@@ -77,7 +85,9 @@ pub type MigrationFn = own Fn(u32, u32, &mut Map<String, String>): void fails Se
 struct StoreInner {
     options: SettingsOptions;
     entries: Map<String, String>;
+    approx_bytes: usize;
     dirty: bool;
+    recovered_corrupt: bool;
     write_gen: u64;
 }
 
@@ -112,13 +122,81 @@ pub fn SettingsStore.in_memory(schema_version: u32): SettingsStore {
                 StoreInner {
                     options: move opts,
                     entries: Map<String, String>.new(),
+                    approx_bytes: ENVELOPE_OVERHEAD_BYTES,
                     dirty: false,
+                    recovered_corrupt: false,
                     write_gen: 0,
                 }
             )
         ),
         flush_mu: AtomicShared.new(Mutex<u8>.new(0)),
     };
+}
+
+fn current_unix_ms(): u64 {
+    let now = SystemTime.now();
+    let secs = now.unix_secs();
+    let ms = now.subsec_millis() as u64;
+    if (secs <= 0) {
+        return ms;
+    }
+    return (secs as u64) * 1000 + ms;
+}
+
+fn append_u64(out: &mut String, value: u64) {
+    if (value == 0) {
+        out.push('0');
+        return;
+    }
+    var n = value;
+    var buf: u8[24] = [0; 24];
+    var len: usize = 0;
+    while (n > 0) {
+        buf[len] = b'0' + ((n % 10) as u8);
+        n /= 10;
+        len += 1;
+    }
+    while (len > 0) {
+        len -= 1;
+        if let ch = char.from_u32(buf[len] as u32) {
+            out.push(ch);
+        }
+    }
+}
+
+fn quarantine_corrupt_file(path: StringView) fails SeamError {
+    let ts = current_unix_ms();
+    var backup = String.from(path);
+    backup.push_str(".corrupt-");
+    append_u64(&mut backup, ts);
+    for (var suffix: u64 = 0; suffix < 1024; suffix += 1) {
+        var candidate = String.from(backup.view());
+        if (suffix > 0) {
+            candidate.push('-');
+            append_u64(&mut candidate, suffix);
+        }
+        let exists = match fs::exists(candidate.view()) {
+            ok(b) => b,
+            err(_) => false,
+        };
+        if (!exists) {
+            match fs::rename(path, candidate.view()) {
+                ok() => { return ok(); },
+                err(e) => {
+                    return err(SeamError.storage_io(e.description()));
+                },
+            }
+        }
+    }
+    return err(SeamError.storage_io("exhausted corrupt settings backup filenames"));
+}
+
+fn compute_approx_bytes(entries: &Map<String, String>): usize {
+    var total = ENVELOPE_OVERHEAD_BYTES;
+    for (kv in entries.iter()) {
+        total += kv.key.len() + kv.value.len() + ENTRY_OVERHEAD_BYTES;
+    }
+    return total;
 }
 
 /// Opens a `SettingsStore` from `options` and an optional schema `migrator`.
@@ -131,6 +209,7 @@ pub fn SettingsStore.open_with(
     }
     var entries = Map<String, String>.new();
     var migrated = false;
+    var recovered_corrupt = false;
 
     if let path_ref = &options.path {
         let p = (*path_ref).view();
@@ -163,41 +242,51 @@ pub fn SettingsStore.open_with(
                 return err(SeamError.new(.limit_exceeded, "settings file exceeds max_bytes limit"));
             }
             var jopts = JsonOptions.default();
-            var env = match decode_bytes<SettingsEnvelope>(bytes.as_slice(), &jopts) {
-                ok(v) => move v,
-                err(e) => {
-                    return err(SeamError.new(.storage_corrupt, e.description()));
+            match decode_bytes<SettingsEnvelope>(bytes.as_slice(), &jopts) {
+                ok(v) => {
+                    var env = move v;
+                    if (env.schema_version > options.schema_version) {
+                        return err(SeamError.new(.storage_corrupt, "settings schema_version is newer than supported"));
+                    }
+                    if (env.schema_version < options.schema_version) {
+                        if let mig = move migrator {
+                            try mig(env.schema_version, options.schema_version, &mut env.entries);
+                            migrated = true;
+                        } else {
+                            return err(SeamError.new(.storage_corrupt, "settings schema_version mismatch; no migration provided"));
+                        }
+                    }
+                    entries = move env.entries;
                 },
-            };
-            if (env.schema_version > options.schema_version) {
-                return err(SeamError.new(.storage_corrupt, "settings schema_version is newer than supported"));
+                err(e) => {
+                    if (options.recover_corrupt) {
+                        try quarantine_corrupt_file(p);
+                        recovered_corrupt = true;
+                    } else {
+                        return err(SeamError.new(.storage_corrupt, e.description()));
+                    }
+                },
             }
-            if (env.schema_version < options.schema_version) {
-                if let mig = move migrator {
-                    try mig(env.schema_version, options.schema_version, &mut env.entries);
-                    migrated = true;
-                } else {
-                    return err(SeamError.new(.storage_corrupt, "settings schema_version mismatch; no migration provided"));
-                }
-            }
-            entries = move env.entries;
         }
     }
 
+    let approx = compute_approx_bytes(&entries);
     let store = SettingsStore {
         inner: AtomicShared.new(
             Mutex<StoreInner>.new(
                 StoreInner {
                     options: move options,
                     entries: move entries,
-                    dirty: migrated,
+                    approx_bytes: approx,
+                    dirty: migrated || recovered_corrupt,
+                    recovered_corrupt: recovered_corrupt,
                     write_gen: 0,
                 }
             )
         ),
         flush_mu: AtomicShared.new(Mutex<u8>.new(0)),
     };
-    if (migrated) {
+    if (migrated || recovered_corrupt) {
         try store.flush();
     }
     return ok(move store);
@@ -207,6 +296,12 @@ pub fn SettingsStore.open_with(
 pub fn SettingsStore.schema_version(self: &Self): u32 {
     let g = self.inner.get().lock();
     return g.get().options.schema_version;
+}
+
+/// Returns `true` if startup moved a corrupt file aside and initialized a clean store.
+pub fn SettingsStore.recovered_from_corrupt(self: &Self): bool {
+    let g = self.inner.get().lock();
+    return g.get().recovered_corrupt;
 }
 
 /// Returns whether the store has unflushed in-memory changes.
@@ -323,7 +418,13 @@ pub fn SettingsStore.remove(self: &Self, key: StringView): bool fails SeamError 
     {
         var g = self.inner.get().lock();
         let inner = g.get_mut();
-        if (inner.entries.remove_str(key).is_some()) {
+        if let old = inner.entries.remove_str(key) {
+            let delta = key.byte_len() + old.len() + ENTRY_OVERHEAD_BYTES;
+            if (inner.approx_bytes >= ENVELOPE_OVERHEAD_BYTES + delta) {
+                inner.approx_bytes -= delta;
+            } else {
+                inner.approx_bytes = ENVELOPE_OVERHEAD_BYTES;
+            }
             removed = true;
             inner.dirty = true;
             inner.write_gen += 1;
@@ -366,6 +467,7 @@ pub fn SettingsStore.clear(self: &Self): void fails SeamError {
         var g = self.inner.get().lock();
         let inner = g.get_mut();
         inner.entries.clear();
+        inner.approx_bytes = ENVELOPE_OVERHEAD_BYTES;
         inner.dirty = true;
         inner.write_gen += 1;
         should_flush = inner.options.auto_flush && inner.options.path.is_some();
@@ -452,50 +554,29 @@ fn SettingsStore.set_encoded_entry(
     encoded: String
 ): void fails SeamError {
     var should_flush = false;
-    var prev_val: String? = null;
-    var had_prev = false;
-    var max_bytes: usize = DEFAULT_MAX_SETTINGS_BYTES;
 
     {
         var g = self.inner.get().lock();
         let inner = g.get_mut();
-        max_bytes = inner.options.max_bytes;
-        if (encoded.len() > max_bytes) {
+        let max_bytes = inner.options.max_bytes;
+        let new_val_len = encoded.len();
+        if (new_val_len > max_bytes) {
             return err(SeamError.new(.limit_exceeded, "setting entry exceeds max_bytes limit"));
         }
-        if let old = inner.entries.insert(String.from(key), move encoded) {
-            prev_val = move old;
-            had_prev = true;
+
+        var old_contrib: usize = 0;
+        let new_contrib = key.byte_len() + new_val_len + ENTRY_OVERHEAD_BYTES;
+        if let existing = inner.entries.get_str(key) {
+            old_contrib = key.byte_len() + (*existing).len() + ENTRY_OVERHEAD_BYTES;
         }
-        // Validate total envelope byte budget before accepting mutation.
-        let env = SettingsEnvelope {
-            schema_version: inner.options.schema_version,
-            entries: inner.entries.clone(),
-        };
-        match encode_with<SettingsEnvelope>(&env, Format.pretty()) {
-            ok(full) => {
-                if (full.len() > max_bytes) {
-                    if (had_prev) {
-                        if let restore = move prev_val {
-                            discard inner.entries.insert(String.from(key), move restore);
-                        }
-                    } else {
-                        discard inner.entries.remove_str(key);
-                    }
-                    return err(SeamError.new(.limit_exceeded, "settings store exceeds max_bytes limit"));
-                }
-            },
-            err(e) => {
-                if (had_prev) {
-                    if let restore = move prev_val {
-                        discard inner.entries.insert(String.from(key), move restore);
-                    }
-                } else {
-                    discard inner.entries.remove_str(key);
-                }
-                return err(SeamError.new(.storage_corrupt, e.description()));
-            },
+        let base = if (inner.approx_bytes > old_contrib) { inner.approx_bytes - old_contrib } else { 0 };
+        let projected = base + new_contrib;
+        if (projected > max_bytes) {
+            return err(SeamError.new(.limit_exceeded, "settings store exceeds max_bytes limit"));
         }
+
+        discard inner.entries.insert(String.from(key), move encoded);
+        inner.approx_bytes = projected;
         inner.dirty = true;
         inner.write_gen += 1;
         should_flush = inner.options.auto_flush && inner.options.path.is_some();

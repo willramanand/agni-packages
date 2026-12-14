@@ -125,6 +125,7 @@ struct BridgeState {
     shutting_down: bool;
     max_active_tasks: usize;
     max_queued_progress: usize;
+    dropped_progress_total: u64;
     active: ArrayList<ActiveTaskEntry>;
     join_handles: ArrayList<FinishedJoin>;
     progress_queue: ArrayList<TaskProgress>;
@@ -194,17 +195,18 @@ pub fn TaskContext.report_progress(self: &Self, fraction: f32, message: StringVi
     {
         var g = self.core.get().mu.lock();
         let st = g.get_mut();
-        while (st.progress_queue.len() >= st.max_queued_progress) {
-            discard st.progress_queue.remove(0);
-        }
-        st.progress_queue.push(TaskProgress {
-            id: self.task_id,
-            scope: String.from(self.task_scope.view()),
-            fraction: clamped,
-            message: String.from(message),
-        });
-        if let hook = &st.wake_hook {
-            wake_opt = hook.clone();
+        if (st.progress_queue.len() >= st.max_queued_progress) {
+            st.dropped_progress_total += 1;
+        } else {
+            st.progress_queue.push(TaskProgress {
+                id: self.task_id,
+                scope: String.from(self.task_scope.view()),
+                fraction: clamped,
+                message: String.from(message),
+            });
+            if let hook = &st.wake_hook {
+                wake_opt = hook.clone();
+            }
         }
     }
     if let hook = move wake_opt {
@@ -244,6 +246,7 @@ pub fn TaskBridge.with_limits(max_active_tasks: usize, max_queued_progress: usiz
                         shutting_down: false,
                         max_active_tasks: max_active,
                         max_queued_progress: max_prog,
+                        dropped_progress_total: 0,
                         active: ArrayList<ActiveTaskEntry>.new(),
                         join_handles: ArrayList<FinishedJoin>.new(),
                         progress_queue: ArrayList<TaskProgress>.new(),
@@ -279,25 +282,26 @@ pub fn TaskBridge.spawn<F: FnOnce(&TaskContext): Result<String, SeamError> + Tra
     let task_ctx_val = cancel_src.context();
     let canceller = cancel_src.canceller();
 
+    {
+        var g = self.core.get().mu.lock();
+        let st = g.get_mut();
+        if (st.shutting_down) {
+            return err(SeamError.new(.task_cancelled, "task bridge is shutting down"));
+        }
+        if (st.active.len() >= st.max_active_tasks) {
+            return err(SeamError.new(.limit_exceeded, "max_active_tasks limit reached"));
+        }
+        task_id = TaskId { value: st.next_id };
+        st.next_id += 1;
+        st.active.push(ActiveTaskEntry {
+            id: task_id,
+            scope: String.from(scope),
+            canceller: move canceller,
+        });
+    }
+
     let core_clone = self.core.clone();
     let scope_owned = String.from(scope);
-
-    var g = self.core.get().mu.lock();
-    let st = g.get_mut();
-    if (st.shutting_down) {
-        return err(SeamError.new(.task_cancelled, "task bridge is shutting down"));
-    }
-    if (st.active.len() >= st.max_active_tasks) {
-        return err(SeamError.new(.limit_exceeded, "max_active_tasks limit reached"));
-    }
-    task_id = TaskId { value: st.next_id };
-    st.next_id += 1;
-    st.active.push(ActiveTaskEntry {
-        id: task_id,
-        scope: String.from(scope),
-        canceller: move canceller,
-    });
-
     let tctx = TaskContext {
         task_id: task_id,
         task_scope: String.from(scope),
@@ -305,6 +309,7 @@ pub fn TaskBridge.spawn<F: FnOnce(&TaskContext): Result<String, SeamError> + Tra
         core: self.core.clone(),
     };
 
+    // Never hold `mu` across OS thread creation.
     let spawn_res = thread::Builder.new().name(name).start_void(
         fn [move work, move tctx, move core_clone, move scope_owned, move cancel_src]() {
             let tid = tctx.task_id;
@@ -356,11 +361,25 @@ pub fn TaskBridge.spawn<F: FnOnce(&TaskContext): Result<String, SeamError> + Tra
 
     match move spawn_res {
         ok(handle) => {
-            st.join_handles.push(FinishedJoin { id: task_id, handle: move handle });
+            var join_now: VoidJoinHandle? = null;
+            {
+                var g = self.core.get().mu.lock();
+                let st = g.get_mut();
+                if (st.shutting_down) {
+                    join_now = move handle;
+                } else {
+                    st.join_handles.push(FinishedJoin { id: task_id, handle: move handle });
+                }
+            }
+            if let h = move join_now {
+                (move h).join();
+                return err(SeamError.new(.task_cancelled, "task bridge shut down during spawn"));
+            }
             return ok(task_id);
         },
         err(e) => {
-            remove_active_by_id(&mut st.active, task_id);
+            var g = self.core.get().mu.lock();
+            remove_active_by_id(&mut g.get_mut().active, task_id);
             return err(SeamError.new(.task_failed, e.description()));
         },
     }
@@ -543,8 +562,10 @@ pub fn TaskBridge.shutdown(self: &Self) {
         let st = g.get_mut();
         st.shutting_down = true;
         handles = memory::replace(&mut st.join_handles, ArrayList<FinishedJoin>.new());
+        // Signal cancellation while holding `mu` so any racing spawn seeing `shutting_down`
+        // joins an already-cancelled task.
+        self.core.get().root_cancel.cancel();
     }
-    self.core.get().root_cancel.cancel();
     while (!handles.is_empty()) {
         if let item = handles.pop() {
             (move item.handle).join();
@@ -571,6 +592,12 @@ pub fn TaskBridge.join_all(self: &Self) {
 pub fn TaskBridge.tracked_handle_count(self: &Self): usize {
     let g = self.core.get().mu.lock();
     return g.get().join_handles.len();
+}
+
+/// Returns the total number of progress updates dropped because the progress queue reached capacity.
+pub fn TaskBridge.dropped_progress_count(self: &Self): u64 {
+    let g = self.core.get().mu.lock();
+    return g.get().dropped_progress_total;
 }
 
 /// Returns the number of currently active (unfinished) background tasks.
