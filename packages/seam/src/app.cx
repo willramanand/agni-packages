@@ -1,0 +1,899 @@
+/// High-level application lifecycle (`AppBuilder`, `SeamApp`, and `SeamTestHarness`)
+/// integrating `SeamHost`, `Router`, `CommandRegistry`, `SettingsStore`, `TaskBridge`,
+/// `ToastQueue`, `DialogQueue`, `SeamTheme`, `PlatformServices`, and `loom` DI.
+module app;
+
+import commands::CommandMatch;
+import commands::CommandRegistry;
+import commands::CommandSpec;
+import commands::KeyChord;
+import error::SeamError;
+import error::SeamErrorKind;
+import host::SeamHost;
+import host::SeamInputEvent;
+import host::UixFileWatcher;
+import host::run_desktop_loop;
+import loom::ServiceCollection;
+import loom::ServiceProvider;
+import notifications::DialogDisposition;
+import notifications::DialogId;
+import notifications::DialogQueue;
+import notifications::DialogRequest;
+import notifications::DialogResult;
+import notifications::Toast;
+import notifications::ToastId;
+import notifications::ToastQueue;
+import notifications::ToastTone;
+import platform::AppDirs;
+import platform::PlatformServices;
+import platform::sanitize_app_id;
+import router::RouteMatch;
+import router::RouteMeta;
+import router::Router;
+import std::collection::ArrayList;
+import std::fs;
+import std::json::typed::Encode;
+import std::memory::core as memory;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import std::sync::arc::AtomicShared;
+import std::thread;
+import std::time::Duration;
+import storage::SettingsOptions;
+import storage::SettingsStore;
+import tasks::DEFAULT_MAX_QUEUED_PROGRESS;
+import tasks::TaskBridge;
+import tasks::TaskCompletion;
+import tasks::TaskContext;
+import tasks::TaskId;
+import tasks::TaskProgress;
+import theme::SeamTheme;
+import theme::ThemeMode;
+import theme::ThemePreset;
+import veyl::A11ySnapshot;
+import veyl::HotReloadReport;
+import veyl::NodeId;
+import veyl::NodeStore;
+import veyl::UiCompileResult;
+import veyl::Value;
+import window::BackdropStyle;
+import window::BackendPreference;
+import window::WindowConfig;
+import window::WindowMetrics;
+
+const DEFAULT_FALLBACK_UIX: StringView = "@ui 1\n@component seam.DefaultRoot\n<column class=\"root\"><text>Seam App</text></column>\n<style>\n.root { width: 100%; height: 100%; background-color: var(--seam-bg); color: var(--seam-text-primary); padding: 16px; }\n</style>\n";
+
+/// Fluent builder for configuring and launching a `SeamApp` (headless or native desktop).
+pub struct AppBuilder {
+    app_id: String;
+    window_cfg: WindowConfig;
+    theme_val: SeamTheme;
+    settings_path_val: String?;
+    in_memory_settings_flag: bool;
+    settings_schema_version: u32;
+    hot_reload_path_val: String?;
+    initial_uix_src: String?;
+    router_val: Router;
+    commands_val: CommandRegistry;
+    services_val: ServiceCollection;
+    build_err: SeamError?;
+}
+
+/// Starts building a `SeamApp` with `app_id` and window `title`.
+pub fn AppBuilder.new(app_id: StringView, title: StringView): AppBuilder {
+    var cfg = WindowConfig.defaults();
+    cfg.title = String.from(title);
+    var b = AppBuilder {
+        app_id: String.from(app_id),
+        window_cfg: move cfg,
+        theme_val: SeamTheme.defaults(),
+        settings_path_val: null,
+        in_memory_settings_flag: false,
+        settings_schema_version: 1,
+        hot_reload_path_val: null,
+        initial_uix_src: null,
+        router_val: Router.new(),
+        commands_val: CommandRegistry.new(),
+        services_val: ServiceCollection.new(),
+        build_err: null,
+    };
+    let safe_id = sanitize_app_id(app_id);
+    if (safe_id.is_empty()) {
+        b.build_err = SeamError.invalid_config("app_id is empty or invalid after sanitization");
+    } else {
+        b.app_id = move safe_id;
+    }
+    return move b;
+}
+
+/// Sets the initial window dimensions.
+pub fn AppBuilder.window(self: Self, width: u32, height: u32): AppBuilder {
+    var next = move self;
+    next.window_cfg.width = width;
+    next.window_cfg.height = height;
+    return move next;
+}
+
+/// Replaces the full `WindowConfig`.
+pub fn AppBuilder.window_config(self: Self, cfg: WindowConfig): AppBuilder {
+    var next = move self;
+    next.window_cfg = move cfg;
+    return move next;
+}
+
+/// Sets the initial `SeamTheme`.
+pub fn AppBuilder.theme(self: Self, theme: SeamTheme): AppBuilder {
+    var next = move self;
+    next.theme_val = move theme;
+    return move next;
+}
+
+/// Sets the initial theme preset and mode.
+pub fn AppBuilder.theme_preset(self: Self, preset: ThemePreset, mode: ThemeMode): AppBuilder {
+    var next = move self;
+    next.theme_val = SeamTheme.new(preset, mode);
+    return move next;
+}
+
+/// Sets the preferred graphics backend.
+pub fn AppBuilder.backend(self: Self, backend: BackendPreference): AppBuilder {
+    var next = move self;
+    next.window_cfg.backend = backend;
+    return move next;
+}
+
+/// Sets the desktop window backdrop material (Windows 11 DWM Mica/Acrylic/Tabbed).
+pub fn AppBuilder.backdrop(self: Self, backdrop: BackdropStyle): AppBuilder {
+    var next = move self;
+    next.window_cfg.backdrop = backdrop;
+    return move next;
+}
+
+/// Enables or disables GPU validation layers.
+pub fn AppBuilder.validation(self: Self, enabled: bool): AppBuilder {
+    var next = move self;
+    next.window_cfg.validation = enabled;
+    return move next;
+}
+
+/// Configures a persistent file path for `SettingsStore`.
+pub fn AppBuilder.settings_path(self: Self, path: StringView): AppBuilder {
+    var next = move self;
+    next.settings_path_val = String.from(path);
+    next.in_memory_settings_flag = false;
+    return move next;
+}
+
+/// Configures `SettingsStore` to run purely in memory (ideal for tests).
+pub fn AppBuilder.in_memory_settings(self: Self): AppBuilder {
+    var next = move self;
+    next.in_memory_settings_flag = true;
+    next.settings_path_val = null;
+    return move next;
+}
+
+/// Sets the `SettingsStore` schema version (default `1`).
+pub fn AppBuilder.settings_schema(self: Self, version: u32): AppBuilder {
+    var next = move self;
+    next.settings_schema_version = version;
+    return move next;
+}
+
+/// Registers a route with `name`, `pattern`, and optional `title`.
+pub fn AppBuilder.route(
+    self: Self,
+    name: StringView,
+    pattern: StringView,
+    title: StringView?,
+): AppBuilder {
+    return (move self).route_with_meta(name, pattern, RouteMeta.new(title, null));
+}
+
+/// Registers a route with `name`, `pattern`, and full `RouteMeta`.
+pub fn AppBuilder.route_with_meta(
+    self: Self,
+    name: StringView,
+    pattern: StringView,
+    meta: RouteMeta,
+): AppBuilder {
+    var next = move self;
+    if (next.build_err == null) {
+        match next.router_val.register(name, pattern, move meta) {
+            ok() => {},
+            err(e) => { next.build_err = move e; },
+        };
+    }
+    return move next;
+}
+
+/// Registers a fallible command handler in `CommandRegistry`.
+pub fn AppBuilder.command<F: Fn(): void fails SeamError + Share + Transfer>(
+    self: Self,
+    spec: CommandSpec,
+    handler: F,
+): AppBuilder {
+    var next = move self;
+    if (next.build_err == null) {
+        match next.commands_val.register(move spec, move handler) {
+            ok() => {},
+            err(e) => { next.build_err = move e; },
+        };
+    }
+    return move next;
+}
+
+/// Registers an infallible command action in `CommandRegistry`.
+pub fn AppBuilder.command_action<F: Fn(): void + Share + Transfer>(
+    self: Self,
+    spec: CommandSpec,
+    handler: F,
+): AppBuilder {
+    var next = move self;
+    if (next.build_err == null) {
+        match next.commands_val.register_action(move spec, move handler) {
+            ok() => {},
+            err(e) => { next.build_err = move e; },
+        };
+    }
+    return move next;
+}
+
+/// Configures a `.uix` file path to poll for live hot-reload changes.
+pub fn AppBuilder.hot_reload_uix(self: Self, path: StringView): AppBuilder {
+    var next = move self;
+    next.hot_reload_path_val = String.from(path);
+    return move next;
+}
+
+/// Sets the initial `.uix` document mounted at startup.
+pub fn AppBuilder.initial_uix(self: Self, src: StringView): AppBuilder {
+    var next = move self;
+    next.initial_uix_src = String.from(src);
+    return move next;
+}
+
+/// Registers a singleton service instance in the app's `loom::ServiceCollection`.
+pub fn AppBuilder.service<T: Owned + Share + Transfer>(self: Self, instance: T): AppBuilder {
+    var next = move self;
+    next.services_val.add_singleton<T>(move instance);
+    return move next;
+}
+
+/// Registers a shared `AtomicShared<T>` singleton in the app's `loom::ServiceCollection`.
+pub fn AppBuilder.service_shared<T: Share + Transfer>(
+    self: Self,
+    shared: AtomicShared<T>,
+): AppBuilder {
+    var next = move self;
+    next.services_val.add_shared<T>(move shared);
+    return move next;
+}
+
+/// Runs a custom configuration closure over the underlying `loom::ServiceCollection`.
+pub fn AppBuilder.configure_services<F: FnOnce(&mut ServiceCollection): void>(
+    self: Self,
+    f: F,
+): AppBuilder {
+    var next = move self;
+    f(&mut next.services_val);
+    return move next;
+}
+
+fn open_settings_for_builder(
+    app_id: StringView,
+    in_memory: bool,
+    explicit_path: &(String?),
+    schema_version: u32,
+): SettingsStore fails SeamError {
+    if (in_memory) {
+        return ok(SettingsStore.in_memory(schema_version));
+    }
+    if let p = explicit_path {
+        return SettingsStore.open((*p).view(), schema_version);
+    }
+    match AppDirs.resolve(app_id) {
+        ok(dirs) => {
+            var p = String.from(dirs.config_dir.view());
+            let b = p.view().bytes();
+            if (!b.is_empty() && b[b.len() - 1] != b'/' && b[b.len() - 1] != b'\\') {
+                p.push('/');
+            }
+            p.push_str("settings.json");
+            return SettingsStore.open(p.view(), schema_version);
+        },
+        err(_) => {
+            return ok(SettingsStore.in_memory(schema_version));
+        },
+    };
+}
+
+fn resolve_startup_uix(
+    initial_src: &(String?),
+    hot_reload_path: &(String?),
+): String fails SeamError {
+    if let src = initial_src {
+        return ok(String.from((*src).view()));
+    }
+    if let hr = hot_reload_path {
+        match fs::read_to_string(PathView.new((*hr).view())) {
+            ok(text) => { return ok(move text); },
+            err(e) => { return err(SeamError.storage_io(e.description())); },
+        };
+    }
+    return ok(String.from(DEFAULT_FALLBACK_UIX));
+}
+
+/// Builds and opens a headless `SeamApp` backed by `SeamHost.open_headless`.
+pub fn AppBuilder.open_headless(self: Self): SeamApp fails SeamError {
+    var b = move self;
+    if let e = move b.build_err {
+        return err(move e);
+    }
+
+    var headless_cfg = b.window_cfg.clone();
+    headless_cfg.backend = .headless;
+    if (headless_cfg.min_width > headless_cfg.width) {
+        headless_cfg.min_width = headless_cfg.width;
+    }
+    if (headless_cfg.min_height > headless_cfg.height) {
+        headless_cfg.min_height = headless_cfg.height;
+    }
+    try headless_cfg.validate();
+
+    let provider = match (move b.services_val).build() {
+        ok(p) => move p,
+        err(e) => {
+            return err(SeamError.host_init(e.description()));
+        },
+    };
+
+    let settings = try open_settings_for_builder(
+        b.app_id.view(),
+        b.in_memory_settings_flag,
+        &b.settings_path_val,
+        b.settings_schema_version,
+    );
+
+    var host = try SeamHost.open_headless(move headless_cfg, move b.theme_val);
+
+    var hr_view: StringView? = null;
+    if let hr = &b.hot_reload_path_val {
+        hr_view = (*hr).view();
+    }
+    let watcher = UixFileWatcher.new(hr_view);
+
+    let startup_src = if (b.initial_uix_src != null || b.hot_reload_path_val != null) {
+        match resolve_startup_uix(&b.initial_uix_src, &b.hot_reload_path_val) {
+            ok(s) => move s,
+            err(e) => {
+                (move host).close();
+                return err(move e);
+            },
+        }
+    } else {
+        String.new()
+    };
+
+    if (!startup_src.is_empty()) {
+        let cres = host.mount_uix(startup_src.view());
+        if (!cres.ok) {
+            let msg = String.from(cres.error.view());
+            (move host).close();
+            return err(SeamError.new(.uix_compile_failed, msg.view()));
+        }
+    }
+
+    return ok(SeamApp {
+        host: move host,
+        router: move b.router_val,
+        commands: move b.commands_val,
+        settings: move settings,
+        tasks: TaskBridge.new(),
+        toasts: ToastQueue.new(),
+        dialogs: DialogQueue.new(),
+        services: move provider,
+        watcher: move watcher,
+        last_now_ms: 0,
+        last_progress: ArrayList<TaskProgress>.new(),
+        last_completions: ArrayList<TaskCompletion>.new(),
+    });
+}
+
+/// Validates configuration and runs the native desktop event/render loop until window close.
+pub fn AppBuilder.run(self: Self): WindowMetrics fails SeamError {
+    var b = move self;
+    if let e = move b.build_err {
+        return err(move e);
+    }
+    try b.window_cfg.validate();
+
+    // Validate DI container build before launching native window.
+    let _provider = match (move b.services_val).build() {
+        ok(p) => move p,
+        err(e) => {
+            return err(SeamError.host_init(e.description()));
+        },
+    };
+
+    let startup_src = try resolve_startup_uix(&b.initial_uix_src, &b.hot_reload_path_val);
+    var hr_view: StringView? = null;
+    if let hr = &b.hot_reload_path_val {
+        hr_view = (*hr).view();
+    }
+    return run_desktop_loop(&b.window_cfg, move b.theme_val, startup_src.view(), hr_view);
+}
+
+// ============================================================================
+// SeamApp — Unified Application Coordinator
+// ============================================================================
+
+/// Unified application runtime owning and coordinating UI host, routing, commands,
+/// persistent settings, background tasks, toast/dialog queues, theme, and DI services.
+pub struct SeamApp {
+    pub host: SeamHost;
+    pub router: Router;
+    pub commands: CommandRegistry;
+    pub settings: SettingsStore;
+    pub tasks: TaskBridge;
+    pub toasts: ToastQueue;
+    pub dialogs: DialogQueue;
+    pub services: ServiceProvider;
+    watcher: UixFileWatcher;
+    last_now_ms: u64;
+    last_progress: ArrayList<TaskProgress>;
+    last_completions: ArrayList<TaskCompletion>;
+}
+
+/// Navigates to `uri` by pushing onto `Router` history.
+pub fn SeamApp.navigate(self: &mut SeamApp, uri: StringView): RouteMatch fails SeamError {
+    return self.router.push(uri);
+}
+
+/// Navigates to `uri`, replacing the current `Router` history entry.
+pub fn SeamApp.replace_route(self: &mut SeamApp, uri: StringView): RouteMatch fails SeamError {
+    return self.router.replace(uri);
+}
+
+/// Navigates backward in `Router` history.
+pub fn SeamApp.back(self: &mut SeamApp): RouteMatch fails SeamError {
+    return self.router.back();
+}
+
+/// Navigates forward in `Router` history.
+pub fn SeamApp.forward(self: &mut SeamApp): RouteMatch fails SeamError {
+    return self.router.forward();
+}
+
+/// Returns the currently active `RouteMatch`, if any.
+pub fn SeamApp.current_route(self: &SeamApp): &RouteMatch? {
+    return self.router.current();
+}
+
+/// Executes a registered command by `id`.
+pub fn SeamApp.execute_command(self: &SeamApp, id: StringView) fails SeamError {
+    return self.commands.execute(id);
+}
+
+/// Dispatches a keyboard `KeyChord` to the bound enabled command.
+pub fn SeamApp.dispatch_chord(self: &SeamApp, chord: KeyChord): String fails SeamError {
+    return self.commands.dispatch_chord(chord);
+}
+
+/// Fuzzy-searches commands for Command Palette display.
+pub fn SeamApp.search_commands(self: &SeamApp, query: StringView): ArrayList<CommandMatch> {
+    return self.commands.search(query);
+}
+
+/// Returns the active `SeamTheme`.
+pub fn SeamApp.theme(self: &SeamApp): &SeamTheme {
+    return self.host.theme();
+}
+
+/// Switches `ThemeMode` live on the mounted UI.
+pub fn SeamApp.set_theme_mode(self: &mut SeamApp, mode: ThemeMode): bool {
+    return self.host.set_theme_mode(mode);
+}
+
+/// Applies a new `SeamTheme` live on the mounted UI.
+pub fn SeamApp.apply_theme(self: &mut SeamApp, theme: SeamTheme): bool {
+    return self.host.apply_theme(move theme);
+}
+
+/// Returns the app's `PlatformServices`.
+pub fn SeamApp.platform(self: &SeamApp): &PlatformServices {
+    return &self.host.platform;
+}
+
+/// Returns a mutable reference to the app's `PlatformServices`.
+pub fn SeamApp.platform_mut(self: &mut SeamApp): &mut PlatformServices {
+    return &mut self.host.platform;
+}
+
+/// Enqueues a toast notification stamped at the app's latest monotonic timestamp.
+pub fn SeamApp.notify(
+    self: &mut SeamApp,
+    tone: ToastTone,
+    title: StringView,
+    message: StringView,
+    ttl_ms: u64,
+): ToastId {
+    return self.toasts.push(tone, title, message, self.last_now_ms, ttl_ms);
+}
+
+/// Dismisses a toast by `id`.
+pub fn SeamApp.dismiss_toast(self: &mut SeamApp, id: ToastId): bool {
+    return self.toasts.dismiss(id, self.last_now_ms);
+}
+
+/// Enqueues a confirmation dialog.
+pub fn SeamApp.confirm(
+    self: &mut SeamApp,
+    title: StringView,
+    body: StringView,
+): DialogId fails SeamError {
+    return self.dialogs.enqueue(DialogRequest.confirm(title, body));
+}
+
+/// Enqueues an alert dialog.
+pub fn SeamApp.alert(
+    self: &mut SeamApp,
+    title: StringView,
+    body: StringView,
+): DialogId fails SeamError {
+    return self.dialogs.enqueue(DialogRequest.alert(title, body));
+}
+
+/// Spawns a background worker task via `TaskBridge`.
+pub fn SeamApp.spawn_task<F: FnOnce(&TaskContext): Result<String, SeamError> + Transfer>(
+    self: &SeamApp,
+    name: StringView,
+    scope: StringView,
+    work: F,
+): TaskId fails SeamError {
+    return self.tasks.spawn(name, scope, move work);
+}
+
+/// Spawns a typed background worker task via `TaskBridge`.
+pub fn SeamApp.spawn_typed_task<
+    T: Encode + Transfer,
+    F: FnOnce(&TaskContext): Result<T, SeamError> + Transfer,
+>(
+    self: &SeamApp,
+    name: StringView,
+    scope: StringView,
+    work: F,
+): TaskId fails SeamError {
+    return self.tasks.spawn_typed<T, F>(name, scope, move work);
+}
+
+/// Returns and clears buffered background task progress updates drained during `step_frame`.
+pub fn SeamApp.take_task_progress(self: &mut SeamApp): ArrayList<TaskProgress> {
+    return memory::replace(&mut self.last_progress, ArrayList<TaskProgress>.new());
+}
+
+/// Returns and clears buffered background task completions drained during `step_frame`.
+pub fn SeamApp.take_task_completions(self: &mut SeamApp): ArrayList<TaskCompletion> {
+    return memory::replace(&mut self.last_completions, ArrayList<TaskCompletion>.new());
+}
+
+/// Compiles and mounts a `.uix` document with active theme tokens.
+pub fn SeamApp.mount_uix(self: &mut SeamApp, src: StringView): UiCompileResult {
+    return self.host.mount_uix(src);
+}
+
+/// Hot-reloads a `.uix` document while preserving `@state` and focus.
+pub fn SeamApp.hot_reload_uix(self: &mut SeamApp, src: StringView): HotReloadReport {
+    return self.host.hot_reload_uix(src);
+}
+
+/// Dispatches a window/input event to `SeamHost`.
+pub fn SeamApp.dispatch_event(self: &mut SeamApp, ev: &SeamInputEvent) {
+    self.host.dispatch_event(ev);
+}
+
+/// Runs one deterministic application tick at monotonic time `now_ms`:
+/// 1) expires elapsed toasts,
+/// 2) drains background task progress & completions for UI consumption,
+/// 3) polls `.uix` hot-reload file watcher,
+/// 4) ticks & renders `SeamHost` when dirty.
+pub fn SeamApp.step_frame(self: &mut SeamApp, now_ms: u64): bool fails SeamError {
+    self.last_now_ms = now_ms;
+    let expired = self.toasts.tick(now_ms);
+    if (expired > 0) {
+        self.host.embedded.scene.needs_paint = true;
+    }
+
+    var prog = self.tasks.drain_progress();
+    if (!prog.is_empty()) {
+        self.host.embedded.scene.needs_paint = true;
+        for (var i: usize = 0; i < prog.len(); i += 1) {
+            let p = &prog[i];
+            while (self.last_progress.len() >= DEFAULT_MAX_QUEUED_PROGRESS) {
+                discard self.last_progress.remove(0);
+            }
+            self.last_progress.push(TaskProgress {
+                id: p.id,
+                scope: String.from(p.scope.view()),
+                fraction: p.fraction,
+                message: String.from(p.message.view()),
+            });
+        }
+    }
+
+    var done = self.tasks.drain_completed();
+    if (!done.is_empty()) {
+        self.host.embedded.scene.needs_paint = true;
+        for (var i: usize = 0; i < done.len(); i += 1) {
+            let c = &done[i];
+            let v_copy: String? = if let v = &c.value { String.from((*v).view()) } else { null };
+            let e_copy: SeamError? = if let e = &c.error {
+                SeamError.new(e.kind, e.message.view())
+            } else {
+                null
+            };
+            self.last_completions.push(TaskCompletion {
+                id: c.id,
+                scope: String.from(c.scope.view()),
+                status: c.status,
+                value: move v_copy,
+                error: move e_copy,
+            });
+        }
+    }
+
+    if let updated = self.watcher.poll_modified() {
+        discard self.host.hot_reload_uix(updated.view());
+    }
+
+    return self.host.step_frame(now_ms);
+}
+
+/// Returns the committed accessibility snapshot from `SeamHost`.
+pub fn SeamApp.a11y_snapshot(self: &SeamApp): &A11ySnapshot {
+    return self.host.a11y_snapshot();
+}
+
+/// Resolves a singleton service `&T` from the `loom::ServiceProvider`.
+pub fn SeamApp.service<T>(self: &SeamApp): &T fails SeamError {
+    match self.services.get<T>() {
+        ok(r) => { return ok(r); },
+        err(e) => { return err(SeamError.host_init(e.description())); },
+    };
+}
+
+/// Returns current window and frame metrics.
+pub fn SeamApp.metrics(self: &SeamApp): WindowMetrics {
+    return self.host.metrics();
+}
+
+/// Returns `true` when window/app shutdown has been requested.
+pub fn SeamApp.close_requested(self: &SeamApp): bool {
+    return self.host.close_requested();
+}
+
+/// Requests orderly app closure.
+pub fn SeamApp.request_close(self: &mut SeamApp) {
+    self.host.request_close();
+}
+
+/// Cancels & joins background tasks, flushes `SettingsStore` to disk, and closes `SeamHost`.
+pub fn SeamApp.shutdown(self: SeamApp) fails SeamError {
+    var s = move self;
+    s.tasks.shutdown();
+    var flush_err: SeamError? = null;
+    match s.settings.flush() {
+        ok() => {},
+        err(e) => { flush_err = move e; },
+    };
+    (move s.host).close();
+    if let e = move flush_err {
+        return err(move e);
+    }
+    return ok();
+}
+
+// ============================================================================
+// SeamTestHarness — Deterministic Headless Test Driver
+// ============================================================================
+
+/// Deterministic headless test driver wrapping `SeamApp` with a controllable monotonic clock.
+pub struct SeamTestHarness {
+    pub app: SeamApp;
+    clock_ms: u64;
+}
+
+/// Wraps an already-opened headless `SeamApp` starting at `t = 0 ms`.
+pub fn SeamTestHarness.from_app(app: SeamApp): SeamTestHarness {
+    return {
+        app: move app,
+        clock_ms: 0,
+    };
+}
+
+/// Opens a `SeamApp` via `builder.open_headless()` and wraps it in a `SeamTestHarness`.
+pub fn SeamTestHarness.open(builder: AppBuilder): SeamTestHarness fails SeamError {
+    let app = try (move builder).open_headless();
+    return ok(SeamTestHarness.from_app(move app));
+}
+
+/// Returns the harness's current synthetic monotonic clock in milliseconds.
+pub fn SeamTestHarness.now_ms(self: &SeamTestHarness): u64 {
+    return self.clock_ms;
+}
+
+/// Advances the synthetic monotonic clock by `delta_ms` without stepping a frame.
+pub fn SeamTestHarness.advance_ms(self: &mut SeamTestHarness, delta_ms: u64): u64 {
+    self.clock_ms += delta_ms;
+    return self.clock_ms;
+}
+
+/// Executes one `SeamApp.step_frame(clock_ms)`.
+pub fn SeamTestHarness.step(self: &mut SeamTestHarness): bool fails SeamError {
+    return self.app.step_frame(self.clock_ms);
+}
+
+/// Advances the clock by `delta_ms` and steps one frame.
+pub fn SeamTestHarness.advance_and_step(self: &mut SeamTestHarness, delta_ms: u64): bool fails SeamError {
+    discard self.advance_ms(delta_ms);
+    return self.step();
+}
+
+/// Steps frames until at least `min_count` background task completions are drained, or `max_wait_ms` elapses.
+pub fn SeamTestHarness.wait_for_completions(
+    self: &mut SeamTestHarness,
+    min_count: usize,
+    max_wait_ms: u64,
+): ArrayList<TaskCompletion> fails SeamError {
+    var collected = ArrayList<TaskCompletion>.new();
+    var waited: u64 = 0;
+    while (collected.len() < min_count && waited <= max_wait_ms) {
+        discard try self.advance_and_step(16);
+        let batch = self.app.take_task_completions();
+        for (var i: usize = 0; i < batch.len(); i += 1) {
+            let c = &batch[i];
+            let v_copy: String? = if let v = &c.value { String.from((*v).view()) } else { null };
+            let e_copy: SeamError? = if let e = &c.error {
+                SeamError.new(e.kind, e.message.view())
+            } else {
+                null
+            };
+            collected.push(TaskCompletion {
+                id: c.id,
+                scope: String.from(c.scope.view()),
+                status: c.status,
+                value: move v_copy,
+                error: move e_copy,
+            });
+        }
+        if (collected.len() >= min_count) {
+            break;
+        }
+        thread::sleep(Duration.from_millis(5));
+        waited += 5;
+    }
+    return ok(move collected);
+}
+
+/// Navigates to `uri`.
+pub fn SeamTestHarness.navigate(self: &mut SeamTestHarness, uri: StringView): RouteMatch fails SeamError {
+    return self.app.navigate(uri);
+}
+
+/// Navigates backward in history.
+pub fn SeamTestHarness.back(self: &mut SeamTestHarness): RouteMatch fails SeamError {
+    return self.app.back();
+}
+
+/// Navigates forward in history.
+pub fn SeamTestHarness.forward(self: &mut SeamTestHarness): RouteMatch fails SeamError {
+    return self.app.forward();
+}
+
+/// Enqueues a toast notification at the harness's current clock time.
+pub fn SeamTestHarness.notify(
+    self: &mut SeamTestHarness,
+    tone: ToastTone,
+    title: StringView,
+    msg: StringView,
+    ttl_ms: u64,
+): ToastId {
+    return self.app.toasts.push(tone, title, msg, self.clock_ms, ttl_ms);
+}
+
+/// Returns currently visible toasts.
+pub fn SeamTestHarness.visible_toasts(self: &SeamTestHarness): Slice<Toast> {
+    return self.app.toasts.visible();
+}
+
+/// Enqueues a confirmation dialog.
+pub fn SeamTestHarness.confirm(
+    self: &mut SeamTestHarness,
+    title: StringView,
+    body: StringView,
+): DialogId fails SeamError {
+    return self.app.confirm(title, body);
+}
+
+/// Returns the active modal dialog, if any.
+pub fn SeamTestHarness.active_dialog(self: &SeamTestHarness): &DialogRequest? {
+    return self.app.dialogs.active();
+}
+
+/// Resolves the active dialog with `accepted` and optional `input`.
+pub fn SeamTestHarness.resolve_dialog(
+    self: &mut SeamTestHarness,
+    accepted: bool,
+    input: StringView?,
+): DialogResult fails SeamError {
+    return self.app.dialogs.resolve(accepted, input);
+}
+
+/// Returns the committed accessibility tree snapshot.
+pub fn SeamTestHarness.a11y_snapshot(self: &SeamTestHarness): &A11ySnapshot {
+    return self.app.a11y_snapshot();
+}
+
+fn find_element_node_rec(store: &NodeStore, slot: u32, id_sv: StringView): NodeId {
+    if (id_sv.bytes().is_empty() || slot == 0xFFFF_FFFF) {
+        return NodeId.invalid();
+    }
+    if let pe = store.paint_ext_at(slot) {
+        if (pe.element_id == id_sv) {
+            return store.node_id_at(slot);
+        }
+    }
+    var ch = store.link_at(slot).first_child;
+    while (ch != 0xFFFF_FFFF) {
+        let found = find_element_node_rec(store, ch, id_sv);
+        if (found.is_valid()) {
+            return found;
+        }
+        ch = store.link_at(ch).next_sibling;
+    }
+    return NodeId.invalid();
+}
+
+/// Finds a node by element `id`, `author_id`, or accessible `name` and dispatches a primary pointer click at its center.
+pub fn SeamTestHarness.click_node(self: &mut SeamTestHarness, id_or_name: StringView): bool {
+    var target_nid = NodeId.invalid();
+    if (self.app.host.embedded.scene.store.is_alive(self.app.host.embedded.scene.root)) {
+        target_nid = find_element_node_rec(
+            &self.app.host.embedded.scene.store,
+            self.app.host.embedded.scene.root.index(),
+            id_or_name,
+        );
+    }
+    if (!target_nid.is_valid()) {
+        let snap = self.app.a11y_snapshot();
+        for (var i: usize = 0; i < snap.nodes.len(); i += 1) {
+            let n = &snap.nodes[i];
+            if (n.author_id.view() == id_or_name || n.name.view() == id_or_name) {
+                target_nid = NodeId.from_repr(n.a11y_id);
+                break;
+            }
+        }
+    }
+    if (!target_nid.is_valid()) {
+        return false;
+    }
+    if let pt = self.app.host.embedded.scene.node_screen_center(target_nid) {
+        var scale = self.app.host.embedded.scene.dpi_scale;
+        if (scale <= 0.0) {
+            scale = 1.0;
+        }
+        let px = pt[0] * scale;
+        let py = pt[1] * scale;
+        let down = SeamInputEvent.pointer_down { x: px, y: py, button: 1, now_ms: self.clock_ms };
+        let up = SeamInputEvent.pointer_up { x: px, y: py, button: 1 };
+        self.app.dispatch_event(&down);
+        self.app.dispatch_event(&up);
+        return true;
+    }
+    return false;
+}
+
+/// Shuts down the wrapped `SeamApp` cleanly.
+pub fn SeamTestHarness.shutdown(self: SeamTestHarness) fails SeamError {
+    return (move self.app).shutdown();
+}
