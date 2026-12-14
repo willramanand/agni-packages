@@ -109,6 +109,32 @@ pub fn TdsEncrypt.eq(self: &Self, other: &Self): bool {
     return tds_encrypt_id(self) == tds_encrypt_id(other);
 }
 
+/// Authentication mechanism for native SQL Server connections.
+pub enum TdsAuth: u8 impl Eq, Copy {
+    /// Standard SQL Server username/password authentication.
+    sql = 0,
+    /// Cross-platform clean-room NTLMv2 SSPI with explicit username and password.
+    ntlm = 1,
+    /// Passwordless native Windows SSPI (`secur32.dll` `Negotiate`: Kerberos with NTLM fallback).
+    sspi_windows = 2,
+    /// Federated Authentication (`FEDAUTH`) bearer access token over TLS.
+    fedauth = 3,
+}
+
+fn tds_auth_id(a: &TdsAuth): u8 {
+    return match *a {
+        .sql => 0,
+        .ntlm => 1,
+        .sspi_windows => 2,
+        .fedauth => 3,
+    };
+}
+
+/// Equality check for `TdsAuth`.
+pub fn TdsAuth.Eq.eq(self: &Self, other: &Self): bool {
+    return tds_auth_id(self) == tds_auth_id(other);
+}
+
 /// Configuration for a native SQL Server connection (`Connection.connect_tds` / `sqlserver://`).
 pub struct TdsConfig {
     /// Hostname or IP address (default `"127.0.0.1"`).
@@ -127,7 +153,12 @@ pub struct TdsConfig {
     pub domain: String;
     /// NTLM workstation name (default `"crux"`).
     pub workstation: String;
-    /// Enable NTLMv2 SSPI authentication (`0xED` / `0x11`).
+    /// Authentication mode (`sql`, `ntlm`, `sspi_windows`, `fedauth`).
+    pub auth: TdsAuth;
+    /// Optional explicit Kerberos/SSPI Service Principal Name (`server-spn` / `spn`).
+    /// When empty, defaults to `MSSQLSvc/<host>:<port>` (or `MSSQLSvc/<host>:<instance>`).
+    pub server_spn: String;
+    /// Enable NTLMv2 SSPI authentication (`0xED` / `0x11`). Kept in sync with `auth == .ntlm`.
     pub use_ntlm: bool;
     /// Federated Authentication (`FEDAUTH`) bearer access token (requires active TLS).
     pub access_token: Secret?;
@@ -176,6 +207,8 @@ pub fn TdsConfig.default(): TdsConfig {
         instance: String.new(),
         domain: String.new(),
         workstation: String.from("crux"),
+        auth: .sql,
+        server_spn: String.new(),
         use_ntlm: false,
         access_token: null,
         explicit_port: false,
@@ -224,6 +257,8 @@ pub fn TdsConfig.clone(self: &Self): TdsConfig {
         instance: String.from(self.instance.view()),
         domain: String.from(self.domain.view()),
         workstation: String.from(self.workstation.view()),
+        auth: self.auth,
+        server_spn: String.from(self.server_spn.view()),
         use_ntlm: self.use_ntlm,
         access_token: move tok_copy,
         explicit_port: self.explicit_port,
@@ -250,6 +285,73 @@ pub fn TdsConfig.with_reset_connection_on_reuse(self: Self, enabled: bool): Self
     var next = move self;
     next.reset_connection_on_reuse = enabled;
     return move next;
+}
+
+/// Resolves the effective authentication mode, preserving backward compatibility with `use_ntlm` / `access_token`.
+pub fn TdsConfig.effective_auth(self: &Self): TdsAuth {
+    if (self.auth == .sspi_windows) {
+        return .sspi_windows;
+    }
+    if (self.auth == .ntlm || self.use_ntlm) {
+        return .ntlm;
+    }
+    if (self.auth == .fedauth || self.access_token != null) {
+        return .fedauth;
+    }
+    return .sql;
+}
+
+fn push_u16_dec(out: &mut String, v: u16) {
+    if (v == 0) {
+        out.push_byte(b'0');
+        return;
+    }
+    var buf: u8[8] = [0; 8];
+    var n: usize = 0;
+    var cur = v;
+    while (cur > 0) {
+        buf[n] = b'0' + ((cur % 10) as u8);
+        cur = cur / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push_byte(buf[n]);
+    }
+}
+
+/// Computes the effective Kerberos/SSPI Service Principal Name:
+/// explicit `server_spn` if non-empty, else `MSSQLSvc/<host>:<instance>` when a named
+/// instance is configured, else `MSSQLSvc/<host>:<port>`.
+pub fn TdsConfig.effective_spn(self: &Self): String {
+    if (!self.server_spn.is_empty()) {
+        return String.from(self.server_spn.view());
+    }
+    var spn = String.from("MSSQLSvc/");
+    spn.push_str(self.host.view());
+    spn.push_byte(b':');
+    if (!self.instance.is_empty()) {
+        spn.push_str(self.instance.view());
+    } else {
+        push_u16_dec(&mut spn, self.port);
+    }
+    return move spn;
+}
+
+@target::os("windows")
+fn validate_sspi_platform() fails SqlError {
+    return ok();
+}
+
+@target::os("linux")
+fn validate_sspi_platform() fails SqlError {
+    return err(
+        SqlError.with_detail(
+            .invalid_argument,
+            0,
+            "passwordless Windows SSPI requires Windows; supply user+password for NTLMv2"
+        )
+    );
 }
 
 fn parse_bool_param(val: StringView, key: StringView): bool fails SqlError {
@@ -471,6 +573,19 @@ pub fn validate_config(cfg: &TdsConfig) fails SqlError {
                 "SQL Server NTLM and FEDAUTH authentication cannot both be enabled"
             )
         );
+    }
+    let eff_auth = cfg.effective_auth();
+    if (eff_auth == .sspi_windows && cfg.access_token != null) {
+        return err(
+            SqlError.with_detail(
+                .invalid_argument,
+                0,
+                "SQL Server Windows SSPI and FEDAUTH authentication cannot both be enabled"
+            )
+        );
+    }
+    if (eff_auth == .sspi_windows) {
+        try validate_sspi_platform();
     }
     if let tok = &cfg.access_token {
         if (tok.expose().len() == 0) {
@@ -728,11 +843,12 @@ fn parse_tds_config_from_conn_params(conn_str: StringView, parsed: &mut url::Con
         } else if (k.eq_ignore_ascii_case("instance")) {
             cfg.instance = String.from(v);
         } else if (k.eq_ignore_ascii_case("auth") || k.eq_ignore_ascii_case("authentication")) {
-            if (v.eq_ignore_ascii_case("ntlm") || v.eq_ignore_ascii_case("sspi") || v.eq_ignore_ascii_case(
+            if (v.eq_ignore_ascii_case("ntlm")) {
+                auth_mode = 4; // explicit NTLM
+            } else if (v.eq_ignore_ascii_case("sspi") || v.eq_ignore_ascii_case(
                 "integrated"
             ) || v.eq_ignore_ascii_case("activedirectoryintegrated")) {
-                cfg.use_ntlm = true;
-                auth_mode = 2;
+                auth_mode = 2; // integrated (OS SSPI if empty user+pass, else NTLMv2)
             } else if (v.eq_ignore_ascii_case("fedauth") || v.eq_ignore_ascii_case(
                 "activedirectoryaccesstoken"
             ) || v.eq_ignore_ascii_case("accesstoken")) {
@@ -752,12 +868,20 @@ fn parse_tds_config_from_conn_params(conn_str: StringView, parsed: &mut url::Con
             }
         } else if (k.eq_ignore_ascii_case("integratedsecurity") || k.eq_ignore_ascii_case(
             "integrated-security"
-        ) || k.eq_ignore_ascii_case("integrated_security")) {
+        ) || k.eq_ignore_ascii_case("integrated_security") || k.eq_ignore_ascii_case(
+            "trustedconnection"
+        ) || k.eq_ignore_ascii_case("trusted-connection") || k.eq_ignore_ascii_case(
+            "trusted_connection"
+        )) {
             if (v.eq_ignore_ascii_case("sspi")) {
                 saw_int_sec = true;
             } else {
                 saw_int_sec = try parse_bool_param(v, k);
             }
+        } else if (k.eq_ignore_ascii_case("server-spn") || k.eq_ignore_ascii_case(
+            "server_spn"
+        ) || k.eq_ignore_ascii_case("serverspn") || k.eq_ignore_ascii_case("spn")) {
+            cfg.server_spn = String.from(v);
         } else if (k.eq_ignore_ascii_case("domain")) {
             cfg.domain = String.from(v);
         } else if (k.eq_ignore_ascii_case("workstation") || k.eq_ignore_ascii_case("wsid")) {
@@ -808,10 +932,11 @@ fn parse_tds_config_from_conn_params(conn_str: StringView, parsed: &mut url::Con
                     )
                 );
             }
-            cfg.use_ntlm = true;
-            auth_mode = 2;
+            if (auth_mode != 4) {
+                auth_mode = 2;
+            }
         } else {
-            if (auth_mode == 2) {
+            if (auth_mode == 2 || auth_mode == 4) {
                 return err(
                     SqlError.with_detail(
                         .invalid_argument,
@@ -824,15 +949,36 @@ fn parse_tds_config_from_conn_params(conn_str: StringView, parsed: &mut url::Con
         }
     }
     if (auth_mode == 1) {
+        cfg.auth = .sql;
+        cfg.use_ntlm = false;
         cfg.access_token = null;
-    } else if (auth_mode == 3 && cfg.access_token == null) {
-        return err(
-            SqlError.with_detail(
-                .invalid_argument,
-                0,
-                "SQL Server FEDAUTH authentication requires fedauth-token / access-token"
-            )
-        );
+    } else if (auth_mode == 3) {
+        if (cfg.access_token == null) {
+            return err(
+                SqlError.with_detail(
+                    .invalid_argument,
+                    0,
+                    "SQL Server FEDAUTH authentication requires fedauth-token / access-token"
+                )
+            );
+        }
+        cfg.auth = .fedauth;
+        cfg.use_ntlm = false;
+    } else if (auth_mode == 4) {
+        cfg.auth = .ntlm;
+        cfg.use_ntlm = true;
+    } else if (auth_mode == 2) {
+        let no_user = cfg.user.is_empty();
+        let no_pass = cfg.password.expose().len() == 0;
+        if (no_user && no_pass) {
+            cfg.auth = .sspi_windows;
+            cfg.use_ntlm = false;
+        } else {
+            cfg.auth = .ntlm;
+            cfg.use_ntlm = true;
+        }
+    } else if (cfg.access_token != null) {
+        cfg.auth = .fedauth;
     }
     if (cfg.use_ntlm && cfg.domain.is_empty()) {
         let (dom_user, dom_opt) = try browser::split_host_instance(cfg.user.view());

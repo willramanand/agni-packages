@@ -1,0 +1,357 @@
+/// Tests for native Windows Integrated Auth (Win32 SSPI Negotiate), connection string parsing,
+/// RFC 5929 `SEC_CHANNEL_BINDINGS` layout, and sync/async TDS loopback handshake.
+module main;
+
+import sql_wire::AsyncTdsConn;
+import sql_wire::TdsAuth;
+import sql_wire::TdsConfig;
+import sql_wire::TdsConn;
+import sql_wire::TdsEncrypt;
+import sql_wire::WinSspiClient;
+import sql_wire::build_sec_channel_bindings;
+import std::collection::array_list::ArrayList;
+import std::io::stderr;
+import std::io::stream::Read;
+import std::io::stream::Write;
+import std::net::addr::SocketAddr;
+import std::net::tcp::TcpListener;
+import std::net::tcp::TcpStream;
+import std::process::exit;
+import std::string::String;
+import std::string::StringView;
+import std::task;
+import std::thread;
+
+fn fail(msg: StringView): never {
+    var se = stderr();
+    discard se.write(msg.bytes());
+    discard se.write("\n".bytes());
+    exit(1);
+}
+
+fn assert_true(cond: bool, msg: StringView) {
+    if (!cond) {
+        fail(msg);
+    }
+}
+
+fn read_u32_le(b: Slice<u8>, off: usize): u32 {
+    return (b[off] as u32)
+        | ((b[off + 1] as u32) << 8)
+        | ((b[off + 2] as u32) << 16)
+        | ((b[off + 3] as u32) << 24);
+}
+
+fn read_u16_le(b: Slice<u8>, off: usize): u16 {
+    return (b[off] as u16) | ((b[off + 1] as u16) << 8);
+}
+
+fn test_connection_string_dispatch() {
+    // Passwordless ADO Trusted_Connection=yes -> sspi_windows (on Windows; rejected on Linux)
+    @target::os("windows")
+    {
+        let c1 = match TdsConfig.from_url("Server=sql01.corp.local,1433;Database=Thoth;Trusted_Connection=yes") {
+            ok(c) => move c,
+            err(e) => { fail(e.description()); },
+        };
+        assert_true(c1.auth == TdsAuth.sspi_windows, "Trusted_Connection=yes should select sspi_windows");
+        assert_true(c1.effective_auth() == TdsAuth.sspi_windows, "effective_auth should be sspi_windows");
+        assert_true(!c1.use_ntlm, "sspi_windows should not set use_ntlm");
+        assert_true(c1.effective_spn().view() == "MSSQLSvc/sql01.corp.local:1433", "default port SPN mismatch");
+
+        let c2 = match TdsConfig.from_url("Server=localhost\\SQLEXPRESS;Integrated Security=SSPI") {
+            ok(c) => move c,
+            err(e) => { fail(e.description()); },
+        };
+        assert_true(c2.auth == TdsAuth.sspi_windows, "Integrated Security=SSPI should select sspi_windows");
+        assert_true(c2.effective_spn().view() == "MSSQLSvc/localhost:SQLEXPRESS", "default instance SPN mismatch");
+
+        let c3 = match TdsConfig.from_url("sqlserver://db.internal:1433/app?auth=sspi&server-spn=MSSQLSvc/custom.svc:1433") {
+            ok(c) => move c,
+            err(e) => { fail(e.description()); },
+        };
+        assert_true(c3.auth == TdsAuth.sspi_windows, "auth=sspi without creds should select sspi_windows");
+        assert_true(c3.effective_spn().view() == "MSSQLSvc/custom.svc:1433", "explicit server-spn mismatch");
+
+        let c4 = match TdsConfig.from_url("sqlserver://db.internal/app?auth=integrated&spn=MSSQLSvc/alias") {
+            ok(c) => move c,
+            err(e) => { fail(e.description()); },
+        };
+        assert_true(c4.auth == TdsAuth.sspi_windows, "auth=integrated without creds should select sspi_windows");
+        assert_true(c4.effective_spn().view() == "MSSQLSvc/alias", "explicit spn mismatch");
+    }
+
+    // Explicit user + password with IntegratedSecurity / Trusted_Connection preserves clean-room NTLMv2
+    let n1 = match TdsConfig.from_url("Server=db.internal,1433;User Id=CORP\\alice;Password=secret;Trusted_Connection=true") {
+        ok(c) => move c,
+        err(e) => { fail(e.description()); },
+    };
+    assert_true(n1.auth == TdsAuth.ntlm, "Trusted_Connection with user+pass must keep ntlm");
+    assert_true(n1.use_ntlm, "use_ntlm must stay true for explicit NTLMv2");
+    assert_true(n1.domain.view() == "CORP", "domain split mismatch");
+    assert_true(n1.user.view() == "alice", "user split mismatch");
+
+    let n2 = match TdsConfig.from_url("sqlserver://bob:pw@db.internal:1433/app?auth=sspi") {
+        ok(c) => move c,
+        err(e) => { fail(e.description()); },
+    };
+    assert_true(n2.auth == TdsAuth.ntlm, "auth=sspi with user+pass must keep ntlm");
+    assert_true(n2.use_ntlm, "use_ntlm must stay true");
+}
+
+fn test_channel_bindings_layout() {
+    var hash: u8[32] = [0; 32];
+    var i: usize = 0;
+    while (i < 32) {
+        hash[i] = (i as u8) + 0x10;
+        i += 1;
+    }
+    let cb = build_sec_channel_bindings(hash[..]);
+    let b = cb.as_slice();
+    assert_true(b.len() == 32 + 21 + 32, "SEC_CHANNEL_BINDINGS total length must be 85");
+    assert_true(read_u32_le(b, 0) == 0, "initiator addr type must be 0");
+    assert_true(read_u32_le(b, 12) == 0, "acceptor addr type must be 0");
+    assert_true(read_u32_le(b, 24) == 53, "cbApplicationDataLength must be 53");
+    assert_true(read_u32_le(b, 28) == 32, "dwApplicationDataOffset must be 32");
+    let prefix = "tls-server-end-point:".bytes();
+    i = 0;
+    while (i < prefix.len()) {
+        assert_true(b[32 + i] == prefix[i], "channel binding prefix mismatch");
+        i += 1;
+    }
+    i = 0;
+    while (i < 32) {
+        assert_true(b[32 + 21 + i] == hash[i], "channel binding hash mismatch");
+        i += 1;
+    }
+}
+
+@target::os("windows")
+fn test_live_win32_sspi_token() {
+    let (client, tok) = match WinSspiClient.start("MSSQLSvc/localhost:1433", null) {
+        ok(p) => move p,
+        err(e) => { fail(e.description()); },
+    };
+    assert_true(tok.len() >= 16, "Win32 SSPI Negotiate initial token must be non-empty");
+    // SPNEGO starts with ASN.1 APPLICATION 0 (0x60) or raw NTLMSSP\0 ('N' = 0x4E)
+    let first = tok[0];
+    assert_true(first == 0x60 || first == 0x4E, "unexpected Negotiate initial token header byte");
+    discard client.is_complete();
+
+    // Also test with RFC 5929 tls-server-end-point channel bindings
+    var ep: u8[32] = [0xAB; 32];
+    let (_client2, tok2) = match WinSspiClient.start("MSSQLSvc/localhost:1433", ep[..]) {
+        ok(p) => move p,
+        err(e) => { fail(e.description()); },
+    };
+    assert_true(tok2.len() >= 16, "Win32 SSPI token with channel bindings must be non-empty");
+}
+
+fn read_exact_bytes(s: &mut TcpStream, out: SliceMut<u8>): bool {
+    var got: usize = 0;
+    while (got < out.len()) {
+        match s.read(out[got..out.len()]) {
+            ok(n) => {
+                if (n == 0) {
+                    return false;
+                }
+                got += n;
+            },
+            err(_) => { return false; },
+        }
+    }
+    return true;
+}
+
+fn write_all_bytes(s: &mut TcpStream, data: Slice<u8>): bool {
+    var at: usize = 0;
+    while (at < data.len()) {
+        match s.write(data[at..data.len()]) {
+            ok(n) => {
+                if (n == 0) {
+                    return false;
+                }
+                at += n;
+            },
+            err(_) => { return false; },
+        }
+    }
+    return true;
+}
+
+fn read_tds_msg(s: &mut TcpStream): (u8, ArrayList<u8>) {
+    var body = ArrayList<u8>.new();
+    var msg_type: u8 = 0;
+    while (true) {
+        var hdr: u8[8] = [0; 8];
+        assert_true(read_exact_bytes(s, hdr[..]), "mock TDS read header failed");
+        msg_type = hdr[0];
+        let status = hdr[1];
+        let plen = ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+        assert_true(plen >= 8, "mock TDS invalid packet length");
+        let dlen = plen - 8;
+        if (dlen > 0) {
+            var chunk = ArrayList<u8>.new();
+            var i: usize = 0;
+            while (i < dlen) {
+                chunk.push(0);
+                i += 1;
+            }
+            assert_true(read_exact_bytes(s, chunk.as_mut_slice()), "mock TDS read payload failed");
+            i = 0;
+            while (i < dlen) {
+                body.push(chunk[i]);
+                i += 1;
+            }
+        }
+        if ((status & 0x01) != 0) {
+            break;
+        }
+    }
+    return (msg_type, move body);
+}
+
+fn send_tds_packet(s: &mut TcpStream, payload: Slice<u8>) {
+    let total = 8 + payload.len();
+    var pkt = ArrayList<u8>.with_capacity(total);
+    pkt.push(0x04); // PKT_TABULAR_RESULT
+    pkt.push(0x01); // EOM
+    pkt.push(((total >> 8) & 0xFF) as u8);
+    pkt.push((total & 0xFF) as u8);
+    pkt.push(0);
+    pkt.push(0);
+    pkt.push(1);
+    pkt.push(0);
+    var i: usize = 0;
+    while (i < payload.len()) {
+        pkt.push(payload[i]);
+        i += 1;
+    }
+    assert_true(write_all_bytes(s, pkt.as_slice()), "mock TDS write failed");
+}
+
+fn run_mock_tds_sspi_server(listener: TcpListener) {
+    var sock = match listener.accept() {
+        ok(p) => move p.0,
+        err(_) => { return; },
+    };
+    // 1. Read PRELOGIN (0x12) and reply ENCRYPT_NOT_SUP (0x02)
+    let (t1, _b1) = read_tds_msg(&mut sock);
+    assert_true(t1 == 0x12, "expected PRELOGIN packet 0x12");
+    // Minimal PRELOGIN reply: VERSION(0) len=6 @ off=11, ENCRYPTION(1) len=1 @ off=17, TERMINATOR(0xFF)
+    var pre_resp: u8[18] = [
+        0x00, 0x00, 0x0B, 0x00, 0x06,
+        0x01, 0x00, 0x11, 0x00, 0x01,
+        0xFF,
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02 // ENCRYPT_NOT_SUP
+    ];
+    send_tds_packet(&mut sock, pre_resp[..]);
+
+    // 2. Read LOGIN7 (0x10) and verify OPT2_INTEGRATED_SECURITY + non-empty SSPI token + empty SQL creds
+    let (t2, login_body) = read_tds_msg(&mut sock);
+    assert_true(t2 == 0x10, "expected LOGIN7 packet 0x10");
+    assert_true(login_body.len() >= 94, "LOGIN7 shorter than fixed header");
+    let b = login_body.as_slice();
+    assert_true((b[25] & 0x80) != 0, "LOGIN7 OptionFlags2 must set OPT2_INTEGRATED_SECURITY (0x80)");
+    assert_true(read_u16_le(b, 42) == 0, "LOGIN7 UserName length must be 0 for SSPI");
+    assert_true(read_u16_le(b, 46) == 0, "LOGIN7 Password length must be 0 for SSPI");
+    let sspi_len = read_u16_le(b, 80);
+    assert_true(sspi_len >= 16, "LOGIN7 SSPI token must be non-empty");
+
+    // 3. Reply LOGINACK (0xAD) + DONE (0xFD)
+    var ack: u8[30] = [
+        0xAD, // LOGINACK
+        0x0E, 0x00, // length = 14
+        0x01, // interface = TSQL
+        0x74, 0x00, 0x00, 0x04, // TDS 7.4
+        0x02, // prog_name len = 2 UTF-16 chars ("OK")
+        b'O', 0x00, b'K', 0x00,
+        0x10, 0x00, 0x00, 0x00, // prog_ver
+        0xFD, // DONE
+        0x00, 0x00, // status = DONE_FINAL
+        0x00, 0x00, // cur_cmd
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 // row_count (8 bytes)
+    ];
+    send_tds_packet(&mut sock, ack[..]);
+}
+
+@target::os("windows")
+fn test_sync_loopback_sspi_login() {
+    let listener = match TcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0)) {
+        ok(l) => move l,
+        err(_) => { fail("bind failed"); },
+    };
+    let port = match listener.local_addr() {
+        ok(a) => a.port,
+        err(_) => { fail("local_addr failed"); },
+    };
+    let srv = match thread::Builder.new().start_void(fn() {
+        run_mock_tds_sspi_server(move listener);
+    }) {
+        ok(h) => move h,
+        err(_) => { fail("spawn failed"); },
+    };
+
+    var cfg = TdsConfig.default();
+    cfg.host = String.from("127.0.0.1");
+    cfg.port = port;
+    cfg.explicit_port = true;
+    cfg.encrypt = TdsEncrypt.optional;
+    cfg.auth = TdsAuth.sspi_windows;
+
+    match TdsConn.connect(&cfg) {
+        ok(_conn) => {},
+        err(e) => { fail(e.description()); },
+    }
+    discard (move srv).join();
+}
+
+@target::os("windows")
+@task::no_share
+async fn run_async_sspi_client(port: u16) {
+    var cfg = TdsConfig.default();
+    cfg.host = String.from("127.0.0.1");
+    cfg.port = port;
+    cfg.explicit_port = true;
+    cfg.encrypt = TdsEncrypt.optional;
+    cfg.auth = TdsAuth.sspi_windows;
+
+    match await AsyncTdsConn.connect(&cfg) {
+        ok(_conn) => {},
+        err(e) => { fail(e.description()); },
+    }
+}
+
+@target::os("windows")
+fn test_async_loopback_sspi_login() {
+    let listener = match TcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0)) {
+        ok(l) => move l,
+        err(_) => { fail("bind failed"); },
+    };
+    let port = match listener.local_addr() {
+        ok(a) => a.port,
+        err(_) => { fail("local_addr failed"); },
+    };
+    let srv = match thread::Builder.new().start_void(fn() {
+        run_mock_tds_sspi_server(move listener);
+    }) {
+        ok(h) => move h,
+        err(_) => { fail("spawn failed"); },
+    };
+
+    task::block_on(run_async_sspi_client(port));
+    discard (move srv).join();
+}
+
+pub fn main(): i32 {
+    test_connection_string_dispatch();
+    test_channel_bindings_layout();
+    @target::os("windows")
+    {
+        test_live_win32_sspi_token();
+        test_sync_loopback_sspi_login();
+        test_async_loopback_sspi_login();
+    }
+    return 0;
+}

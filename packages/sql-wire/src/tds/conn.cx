@@ -55,6 +55,7 @@ import tds::codec::DecodedCell;
 import tds::codec::TdsParam;
 import tds::codec::TdsParamSink;
 import tds::login;
+import tds::login::TdsAuth;
 import tds::login::TdsConfig;
 import tds::login::TdsEncrypt;
 import tds::ntlm;
@@ -62,6 +63,7 @@ import tds::packet;
 import tds::prelogin;
 import tds::rpc;
 import tds::rpc::TdsParamType;
+import tds::sspi_win;
 import tds::token;
 import tds::token::CellSpan;
 import tds::token::ColumnMeta;
@@ -598,7 +600,7 @@ fn establish_tls8_transport(
     recv: &mut RecvBuf,
     pr: &mut packet::PacketReader,
     deadline: Instant?
-): (Transport, bool, ArrayList<u8>) fails SqlError {
+): (Transport, bool, ArrayList<u8>, ArrayList<u8>?) fails SqlError {
     var transport = move transport_in;
     let ctx = try build_tds_tls_context(cfg, true);
     var sess = match ctx.new_session_sql(cfg.host.view(), cfg.verify_hostname) {
@@ -639,6 +641,12 @@ fn establish_tls8_transport(
             return err(io_lost_err("server closed connection during TDS 8.0 TLS handshake"));
         }
         try feed_session_all(&mut sess, in_buf[0..n]);
+    }
+    var cb_hash: ArrayList<u8>? = null;
+    if let der = sess.peer_cert_der() {
+        if let ok(ep) = tls::tls_server_end_point(der) {
+            cb_hash = move ep;
+        }
     }
     var tls_stream = match TlsStream.from_session(TdsRawAdapter { t: move transport }, move sess) {
         ok(ts) => move ts,
@@ -684,7 +692,8 @@ fn establish_tls8_transport(
         (
             Transport.of_stream(TdsTlsWireStream { tls: move tls_stream }),
             srv_fa,
-            move inner_pre.nonce
+            move inner_pre.nonce,
+            move cb_hash
         )
     );
 }
@@ -697,7 +706,7 @@ fn establish_tls7_in_prelogin_transport(
     pr: &mut packet::PacketReader,
     packet_size: usize,
     deadline: Instant?
-): Transport fails SqlError {
+): (Transport, ArrayList<u8>?) fails SqlError {
     var transport = move transport_in;
     let ctx = try build_tds_tls_context(cfg, false);
     var sess = match ctx.new_session_sql(cfg.host.view(), cfg.verify_hostname) {
@@ -774,6 +783,12 @@ fn establish_tls7_in_prelogin_transport(
         try move feed_res;
     }
 
+    var cb_hash: ArrayList<u8>? = null;
+    if let der = sess.peer_cert_der() {
+        if let ok(ep) = tls::tls_server_end_point(der) {
+            cb_hash = move ep;
+        }
+    }
     var tls_stream = match TlsStream.from_session(TdsRawAdapter { t: move transport }, move sess) {
         ok(ts) => move ts,
         err(e) => {
@@ -781,7 +796,7 @@ fn establish_tls7_in_prelogin_transport(
         },
     };
     set_transport_nonblocking(tls_stream.get_mut().inner_mut());
-    return ok(Transport.of_stream(TdsTlsWireStream { tls: move tls_stream }));
+    return ok((Transport.of_stream(TdsTlsWireStream { tls: move tls_stream }), move cb_hash));
 }
 
 fn contains_ddl_keyword(sql: StringView): bool {
@@ -977,11 +992,11 @@ fn negotiate_tds_transport(
     recv: &mut RecvBuf,
     pr: &mut packet::PacketReader,
     deadline: Instant?
-): (Transport, bool, bool, ArrayList<u8>) fails SqlError {
+): (Transport, bool, bool, ArrayList<u8>, ArrayList<u8>?) fails SqlError {
     if (cfg.encrypt == TdsEncrypt.strict) {
         // TDS 8.0: direct TLS with ALPN `tds/8.0` first, then `PRELOGIN` inside TLS.
         let res8 = try establish_tls8_transport(move transport_in, cfg, recv, pr, deadline);
-        return ok((move res8.0, true, res8.1, move res8.2));
+        return ok((move res8.0, true, res8.1, move res8.2, move res8.3));
     }
 
     // TDS 7.x: plaintext `PRELOGIN` first (`ENCRYPT_ON`), then in-PRELOGIN TLS unless `optional` + `ENCRYPT_NOT_SUP`.
@@ -1028,10 +1043,10 @@ fn negotiate_tds_transport(
             return err(move se);
         }
         set_transport_nonblocking(&mut plain_t);
-        return ok((move plain_t, false, srv_fa, move pre.nonce));
+        return ok((move plain_t, false, srv_fa, move pre.nonce, null));
     }
     if (srv_enc == prelogin::ENCRYPT_ON || srv_enc == prelogin::ENCRYPT_REQ) {
-        var tls_t = try establish_tls7_in_prelogin_transport(
+        let tls_res = try establish_tls7_in_prelogin_transport(
             move plain_t,
             cfg,
             recv,
@@ -1039,7 +1054,7 @@ fn negotiate_tds_transport(
             cfg.packet_size,
             deadline
         );
-        return ok((move tls_t, true, srv_fa, move pre.nonce));
+        return ok((move tls_res.0, true, srv_fa, move pre.nonce, move tls_res.1));
     }
     return err(
         SqlError.with_detail(.protocol_error, 0, "unknown TDS PRELOGIN ENCRYPTION value")
@@ -1098,6 +1113,7 @@ fn TdsConn.connect_internal(
     let tls_active = neg.1;
     let srv_fedauth_required = neg.2;
     let prelogin_nonce = move neg.3;
+    let tls_cb_hash = move neg.4;
     if (cfg.access_token != null && !tls_active) {
         return err(
             auth_err("TDS FEDAUTH requires active TLS encryption; cleartext token refused")
@@ -1167,10 +1183,31 @@ fn TdsConn.connect_internal(
     // Send `LOGIN7` (`0x10`) using nonblocking deadlined I/O.
     // For pre-acquired `access_token`, always use `LIBRARY_SECURITYTOKEN` (`0x02`) inline
     // with `bFedAuthEcho` (`0x01`) mirroring `PRELOGIN` `FEDAUTHREQUIRED` and optional `NONCEOPT`.
-    let use_fedauth = conn.config.access_token != null;
+    let eff_auth = conn.config.effective_auth();
+    let use_fedauth = eff_auth == .fedauth;
     var ntlm_client: ntlm::NtlmClient? = null;
+    var sspi_client: sspi_win::WinSspiClient? = null;
     var login_body = ArrayList<u8>.with_capacity(512);
-    if (conn.config.use_ntlm) {
+    if (eff_auth == .sspi_windows) {
+        let spn = conn.config.effective_spn();
+        let cb_opt: Slice<u8>? = if let cb = &tls_cb_hash { cb.as_slice() } else { null };
+        let (sc, init_tok) = try sspi_win::WinSspiClient.start(spn.view(), cb_opt);
+        sspi_client = move sc;
+        let empty_nonce: u8[0] = [];
+        match login::write_login7_with_auth(
+            &conn.config,
+            init_tok.as_slice(),
+            false,
+            &empty_nonce,
+            &mut login_body
+        ) {
+            ok() => {},
+            err(e) => {
+                std::crypto::cleanse(login_body.as_mut_slice());
+                return err(move e);
+            },
+        }
+    } else if (eff_auth == .ntlm) {
         let (nc, type1) = match ntlm::NtlmClient.start(
             conn.config.user.view(),
             conn.config.domain.view(),
@@ -1278,10 +1315,16 @@ fn TdsConn.connect_internal(
                     }
                 },
                 .sspi { data } => {
-                    if (!conn.config.use_ntlm || sent_sspi) {
+                    if (eff_auth == .ntlm) {
+                        if (sent_sspi) {
+                            return err(auth_err("unexpected TDS SSPI challenge token"));
+                        }
+                        pending_sspi = move data;
+                    } else if (eff_auth == .sspi_windows) {
+                        pending_sspi = move data;
+                    } else {
                         return err(auth_err("unexpected TDS SSPI challenge token"));
                     }
-                    pending_sspi = move data;
                 },
                 .fedauth_info { sts_url: _, spn: _ } => {
                     return err(
@@ -1344,7 +1387,13 @@ fn TdsConn.connect_internal(
             }
             var sent_sspi_round = false;
             if let chal = &pending_sspi {
-                if let nc = &mut ntlm_client {
+                if let sc = &mut sspi_client {
+                    var next_tok = try sc.step(chal.as_slice());
+                    if (!next_tok.is_empty()) {
+                        try conn.send_cleansed_tds_message(packet::PKT_SSPI, &mut next_tok, deadline);
+                        sent_sspi_round = true;
+                    }
+                } else if let nc = &mut ntlm_client {
                     var type3 = match nc.process_challenge(
                         chal.as_slice(),
                         &conn.config.password,
@@ -1358,7 +1407,7 @@ fn TdsConn.connect_internal(
                     try conn.send_cleansed_tds_message(packet::PKT_SSPI, &mut type3, deadline);
                     sent_sspi_round = true;
                 } else {
-                    return err(auth_err("missing NTLM client state"));
+                    return err(auth_err("missing SSPI/NTLM client state"));
                 }
             }
             if (sent_sspi_round) {

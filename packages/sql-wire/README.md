@@ -67,9 +67,26 @@ fn parse_configs() fails SqlError {
         "sqlserver://sa:StrongPass@127.0.0.1:1433/master"
     );
     discard tds;
+
+    // Passwordless Windows Integrated Auth (Win32 SSPI Negotiate: Kerberos + NTLM fallback)
+    // Uses current Windows logon / Windows Service / gMSA token with TLS Extended Protection.
+    // Supply user+password with IntegratedSecurity/Trusted_Connection to use cross-platform NTLMv2.
+    let sspi = try sql_wire::TdsConfig.from_url(
+        "Server=sql01.corp.local,1433;Database=AppDb;Trusted_Connection=yes"
+    );
+    discard sspi;
     return ok();
 }
 ```
+
+### SQL Server Authentication Modes (`TdsAuth`)
+
+| Mode | Trigger | Notes |
+|---|---|---|
+| `TdsAuth.sql` | Default (`user` + `password`) | Standard SQL login |
+| `TdsAuth.sspi_windows` | `Trusted_Connection=yes\|true`, `IntegratedSecurity=true\|SSPI`, or `auth=sspi\|integrated` with **empty** `user` & `password` | Windows-only (`secur32.dll` `Negotiate`), supports multi-round `0xED` challenges, `server-spn`/`spn` override (default `MSSQLSvc/<host>:<port\|instance>`), and RFC 5929 `tls-server-end-point` channel bindings |
+| `TdsAuth.ntlm` | Same flags with **non-empty** `user` (`DOMAIN\user`) or `auth=ntlm` | Cross-platform clean-room NTLMv2 |
+| `TdsAuth.fedauth` | `auth=fedauth` + `access-token` | Bearer token over active TLS |
 
 ## API Quick Reference
 

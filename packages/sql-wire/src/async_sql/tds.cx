@@ -70,13 +70,16 @@ import tds::codec::DecodedCell;
 import tds::codec::TdsParam;
 import tds::codec::TdsParamSink;
 import tds::login;
+import tds::login::TdsAuth;
 import tds::login::TdsConfig;
 import tds::login::TdsEncrypt;
+import tds::ntlm;
 import tds::packet;
 import tds::packet::PacketReader;
 import tds::prelogin;
 import tds::rpc;
 import tds::rpc::TdsParamType;
+import tds::sspi_win;
 import tds::token;
 import tds::token::CellSpan;
 import tds::token::ColumnMeta;
@@ -1161,8 +1164,67 @@ fn negotiate_result_into_io(var neg: NegotiateResult): AsyncIoPair {
     return move neg.io;
 }
 
+struct AsyncTlsResult {
+    pub io: AsyncIoPair;
+    pub cb_hash: ArrayList<u8>?;
+}
+
+fn tls_result_into_neg(r: AsyncTlsResult): NegotiateResult {
+    return NegotiateResult { io: move r.io, tls_active: true, tls_cb_hash: move r.cb_hash };
+}
+
+fn neg_take_cb(neg: &mut NegotiateResult): ArrayList<u8>? {
+    return memory::replace(&mut neg.tls_cb_hash, null);
+}
+
+fn write_login7_with_sspi_async(
+    cfg: &TdsConfig,
+    tls_cb_hash: &(ArrayList<u8>?),
+    out: &mut ArrayList<u8>
+): sspi_win::WinSspiClient fails SqlError {
+    let spn = cfg.effective_spn();
+    let cb_opt: Slice<u8>? = if let cb = tls_cb_hash { cb.as_slice() } else { null };
+    let (sc, init_tok) = try sspi_win::WinSspiClient.start(spn.view(), cb_opt);
+    let empty_nonce: u8[0] = [];
+    match login::write_login7_with_auth(cfg, init_tok.as_slice(), false, &empty_nonce, out) {
+        ok() => {},
+        err(e) => {
+            crypto::cleanse(out.as_mut_slice());
+            return err(move e);
+        },
+    }
+    return ok(move sc);
+}
+
+fn write_login7_with_ntlm_async(
+    cfg: &TdsConfig,
+    out: &mut ArrayList<u8>
+): ntlm::NtlmClient fails SqlError {
+    let (nc, type1) = match ntlm::NtlmClient.start(
+        cfg.user.view(),
+        cfg.domain.view(),
+        cfg.workstation.view()
+    ) {
+        ok(p) => move p,
+        err(e) => {
+            var se = SqlError.with_detail(.io_error, 0, e.description());
+            se.cause = SqlCause.auth_failed;
+            return err(move se);
+        },
+    };
+    let empty_nonce: u8[0] = [];
+    match login::write_login7_with_auth(cfg, type1.as_slice(), false, &empty_nonce, out) {
+        ok() => {},
+        err(e) => {
+            crypto::cleanse(out.as_mut_slice());
+            return err(move e);
+        },
+    }
+    return ok(move nc);
+}
+
 @task::no_share
-async fn establish_tls8_async(var tcp: AsyncTcpStream, cfg: TdsConfig, deadline: Instant?): AsyncIoPair fails SqlError {
+async fn establish_tls8_async(var tcp: AsyncTcpStream, cfg: TdsConfig, deadline: Instant?): AsyncTlsResult fails SqlError {
     let ctx = try build_tds_tls_context(&cfg, true);
     var sess = match ctx.new_session_sql(cfg.host.view(), cfg.verify_hostname) {
         ok(s) => move s,
@@ -1177,6 +1239,12 @@ async fn establish_tls8_async(var tcp: AsyncTcpStream, cfg: TdsConfig, deadline:
     var tcp_out = tls8_reply_take_tcp(&mut hs);
     var sess_out = tls8_reply_take_sess(&mut hs);
 
+    var cb_hash: ArrayList<u8>? = null;
+    if let der = sess_out.peer_cert_der() {
+        if let ok(ep) = tls::tls_server_end_point(der) {
+            cb_hash = move ep;
+        }
+    }
     var tls_stream = match await AsyncTlsStream<AsyncTcpStream>.from_session(
         move tcp_out,
         move sess_out
@@ -1212,14 +1280,15 @@ async fn establish_tls8_async(var tcp: AsyncTcpStream, cfg: TdsConfig, deadline:
         cfg.max_reassembly,
         deadline
     );
-    return finish_prelogin8_io(move rep);
+    let io_done = try finish_prelogin8_io(move rep);
+    return ok(AsyncTlsResult { io: move io_done, cb_hash: move cb_hash });
 }
 
 async fn establish_tls7_in_prelogin_async(
     var io: AsyncIoPair,
     cfg: TdsConfig,
     deadline: Instant?
-): AsyncIoPair fails SqlError {
+): AsyncTlsResult fails SqlError {
     let ctx = try build_tds_tls_context(&cfg, false);
     var sess = match ctx.new_session_sql(cfg.host.view(), cfg.verify_hostname) {
         ok(s) => move s,
@@ -1334,6 +1403,12 @@ async fn establish_tls7_in_prelogin_async(
         }
     }
 
+    var cb_hash: ArrayList<u8>? = null;
+    if let der = sess.peer_cert_der() {
+        if let ok(ep) = tls::tls_server_end_point(der) {
+            cb_hash = move ep;
+        }
+    }
     var tcp = unwrap_tcp_from_io(move io);
     var tls_stream = match await AsyncTlsStream<AsyncTcpStream>.from_session(move tcp, move sess) {
         ok(ts) => move ts,
@@ -1342,9 +1417,12 @@ async fn establish_tls7_in_prelogin_async(
         },
     };
     return ok(
-        AsyncIoPair {
-            tr: AsyncTransport.of_stream(AsyncTdsTlsStream { inner: move tls_stream }),
-            recv: RecvBuf.new(cfg.max_reassembly + 4096),
+        AsyncTlsResult {
+            io: AsyncIoPair {
+                tr: AsyncTransport.of_stream(AsyncTdsTlsStream { inner: move tls_stream }),
+                recv: RecvBuf.new(cfg.max_reassembly + 4096),
+            },
+            cb_hash: move cb_hash,
         }
     );
 }
@@ -1352,6 +1430,7 @@ async fn establish_tls7_in_prelogin_async(
 struct NegotiateResult {
     pub io: AsyncIoPair;
     pub tls_active: bool;
+    pub tls_cb_hash: ArrayList<u8>?;
 }
 
 @task::no_share
@@ -1361,8 +1440,8 @@ async fn negotiate_tds_transport_async(
     deadline: Instant?
 ): NegotiateResult fails SqlError {
     if (cfg.encrypt == TdsEncrypt.strict) {
-        var io = try await establish_tls8_async(move tcp, move cfg, deadline);
-        return ok(NegotiateResult { io: move io, tls_active: true });
+        let r8 = try await establish_tls8_async(move tcp, move cfg, deadline);
+        return ok(tls_result_into_neg(move r8));
     }
     let init_io = AsyncIoPair {
         tr: AsyncTransport.tcp { s: move tcp },
@@ -1397,11 +1476,11 @@ async fn negotiate_tds_transport_async(
             se.cause = SqlCause.auth_failed;
             return err(move se);
         }
-        return ok(NegotiateResult { io: move io, tls_active: false });
+        return ok(NegotiateResult { io: move io, tls_active: false, tls_cb_hash: null });
     }
     if (srv_enc == prelogin::ENCRYPT_ON || srv_enc == prelogin::ENCRYPT_REQ) {
-        var tls_io = try await establish_tls7_in_prelogin_async(move io, move cfg, deadline);
-        return ok(NegotiateResult { io: move tls_io, tls_active: true });
+        let r7 = try await establish_tls7_in_prelogin_async(move io, move cfg, deadline);
+        return ok(tls_result_into_neg(move r7));
     }
     return err(
         SqlError.with_detail(.protocol_error, 0, "unknown TDS PRELOGIN ENCRYPTION value")
@@ -1716,17 +1795,27 @@ enum LoginConnectStep {
 
 @task::no_share
 async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline: Instant?): LoginConnectStep fails SqlError {
-    let neg = try await negotiate_tds_transport_async(move tcp, cfg.clone(), deadline);
+    var neg = try await negotiate_tds_transport_async(move tcp, cfg.clone(), deadline);
     let tls_active = neg.tls_active;
+    let tls_cb_hash = neg_take_cb(&mut neg);
     var io = negotiate_result_into_io(move neg);
 
+    let eff_auth = cfg.effective_auth();
+    var ntlm_client: ntlm::NtlmClient? = null;
+    var sspi_client: sspi_win::WinSspiClient? = null;
     var login_body = ArrayList<u8>.with_capacity(512);
-    match login::write_login7(&cfg, &mut login_body) {
-        ok() => {},
-        err(e) => {
-            crypto::cleanse(login_body.as_mut_slice());
-            return err(move e);
-        },
+    if (eff_auth == .sspi_windows) {
+        sspi_client = try write_login7_with_sspi_async(&cfg, &tls_cb_hash, &mut login_body);
+    } else if (eff_auth == .ntlm) {
+        ntlm_client = try write_login7_with_ntlm_async(&cfg, &mut login_body);
+    } else {
+        match login::write_login7(&cfg, &mut login_body) {
+            ok() => {},
+            err(e) => {
+                crypto::cleanse(login_body.as_mut_slice());
+                return err(move e);
+            },
+        }
     }
     let login_pkt_cap = login_body.len() + (login_body.len() / cfg.packet_size + 2) * packet::HEADER_LEN;
     var login_pkt = ArrayList<u8>.with_capacity(login_pkt_cap);
@@ -1781,8 +1870,11 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
     var route_port: u16 = 0;
     var has_route = false;
     var login_err: SqlError? = null;
+    var pending_sspi: ArrayList<u8>? = null;
+    var sent_ntlm = false;
 
     while (true) {
+        var round_complete = false;
         var tok_step: TdsToken? = null;
         var need_wire = false;
         if (!st.token_buf.is_empty()) {
@@ -1827,8 +1919,7 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
                 },
             }
         } else if (st.pkt_eom) {
-            st.in_msg = false;
-            break;
+            round_complete = true;
         } else {
             need_wire = true;
         }
@@ -1888,8 +1979,26 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
                 .col_metadata { cols } => {
                     st.cols = move cols;
                 },
-                .featureextack { utf8_supported } => {
+                .featureextack { utf8_supported, fedauth_acked: _, fedauth_nonce: _ } => {
                     st.utf8_ext_ack = utf8_supported;
+                },
+                .sspi { data } => {
+                    if (eff_auth == .ntlm) {
+                        if (sent_ntlm) {
+                            st.config.password.wipe();
+                            var se = SqlError.with_detail(.io_error, 0, "unexpected TDS SSPI challenge token");
+                            se.cause = SqlCause.auth_failed;
+                            return err(move se);
+                        }
+                        pending_sspi = move data;
+                    } else if (eff_auth == .sspi_windows) {
+                        pending_sspi = move data;
+                    } else {
+                        st.config.password.wipe();
+                        var se = SqlError.with_detail(.io_error, 0, "unexpected TDS SSPI challenge token");
+                        se.cause = SqlCause.auth_failed;
+                        return err(move se);
+                    }
                 },
                 .envchange { ev } => {
                     var is_routing = false;
@@ -1930,12 +2039,78 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
                 .done { token_id: _, status, cur_cmd: _, row_count: _ } => {
                     login_update_tx_from_done(&mut st, status);
                     if ((status & token::DONE_MORE) == 0 && st.pkt_eom && st.token_buf.is_empty()) {
-                        st.in_msg = false;
-                        break;
+                        round_complete = true;
                     }
                 },
                 _ => {},
             }
+        }
+        if (round_complete) {
+            if (login_err != null) {
+                st.in_msg = false;
+                break;
+            }
+            var next_sspi_tok: ArrayList<u8>? = null;
+            if let chal = &pending_sspi {
+                if let sc = &mut sspi_client {
+                    let step_tok = try sc.step(chal.as_slice());
+                    if (!step_tok.is_empty()) {
+                        next_sspi_tok = move step_tok;
+                    }
+                } else if let nc = &mut ntlm_client {
+                    let type3 = match nc.process_challenge(
+                        chal.as_slice(),
+                        &st.config.password,
+                        null
+                    ) {
+                        ok(m) => move m,
+                        err(e) => {
+                            st.config.password.wipe();
+                            var se = SqlError.with_detail(.io_error, 0, e.description());
+                            se.cause = SqlCause.auth_failed;
+                            return err(move se);
+                        },
+                    };
+                    next_sspi_tok = move type3;
+                    sent_ntlm = true;
+                } else {
+                    st.config.password.wipe();
+                    var se = SqlError.with_detail(.io_error, 0, "missing SSPI/NTLM client state");
+                    se.cause = SqlCause.auth_failed;
+                    return err(move se);
+                }
+            }
+            if let tok_bytes = move next_sspi_tok {
+                pending_sspi = null;
+                var sspi_pkt = ArrayList<u8>.with_capacity(tok_bytes.len() + 32);
+                match packet::write_message_bytes(
+                    &mut sspi_pkt,
+                    packet::PKT_SSPI,
+                    tok_bytes.as_slice(),
+                    st.packet_size,
+                    st.config.max_reassembly
+                ) {
+                    ok() => {},
+                    err(e) => {
+                        crypto::cleanse(sspi_pkt.as_mut_slice());
+                        st.config.password.wipe();
+                        return err(SqlError.with_detail(.protocol_error, 0, e.description()));
+                    },
+                }
+                var io_send = login_take_io(&mut st);
+                let io_sent = try await send_secret_async_deadlined(
+                    move io_send,
+                    move sspi_pkt,
+                    deadline,
+                    "SQL Server PKT_SSPI write failed"
+                );
+                st.io = move io_sent;
+                st.pkt_eom = false;
+                st.in_msg = true;
+                continue;
+            }
+            st.in_msg = false;
+            break;
         }
     }
 
