@@ -9,7 +9,10 @@ import sql_wire::TdsConn;
 import sql_wire::TdsEncrypt;
 import sql_wire::WinSspiClient;
 import sql_wire::build_sec_channel_bindings;
+@target::os("windows")
+import sql_wire::sspi_c_struct_sizes;
 import std::collection::array_list::ArrayList;
+import std::dylib::Library;
 import std::io::stderr;
 import std::io::stream::Read;
 import std::io::stream::Write;
@@ -20,6 +23,7 @@ import std::process::exit;
 import std::string::String;
 import std::string::StringView;
 import std::task;
+import std::task::reactor::OsReactor;
 import std::thread;
 
 fn fail(msg: StringView): never {
@@ -128,6 +132,11 @@ fn test_channel_bindings_layout() {
 
 @target::os("windows")
 fn test_live_win32_sspi_token() {
+    let (sz_handle, sz_buf, sz_desc) = sspi_c_struct_sizes();
+    assert_true(sz_handle == 16, "sizeof(SecHandle) must be 16 on Win64");
+    assert_true(sz_buf == 16, "sizeof(SecBuffer) must be 16 on Win64");
+    assert_true(sz_desc == 16, "sizeof(SecBufferDesc) must be 16 on Win64");
+
     let (client, tok) = match WinSspiClient.start("MSSQLSvc/localhost:1433", null) {
         ok(p) => move p,
         err(e) => { fail(e.description()); },
@@ -309,7 +318,7 @@ fn test_sync_loopback_sspi_login() {
 
 @target::os("windows")
 @task::no_share
-async fn run_async_sspi_client(port: u16) {
+async fn run_async_sspi_client(port: u16): i32 {
     var cfg = TdsConfig.default();
     cfg.host = String.from("127.0.0.1");
     cfg.port = port;
@@ -321,6 +330,7 @@ async fn run_async_sspi_client(port: u16) {
         ok(_conn) => {},
         err(e) => { fail(e.description()); },
     }
+    return 0;
 }
 
 @target::os("windows")
@@ -340,8 +350,291 @@ fn test_async_loopback_sspi_login() {
         err(_) => { fail("spawn failed"); },
     };
 
-    task::block_on(run_async_sspi_client(port));
+    var reactor = match OsReactor.new() {
+        ok(r) => move r,
+        err(_) => { fail("OsReactor.new failed"); },
+    };
+    match reactor.block_on(run_async_sspi_client(port)) {
+        ok(rc) => { assert_true(rc == 0, "async sspi client failed"); },
+        err(_) => { fail("reactor.block_on failed"); },
+    }
     discard (move srv).join();
+}
+
+@target::os("windows")
+const SECPKG_CRED_INBOUND: u32 = 1;
+@target::os("windows")
+const ASC_REQ_ALLOCATE_MEMORY: u32 = 0x00000100;
+@target::os("windows")
+const ASC_REQ_CONNECTION: u32 = 0x00000800;
+@target::os("windows")
+const SECURITY_NATIVE_DREP_T: u32 = 0x00000010;
+@target::os("windows")
+const SECBUFFER_TOKEN_T: u32 = 2;
+@target::os("windows")
+const SEC_E_OK_T: i32 = 0;
+@target::os("windows")
+const SEC_I_CONTINUE_NEEDED_T: i32 = 0x00090312;
+
+@target::os("windows")
+c struct TestSecHandle {
+    dw_lower: usize;
+    dw_upper: usize;
+}
+
+@target::os("windows")
+c struct TestSecBuffer {
+    cb_buffer: u32;
+    buffer_type: u32;
+    pv_buffer: void*?;
+}
+
+@target::os("windows")
+c struct TestSecBufferDesc {
+    ul_version: u32;
+    c_buffers: u32;
+    p_buffers: void*?;
+}
+
+@target::os("windows")
+type FnAcqCredW = extern C fn(
+    (const u16*)?,
+    const u16*,
+    u32,
+    void*?,
+    void*?,
+    void*?,
+    void*?,
+    TestSecHandle*,
+    u64*
+): i32;
+
+@target::os("windows")
+type FnAcceptSecCtx = extern C fn(
+    TestSecHandle*,
+    TestSecHandle*?,
+    TestSecBufferDesc*,
+    u32,
+    u32,
+    TestSecHandle*,
+    TestSecBufferDesc*,
+    u32*,
+    u64*
+): i32;
+
+@target::os("windows")
+type FnDelSecCtx = extern C fn(TestSecHandle*): i32;
+@target::os("windows")
+type FnFreeCred = extern C fn(TestSecHandle*): i32;
+@target::os("windows")
+type FnFreeBuf = extern C fn(void*?): i32;
+
+@target::os("windows")
+fn send_tds_sspi_token(s: &mut TcpStream, tok: Slice<u8>) {
+    var payload = ArrayList<u8>.with_capacity(3 + tok.len());
+    payload.push(0xED); // TDS SSPI token
+    payload.push((tok.len() & 0xFF) as u8);
+    payload.push(((tok.len() >> 8) & 0xFF) as u8);
+    var i: usize = 0;
+    while (i < tok.len()) {
+        payload.push(tok[i]);
+        i += 1;
+    }
+    send_tds_packet(s, payload.as_slice());
+}
+
+/// Runs a REAL Win32 `secur32.dll` `AcceptSecurityContext` Negotiate server over TCP loopback,
+/// exercising multi-round `LOGIN7` -> `0xED` -> `PKT_SSPI` (`0x11`) -> optional final `0xED`
+/// (`SEC_E_OK` with 0-byte client reply) -> `LOGINACK` + `DONE`.
+@target::os("windows")
+fn run_real_sspi_tds_server(listener: TcpListener) {
+    var sock = match listener.accept() {
+        ok(p) => move p.0,
+        err(_) => { return; },
+    };
+    let (t1, _b1) = read_tds_msg(&mut sock);
+    assert_true(t1 == 0x12, "expected PRELOGIN packet 0x12");
+    var pre_resp: u8[18] = [
+        0x00, 0x00, 0x0B, 0x00, 0x06,
+        0x01, 0x00, 0x11, 0x00, 0x01,
+        0xFF,
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02
+    ];
+    send_tds_packet(&mut sock, pre_resp[..]);
+
+    let (t2, login_body) = read_tds_msg(&mut sock);
+    assert_true(t2 == 0x10, "expected LOGIN7 packet 0x10");
+    let b = login_body.as_slice();
+    let sspi_off = read_u16_le(b, 78) as usize;
+    let sspi_len = read_u16_le(b, 80) as usize;
+    assert_true(sspi_len >= 16, "LOGIN7 SSPI token must be non-empty");
+    var cur_in = ArrayList<u8>.with_capacity(sspi_len);
+    var ci: usize = 0;
+    while (ci < sspi_len) {
+        cur_in.push(b[sspi_off + ci]);
+        ci += 1;
+    }
+
+    var lib_opt: Library? = null;
+    unsafe {
+        if let ok(l) = Library.open("secur32.dll") {
+            lib_opt = move l;
+        }
+    }
+    if let lib = move lib_opt {
+        var f_acq: FnAcqCredW? = null;
+        var f_acc: FnAcceptSecCtx? = null;
+        var f_del: FnDelSecCtx? = null;
+        var f_fc: FnFreeCred? = null;
+        var f_fb: FnFreeBuf? = null;
+        unsafe {
+            if let ok(s) = lib.symbol<FnAcqCredW>("AcquireCredentialsHandleW") { f_acq = s.get(); }
+            if let ok(s) = lib.symbol<FnAcceptSecCtx>("AcceptSecurityContext") { f_acc = s.get(); }
+            if let ok(s) = lib.symbol<FnDelSecCtx>("DeleteSecurityContext") { f_del = s.get(); }
+            if let ok(s) = lib.symbol<FnFreeCred>("FreeCredentialsHandle") { f_fc = s.get(); }
+            if let ok(s) = lib.symbol<FnFreeBuf>("FreeContextBuffer") { f_fb = s.get(); }
+        }
+        let acq = if let f = f_acq { f } else { fail("missing AcquireCredentialsHandleW"); };
+        let acc = if let f = f_acc { f } else { fail("missing AcceptSecurityContext"); };
+        let del = if let f = f_del { f } else { fail("missing DeleteSecurityContext"); };
+        let fc = if let f = f_fc { f } else { fail("missing FreeCredentialsHandle"); };
+        let fb = if let f = f_fb { f } else { fail("missing FreeContextBuffer"); };
+
+        var pkg_u16: u16[10] = [b'N' as u16, b'e' as u16, b'g' as u16, b'o' as u16, b't' as u16, b'i' as u16, b'a' as u16, b't' as u16, b'e' as u16, 0];
+        var cred: TestSecHandle[1] = [TestSecHandle { dw_lower: 0, dw_upper: 0 }];
+        var ctx: TestSecHandle[1] = [TestSecHandle { dw_lower: 0, dw_upper: 0 }];
+        var has_ctx = false;
+        var exp: u64[1] = [0];
+        var st: i32 = 0;
+        unsafe {
+            let cs: SliceMut<TestSecHandle> = &mut cred[..];
+            let es: SliceMut<u64> = &mut exp[..];
+            st = acq(null, pkg_u16[..].as_ptr(), SECPKG_CRED_INBOUND, null, null, null, null, cs.as_mut_ptr(), es.as_mut_ptr());
+        }
+        assert_true(st == SEC_E_OK_T, "server AcquireCredentialsHandleW(INBOUND) failed");
+
+        var rounds: usize = 0;
+        while (rounds < 8) {
+            rounds += 1;
+            var in_buf: TestSecBuffer[1] = [TestSecBuffer { cb_buffer: cur_in.len() as u32, buffer_type: SECBUFFER_TOKEN_T, pv_buffer: null }];
+            var out_buf: TestSecBuffer[1] = [TestSecBuffer { cb_buffer: 0, buffer_type: SECBUFFER_TOKEN_T, pv_buffer: null }];
+            var in_desc: TestSecBufferDesc[1] = [TestSecBufferDesc { ul_version: 0, c_buffers: 1, p_buffers: null }];
+            var out_desc: TestSecBufferDesc[1] = [TestSecBufferDesc { ul_version: 0, c_buffers: 1, p_buffers: null }];
+            var attrs: u32[1] = [0];
+            unsafe {
+                in_buf[0].pv_buffer = cur_in.as_mut_slice().as_mut_ptr().cast<void>();
+                let ibs: SliceMut<TestSecBuffer> = &mut in_buf[..];
+                let obs: SliceMut<TestSecBuffer> = &mut out_buf[..];
+                in_desc[0].p_buffers = ibs.as_mut_ptr().cast<void>();
+                out_desc[0].p_buffers = obs.as_mut_ptr().cast<void>();
+                let cs: SliceMut<TestSecHandle> = &mut cred[..];
+                let xs: SliceMut<TestSecHandle> = &mut ctx[..];
+                let ids: SliceMut<TestSecBufferDesc> = &mut in_desc[..];
+                let ods: SliceMut<TestSecBufferDesc> = &mut out_desc[..];
+                let ats: SliceMut<u32> = &mut attrs[..];
+                let es: SliceMut<u64> = &mut exp[..];
+                let xp = xs.as_mut_ptr();
+                let prev: TestSecHandle*? = if (has_ctx) { xp } else { null };
+                st = acc(cs.as_mut_ptr(), prev, ids.as_mut_ptr(), ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_CONNECTION, SECURITY_NATIVE_DREP_T, xp, ods.as_mut_ptr(), ats.as_mut_ptr(), es.as_mut_ptr());
+            }
+            assert_true(st == SEC_E_OK_T || st == SEC_I_CONTINUE_NEEDED_T, "server AcceptSecurityContext failed");
+            has_ctx = true;
+
+            var srv_tok = ArrayList<u8>.new();
+            let olen = out_buf[0].cb_buffer as usize;
+            if (olen > 0) {
+                if let p = out_buf[0].pv_buffer {
+                    srv_tok.reserve(olen);
+                    unsafe {
+                        let bp = p.cast<u8>();
+                        var k: usize = 0;
+                        while (k < olen) {
+                            srv_tok.push(*(bp.add(k)));
+                            k += 1;
+                        }
+                    }
+                }
+            }
+            unsafe {
+                if let p = out_buf[0].pv_buffer {
+                    discard fb(p);
+                }
+            }
+
+            if (!srv_tok.is_empty()) {
+                send_tds_sspi_token(&mut sock, srv_tok.as_slice());
+            }
+            if (st == SEC_E_OK_T) {
+                // Server finished (even if srv_tok was SPNEGO accept-completed with 0-byte client response!):
+                // now send LOGINACK + DONE in the next TDS message!
+                var ack: u8[30] = [
+                    0xAD, 0x0E, 0x00, 0x01, 0x74, 0x00, 0x00, 0x04,
+                    0x02, b'O', 0x00, b'K', 0x00, 0x10, 0x00, 0x00, 0x00,
+                    0xFD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+                ];
+                send_tds_packet(&mut sock, ack[..]);
+                break;
+            }
+            // Otherwise client must send PKT_SSPI (0x11)
+            let (tn, next_body) = read_tds_msg(&mut sock);
+            assert_true(tn == 0x11, "expected PKT_SSPI (0x11) from client");
+            cur_in = move next_body;
+        }
+        unsafe {
+            if (has_ctx) {
+                let xs: SliceMut<TestSecHandle> = &mut ctx[..];
+                discard del(xs.as_mut_ptr());
+            }
+            let cs: SliceMut<TestSecHandle> = &mut cred[..];
+            discard fc(cs.as_mut_ptr());
+        }
+    }
+}
+
+@target::os("windows")
+fn test_real_multiround_sspi_sync_and_async() {
+    // Sync real multi-round SSPI (InitializeSecurityContextW <-> AcceptSecurityContext)
+    let l1 = match TcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0)) {
+        ok(l) => move l,
+        err(_) => { fail("bind failed"); },
+    };
+    let p1 = match l1.local_addr() { ok(a) => a.port, err(_) => { fail("local_addr"); } };
+    let s1 = match thread::Builder.new().start_void(fn() { run_real_sspi_tds_server(move l1); }) {
+        ok(h) => move h,
+        err(_) => { fail("spawn"); },
+    };
+    var cfg1 = TdsConfig.default();
+    cfg1.host = String.from("127.0.0.1");
+    cfg1.port = p1;
+    cfg1.explicit_port = true;
+    cfg1.encrypt = TdsEncrypt.optional;
+    cfg1.auth = TdsAuth.sspi_windows;
+    match TdsConn.connect(&cfg1) {
+        ok(_c) => {},
+        err(e) => { fail(e.description()); },
+    }
+    discard (move s1).join();
+
+    // Async real multi-round SSPI (InitializeSecurityContextW <-> AcceptSecurityContext)
+    let l2 = match TcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0)) {
+        ok(l) => move l,
+        err(_) => { fail("bind failed"); },
+    };
+    let p2 = match l2.local_addr() { ok(a) => a.port, err(_) => { fail("local_addr"); } };
+    let s2 = match thread::Builder.new().start_void(fn() { run_real_sspi_tds_server(move l2); }) {
+        ok(h) => move h,
+        err(_) => { fail("spawn"); },
+    };
+    var reactor = match OsReactor.new() {
+        ok(r) => move r,
+        err(_) => { fail("OsReactor"); },
+    };
+    match reactor.block_on(run_async_sspi_client(p2)) {
+        ok(rc) => { assert_true(rc == 0, "async sspi multiround client failed"); },
+        err(_) => { fail("reactor.block_on failed"); },
+    }
+    discard (move s2).join();
 }
 
 pub fn main(): i32 {
@@ -352,6 +645,7 @@ pub fn main(): i32 {
         test_live_win32_sspi_token();
         test_sync_loopback_sspi_login();
         test_async_loopback_sspi_login();
+        test_real_multiround_sspi_sync_and_async();
     }
     return 0;
 }

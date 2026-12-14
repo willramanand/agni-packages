@@ -1164,6 +1164,41 @@ fn negotiate_result_into_io(var neg: NegotiateResult): AsyncIoPair {
     return move neg.io;
 }
 
+fn async_auth_mode_label(auth: TdsAuth): StringView {
+    return match auth {
+        .sql => "sql",
+        .ntlm => "ntlm",
+        .sspi_windows => "sspi_windows",
+        .fedauth => "fedauth",
+    };
+}
+
+fn format_async_missing_loginack(auth: TdsAuth, sspi_rounds: usize, saw_done: bool): String {
+    var msg = String.from("SQL Server login response missing LOGINACK (auth=");
+    msg.push_str(async_auth_mode_label(auth));
+    msg.push_str(", sspi_rounds=");
+    if (sspi_rounds == 0) {
+        msg.push_byte(b'0');
+    } else {
+        var buf: u8[24] = [0; 24];
+        var n: usize = 0;
+        var v = sspi_rounds;
+        while (v > 0) {
+            buf[n] = b'0' + ((v % 10) as u8);
+            v = v / 10;
+            n += 1;
+        }
+        while (n > 0) {
+            n -= 1;
+            msg.push_byte(buf[n]);
+        }
+    }
+    msg.push_str(", saw_done=");
+    msg.push_str(if (saw_done) { "true" } else { "false" });
+    msg.push_byte(b')');
+    return move msg;
+}
+
 struct AsyncTlsResult {
     pub io: AsyncIoPair;
     pub cb_hash: ArrayList<u8>?;
@@ -1872,6 +1907,8 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
     var login_err: SqlError? = null;
     var pending_sspi: ArrayList<u8>? = null;
     var sent_ntlm = false;
+    var sspi_rounds: usize = 0;
+    var saw_done = false;
 
     while (true) {
         var round_complete = false;
@@ -2037,6 +2074,7 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
                     }
                 },
                 .done { token_id: _, status, cur_cmd: _, row_count: _ } => {
+                    saw_done = true;
                     login_update_tx_from_done(&mut st, status);
                     if ((status & token::DONE_MORE) == 0 && st.pkt_eom && st.token_buf.is_empty()) {
                         round_complete = true;
@@ -2051,11 +2089,22 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
                 break;
             }
             var next_sspi_tok: ArrayList<u8>? = null;
+            var continue_after_sspi = false;
             if let chal = &pending_sspi {
+                if (sspi_rounds >= sspi_win::MAX_SSPI_ROUNDS) {
+                    st.config.password.wipe();
+                    var se = SqlError.with_detail(.io_error, 0, "Windows SSPI exceeded maximum authentication rounds");
+                    se.cause = SqlCause.auth_failed;
+                    return err(move se);
+                }
+                sspi_rounds += 1;
                 if let sc = &mut sspi_client {
                     let step_tok = try sc.step(chal.as_slice());
                     if (!step_tok.is_empty()) {
                         next_sspi_tok = move step_tok;
+                        continue_after_sspi = true;
+                    } else if (!got_loginack) {
+                        continue_after_sspi = true;
                     }
                 } else if let nc = &mut ntlm_client {
                     let type3 = match nc.process_challenge(
@@ -2073,6 +2122,7 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
                     };
                     next_sspi_tok = move type3;
                     sent_ntlm = true;
+                    continue_after_sspi = true;
                 } else {
                     st.config.password.wipe();
                     var se = SqlError.with_detail(.io_error, 0, "missing SSPI/NTLM client state");
@@ -2080,31 +2130,33 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
                     return err(move se);
                 }
             }
-            if let tok_bytes = move next_sspi_tok {
+            if (continue_after_sspi) {
                 pending_sspi = null;
-                var sspi_pkt = ArrayList<u8>.with_capacity(tok_bytes.len() + 32);
-                match packet::write_message_bytes(
-                    &mut sspi_pkt,
-                    packet::PKT_SSPI,
-                    tok_bytes.as_slice(),
-                    st.packet_size,
-                    st.config.max_reassembly
-                ) {
-                    ok() => {},
-                    err(e) => {
-                        crypto::cleanse(sspi_pkt.as_mut_slice());
-                        st.config.password.wipe();
-                        return err(SqlError.with_detail(.protocol_error, 0, e.description()));
-                    },
+                if let tok_bytes = move next_sspi_tok {
+                    var sspi_pkt = ArrayList<u8>.with_capacity(tok_bytes.len() + 32);
+                    match packet::write_message_bytes(
+                        &mut sspi_pkt,
+                        packet::PKT_SSPI,
+                        tok_bytes.as_slice(),
+                        st.packet_size,
+                        st.config.max_reassembly
+                    ) {
+                        ok() => {},
+                        err(e) => {
+                            crypto::cleanse(sspi_pkt.as_mut_slice());
+                            st.config.password.wipe();
+                            return err(SqlError.with_detail(.protocol_error, 0, e.description()));
+                        },
+                    }
+                    var io_send = login_take_io(&mut st);
+                    let io_sent = try await send_secret_async_deadlined(
+                        move io_send,
+                        move sspi_pkt,
+                        deadline,
+                        "SQL Server PKT_SSPI write failed"
+                    );
+                    st.io = move io_sent;
                 }
-                var io_send = login_take_io(&mut st);
-                let io_sent = try await send_secret_async_deadlined(
-                    move io_send,
-                    move sspi_pkt,
-                    deadline,
-                    "SQL Server PKT_SSPI write failed"
-                );
-                st.io = move io_sent;
                 st.pkt_eom = false;
                 st.in_msg = true;
                 continue;
@@ -2124,11 +2176,12 @@ async fn login_step_async(var tcp: AsyncTcpStream, var cfg: TdsConfig, deadline:
     }
     if (!got_loginack) {
         st.config.password.wipe();
+        let diag_msg = format_async_missing_loginack(eff_auth, sspi_rounds, saw_done);
         return err(
             SqlError.with_detail(
                 .protocol_error,
                 0,
-                "SQL Server login response missing LOGINACK"
+                diag_msg.view()
             )
         );
     }
