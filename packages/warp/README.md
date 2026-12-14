@@ -7,7 +7,7 @@ Typed SQL toolkit, micro-ORM, dialect-aware query builder, transactions, migrati
 - **Typed row mapping & `Repo<T>`** — Reflects `@Table`, `@PrimaryKey`, `@AutoIncrement`, and `@Column` metadata on `meta::Record` structs for zero-boilerplate CRUD (`find`, `find_by_id`, `all`, `count`, `insert`, `insert_auto`, `delete_by_id`, `query`, `opt`, `one`).
 - **Fluent dialect-aware builders** — `Select<T>`, `Insert<T>`, `Update<T>`, and `Delete<T>` generate parameterized SQL across SQLite, PostgreSQL, MySQL, and MSSQL with deferred validation and mutation guards (unfiltered `UPDATE`/`DELETE` require `.exec_all()`).
 - **RAII transactions** — `with_tx`, `with_tx_iso`, and `with_tx_opts` commit on `ok` and automatically roll back on error.
-- **Checksum-verified migrations** — `Migrator` tracks applied versions in `_warp_migrations` (configurable), verifies SHA-256 checksums before applying pending scripts, splits multi-statement SQL safely, and supports `rollback_last`.
+- **Checksum-verified migrations** — `Migrator` tracks applied versions (with `applied_at` UTC timestamps and optional `applied_by`) in `_warp_migrations` (configurable), normalizes CRLF/CR to LF before SHA-256 hashing, splits multi-statement SQL safely (including dialect-aware MSSQL `GO` batches), supports strict-ledger mode (`with_strict_ledger`), readiness checks (`is_current`), optional dialect advisory locks (`with_advisory_lock`), and `rollback_last`.
 - **Built-in `std::diag` telemetry** — `WarpTelemetry.wrap(&mut conn)` produces `Traced<E>` and `TracedTx` wrappers that emit client spans (`db.system`, `db.operation`, `db.rows`) and metrics (`warp.db.queries`, `warp.db.errors`, `warp.db.tx`, `warp.db.migrations_applied`, `warp.db.query_duration`).
 
 ## Quickstart
@@ -141,7 +141,12 @@ import std::sql::error::SqlError;
 import warp;
 
 fn run_migrations(conn: &mut Connection) fails SqlError {
-    var migrator = warp::Migrator.new(); // tracks history in "_warp_migrations"
+    var migrator = warp::Migrator.new() // tracks history in "_warp_migrations"
+        .with_strict_ledger(true)       // fail closed if DB has unknown applied versions
+        .with_applied_by("deploy-ci")   // record actor in applied_by column
+        .with_advisory_lock(true)       // acquire dialect advisory lock (sp_getapplock / pg_advisory_lock / GET_LOCK)
+        .with_lock_name("app_migrations");
+
     try migrator.add(
         warp::Migration.new(
             1,
@@ -158,8 +163,10 @@ fn run_migrations(conn: &mut Connection) fails SqlError {
         )
     );
 
-    let applied = try migrator.migrate_up(conn);
-    assert(applied == 2, "two migrations applied");
+    if (!(try migrator.is_current(conn))) {
+        let applied = try migrator.migrate_up(conn);
+        assert(applied == 2, "two migrations applied");
+    }
 
     // Inspect status (.pending, .applied, .checksum_mismatch)
     let statuses = try migrator.status(conn);
@@ -207,7 +214,7 @@ fn traced_queries(conn: &mut Connection) fails SqlError {
 | `Delete<T>` | `new()`, `where_*`, `to_sql(dialect)`, `to_sql_all(dialect)`, `exec(conn)`, `exec_all(conn)` |
 | Query helpers | `exec`, `exec_stmt`, `query_as`, `query_stmt`, `query_opt`, `query_one`, `insert`, `insert_auto`, `insert_sql`, `find`, `find_i64`, `table_name`, `primary_key_column`, `resolve_column` |
 | Transactions | `with_tx(conn, f)`, `with_tx_iso(conn, iso, f)`, `with_tx_opts(conn, &opts, f)` |
-| `Migrator` / `Migration` | `Migrator.new()`, `Migrator.with_table(name)`, `add(m)`, `ensure_table(conn)`, `applied(conn)`, `status(conn)`, `migrate_up(conn)`, `migrate(&mut traced)`, `rollback_last(conn)`; `Migration.new(...)`, `Migration.reversible(...)` |
+| `Migrator` / `Migration` | `Migrator.new()`, `Migrator.with_table(name)`, `with_strict_ledger(bool)`, `with_applied_by(actor)`, `with_advisory_lock(bool)`, `with_lock_name(name)`, `add(m)`, `ensure_table(conn)`, `applied(conn)`, `is_current(db)`, `status(conn)`, `migrate_up(conn)`, `migrate(&mut traced)`, `rollback_last(conn)`; `Migration.new(...)`, `Migration.reversible(...)`; `split_sql_statements_for_dialect(dialect, sql)`, `advisory_lock_sql`, `advisory_unlock_sql` |
 | `WarpTelemetry` | `new()`, `with_name(name)`, `wrap(&mut conn) -> Traced<E>`, `with_tx`, `with_tx_iso`, `with_tx_opts` (yields `&mut TracedTx`) |
 | Error type | `SqlError` (re-exported from `std::sql::error::SqlError`; inspect `err.kind`, `err.column`, `err.description()`) |
 

@@ -194,6 +194,16 @@ fn configure_ws(hb: &mut HostBuilder) {
 }
 ```
 
+### OpenAPI Vendor Extensions (`x-*`)
+
+```cx
+@ctrl::Get { path: "/admin" }
+@openapi::Extension { key: "x-required-capability", value: "\"admin\"" }
+pub fn AdminController.show(self: &Self, _ctx: &mut RequestContext): Response {
+    return Response.text(200, "ok");
+}
+```
+
 ### Integration Testing (`testkit`)
 
 ```cx
@@ -226,7 +236,7 @@ For a full multi-file application showcase (config, DI, filters, error advice, a
 | Controllers & Binding | `@Controller`, `@Get`/`@Post`/`@Put`/`@Delete`/`@Patch`, `binding::Route<T>`, `binding::JsonBody<T>`, `@FromQuery`/`@FromRoute`/`@FromHeader`/`@FromCookie`/`@FromForm`/`@FromMultipart`/`@FromServices`/`@FromPrincipal`, `ctrl::Json<T>`, `ctrl::Created<T>`, `ctrl::NoContent` |
 | Auth (`weft::auth`) | `JwtVerifyConfig`, `JwtVerifier`, `JwtSigner`, `JwksCache`, `ApiKeyAuth`, `BasicAuth`, `CookieSessionManager`, `AuthRegistry`, `Principal`, `@AllowAnonymous`, `@Authorize`, `@RequireRole`, `@RequireAnyRole`, `@RequireScope`, `@RequirePolicy`, `principal(ctx)`, `shared_principal(ctx)` |
 | Middleware & Static | `CorsConfig`, `SecurityHeadersConfig`, `CompressionConfig`, `StaticConfig`, `StaticDir`, `StaticAssets`, `TrustedProxyConfig` |
-| Ops & OpenAPI | `OpsConfig`, `HealthRegistry`, `HealthCheckResult`, `PrometheusMetricStore`, `OpenApiConfig`, `@Summary`, `@Description`, `@ResponseDoc`, `@HideFromDocs` |
+| Ops & OpenAPI | `OpsConfig`, `HealthRegistry`, `HealthCheckResult`, `PrometheusMetricStore`, `OpenApiConfig`, `@Summary`, `@Description`, `@ResponseDoc`, `@Extension`, `@HideFromDocs`, `set_route_extension`, `set_route_extension_str` |
 | WebSockets (`weft::ws`) | `WsRouteConfig`, `WsSession` (`recv`, `recv_idle`, `recv_json<T>`, `send_text`, `send_binary`, `send_json<T>`, `ping`, `pong`, `close`, `principal`, `path_param`, `query_param`, `shared<T>`) |
 | Testing (`weft::testkit`) | `TestServer.configure(fn)`, `with_mode(.in_memory \| .live_http)`, `override_toml`, `override_env`, `replace_singleton_instance<T>`, `start()`, `client()`, `TestClient` (`get`/`post`/`put`/`delete`, `send`, `cookie`), `TestResponse` (`assert_ok`, `assert_status`, `assert_json<T>`, `text`) |
 | Error types | `ConfigError` (`ConfigErrorKind`), `BindingError` (`BindingErrorKind`), `AuthError` (`AuthErrorKind`), `WsSessionError`, `ProblemDetails` (`HttpProblem`, `ErrorAdviceRegistry`) |

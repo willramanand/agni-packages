@@ -46,9 +46,13 @@ import weft::ops::OpsMetrics;
 import weft::router::ConfigError;
 import weft::testkit::TestServer;
 import weft::ws;
+import weft::ws::AsyncWsHandler;
+import weft::ws::AsyncWsSession;
 import weft::ws::WsRouteConfig;
+import weft::ws::WsSender;
 import weft::ws::WsSession;
 import std::context::Context;
+import std::sync::Mutex;
 
 // --- Helpers ---
 
@@ -659,7 +663,7 @@ fn room_handler(s: &mut WsSession, c: &Context) {
         match s.recv_json<Ping>(c) {
             ok(m) => {
                 if let p = move m {
-                    let reply = Ping { n: p.n + 1, text: move p.text };
+                    let reply = Ping { n: p.n + 1, text: String.from(p.text.view()) };
                     match s.send_json(c, &reply) {
                         ok() => {},
                         err(_) => { return; },
@@ -1230,6 +1234,138 @@ fn scopes_balanced(created: &AtomicShared<Atomic<i64>>, drops: &AtomicShared<Ato
     }, Duration.from_secs(3));
 }
 
+/// Async WS room handler verifying `AsyncWsSession`, DI scope, JSON round-trip, and `WsSender`.
+struct AsyncRoomHandler impl AsyncWsHandler {
+    sender_slot: AtomicShared<Mutex<WsSender?>>;
+}
+
+async fn AsyncRoomHandler.handle(self: &Self, s: &mut AsyncWsSession) {
+    {
+        var g = self.sender_slot.get().lock();
+        *g.get_mut() = s.sender();
+    }
+    let room = str_or_empty(s.path_param("room"));
+    let topic = str_or_empty(s.query_param("topic"));
+    var sub = String.new();
+    if let p = s.principal() {
+        sub = String.from(p.subject.view());
+    }
+    var scope_a: i64 = -1;
+    var scope_b: i64 = -1;
+    match s.try_resolve<ScopedConn>() {
+        ok(sc) => { scope_a = sc.id; },
+        err(_) => {},
+    }
+    match s.try_resolve<ScopedConn>() {
+        ok(sc) => { scope_b = sc.id; },
+        err(_) => {},
+    }
+    let hello = Hello { room: move room, topic: move topic, sub: move sub, scope_a: scope_a, scope_b: scope_b };
+    match await s.send_json(&hello) {
+        ok() => {},
+        err(_) => { return; },
+    }
+    while (true) {
+        var next_ping: Ping? = null;
+        let got = await s.recv_json<Ping>();
+        match move got {
+            ok(m) => {
+                if let p = move m {
+                    next_ping = move p;
+                } else {
+                    return;
+                }
+            },
+            err(_) => { return; },
+        }
+        if let p = move next_ping {
+            let reply = Ping { n: p.n + 1, text: String.from(p.text.view()) };
+            match await s.send_json(&reply) {
+                ok() => {},
+                err(_) => { return; },
+            }
+        }
+    }
+}
+
+fn test_async_ws_session_and_sender() {
+    let next_id = new_counter();
+    let drops = new_counter();
+    let sender_slot = AtomicShared.new(Mutex<WsSender?>.new(null));
+    let ni = next_id.clone();
+    let dr = drops.clone();
+    let ss = sender_slot.clone();
+    var srv = match TestServer.configure(fn [move ni, move dr, move ss](hb: &mut HostBuilder) {
+        hb.add_jwt_auth(jwt_cfg());
+        hb.services().add_scoped(fn [move ni, move dr](sc: &ServiceScope): ScopedConn {
+            discard sc;
+            let id = ni.get().fetch_add_wrapping_explicit(1, .acq_rel) + 1;
+            return ScopedConn { id: id, drops: dr.clone() };
+        });
+        hb.ws_async_with(
+            "/async/{room}",
+            WsRouteConfig.new().require_auth(),
+            AsyncRoomHandler { sender_slot: move ss }
+        );
+    }).with_mode(.live_http).start() {
+        ok(s) => move s,
+        err(_) => { fail("async ws server start"); return; },
+    };
+    let base = ws_url(srv.base_url(), "ws", "");
+    var url = String.from(base.view());
+    url.push_str("/async/lobby?topic=live");
+    let connect_ctx = step_ctx();
+    var w = match websocket::connect_with(
+        &connect_ctx,
+        url.view(),
+        with_header(websocket::WsClientConfig.new(), "Authorization", bearer("alice").view())
+    ) {
+        ok(w) => move w,
+        err(_) => { srv.shutdown(); fail("async ws connect"); return; },
+    };
+    let hello_ctx = step_ctx();
+    let hello = if let h = read_hello(&mut w, &hello_ctx) { move h } else { srv.shutdown(); fail("async hello"); return; };
+    check(hello.room.view() == "lobby", "async path_param");
+    check(hello.topic.view() == "live", "async query_param");
+    check(hello.sub.view() == "alice", "async principal");
+    check(hello.scope_a > 0 && hello.scope_a == hello.scope_b, "async DI scope per session");
+
+    // Background thread push via WsSender without recv_idle polling.
+    var tx_opt: WsSender? = null;
+    {
+        var g = sender_slot.get().lock();
+        if let tx = g.get() {
+            tx_opt = tx.clone();
+        }
+    }
+    let tx = if let t = move tx_opt { move t } else { srv.shutdown(); fail("missing WsSender"); return; };
+    let push_th = thread::start(fn [move tx](): bool {
+        match tx.send_text("pushed-from-bg") {
+            ok() => { return true; },
+            err(_) => { return false; },
+        }
+    });
+    let push_ctx = step_ctx();
+    let pushed = read_text(&mut w, &push_ctx);
+    check((move push_th).join(), "WsSender background push succeeded");
+    if let p = move pushed {
+        check(p.view() == "pushed-from-bg", "client received WsSender frame");
+    } else {
+        fail("missing pushed frame");
+    }
+
+    let rt_ctx = step_ctx();
+    check(ping_round_trip(&mut w, &rt_ctx, 99, "async"), "async JSON round-trip");
+    let close_ctx = step_ctx();
+    discard w.close(&close_ctx, 1000, "done"); // best-effort close in test teardown
+    let dr_check = drops.clone();
+    check(
+        wait_until(fn [move dr_check](): bool { return dr_check.get().load_explicit(.acquire) == 1; }, Duration.from_secs(3)),
+        "async DI scope dropped on close"
+    );
+    srv.shutdown();
+}
+
 fn main(): i32 {
     test_origin_same_origin_default();
     test_origin_require_header();
@@ -1248,5 +1384,6 @@ fn main(): i32 {
     test_shutdown_close_1001_h2();
     test_shutdown_close_1001();
     test_active_connection_gauge();
+    test_async_ws_session_and_sender();
     return 0;
 }

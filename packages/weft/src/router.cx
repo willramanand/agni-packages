@@ -17,6 +17,8 @@ import std::http::h2;
 import std::http::message::Request;
 import std::http::message::Response;
 import std::http::parser::HttpReader;
+import std::http::server::AsyncHandler;
+import std::http::server::AsyncWebSocket;
 import std::http::server::BodySource;
 pub import std::http::server::BodyStream;
 import std::http::server::Exchange;
@@ -28,6 +30,8 @@ import std::http::types::HttpError;
 import std::http::types::Method;
 import std::http::types::QueryParam;
 import std::http::types::ServerLimits;
+import std::http::types::Status;
+import std::http::websocket::server::WsServerConfig;
 import std::io;
 import std::io::error::IoError;
 import std::memory::core as memory;
@@ -40,6 +44,9 @@ import std::string::String;
 import std::string::StringView;
 import std::string::ascii;
 import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::task::erased::BoxedOp;
+import std::task::erased::boxed;
 import std::time::Duration;
 
 /// Categories of route, DI, configuration, or host lifecycle errors reported before listening.
@@ -658,6 +665,13 @@ type AfterHookFn = own Fn(&RequestContext, &PipelineOutcome, &Response): void;
 type RouteCheckFn = own Fn(Method, StringView, &RouteMeta): RouteCheckStop;
 pub type UnmatchedResponderFn = own Fn(&mut RequestContext, bool, StringView): Response;
 pub type RouteFilterRunnerFn = own Fn(&mut RequestContext, &RouteMeta, &HandlerFn): Response;
+pub(pkg) type AsyncExchangeRunnerFn = own Fn(Exchange*, &mut BoxedOp<Response>): void;
+
+/// Request extension installed by shard-resident async WebSocket routes during HTTP dispatch
+/// and awaited directly on the `std::http::server` shard `LocalExecutor` by `App.AsyncHandler.handle`.
+pub(pkg) struct AsyncExchangeTakeover {
+    pub run: AsyncExchangeRunnerFn;
+}
 type ExtBoxPtr<T> = T*;
 type ExtReleaseFn = fn(u8*);
 
@@ -812,7 +826,7 @@ pub fn RequestContext.context(self: &Self): &Context from self {
     return &self.scope;
 }
 
-fn RequestContext.with_body(req: Request, body: BodySource, scope: Context): Self {
+fn RequestContext.with_body(req: Request, body: BodySource, scope: Context): Self from body {
     return RequestContext {
         req: move req,
         handler_ran: false,
@@ -831,6 +845,27 @@ fn RequestContext.with_body(req: Request, body: BodySource, scope: Context): Sel
         auth_ran: false,
         scope: move scope,
     };
+}
+
+pub(pkg) fn RequestContext.take_req_and_body(self: &mut Self): (Request, BodySource) from self {
+    var placeholder_opt: Request? = null;
+    match Request.new(.get, "/") {
+        ok(r) => { placeholder_opt = move r; },
+        err(_) => {},
+    }
+    let placeholder_req = if let pr = move placeholder_opt {
+        move pr
+    } else {
+        assert(false, "weft: placeholder Request.new failed");
+        while (true) {}
+    };
+    let req = memory::replace(&mut self.req, move placeholder_req);
+    let body = memory::replace(&mut self.body, BodySource.detached(0));
+    // Release request-scoped DI scope before a long-lived async WebSocket session starts.
+    if let h = memory::replace(&mut self.di_scope, null) {
+        (h.release)(h.scope_raw);
+    }
+    return (move req, move body);
 }
 
 /// Records that an auth enforcer (`AuthFilter`, or custom middleware enforcing the route's
@@ -1751,6 +1786,77 @@ pub fn App.ws<F: Fn(&mut RequestContext): Response + Share + Transfer>(
     );
 }
 
+/// Low-level shard-resident async WebSocket handler interface for `App.ws_async`.
+pub interface RawAsyncWsHandler {
+    /// Drives one upgraded `AsyncWebSocket` directly on the shard `LocalExecutor`.
+    async fn handle(self: &Self, ws: &mut AsyncWebSocket);
+}
+
+async fn run_raw_async_ws<H: RawAsyncWsHandler + Share + Transfer>(
+    ex_ptr: Exchange*,
+    handler: AtomicShared<H>
+): Response {
+    var ws_opt: AsyncWebSocket? = null;
+    /// SAFETY(confined): `ex_ptr` points to the live `Exchange` on `App.AsyncHandler.handle`'s stack frame.
+    unsafe {
+        let ex_ref = &mut *ex_ptr;
+        match await ex_ref.upgrade_ws(WsServerConfig.new()) {
+            ok(ws) => { ws_opt = move ws; },
+            err(e) => {
+                return Response.problem(400, "Bad Request", e.description());
+            },
+        }
+    }
+    if let ws = move ws_opt {
+        var live_ws = move ws;
+        await handler.get().handle(&mut live_ws);
+    }
+    return Response.no_content();
+}
+
+/// Registers a shard-resident async WebSocket route directly on `pattern` (`GET` + H2 `CONNECT`),
+/// upgrading via `Exchange.upgrade_ws` on the shard `LocalExecutor` with zero `blocking::Pool`
+/// threads pinned per connection. For auth/origin/telemetry/DI integration, prefer
+/// `weft::ws::ws_async_route` or `HostBuilder.ws_async`.
+pub fn App.ws_async<H: RawAsyncWsHandler + Share + Transfer>(
+    self: &mut Self,
+    pattern: StringView,
+    handler: H
+) {
+    let sh = AtomicShared.new(move handler);
+    let sh_c = sh.clone();
+    self.route(
+        .get,
+        pattern,
+        fn [move sh](ctx: &mut RequestContext): Response {
+            let h_cl = sh.clone();
+            ctx.set<AsyncExchangeTakeover>(
+                AsyncExchangeTakeover {
+                    run: new fn [move h_cl](ex_ptr: Exchange*, out: &mut BoxedOp<Response>) {
+                        *out = boxed(run_raw_async_ws<H>(ex_ptr, h_cl.clone()));
+                    },
+                }
+            );
+            return Response.new(Status.from_code(101));
+        }
+    );
+    self.route(
+        .connect,
+        pattern,
+        fn [move sh_c](ctx: &mut RequestContext): Response {
+            let h_cl = sh_c.clone();
+            ctx.set<AsyncExchangeTakeover>(
+                AsyncExchangeTakeover {
+                    run: new fn [move h_cl](ex_ptr: Exchange*, out: &mut BoxedOp<Response>) {
+                        *out = boxed(run_raw_async_ws<H>(ex_ptr, h_cl.clone()));
+                    },
+                }
+            );
+            return Response.new(Status.from_code(200));
+        }
+    );
+}
+
 /// Returns any configuration errors accumulated during shorthand route registration or registered `add_route_check` checks.
 ///
 /// @fails Returns the first `ConfigError` if any registered route is invalid or violates a route check.
@@ -2015,6 +2121,165 @@ pub fn App.handle(self: &Self, ex: Exchange): Response {
     return self.dispatch_ctx(&mut ctx);
 }
 
+async fn noop_takeover_resp(): Response {
+    return Response.no_content();
+}
+
+async fn preread_h2_body(ex: &mut Exchange, max_body: usize): ArrayList<u8> {
+    let probe_limit = max_body.saturating_add(1);
+    var collected = ArrayList<u8>.new();
+    var r = match (*ex).async_body_with_limit(probe_limit) {
+        ok(reader) => move reader,
+        err(_) => { return move collected; },
+    };
+    var tmp = ArrayList<u8>.new();
+    tmp.resize(8192, 0);
+    var overflow = false;
+    while (true) {
+        let step = await r.read_chunk(tmp.as_mut_slice());
+        match move step {
+            ok(n) => {
+                if (n == 0) {
+                    break;
+                }
+                collected.extend_from_slice(tmp.as_slice()[0..n]);
+            },
+            err(he) => {
+                if (he.kind == .body_too_large) {
+                    overflow = true;
+                }
+                break;
+            },
+        }
+    }
+    if (overflow && collected.len() <= max_body) {
+        collected.resize(max_body + 1, 0);
+    }
+    return move collected;
+}
+
+ref struct AsyncDispatchStep {
+    live_ex: Exchange;
+    resp: Response;
+    takeover: AsyncExchangeTakeover?;
+}
+
+fn App.dispatch_for_async(
+    self: &Self,
+    ex: Exchange,
+    detached_h2_body: bool,
+    max_body: usize
+): AsyncDispatchStep from ex {
+    let (orig_req, orig_body, orig_scope) = (move ex).into_parts();
+    let dispatch_body = if (detached_h2_body) {
+        BodySource.detached(max_body)
+    } else {
+        move orig_body
+    };
+    var ctx = RequestContext.with_body(move orig_req, move dispatch_body, orig_scope.clone());
+    let resp = self.dispatch_ctx(&mut ctx);
+    let takeover = ctx.remove<AsyncExchangeTakeover>();
+    var ph_opt: Request? = null;
+    match Request.new(.get, "/") {
+        ok(r) => { ph_opt = move r; },
+        err(_) => {},
+    }
+    let ph_req = if let pr = move ph_opt {
+        move pr
+    } else {
+        assert(false, "weft: placeholder Request.new failed");
+        while (true) {}
+    };
+    let restored_req = memory::replace(&mut ctx.req, move ph_req);
+    let restored_body = memory::replace(&mut ctx.body, BodySource.detached(0));
+    if let h = memory::replace(&mut ctx.di_scope, null) {
+        (h.release)(h.scope_raw);
+    }
+    let live_ex = Exchange.from_parts(move restored_req, move restored_body, move orig_scope);
+    return AsyncDispatchStep {
+        live_ex: move live_ex,
+        resp: move resp,
+        takeover: move takeover,
+    };
+}
+
+/// Runs the pipeline natively on the `std::http::server` shard `LocalExecutor` (`AsyncHandler`).
+/// Standard HTTP routes and middleware execute synchronously; async WebSocket routes hand off to
+/// `Exchange.upgrade_ws` directly on the shard without pinning a `blocking::Pool` thread.
+pub async fn App.handle_async(self: &Self, ex: &mut Exchange): Response {
+    let max_body = self.server_limits.max_body_bytes;
+    var detached_h2_body = false;
+    if ((*ex).req.version_major == 2 && !(*ex).req.body_loaded && (*ex).req.protocol == null) {
+        let collected = await preread_h2_body(ex, max_body);
+        (*ex).req.body_buf = move collected;
+        (*ex).req.body_loaded = true;
+        detached_h2_body = true;
+    }
+
+    let placeholder_req = match Request.new(.get, "/") {
+        ok(r) => move r,
+        err(_) => { return Response.problem(500, "Internal Server Error", "request placeholder"); },
+    };
+    let taken_ex = memory::replace(&mut *ex, Exchange.from_request(move placeholder_req, 0));
+    var step = self.dispatch_for_async(move taken_ex, detached_h2_body, max_body);
+    if let takeover = memory::replace(&mut step.takeover, null) {
+        let ex_ptr: Exchange* = &raw mut step.live_ex;
+        var op = boxed(noop_takeover_resp());
+        (takeover.run)(ex_ptr, &mut op);
+        return await move op;
+    }
+    return memory::replace(&mut step.resp, Response.no_content());
+}
+
+struct AsyncAppAdapter impl AsyncHandler {
+    app: AtomicShared<App>;
+}
+
+async fn AsyncAppAdapter.handle(self: &Self, ex: &mut Exchange): Response {
+    if ((*ex).req.version_major == 2 && (*ex).req.protocol == null) {
+        let max_body = self.app.get().server_limits.max_body_bytes;
+        if (!(*ex).req.body_loaded) {
+            let collected = await preread_h2_body(ex, max_body);
+            (*ex).req.body_buf = move collected;
+            (*ex).req.body_loaded = true;
+        }
+        let placeholder_req = match Request.new(.get, "/") {
+            ok(r) => move r,
+            err(_) => { return Response.problem(500, "Internal Server Error", "request placeholder"); },
+        };
+        let orig_req = memory::replace(&mut (*ex).req, move placeholder_req);
+        let orig_scope = (*ex).context().clone();
+        let app_ref = self.app.clone();
+        return await (*ex).spawn_blocking(
+            fn [move app_ref, move orig_req, move orig_scope, move max_body](): Response {
+                var ctx = RequestContext.with_body(
+                    move orig_req,
+                    BodySource.detached(max_body),
+                    orig_scope.clone()
+                );
+                let resp = app_ref.get().dispatch_ctx(&mut ctx);
+                if let h = memory::replace(&mut ctx.di_scope, null) {
+                    (h.release)(h.scope_raw);
+                }
+                return move resp;
+            }
+        );
+    }
+    return await self.app.get().handle_async(ex);
+}
+
+fn AsyncAppAdapter.limits(self: &Self): ServerLimits {
+    return self.app.get().limits();
+}
+
+fn AsyncAppAdapter.has_server_events(self: &Self): bool {
+    return self.app.get().has_server_events();
+}
+
+fn AsyncAppAdapter.emit_server_event(self: &Self, event: &ServerEvent) {
+    self.app.get().emit_server_event(event);
+}
+
 /// Records a setup `ConfigError` that `validate_routes()` (and so `HostBuilder.build` / `serve`)
 /// reports, for setup helpers that cannot fail themselves.
 pub fn App.add_config_error(self: &mut Self, e: ConfigError) {
@@ -2192,7 +2457,8 @@ pub fn App.try_serve_with_drain(
     drain_timeout: Duration
 ): bool fails ConfigError {
     try (*app).get().validate_routes();
-    return ok(transport::serve_with_drain(app, listener, ctx, drain_timeout));
+    let adapted = AtomicShared.new(AsyncAppAdapter { app: (*app).clone() });
+    return ok(transport::serve_async_with_drain(&adapted, listener, ctx, drain_timeout));
 }
 
 /// Validates routes fail-fast and runs a bounded concurrent plaintext HTTP/1.1 server loop until
@@ -2236,7 +2502,8 @@ pub fn App.try_serve_tls_with_drain(
     drain_timeout: Duration
 ): bool fails ConfigError {
     try (*app).get().validate_routes();
-    return ok(transport::serve_tls_with_drain(app, listener, tls_ctx, ctx, drain_timeout));
+    let adapted = AtomicShared.new(AsyncAppAdapter { app: (*app).clone() });
+    return ok(transport::serve_async_tls_with_drain(&adapted, listener, tls_ctx, ctx, drain_timeout));
 }
 
 /// Validates routes fail-fast and runs a bounded concurrent HTTPS server loop until `ctx` is done,
@@ -2297,8 +2564,9 @@ pub fn App.try_serve_tls_reloadable(
     drain_timeout: Duration
 ): bool fails ConfigError {
     try (*app).get().validate_routes();
+    let adapted = AtomicShared.new(AsyncAppAdapter { app: (*app).clone() });
     return ok(
-        transport::serve_tls_reloadable(app, listener, tls_holder, ctx, drain_timeout)
+        transport::serve_async_tls_reloadable(&adapted, listener, tls_holder, ctx, drain_timeout)
     );
 }
 

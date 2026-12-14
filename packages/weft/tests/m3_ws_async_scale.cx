@@ -1,0 +1,726 @@
+// Weft Stage 2: Shard-resident Async WebSockets (`Exchange.upgrade_ws` -> `AsyncWebSocket`),
+// thread-safe `WsSender`, bounded `with_max_send_buffer_bytes`, and mid-fragment idle timeout.
+//
+// 1. 320 concurrent live async WS connections (> 64-thread `blocking::Pool` cap) held open
+//    simultaneously alongside active HTTP/2 + HTTP/1.1 API requests without starvation, plus
+//    background hub thread pushing frames via `WsSender` (zero `recv_idle` polling).
+// 2. Stalled-reader bounded tx (`with_max_send_buffer_bytes(4096)`): outbound sends hit clean
+//    `would_block` backpressure instead of growing unboundedly.
+// 3. Mid-fragment idle timeout: non-FIN first fragment followed by pause past idle timeout fails
+//    closed cleanly without frame corruption or hang.
+module test_m3_ws_async_scale;
+
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::http::client as http_cli;
+import std::http::message::Response;
+import std::http::types::ServerLimits;
+import std::http::websocket;
+import std::http::websocket::error::WsErrorKind;
+import std::io;
+import std::io::error::ErrorKind as IoErrorKind;
+import std::io::stream::Read;
+import std::io::stream::Write;
+import std::net::addr as addr;
+import std::net::tcp;
+import std::net::tls;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::thread;
+import std::time::Duration;
+import std::time::Instant;
+import weft::host::Host;
+import weft::host::HostBuilder;
+import weft::router::RequestContext;
+import weft::ws::AsyncWsHandler;
+import weft::ws::AsyncWsSession;
+import weft::ws::WsRouteConfig;
+import weft::ws::WsSender;
+
+fn fail(label: StringView) {
+    discard io::stderr().write_str("m3_ws_async_scale failure: ");
+    discard io::stderr().write_str(label);
+    discard io::stderr().write_str("\n");
+    assert(false, "m3_ws_async_scale assertion failed");
+}
+
+fn check(cond: bool, label: StringView) {
+    if (!cond) {
+        fail(label);
+    }
+}
+
+fn wait_until<F: Fn(): bool>(cond: F, limit: Duration): bool {
+    let t0 = Instant.now();
+    while (!cond()) {
+        if (t0.elapsed() > limit) {
+            return false;
+        }
+        thread::sleep(Duration.from_millis(5));
+    }
+    return true;
+}
+
+fn is_would_block(k: IoErrorKind?): bool {
+    if let v = k {
+        return match v {
+            .would_block => true,
+            _ => false,
+        };
+    }
+    return false;
+}
+
+fn self_signed_h2(): (tls::ServerContext, u8[32])? {
+    let hosts: StringView[2] = ["127.0.0.1", "localhost"];
+    let ident = match tls::Identity.self_signed(&hosts[..], Duration.from_secs(3600)) {
+        ok(i) => move i,
+        err(_) => { return null; },
+    };
+    let pin = ident.cert_hash();
+    let alpns: StringView[2] = ["h2", "http/1.1"];
+    let cfg = match tls::ServerConfig.new(move ident).with_alpn(&alpns[..]) {
+        ok(c) => move c,
+        err(_) => { return null; },
+    };
+    let sctx = match tls::ServerContext.new(move cfg) {
+        ok(s) => move s,
+        err(_) => { return null; },
+    };
+    return (move sctx, pin);
+}
+
+fn write_all_tcp(s: &mut tcp::TcpStream, data: Slice<u8>): bool {
+    var pos: usize = 0;
+    while (pos < data.len()) {
+        match s.write(data[pos..data.len()]) {
+            ok(n) => {
+                if (n == 0) {
+                    return false;
+                }
+                pos += n;
+            },
+            err(_) => { return false; },
+        }
+    }
+    return true;
+}
+
+/// Completes an HTTP/1.1 WebSocket Upgrade handshake on a raw `TcpStream` and consumes the `101` head.
+fn raw_ws_upgrade(addr_v: addr::SocketAddr, path: StringView): tcp::TcpStream? {
+    let conn_ctx = Context.timeout(Duration.from_secs(5));
+    var st = match tcp::TcpStream.connect(&conn_ctx, addr_v) {
+        ok(s) => move s,
+        err(_) => { return null; },
+    };
+    discard st.set_read_timeout(Duration.from_secs(5)); // best-effort test timeout
+    discard st.set_write_timeout(Duration.from_secs(5)); // best-effort test timeout
+
+    var req = String.from("GET ");
+    req.push_str(path);
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n");
+    req.push_str("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    if (!write_all_tcp(&mut st, req.view().bytes())) {
+        return null;
+    }
+
+    var resp_buf = ArrayList<u8>.new();
+    var tmp: u8[256] = [0; 256];
+    while (resp_buf.len() < 4096) {
+        match st.read(&mut tmp[..]) {
+            ok(n) => {
+                if (n == 0) {
+                    return null;
+                }
+                resp_buf.extend_from_slice((&tmp)[0..n]);
+                let sv = String.from_utf8_lossy(resp_buf.as_slice());
+                if (sv.view().contains("\r\n\r\n")) {
+                    if (!sv.view().starts_with("HTTP/1.1 101")) {
+                        return null;
+                    }
+                    return move st;
+                }
+            },
+            err(_) => { return null; },
+        }
+    }
+    return null;
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: 320+ concurrent live async WS + active H2/H1 API + background WsSender push
+// ----------------------------------------------------------------------------
+
+struct HubState {
+    senders: Mutex<ArrayList<WsSender>>;
+    connected: Atomic<i64>;
+    total_opened: Atomic<i64>;
+}
+
+struct HubWsHandler impl AsyncWsHandler {
+    hub: AtomicShared<HubState>;
+}
+
+async fn HubWsHandler.handle(self: &Self, s: &mut AsyncWsSession) {
+    let tx = s.sender();
+    {
+        var g = self.hub.get().senders.lock();
+        g.get_mut().push(move tx);
+    }
+    self.hub.get().total_opened.fetch_add_wrapping_explicit(1, .acq_rel);
+    self.hub.get().connected.fetch_add_wrapping_explicit(1, .acq_rel);
+
+    // Pure event-driven await: zero `recv_idle` polling! `AsyncWebSocket.recv()` wakes
+    // immediately whenever the background hub pushes frames via `WsSender`.
+    while (true) {
+        match await s.recv() {
+            ok(msg_opt) => {
+                if (msg_opt == null) {
+                    break;
+                }
+            },
+            err(_) => {
+                break;
+            },
+        }
+    }
+    self.hub.get().connected.fetch_sub_wrapping_explicit(1, .acq_rel);
+}
+
+fn make_url(scheme: StringView, a: addr::SocketAddr, path: StringView): String {
+    var u = String.from(scheme);
+    u.push_str("://");
+    u.push_str(a.to_string().view());
+    u.push_str(path);
+    return move u;
+}
+
+fn test_300_plus_async_ws_with_h2_api_and_bg_hub_push() {
+    let total_conns: usize = 320; // > 64-thread blocking::Pool cap
+    let workers: usize = 8;
+    let per_worker: usize = total_conns / workers;
+
+    let tls_pair = if let p = self_signed_h2() { move p } else { fail("self_signed_h2"); return; };
+    let sctx = AtomicShared.new(move tls_pair.0);
+    let pin = tls_pair.1;
+
+    let hub = AtomicShared.new(
+        HubState {
+            senders: Mutex<ArrayList<WsSender>>.new(ArrayList<WsSender>.new()),
+            connected: Atomic<i64>.new(0),
+            total_opened: Atomic<i64>.new(0),
+        }
+    );
+
+    var hb = Host.builder();
+    var limits = ServerLimits.default();
+    limits.max_connections = 1024;
+    hb.with_limits(limits);
+    hb.bind_http_addr(addr::SocketAddr.v4(127, 0, 0, 1, 0));
+    hb.bind_https(addr::SocketAddr.v4(127, 0, 0, 1, 0), sctx.clone());
+    hb.get("/api/ping", fn(_ctx: &mut RequestContext): Response {
+        return Response.text(200, "pong");
+    });
+    hb.post("/api/echo", fn(ctx: &mut RequestContext): Response {
+        match ctx.read_body() {
+            ok(b) => {
+                let s = String.from_utf8_lossy(b);
+                return Response.text(200, s.view());
+            },
+            err(_) => { return Response.problem(400, "Bad Request", "body read failed"); },
+        }
+    });
+    hb.ws_async_with(
+        "/hub",
+        WsRouteConfig.new().allow_any_origin(),
+        HubWsHandler { hub: hub.clone() }
+    );
+
+    var host = match hb.build() {
+        ok(h) => move h,
+        err(ce) => {
+            discard io::stderr().write_str(ce.detail.view());
+            fail("scale host build");
+            return;
+        },
+    };
+    let addrs = host.http_addrs();
+    check(addrs.len() == 2, "two bound listeners (http + https/h2)");
+    let http_addr = addrs[0];
+    let https_addr = addrs[1];
+
+    let stop = CancelSource.new();
+    let run_ctx = stop.context();
+    let srv_th = thread::start(fn [move host, move run_ctx](): bool {
+        var h = move host;
+        match h.run(&run_ctx) {
+            ok() => { return true; },
+            err(_) => { return false; },
+        }
+    });
+
+    // Gate shared by the 8 client worker threads so all 320 WS connections stay live simultaneously.
+    let broadcast_ready = AtomicShared.new(Atomic<bool>.new(false));
+    let connect_ok = AtomicShared.new(Atomic<i64>.new(0));
+    let recv_ok = AtomicShared.new(Atomic<i64>.new(0));
+    let ws_url = make_url("ws", http_addr, "/hub");
+
+    var client_ths = ArrayList<thread::JoinHandle<bool>>.new();
+    var wi: usize = 0;
+    while (wi < workers) {
+        let u = String.from(ws_url.view());
+        let br = broadcast_ready.clone();
+        let cok = connect_ok.clone();
+        let rok = recv_ok.clone();
+        client_ths.push(
+            thread::start(fn [move u, move br, move cok, move rok, move per_worker](): bool {
+                var conns = ArrayList<websocket::WebSocket>.new();
+                conns.reserve(per_worker);
+                var i: usize = 0;
+                while (i < per_worker) {
+                    let cctx = Context.timeout(Duration.from_secs(15));
+                    match websocket::connect(&cctx, u.view()) {
+                        ok(w) => {
+                            conns.push(move w);
+                            cok.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                        },
+                        err(_) => {
+                            return false;
+                        },
+                    }
+                    i += 1;
+                }
+                // Wait until hub has pushed the broadcast while all 320 connections are open.
+                let t0 = Instant.now();
+                while (!br.get().load_explicit(.acquire)) {
+                    if (t0.elapsed() > Duration.from_secs(20)) {
+                        return false;
+                    }
+                    thread::sleep(Duration.from_millis(5));
+                }
+                // Read pushed broadcast frame on every connection and close cleanly.
+                var all_good = true;
+                i = 0;
+                while (i < conns.len()) {
+                    let rctx = Context.timeout(Duration.from_secs(10));
+                    match conns[i].read_message(&rctx) {
+                        ok(mopt) => {
+                            if let msg = move mopt {
+                                match move msg {
+                                    .text { data } => {
+                                        if (data.view() == "hub-broadcast-42") {
+                                            rok.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                                        } else {
+                                            all_good = false;
+                                        }
+                                    },
+                                    .binary { data: _ } => { all_good = false; },
+                                }
+                            } else {
+                                all_good = false;
+                            }
+                        },
+                        err(_) => { all_good = false; },
+                    }
+                    let clctx = Context.timeout(Duration.from_secs(5));
+                    discard conns[i].close(&clctx, 1000, "done"); // best-effort close in test
+                    i += 1;
+                }
+                return all_good;
+            })
+        );
+        wi += 1;
+    }
+
+    // Wait until all 320 WS connections are live on the server simultaneously.
+    let hub_wait = hub.clone();
+    check(
+        wait_until(
+            fn [move hub_wait, move total_conns](): bool {
+                return hub_wait.get().connected.load_explicit(.acquire) == (total_conns as i64);
+            },
+            Duration.from_secs(20)
+        ),
+        "all 320 async WS connections live simultaneously"
+    );
+
+    // While all 320 WS connections are open, run HTTP/2 (TLS ALPN h2) + HTTP/1.1 API requests!
+    let h2_alpn: StringView[1] = ["h2"];
+    let h2_tls_cfg = match tls::ClientConfig.new(tls::Trust.pinned_one(pin)).with_alpn(&h2_alpn[..]) {
+        ok(c) => move c,
+        err(_) => { stop.cancel(); fail("h2 tls client config"); return; },
+    };
+    let h2_cli = match http_cli::Client.with_tls(http_cli::ClientConfig.default(), move h2_tls_cfg) {
+        ok(c) => move c,
+        err(_) => { stop.cancel(); fail("h2 http client"); return; },
+    };
+    let h2_ping_url = make_url("https", https_addr, "/api/ping");
+    let h2_echo_url = make_url("https", https_addr, "/api/echo");
+    var ri: usize = 0;
+    while (ri < 10) {
+        let req_ctx = Context.timeout(Duration.from_secs(5));
+        match h2_cli.get(&req_ctx, h2_ping_url.view()) {
+            ok(resp) => {
+                check(resp.status.code == 200, "h2 GET /api/ping -> 200 under 320 live WS");
+                match resp.text() {
+                    ok(t) => { check(t == "pong", "h2 GET /api/ping body == pong"); },
+                    err(_) => { fail("h2 GET /api/ping text"); },
+                }
+            },
+            err(_) => { fail("h2 GET /api/ping failed under 320 live WS"); },
+        }
+        let post_ctx = Context.timeout(Duration.from_secs(5));
+        match h2_cli.post_bytes(&post_ctx, h2_echo_url.view(), "text/plain", "hello-h2".bytes()) {
+            ok(resp) => {
+                check(resp.status.code == 200, "h2 POST /api/echo -> 200 under 320 live WS");
+                match resp.text() {
+                    ok(t) => { check(t == "hello-h2", "h2 POST /api/echo body == hello-h2"); },
+                    err(_) => { fail("h2 POST /api/echo text"); },
+                }
+            },
+            err(_) => { fail("h2 POST /api/echo failed under 320 live WS"); },
+        }
+        ri += 1;
+    }
+
+    // Also run HTTP/1.1 API requests while all 320 WS connections remain open.
+    let h1_cli = match http_cli::Client.new() {
+        ok(c) => move c,
+        err(_) => { stop.cancel(); fail("h1 http client"); return; },
+    };
+    let h1_ping_url = make_url("http", http_addr, "/api/ping");
+    ri = 0;
+    while (ri < 10) {
+        let req_ctx = Context.timeout(Duration.from_secs(5));
+        match h1_cli.get(&req_ctx, h1_ping_url.view()) {
+            ok(resp) => {
+                check(resp.status.code == 200, "h1 GET /api/ping -> 200 under 320 live WS");
+            },
+            err(_) => { fail("h1 GET /api/ping failed under 320 live WS"); },
+        }
+        ri += 1;
+    }
+
+    // Spawn a background hub thread that pushes "hub-broadcast-42" to all 320 sessions via WsSender.
+    let hub_push = hub.clone();
+    let push_th = thread::start(fn [move hub_push](): i64 {
+        var snapshot = ArrayList<WsSender>.new();
+        {
+            var g = hub_push.get().senders.lock();
+            let list = g.get();
+            snapshot.reserve(list.len());
+            var i: usize = 0;
+            while (i < list.len()) {
+                snapshot.push(list[i].clone());
+                i += 1;
+            }
+        }
+        var sent: i64 = 0;
+        var i: usize = 0;
+        while (i < snapshot.len()) {
+            match snapshot[i].send_text("hub-broadcast-42") {
+                ok() => { sent += 1; },
+                err(_) => {},
+            }
+            i += 1;
+        }
+        return sent;
+    });
+    let pushed = (move push_th).join();
+    check(pushed == (total_conns as i64), "background hub pushed to all 320 WsSenders");
+
+    // Release client threads to read their pushed frame and close cleanly.
+    broadcast_ready.get().store_explicit(true, .release);
+
+    while (!client_ths.is_empty()) {
+        if let th = client_ths.pop() {
+            check((move th).join(), "client worker received broadcast and closed cleanly");
+        }
+    }
+    check(recv_ok.get().load_explicit(.acquire) == (total_conns as i64), "all 320 clients received hub-broadcast-42");
+
+    let hub_drain = hub.clone();
+    check(
+        wait_until(
+            fn [move hub_drain](): bool { return hub_drain.get().connected.load_explicit(.acquire) == 0; },
+            Duration.from_secs(10)
+        ),
+        "all 320 async WS sessions drained to 0"
+    );
+
+    stop.cancel();
+    check((move srv_th).join(), "scale host shut down cleanly");
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: Stalled-reader bounded tx (`with_max_send_buffer_bytes(4096)`)
+// ----------------------------------------------------------------------------
+
+struct StalledHandler impl AsyncWsHandler {
+    sender_slot: AtomicShared<Mutex<WsSender?>>;
+    seen_cap: AtomicShared<Atomic<i64>>;
+    closed: AtomicShared<Atomic<bool>>;
+}
+
+async fn StalledHandler.handle(self: &Self, s: &mut AsyncWsSession) {
+    self.seen_cap.get().store_explicit(s.max_send_buffer_bytes() as i64, .release);
+    {
+        var g = self.sender_slot.get().lock();
+        *g.get_mut() = s.sender();
+    }
+    while (true) {
+        match await s.recv() {
+            ok(mopt) => {
+                if (mopt == null) {
+                    break;
+                }
+            },
+            err(_) => {
+                break;
+            },
+        }
+    }
+    self.closed.get().store_explicit(true, .release);
+}
+
+fn test_stalled_reader_bounded_tx() {
+    let sender_slot = AtomicShared.new(Mutex<WsSender?>.new(null));
+    let seen_cap = AtomicShared.new(Atomic<i64>.new(0));
+    let closed = AtomicShared.new(Atomic<bool>.new(false));
+
+    var hb = Host.builder();
+    hb.bind_http_addr(addr::SocketAddr.v4(127, 0, 0, 1, 0));
+    hb.ws_async_with(
+        "/stalled",
+        WsRouteConfig.new().allow_any_origin().with_max_send_buffer_bytes(4096),
+        StalledHandler {
+            sender_slot: sender_slot.clone(),
+            seen_cap: seen_cap.clone(),
+            closed: closed.clone(),
+        }
+    );
+    var host = match hb.build() {
+        ok(h) => move h,
+        err(_) => { fail("stalled host build"); return; },
+    };
+    let http_addr = host.http_addrs()[0];
+    let stop = CancelSource.new();
+    let run_ctx = stop.context();
+    let srv_th = thread::start(fn [move host, move run_ctx](): bool {
+        var h = move host;
+        match h.run(&run_ctx) {
+            ok() => { return true; },
+            err(_) => { return false; },
+        }
+    });
+
+    // Connect raw TCP socket, complete WS upgrade, and NEVER read from it (stalled reader!).
+    let raw_opt = raw_ws_upgrade(http_addr, "/stalled");
+    let raw_sock = if let rs = move raw_opt { move rs } else { stop.cancel(); discard (move srv_th).join(); fail("raw_ws_upgrade /stalled"); return; };
+
+    let ss_wait = sender_slot.clone();
+    check(
+        wait_until(
+            fn [move ss_wait](): bool {
+                var g = ss_wait.get().lock();
+                return *g.get() != null;
+            },
+            Duration.from_secs(5)
+        ),
+        "stalled session published WsSender"
+    );
+    check(seen_cap.get().load_explicit(.acquire) == 4096, "session max_send_buffer_bytes == 4096");
+
+    var tx_opt: WsSender? = null;
+    {
+        var g = sender_slot.get().lock();
+        if let t = g.get() {
+            tx_opt = t.clone();
+        }
+    }
+    let tx = if let t = move tx_opt { move t } else { fail("missing stalled WsSender"); return; };
+    check(tx.max_send_buffer_bytes() == 4096, "WsSender max_send_buffer_bytes == 4096");
+
+    // 1. Oversized single frame (> 4096 cap) immediately hits would_block backpressure.
+    var big = ArrayList<u8>.with_capacity(5000);
+    big.resize(5000, b'x');
+    match tx.send_binary(big.as_slice()) {
+        ok() => { fail("oversized 5000B frame exceeded 4096B cap without backpressure"); },
+        err(e) => {
+            match &e {
+                .ws { inner } => {
+                    check(is_would_block(inner.io_kind), "oversized frame -> would_block");
+                },
+                .json { detail: _ } => { fail("unexpected json error"); },
+            }
+        },
+    }
+
+    // 2. Flood 1024-byte frames against the stalled reader until bounded tx hits would_block.
+    var chunk = ArrayList<u8>.with_capacity(1024);
+    chunk.resize(1024, b'a');
+    var hit_backpressure = false;
+    var i: usize = 0;
+    while (i < 4096) {
+        match tx.send_binary(chunk.as_slice()) {
+            ok() => {
+                check(tx.buffered_bytes() <= 4096, "buffered_bytes never exceeds 4096 cap");
+            },
+            err(e) => {
+                match &e {
+                    .ws { inner } => {
+                        if (is_would_block(inner.io_kind)) {
+                            hit_backpressure = true;
+                            break;
+                        }
+                    },
+                    .json { detail: _ } => {},
+                }
+                break;
+            },
+        }
+        i += 1;
+    }
+    check(hit_backpressure, "stalled reader hit bounded would_block backpressure");
+    check(tx.buffered_bytes() <= 4096, "buffered_bytes bounded at <= 4096");
+
+    // 3. Close cleanly via WsSender and verify closed state.
+    match tx.close(1008, "slow consumer") {
+        ok() => {},
+        err(_) => { fail("WsSender.close"); },
+    }
+    check(tx.is_closed(), "WsSender reports is_closed after close()");
+    discard move raw_sock;
+
+    let cl_wait = closed.clone();
+    check(
+        wait_until(
+            fn [move cl_wait](): bool { return cl_wait.get().load_explicit(.acquire); },
+            Duration.from_secs(5)
+        ),
+        "stalled handler exited cleanly"
+    );
+
+    stop.cancel();
+    check((move srv_th).join(), "stalled host shut down cleanly");
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: Mid-fragment idle timeout
+// ----------------------------------------------------------------------------
+
+struct FragHandler impl AsyncWsHandler {
+    timed_out: AtomicShared<Atomic<bool>>;
+    received_any: AtomicShared<Atomic<bool>>;
+    closed: AtomicShared<Atomic<bool>>;
+}
+
+async fn FragHandler.handle(self: &Self, s: &mut AsyncWsSession) {
+    while (true) {
+        match await s.recv() {
+            ok(mopt) => {
+                if (mopt == null) {
+                    break;
+                }
+                self.received_any.get().store_explicit(true, .release);
+            },
+            err(e) => {
+                match &e {
+                    .ws { inner } => {
+                        if (inner.kind == WsErrorKind.timeout) {
+                            self.timed_out.get().store_explicit(true, .release);
+                        }
+                    },
+                    .json { detail: _ } => {},
+                }
+                break;
+            },
+        }
+    }
+    self.closed.get().store_explicit(true, .release);
+}
+
+fn test_mid_fragment_idle_timeout() {
+    let timed_out = AtomicShared.new(Atomic<bool>.new(false));
+    let received_any = AtomicShared.new(Atomic<bool>.new(false));
+    let closed = AtomicShared.new(Atomic<bool>.new(false));
+
+    var hb = Host.builder();
+    hb.bind_http_addr(addr::SocketAddr.v4(127, 0, 0, 1, 0));
+    hb.ws_async_with(
+        "/frag",
+        WsRouteConfig.new().allow_any_origin().with_idle_timeout(Duration.from_millis(150)),
+        FragHandler {
+            timed_out: timed_out.clone(),
+            received_any: received_any.clone(),
+            closed: closed.clone(),
+        }
+    );
+    var host = match hb.build() {
+        ok(h) => move h,
+        err(_) => { fail("frag host build"); return; },
+    };
+    let http_addr = host.http_addrs()[0];
+    let stop = CancelSource.new();
+    let run_ctx = stop.context();
+    let srv_th = thread::start(fn [move host, move run_ctx](): bool {
+        var h = move host;
+        match h.run(&run_ctx) {
+            ok() => { return true; },
+            err(_) => { return false; },
+        }
+    });
+
+    let raw_opt = raw_ws_upgrade(http_addr, "/frag");
+    var raw_sock = if let rs = move raw_opt { move rs } else { stop.cancel(); discard (move srv_th).join(); fail("raw_ws_upgrade /frag"); return; };
+
+    // Send a masked non-FIN first WebSocket text fragment (FIN=0, opcode=0x1, MASK=1, len=5, mask=0, payload="part1").
+    let frag_frame: u8[11] = [
+        0x01, // FIN=0, opcode=Text
+        0x85, // MASK=1, payload len=5
+        0x00, 0x00, 0x00, 0x00, // zero mask key
+        b'p', b'a', b'r', b't', b'1',
+    ];
+    check(write_all_tcp(&mut raw_sock, (&frag_frame)[..]), "wrote non-FIN first fragment");
+
+    // Pause past the 150ms idle timeout without sending the continuation/FIN frame.
+    let to_wait = timed_out.clone();
+    check(
+        wait_until(
+            fn [move to_wait](): bool { return to_wait.get().load_explicit(.acquire); },
+            Duration.from_secs(3)
+        ),
+        "mid-fragment pause triggered WsErrorKind.timeout"
+    );
+    let cl_wait = closed.clone();
+    check(
+        wait_until(
+            fn [move cl_wait](): bool { return cl_wait.get().load_explicit(.acquire); },
+            Duration.from_secs(3)
+        ),
+        "mid-fragment session failed closed cleanly"
+    );
+    check(!received_any.get().load_explicit(.acquire), "no partial or corrupted message delivered");
+
+    // Verify the server closed the socket (client read sees EOF/reset without hanging).
+    discard raw_sock.set_read_timeout(Duration.from_secs(2)); // best-effort test bound
+    var drain_buf: u8[64] = [0; 64];
+    match raw_sock.read(&mut drain_buf[..]) {
+        ok(n) => { check(n == 0, "server closed connection (EOF)"); },
+        err(_) => {}, // connection reset also confirms fail-closed
+    }
+
+    stop.cancel();
+    check((move srv_th).join(), "frag host shut down cleanly");
+}
+
+fn main(): i32 {
+    test_300_plus_async_ws_with_h2_api_and_bg_hub_push();
+    test_stalled_reader_bounded_tx();
+    test_mid_fragment_idle_timeout();
+    return 0;
+}

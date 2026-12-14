@@ -9,6 +9,7 @@ import auth;
 import di;
 import ops;
 import router::App;
+import router::AsyncExchangeTakeover;
 import router::ConfigError;
 import router::ConfigErrorKind;
 import router::RequestContext;
@@ -19,26 +20,39 @@ import std::diag::trace;
 import std::fmt;
 import std::http::message::Request;
 import std::http::message::Response;
+import std::http::server::Exchange;
 import std::http::types::Headers;
 import std::http::types::Method;
 import std::http::types::QueryParam;
+import std::http::types::Status;
 import std::http::types::is_valid_header_name;
 import std::http::types::is_valid_header_value;
+import std::http::websocket::AsyncWebSocket;
+import std::http::websocket::AsyncWsSender;
+import std::http::websocket::DEFAULT_WS_MAX_SEND_BUFFER_BYTES;
 import std::http::websocket::conn::CloseFrame;
 import std::http::websocket::conn::Message;
 import std::http::websocket::conn::WebSocket;
 import std::http::websocket::error::WsError;
+import std::http::websocket::handshake::validate_server_upgrade_request;
 import std::http::websocket::server as ws_srv;
 import std::http::websocket::server::WsServerConfig;
+import std::io::error::ErrorKind as IoErrorKind;
 import std::json::Error as JsonError;
 import std::json::typed as jtyped;
 import std::json::writer::Format;
 import std::log::json_logger as jlog;
+import std::memory::core as memory;
 import std::ops::Eq;
 import std::reflect;
 import std::string::String;
 import std::string::StringView;
 import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::task;
+import std::task::erased::BoxedOp;
+import std::task::erased::boxed;
+import std::task::timer;
 import std::time::duration::Duration;
 
 fn clone_params(src: &ArrayList<QueryParam>): ArrayList<QueryParam> {
@@ -186,8 +200,8 @@ pub fn WsHandshakeInfo.require_principal(self: &Self): &auth::Principal fails au
 ///
 /// SAFETY: Only wraps owned `WsError` / `String`.
 pub enum WsSessionError impl fmt::Describe, advice::IntoHttpError, unsafe Share, unsafe Transfer {
-    ws { inner: WsError },
-    json { detail: String },
+    ws { pub inner: WsError },
+    json { pub detail: String },
 }
 
 /// Human-readable description for `WsSessionError`.
@@ -438,6 +452,370 @@ pub fn WsSession.close(
 }
 
 // ----------------------------------------------------------------------------
+// Shard-Resident Async WebSocket Session & Thread-Safe Sender (`WsSender`, `AsyncWsSession`)
+// ----------------------------------------------------------------------------
+
+/// Thread-safe, cloneable outbound WebSocket sender (`Share + Transfer`) for pushing frames
+/// from hubs, brokers, or background threads directly into an `AsyncWsSession` without
+/// `recv_idle` polling or pinning a `blocking::Pool` thread.
+pub struct WsSender {
+    inner: AsyncWsSender;
+}
+
+/// Returns another `WsSender` handle targeting the same `AsyncWsSession`.
+pub fn WsSender.clone(self: &Self): Self {
+    return WsSender { inner: self.inner.clone() };
+}
+
+/// Returns `true` if the underlying session is closed or a Close frame has been queued.
+pub fn WsSender.is_closed(self: &Self): bool {
+    return self.inner.is_closed();
+}
+
+/// Returns the number of queued + in-flight outbound wire bytes currently buffered.
+pub fn WsSender.buffered_bytes(self: &Self): usize {
+    return self.inner.buffered_bytes();
+}
+
+/// Returns the configured outbound send buffer cap in bytes (`0` means unbounded).
+pub fn WsSender.max_send_buffer_bytes(self: &Self): usize {
+    return self.inner.max_send_buffer_bytes();
+}
+
+/// Borrows the underlying `std::http::websocket::AsyncWsSender`.
+pub fn WsSender.as_inner(self: &Self): &AsyncWsSender from self {
+    return &self.inner;
+}
+
+/// Unwraps the underlying `std::http::websocket::AsyncWsSender`.
+pub fn WsSender.into_inner(self: Self): AsyncWsSender {
+    return move self.inner;
+}
+
+/// Enqueues a text or binary `Message` and wakes the owning shard immediately.
+///
+/// @fails Returns `WsSessionError.ws` (`IoErrorKind.would_block` on backpressure or `.closed`).
+pub fn WsSender.send(self: &Self, msg: Message) fails WsSessionError {
+    return match self.inner.send(move msg) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Enqueues a UTF-8 text frame and wakes the owning shard immediately.
+pub fn WsSender.send_text(self: &Self, text: StringView) fails WsSessionError {
+    return match self.inner.send_text(text) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Enqueues a binary frame and wakes the owning shard immediately.
+pub fn WsSender.send_binary(self: &Self, data: Slice<u8>) fails WsSessionError {
+    return match self.inner.send_binary(data) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Encodes `value` as compact JSON and enqueues it as a UTF-8 text frame.
+pub fn WsSender.send_json<T: jtyped::Encode>(self: &Self, value: &T) fails WsSessionError {
+    let text = match jtyped::encode_with<T>(value, Format.compact()) {
+        ok(s) => move s,
+        err(e) => {
+            return err(WsSessionError.json { detail: String.from(e.description()) });
+        },
+    };
+    return self.send_text(text.view());
+}
+
+/// Enqueues a WebSocket Ping control frame (`<= 125` bytes) and wakes the owning shard immediately.
+pub fn WsSender.ping(self: &Self, payload: Slice<u8>) fails WsSessionError {
+    return match self.inner.ping(payload) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Enqueues a Close frame and wakes the owning shard to flush and close the session.
+pub fn WsSender.close(self: &Self, code: u16, reason: StringView) fails WsSessionError {
+    return match self.inner.close(code, reason) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Shard-resident asynchronous WebSocket session passed to `AsyncWsHandler.handle`.
+/// Runs directly on the `std::http::server` shard `LocalExecutor` with zero `blocking::Pool`
+/// threads pinned per connection.
+pub struct AsyncWsSession impl not Transfer, not Share {
+    conn: AsyncWebSocket;
+    info: WsHandshakeInfo;
+    scope: di::ServiceScope?;
+    idle_timeout_val: Duration?;
+}
+
+/// Borrows the captured handshake metadata.
+pub fn AsyncWsSession.handshake(self: &Self): &WsHandshakeInfo from self {
+    return &self.info;
+}
+
+/// Returns the authenticated `Principal`, if any.
+pub fn AsyncWsSession.principal(self: &Self): &auth::Principal? from self {
+    if let p = &self.info.principal {
+        return p;
+    }
+    return null;
+}
+
+/// Looks up a matched path parameter on the upgrade request.
+pub fn AsyncWsSession.path_param(self: &Self, name: StringView): StringView? from self {
+    return self.info.path_param(name);
+}
+
+/// Looks up a decoded query parameter on the upgrade request.
+pub fn AsyncWsSession.query_param(self: &Self, name: StringView): StringView? from self {
+    return self.info.query_param(name);
+}
+
+/// Returns the negotiated WebSocket subprotocol, or `null`.
+pub fn AsyncWsSession.subprotocol(self: &Self): StringView? from self {
+    return self.conn.subprotocol();
+}
+
+/// Returns `true` if a Close frame has been sent/received or a fatal protocol error occurred.
+pub fn AsyncWsSession.is_closed(self: &Self): bool {
+    return self.conn.is_closed();
+}
+
+/// Returns the peer's Close frame if received.
+pub fn AsyncWsSession.received_close(self: &Self): (&CloseFrame)? from self {
+    return self.conn.received_close();
+}
+
+/// Returns a thread-safe, cloneable `WsSender` (`Share + Transfer`) bound to this session.
+pub fn AsyncWsSession.sender(self: &Self): WsSender {
+    return WsSender { inner: self.conn.sender() };
+}
+
+/// Returns the configured outbound send buffer cap in bytes (`0` means unbounded).
+pub fn AsyncWsSession.max_send_buffer_bytes(self: &Self): usize {
+    return self.conn.max_send_buffer_bytes();
+}
+
+/// Updates the outbound send buffer cap in bytes (`0` disables the cap).
+pub fn AsyncWsSession.set_max_send_buffer_bytes(self: &mut Self, max_bytes: usize) {
+    self.conn.set_max_send_buffer_bytes(max_bytes);
+}
+
+/// Returns the number of queued + in-flight outbound wire bytes currently buffered.
+pub fn AsyncWsSession.buffered_tx_bytes(self: &Self): usize {
+    return self.conn.buffered_tx_bytes();
+}
+
+/// Returns the configured default per-receive idle timeout, if any.
+pub fn AsyncWsSession.idle_timeout(self: &Self): Duration? {
+    return self.idle_timeout_val;
+}
+
+/// Updates the default per-receive idle timeout (`null` disables automatic idle timeout).
+pub fn AsyncWsSession.set_idle_timeout(self: &mut Self, idle: Duration?) {
+    self.idle_timeout_val = idle;
+}
+
+/// Borrows the underlying `AsyncWebSocket`.
+pub fn AsyncWsSession.inner(self: &Self): &AsyncWebSocket from self {
+    return &self.conn;
+}
+
+/// Mutably borrows the underlying `AsyncWebSocket`.
+pub fn AsyncWsSession.inner_mut(self: &mut Self): &mut AsyncWebSocket from self {
+    return &mut self.conn;
+}
+
+/// Resolves a fresh transient service or owned handle inside this connection's DI scope.
+pub fn AsyncWsSession.create<T>(self: &Self): T fails ConfigError {
+    if let sc = &self.scope {
+        return sc.create<T>();
+    }
+    return err(
+        ConfigError.of(
+            .missing_dependency,
+            reflect::type_name<T>(),
+            "no DI ServiceScope attached to AsyncWsSession"
+        )
+    );
+}
+
+/// Resolves an `AtomicShared<T>` singleton or scoped service inside this connection's DI scope.
+pub fn AsyncWsSession.shared<T>(self: &Self): AtomicShared<T> fails ConfigError {
+    if let sc = &self.scope {
+        return sc.shared<T>();
+    }
+    return err(
+        ConfigError.of(
+            .missing_dependency,
+            reflect::type_name<T>(),
+            "no DI ServiceScope attached to AsyncWsSession"
+        )
+    );
+}
+
+/// Borrows a singleton or scoped service `&T` inside this connection's DI scope.
+pub fn AsyncWsSession.try_resolve<T>(self: &Self): &T fails ConfigError from self {
+    if let sc = &self.scope {
+        return sc.try_resolve<T>();
+    }
+    return err(
+        ConfigError.of(
+            .missing_dependency,
+            reflect::type_name<T>(),
+            "no DI ServiceScope attached to AsyncWsSession"
+        )
+    );
+}
+
+/// Flushes any outbound frames enqueued via `WsSender` onto the wire asynchronously.
+pub async fn AsyncWsSession.flush_tx(self: &mut Self) fails WsSessionError {
+    return match await self.conn.flush_tx() {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Reads the next complete WebSocket `Message` (Text or Binary), or `ok(null)` on clean peer Close.
+/// Applies `WsRouteConfig.idle_timeout` automatically when configured.
+pub async fn AsyncWsSession.recv(self: &mut Self): Message? fails WsSessionError {
+    if let idle = self.idle_timeout_val {
+        return await self.recv_idle(idle);
+    }
+    return match await self.conn.recv() {
+        ok(msg) => ok(move msg),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+async fn recv_ws_inner(conn: &mut AsyncWebSocket): Message? fails WsError {
+    return await (*conn).recv();
+}
+
+async fn close_ws_if_open_inner(conn: &mut AsyncWebSocket, code: u16, reason: StringView): bool {
+    return await (*conn).close_if_open(code, reason);
+}
+
+/// Reads the next complete WebSocket `Message` bounded by `idle` timeout.
+pub async fn AsyncWsSession.recv_idle(self: &mut Self, idle: Duration): Message? fails WsSessionError {
+    match await task::select(recv_ws_inner(&mut self.conn), timer::sleep(idle)) {
+        .left { value } => {
+            return match move value {
+                ok(msg) => ok(move msg),
+                err(e) => err(WsSessionError.ws { inner: move e }),
+            };
+        },
+        .right { value: _ } => {
+            return err(
+                WsSessionError.ws {
+                    inner: WsError {
+                        kind: .timeout,
+                        status_code: 0,
+                        io_kind: IoErrorKind.timed_out,
+                        detail: String.from("WebSocket receive idle timeout"),
+                    },
+                }
+            );
+        },
+    }
+}
+
+/// Receives a WebSocket text frame and decodes it via `std::json::typed::decode<T>`, returning `ok(null)` on Close.
+pub async fn AsyncWsSession.recv_json<T: jtyped::Decode>(self: &mut Self): T? fails WsSessionError {
+    let msg_opt = try await self.recv();
+    let msg = if let m = move msg_opt {
+        move m
+    } else {
+        return ok(null);
+    };
+    match move msg {
+        .text { data } => {
+            return match jtyped::decode<T>(data.view()) {
+                ok(v) => ok(move v),
+                err(je) => err(WsSessionError.json { detail: String.from(je.description()) }),
+            };
+        },
+        .binary { data: _ } => {
+            return err(
+                WsSessionError.json {
+                    detail: String.from("expected UTF-8 text WebSocket frame for JSON message"),
+                }
+            );
+        },
+    }
+}
+
+/// Sends a text or binary `Message` asynchronously.
+pub async fn AsyncWsSession.send(self: &mut Self, msg: Message) fails WsSessionError {
+    return match await self.conn.send(move msg) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Sends a UTF-8 WebSocket text message asynchronously.
+pub async fn AsyncWsSession.send_text(self: &mut Self, text: StringView) fails WsSessionError {
+    return match await self.conn.send_text(text) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Sends a binary WebSocket message asynchronously.
+pub async fn AsyncWsSession.send_binary(self: &mut Self, data: Slice<u8>) fails WsSessionError {
+    return match await self.conn.send_binary(data) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Encodes `value` as compact JSON and sends it as a UTF-8 WebSocket text frame asynchronously.
+pub async fn AsyncWsSession.send_json<T: jtyped::Encode>(self: &mut Self, value: &T) fails WsSessionError {
+    let text = match jtyped::encode_with<T>(value, Format.compact()) {
+        ok(s) => move s,
+        err(e) => {
+            return err(WsSessionError.json { detail: String.from(e.description()) });
+        },
+    };
+    return await self.send_text(text.view());
+}
+
+/// Sends a WebSocket Ping control frame asynchronously.
+pub async fn AsyncWsSession.ping(self: &mut Self, payload: Slice<u8>) fails WsSessionError {
+    return match await self.conn.ping(payload) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Initiates the RFC 6455 Close handshake with `code` and `reason` asynchronously.
+pub async fn AsyncWsSession.close(self: &mut Self, code: u16, reason: StringView) fails WsSessionError {
+    return match await self.conn.close(code, reason) {
+        ok() => ok(),
+        err(e) => err(WsSessionError.ws { inner: move e }),
+    };
+}
+
+/// Best-effort Close helper returning `true` when closed cleanly or already closed.
+pub async fn AsyncWsSession.close_if_open(self: &mut Self, code: u16, reason: StringView): bool {
+    return await self.conn.close_if_open(code, reason);
+}
+
+/// Asynchronous WebSocket route handler contract executed directly on the `std::http::server`
+/// shard `LocalExecutor` (zero `blocking::Pool` thread pinned per connection).
+pub interface AsyncWsHandler {
+    /// Drives one upgraded WebSocket session asynchronously until close or error.
+    async fn handle(self: &Self, session: &mut AsyncWsSession);
+}
+
+// ----------------------------------------------------------------------------
 // WsRouteConfig & Route Registration
 // ----------------------------------------------------------------------------
 
@@ -483,10 +861,14 @@ pub struct WsRouteConfig impl unsafe Share, unsafe Transfer {
     pub origin_required: bool;
     /// Same-origin only for `https` / `wss` Origins (TLS-only deployments).
     pub secure_origin_required: bool;
+    /// Maximum outbound send buffer size in bytes per session (`0` disables the cap; default 1 MiB).
+    pub max_send_buffer_bytes: usize;
+    /// Optional per-receive idle timeout enforced automatically by `AsyncWsSession.recv()`.
+    pub idle_timeout: Duration?;
 }
 
 /// Creates a default `WsRouteConfig` (inherits default auth policy, same-origin Origin check,
-/// closes with 1001 on shutdown, 2s grace).
+/// closes with 1001 on shutdown, 2s grace, 1 MiB outbound send buffer cap).
 pub fn WsRouteConfig.new(): Self {
     return WsRouteConfig {
         ws: WsServerConfig.new(),
@@ -502,6 +884,8 @@ pub fn WsRouteConfig.new(): Self {
         ambient_auth_ack: false,
         origin_required: false,
         secure_origin_required: false,
+        max_send_buffer_bytes: DEFAULT_WS_MAX_SEND_BUFFER_BYTES,
+        idle_timeout: null,
     };
 }
 
@@ -581,6 +965,21 @@ pub fn WsRouteConfig.with_max_frame_bytes(self: Self, n: usize): Self {
 pub fn WsRouteConfig.with_max_message_bytes(self: Self, n: usize): Self {
     var next = move self;
     next.ws = (move next.ws).with_max_message_bytes(n);
+    return move next;
+}
+
+/// Sets the maximum per-connection outbound send buffer size in bytes (`0` disables the cap;
+/// default `DEFAULT_WS_MAX_SEND_BUFFER_BYTES` = 1 MiB).
+pub fn WsRouteConfig.with_max_send_buffer_bytes(self: Self, n: usize): Self {
+    var next = move self;
+    next.max_send_buffer_bytes = n;
+    return move next;
+}
+
+/// Sets an automatic per-receive idle timeout applied by `AsyncWsSession.recv()`.
+pub fn WsRouteConfig.with_idle_timeout(self: Self, idle: Duration): Self {
+    var next = move self;
+    next.idle_timeout = idle;
     return move next;
 }
 
@@ -689,6 +1088,8 @@ fn clone_ws_route_config(src: &WsRouteConfig): WsRouteConfig {
         ambient_auth_ack: src.ambient_auth_ack,
         origin_required: src.origin_required,
         secure_origin_required: src.secure_origin_required,
+        max_send_buffer_bytes: src.max_send_buffer_bytes,
+        idle_timeout: src.idle_timeout,
     };
 }
 
@@ -1274,6 +1675,296 @@ pub fn ws_route_with_sp<F: Fn(&mut WsSession, &Context): void + Share + Transfer
         fn [move cfg_conn, move h_conn, move sp_conn](ctx: &mut RequestContext): Response {
             let sp_ref: &di::ServiceProvider? = if let s = &sp_conn { s } else { null };
             return dispatch_ws_upgrade(ctx, cfg_conn.get(), &h_conn, sp_ref);
+        }
+    );
+    return ok();
+}
+
+/// Captured pre-upgrade metadata + route config handed off from sync HTTP dispatch to the
+/// shard-resident `AsyncWsSession` runner.
+///
+/// SAFETY: Contains only owned strings, `AtomicShared` handles, scalars, and `WsServerConfig`.
+struct PendingAsyncWs impl unsafe Share, unsafe Transfer {
+    info: WsHandshakeInfo;
+    ws_srv_cfg: WsServerConfig;
+    sp_clone: di::ServiceProvider?;
+    metrics_opt: ops::OpsMetrics?;
+    svc_version: String;
+    logger_opt: jlog::JsonLogger?;
+    close_on_shutdown: bool;
+    shutdown_grace: Duration;
+    max_send_buffer_bytes: usize;
+    idle_timeout: Duration?;
+}
+
+async fn run_async_ws_session<H: AsyncWsHandler + Share + Transfer>(
+    ex_ptr: Exchange*,
+    pending_slot: AtomicShared<Mutex<PendingAsyncWs?>>,
+    handler: AtomicShared<H>
+): Response {
+    var state_opt: PendingAsyncWs? = null;
+    {
+        var g = pending_slot.get().lock();
+        state_opt = memory::replace(g.get_mut(), null);
+    }
+    var state = if let st = move state_opt {
+        move st
+    } else {
+        return Response.problem(500, "Internal Server Error", "missing async WebSocket upgrade state");
+    };
+
+    let ws_cfg = memory::replace(&mut state.ws_srv_cfg, WsServerConfig.new());
+    var ws_opt: AsyncWebSocket? = null;
+    var ex_ctx = Context.none();
+    /// SAFETY(confined): `ex_ptr` points to the live `Exchange` on `App.AsyncHandler.handle`'s stack frame.
+    unsafe {
+        let ex_ref = &mut *ex_ptr;
+        ex_ctx = ex_ref.context().clone();
+        match await ex_ref.upgrade_ws(move ws_cfg) {
+            ok(ws) => { ws_opt = move ws; },
+            err(e) => {
+                return Response.problem(400, "Bad Request", e.description());
+            },
+        }
+    }
+    var ws_conn = if let w = move ws_opt {
+        move w
+    } else {
+        return Response.problem(500, "Internal Server Error", "upgrade_ws missing socket");
+    };
+    ws_conn.set_max_send_buffer_bytes(state.max_send_buffer_bytes);
+
+    if let m = &state.metrics_opt {
+        m.ws_opened();
+    }
+    var span_name = String.from("WS ");
+    span_name.push_str(state.info.route_pattern.view());
+    let tracer = trace::Tracer.new("weft.http.server", state.svc_version.view());
+    var span = if let span_ctx = &state.info.span_context {
+        tracer.start_span(span_name.view(), span_ctx, .server)
+    } else {
+        tracer.start_span(span_name.view(), null, .server)
+    };
+
+    if let lg = &state.logger_opt {
+        var fields: jlog::Field[3] = [
+            jlog::Field.of("route", state.info.route_pattern.view()),
+            jlog::Field.of("trace_id", state.info.trace_id.view()),
+            jlog::Field.of("remote_addr", state.info.remote_addr.view()),
+        ];
+        lg.info("ws.open", fields[..]);
+    }
+
+    var scope_opt: di::ServiceScope? = null;
+    if let sp_ref = &state.sp_clone {
+        scope_opt = sp_ref.create_scope();
+    }
+
+    let empty_info = WsHandshakeInfo {
+        route_pattern: String.new(),
+        remote_addr: String.new(),
+        trace_id: String.new(),
+        span_context: null,
+        path_params: ArrayList<QueryParam>.new(),
+        query_params: ArrayList<QueryParam>.new(),
+        principal: null,
+    };
+    let taken_info = memory::replace(&mut state.info, move empty_info);
+    var sess = AsyncWsSession {
+        conn: move ws_conn,
+        info: move taken_info,
+        scope: move scope_opt,
+        idle_timeout_val: state.idle_timeout,
+    };
+
+    await handler.get().handle(&mut sess);
+
+    if (state.close_on_shutdown && ex_ctx.is_done() && !sess.is_closed()) {
+        discard await task::shield_for(
+            state.shutdown_grace,
+            close_ws_if_open_inner(&mut sess.conn, 1001, "server shutting down")
+        );
+    }
+
+    if let m = &state.metrics_opt {
+        m.ws_closed();
+    }
+
+    var code_str = String.new();
+    var clean_reason = String.new();
+    if let cf = sess.received_close() {
+        if let c = cf.code {
+            push_u16_dec(&mut code_str, c);
+        }
+        clean_reason = sanitize_log_text(cf.reason.view());
+    }
+    if let lg = &state.logger_opt {
+        var fields: jlog::Field[4] = [
+            jlog::Field.of("route", sess.info.route_pattern.view()),
+            jlog::Field.of("trace_id", sess.info.trace_id.view()),
+            jlog::Field.of("close_code", code_str.view()),
+            jlog::Field.of("close_reason", clean_reason.view()),
+        ];
+        lg.info("ws.close", fields[..]);
+    }
+
+    discard move sess;
+    span.set_ok();
+    (move span).end();
+    return Response.no_content();
+}
+
+fn dispatch_ws_async_upgrade<H: AsyncWsHandler + Share + Transfer>(
+    ctx: &mut RequestContext,
+    state: &WsRouteState,
+    handler: &AtomicShared<H>,
+    sp_opt: &di::ServiceProvider?
+): Response {
+    ctx.last_stage = .handler;
+    ctx.handler_ran = true;
+    let cfg = &state.cfg;
+
+    // Audit #2 (CSWSH): Origin policy before any upgrade work; rejection never reaches `101`.
+    var host_secure_only = false;
+    if let hp = ctx.app_extension<WsHostOriginPolicy>() {
+        host_secure_only = hp.require_secure_origin;
+    }
+    if let reason = check_ws_origin(&ctx.req, cfg, &state.allowed_origins, host_secure_only) {
+        return Response.problem(403, "Forbidden", reason.view());
+    }
+
+    // Validate upgrade headers up front so in-memory `App.dispatch` tests see exact status codes.
+    var ws_srv_cfg = clone_ws_server_config(&cfg.ws);
+    ws_srv_cfg.allowed_origins.clear();
+    let check = match validate_server_upgrade_request(
+        &ctx.req,
+        ws_srv_cfg.subprotocols.as_slice(),
+        ws_srv_cfg.allowed_origins.as_slice()
+    ) {
+        ok(c) => move c,
+        err(we) => {
+            let status: u16 = if (we.status_code >= 400 && we.status_code < 600) {
+                we.status_code
+            } else {
+                400
+            };
+            return Response.problem(status, "Bad Request", we.description());
+        },
+    };
+
+    var sc_opt: trace::SpanContext? = null;
+    if let sc = ops::span_context(&*ctx) {
+        sc_opt = *sc;
+    }
+    var p_opt: auth::Principal? = null;
+    if let p = auth::principal(&*ctx) {
+        p_opt = clone_principal(p);
+    }
+    var info = WsHandshakeInfo {
+        route_pattern: String.from(ctx.route_pattern.view()),
+        remote_addr: String.from(ctx.req.remote_addr.view()),
+        trace_id: String.from(ctx.trace_id.view()),
+        span_context: sc_opt,
+        path_params: clone_params(&ctx.req.path_params),
+        query_params: clone_params(&ctx.req.uri.query),
+        principal: move p_opt,
+    };
+
+    var metrics_opt: ops::OpsMetrics? = null;
+    var svc_version = String.from("0.1.0");
+    if let om = ctx.app_extension<ops::OpsMetrics>() {
+        metrics_opt = om.clone();
+    }
+    if let oc = ctx.app_extension<ops::OpsConfig>() {
+        svc_version = String.from(oc.service_version.view());
+    }
+    var logger_opt: jlog::JsonLogger? = null;
+    if let oc = ctx.app_extension<ops::OpsConfig>() {
+        if (oc.log_requests) {
+            logger_opt = ops::installed_logger(&*ctx);
+        }
+    }
+
+    var sp_clone: di::ServiceProvider? = null;
+    if let sp = sp_opt {
+        sp_clone = sp.clone();
+    }
+
+    let pending_init: PendingAsyncWs? = PendingAsyncWs {
+        info: move info,
+        ws_srv_cfg: move ws_srv_cfg,
+        sp_clone: move sp_clone,
+        metrics_opt: move metrics_opt,
+        svc_version: move svc_version,
+        logger_opt: move logger_opt,
+        close_on_shutdown: cfg.close_on_shutdown,
+        shutdown_grace: cfg.shutdown_close_grace,
+        max_send_buffer_bytes: cfg.max_send_buffer_bytes,
+        idle_timeout: cfg.idle_timeout,
+    };
+    let pending_slot = AtomicShared.new(Mutex<PendingAsyncWs?>.new(move pending_init));
+    let h_ref = handler.clone();
+    ctx.set<AsyncExchangeTakeover>(
+        AsyncExchangeTakeover {
+            run: new fn [move pending_slot, move h_ref](ex_ptr: Exchange*, out: &mut BoxedOp<Response>) {
+                *out = boxed(run_async_ws_session<H>(ex_ptr, pending_slot.clone(), h_ref.clone()));
+            },
+        }
+    );
+    return Response.new(Status.from_code(if (check.is_h2) { 200 } else { 101 }));
+}
+
+/// Registers a shard-resident async WebSocket route on `app` accepting both HTTP/1.1 `GET`
+/// upgrades and HTTP/2 Extended `CONNECT` (`RFC 8441`) upgrades with D11 pre-upgrade auth,
+/// D12 observability, bounded outbound send buffer, and zero `blocking::Pool` threads pinned.
+pub fn ws_async_route<H: AsyncWsHandler + Share + Transfer>(
+    app: &mut App,
+    pattern: StringView,
+    cfg: WsRouteConfig,
+    handler: H
+) fails ConfigError {
+    return ws_async_route_with_sp<H>(app, pattern, move cfg, null, move handler);
+}
+
+/// Registers a shard-resident async WebSocket route on `app` with an explicit `ServiceProvider`
+/// for per-connection DI scopes.
+pub fn ws_async_route_with_sp<H: AsyncWsHandler + Share + Transfer>(
+    app: &mut App,
+    pattern: StringView,
+    cfg: WsRouteConfig,
+    sp: di::ServiceProvider?,
+    handler: H
+) fails ConfigError {
+    let allowed_origins = try validate_ws_route_config(pattern, &cfg);
+    let h_box = AtomicShared.new(move handler);
+    let cfg_get = AtomicShared.new(
+        WsRouteState { cfg: clone_ws_route_config(&cfg), allowed_origins: move allowed_origins }
+    );
+    let cfg_conn = cfg_get.clone();
+    let h_get = h_box.clone();
+    let h_conn = move h_box;
+    let sp_get: di::ServiceProvider? = if let s = &sp { s.clone() } else { null };
+    let sp_conn: di::ServiceProvider? = move sp;
+
+    let meta_get = build_ws_route_meta(&cfg);
+    let meta_conn = build_ws_route_meta(&cfg);
+
+    try app.route_with_meta(
+        .get,
+        pattern,
+        move meta_get,
+        fn [move cfg_get, move h_get, move sp_get](ctx: &mut RequestContext): Response {
+            let sp_ref: &di::ServiceProvider? = if let s = &sp_get { s } else { null };
+            return dispatch_ws_async_upgrade<H>(ctx, cfg_get.get(), &h_get, sp_ref);
+        }
+    );
+    try app.route_with_meta(
+        .connect,
+        pattern,
+        move meta_conn,
+        fn [move cfg_conn, move h_conn, move sp_conn](ctx: &mut RequestContext): Response {
+            let sp_ref: &di::ServiceProvider? = if let s = &sp_conn { s } else { null };
+            return dispatch_ws_async_upgrade<H>(ctx, cfg_conn.get(), &h_conn, sp_ref);
         }
     );
     return ok();

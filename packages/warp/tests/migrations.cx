@@ -233,5 +233,174 @@ fn main() fails SqlError {
     }
     let applied_still = try empty_down_mgr.applied(&mut conn);
     assert(applied_still.len() == 3, "rejected rollback must preserve _warp_migrations history");
+
+    // Verify applied_at (UTC ISO-8601) and applied_by recording + is_current + strict-ledger + advisory lock.
+    try check_strict_ledger_and_audit_features();
+    try check_legacy_table_upgrade();
+    try check_crlf_and_dialect_splitting();
+    return ok();
+}
+
+fn check_strict_ledger_and_audit_features() fails SqlError {
+    var conn = try sql_sqlite::open_memory();
+    let tel = warp::WarpTelemetry.with_name("warp-mig-strict");
+
+    var mgr = warp::Migrator.new()
+        .with_strict_ledger(true)
+        .with_applied_by("release-bot")
+        .with_advisory_lock(true)
+        .with_lock_name("warp_test_lock");
+
+    try mgr.add(
+        warp::Migration.new(
+            1,
+            "create_items",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);"
+        )
+    );
+    try mgr.add(
+        warp::Migration.new(
+            2,
+            "seed_items",
+            "INSERT INTO items (id, label) VALUES (1, 'alpha');"
+        )
+    );
+
+    // Before migrate: is_current must be false (works with both Connection and Traced<Connection>).
+    assert(!(try mgr.is_current(&mut conn)), "is_current must be false before migrations run");
+    {
+        var traced = tel.wrap(&mut conn);
+        assert(!(try mgr.is_current(&mut traced)), "is_current via Traced<Connection> must be false");
+    }
+
+    let applied_n = try mgr.migrate_up(&mut conn);
+    assert(applied_n == 2, "expected 2 applied migrations");
+
+    // After migrate: is_current must be true.
+    assert(try mgr.is_current(&mut conn), "is_current must be true when up to date");
+    {
+        var traced = tel.wrap(&mut conn);
+        assert(try mgr.is_current(&mut traced), "is_current via Traced<Connection> must be true");
+    }
+
+    // Verify applied_at (UTC RFC3339 ending with 'Z') and applied_by are persisted.
+    let recs = try mgr.applied(&mut conn);
+    assert(recs.len() == 2, "expected 2 history records");
+    assert(!recs[0].applied_at.is_empty(), "applied_at must be populated");
+    assert(recs[0].applied_at.view().ends_with("Z"), "applied_at must be UTC ISO-8601 ending in Z");
+    assert(recs[0].applied_at.view().contains("T"), "applied_at must contain ISO-8601 T separator");
+    assert(recs[0].applied_by == "release-bot", "applied_by must record configured actor");
+    assert(recs[1].applied_by == "release-bot", "applied_by must record configured actor for v2");
+
+    // Inject an unregistered/unknown migration row into _warp_migrations.
+    let empty: warp::SqlParam[0] = [];
+    try warp::exec(
+        &mut conn,
+        "INSERT INTO \"_warp_migrations\" (version, name, checksum, applied_at, applied_by) VALUES (99, 'rogue_hotfix', 'deadbeef', '2026-01-01T00:00:00Z', 'manual')",
+        &empty[..]
+    );
+
+    // is_current must now return false because DB contains an unregistered migration.
+    assert(!(try mgr.is_current(&mut conn)), "is_current must be false when extra DB row exists");
+
+    // Strict-ledger mode must fail closed with version details.
+    match mgr.migrate_up(&mut conn) {
+        ok(_) => {
+            assert(false, "strict-ledger mode must reject unknown DB migration version");
+        },
+        err(e) => {
+            assert(e.kind == .invalid_argument, "expected invalid_argument for strict-ledger violation");
+            assert(e.detail.view().contains("99"), "strict-ledger error must include unknown version number");
+            assert(e.detail.view().contains("rogue_hotfix"), "strict-ledger error must include unknown migration name");
+        },
+    }
+
+    // Non-strict mode remains backward-compatible and allows running new migrations alongside unknown rows.
+    var lenient = warp::Migrator.new().with_strict_ledger(false);
+    try lenient.add(
+        warp::Migration.new(
+            1,
+            "create_items",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);"
+        )
+    );
+    try lenient.add(
+        warp::Migration.new(
+            2,
+            "seed_items",
+            "INSERT INTO items (id, label) VALUES (1, 'alpha');"
+        )
+    );
+    assert(try lenient.migrate_up(&mut conn) == 0, "non-strict migrator should tolerate extra DB rows");
+    return ok();
+}
+
+fn check_legacy_table_upgrade() fails SqlError {
+    var conn = try sql_sqlite::open_memory();
+    let empty: warp::SqlParam[0] = [];
+    // Simulate a legacy 3-column _warp_migrations table created before applied_at/applied_by existed.
+    try warp::exec(
+        &mut conn,
+        "CREATE TABLE \"_warp_migrations\" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)",
+        &empty[..]
+    );
+    let csum1 = warp::checksum_sql("CREATE TABLE legacy_t (id INTEGER PRIMARY KEY);");
+    let params: warp::SqlParam[3] = [
+        warp::SqlParam.of_i64(1),
+        warp::SqlParam.of_text("init_legacy"),
+        warp::SqlParam.of_text(csum1.view()),
+    ];
+    try warp::exec(
+        &mut conn,
+        "INSERT INTO \"_warp_migrations\" (version, name, checksum) VALUES (?, ?, ?)",
+        &params[..]
+    );
+    try warp::exec(&mut conn, "CREATE TABLE legacy_t (id INTEGER PRIMARY KEY);", &empty[..]);
+
+    var mgr = warp::Migrator.new().with_applied_by("upgrader");
+    try mgr.add(warp::Migration.new(1, "init_legacy", "CREATE TABLE legacy_t (id INTEGER PRIMARY KEY);"));
+    try mgr.add(warp::Migration.new(2, "add_row", "INSERT INTO legacy_t (id) VALUES (42);"));
+
+    let n = try mgr.migrate_up(&mut conn);
+    assert(n == 1, "expected 1 newly applied migration on upgraded legacy table");
+
+    let recs = try mgr.applied(&mut conn);
+    assert(recs.len() == 2, "expected 2 records after legacy upgrade");
+    assert(recs[0].applied_at.is_empty() && recs[0].applied_by.is_empty(), "legacy row defaults to empty audit columns");
+    assert(recs[1].applied_at.view().ends_with("Z"), "new row must have UTC applied_at");
+    assert(recs[1].applied_by == "upgrader", "new row must have applied_by");
+    assert(try mgr.is_current(&mut conn), "upgraded legacy table should be current");
+    return ok();
+}
+
+fn check_crlf_and_dialect_splitting() fails SqlError {
+    // Windows CRLF checkout vs Linux LF checkout must produce identical checksums and pass verification.
+    let lf_sql = "CREATE TABLE line_test (\n  id INTEGER PRIMARY KEY,\n  body TEXT NOT NULL\n);\n";
+    let crlf_sql = "CREATE TABLE line_test (\r\n  id INTEGER PRIMARY KEY,\r\n  body TEXT NOT NULL\r\n);\r\n";
+    assert(warp::checksum_sql(lf_sql) == warp::checksum_sql(crlf_sql), "LF and CRLF checksums must match");
+
+    var conn = try sql_sqlite::open_memory();
+    var linux_mgr = warp::Migrator.new();
+    try linux_mgr.add(warp::Migration.new(1, "line_endings", lf_sql));
+    assert(try linux_mgr.migrate_up(&mut conn) == 1, "apply with LF");
+
+    var win_mgr = warp::Migrator.new().with_strict_ledger(true);
+    try win_mgr.add(warp::Migration.new(1, "line_endings", crlf_sql));
+    assert(try win_mgr.is_current(&mut conn), "CRLF migrator must match LF-applied DB");
+    assert(try win_mgr.migrate_up(&mut conn) == 0, "CRLF migrator must succeed without checksum mismatch");
+
+    // MSSQL GO batch splitting with CREATE TRIGGER, comments, and string literals.
+    let mssql_script = "CREATE TABLE t (id INT);\r\nGO\r\nCREATE TRIGGER trg_t ON t AFTER INSERT AS\nBEGIN\n  DECLARE @s NVARCHAR(50) = 'text\nGO\nstill text';\n  /* block\nGO\ncomment */\n  -- GO\n  INSERT INTO audit VALUES (@s);\nEND;\n  go  \nSELECT 1;";
+    let batches = warp::split_sql_statements_for_dialect(.mssql, mssql_script);
+    assert(batches.len() == 3, "expected 3 MSSQL GO batches");
+    assert(batches[0] == "CREATE TABLE t (id INT);", "MSSQL batch 0");
+    assert(batches[1].view().contains("CREATE TRIGGER trg_t"), "MSSQL batch 1 contains trigger");
+    assert(batches[2] == "SELECT 1;", "MSSQL batch 2");
+
+    // Advisory lock SQL across all 4 dialects.
+    assert(warp::advisory_lock_sql(.sqlite, "mig") == null, "sqlite lock is null");
+    assert(warp::advisory_lock_sql(.postgres, "mig") != null, "postgres lock non-null");
+    assert(warp::advisory_lock_sql(.mysql, "mig") != null, "mysql lock non-null");
+    assert(warp::advisory_lock_sql(.mssql, "mig") != null, "mssql lock non-null");
     return ok();
 }

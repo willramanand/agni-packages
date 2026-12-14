@@ -105,6 +105,9 @@ fn parse_configs() fails SqlError {
 | `AsyncTdsConn` / `AsyncTdsConnector` | Async TDS connection and `AsyncWireConnect` factory |
 | `TdsEncrypt` | TDS encryption negotiation mode |
 
+> **Test-only pool toggle:** `TdsConfig.reset_connection_on_reuse` defaults to `true` so pooled connections always send `STATUS_RESETCONNECTION` (`0x08`) on reuse.
+> Call `cfg.with_reset_connection_on_reuse(false)` only in tests against mock TDS servers that do not support session reset.
+
 All fallible operations return `std::sql::error::SqlError`.
 
 ## License

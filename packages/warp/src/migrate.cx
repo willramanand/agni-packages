@@ -6,6 +6,7 @@ import std::crypto::sha2;
 import std::encoding::hex;
 import std::ops::Eq;
 import std::sql::conn::Connection;
+import std::sql::conn::SqlExecutor;
 import std::sql::conn::Tx;
 import std::sql::dialect::Dialect;
 import std::sql::error::SqlError;
@@ -14,14 +15,56 @@ import std::string::String;
 import std::string::StringView;
 import std::string::view::Text;
 import std::time::instant::Instant;
+import std::time::system::DateTime;
 import diag::Traced;
 import diag::WarpTelemetry;
 import query;
 import tx;
 
-/// Computes lowercase SHA-256 hex digest of `sql`.
+fn normalize_line_endings(sql: StringView): String {
+    let b = sql.bytes();
+    var out = String.with_capacity(b.len());
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] == ('\r' as u8)) {
+            out.push('\n');
+            if (i + 1 < b.len() && b[i + 1] == ('\n' as u8)) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            i += 1;
+            while (i < b.len() && b[i] != ('\r' as u8)) {
+                i += 1;
+            }
+            out.push_str(sql.slice(start, i));
+        }
+    }
+    return move out;
+}
+
+/// Computes lowercase SHA-256 hex digest of `sql` after normalizing CRLF (`\r\n`) and
+/// standalone CR (`\r`) line endings to LF (`\n`).
 pub fn checksum_sql<ref S: Text>(sql: S): String {
-    let digest = sha2::sha256(sql.view().bytes());
+    let raw = sql.view();
+    let b = raw.bytes();
+    var has_cr = false;
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] == ('\r' as u8)) {
+            has_cr = true;
+            break;
+        }
+        i += 1;
+    }
+    let digest = if (has_cr) {
+        let normalized = normalize_line_endings(raw);
+        sha2::sha256(normalized.view().bytes())
+    } else {
+        sha2::sha256(b)
+    };
     var out = String.with_capacity(64);
     hex::encode_to_string(&mut out, &digest[..]);
     return move out;
@@ -29,6 +72,14 @@ pub fn checksum_sql<ref S: Text>(sql: S): String {
 
 fn is_ascii_ws(ch: u8): bool {
     return ch == (' ' as u8) || ch == ('\t' as u8) || ch == ('\n' as u8) || ch == ('\r' as u8);
+}
+
+fn is_ascii_horiz_ws(ch: u8): bool {
+    return ch == (' ' as u8) || ch == ('\t' as u8);
+}
+
+fn is_ascii_digit(ch: u8): bool {
+    return ch >= ('0' as u8) && ch <= ('9' as u8);
 }
 
 fn trim_ascii_whitespace(s: StringView): StringView {
@@ -42,6 +93,210 @@ fn trim_ascii_whitespace(s: StringView): StringView {
         end -= 1;
     }
     return s.slice(start, end);
+}
+
+fn match_mssql_go_line(b: Slice<u8>, pos: usize): usize? {
+    var i = pos;
+    while (i < b.len() && is_ascii_horiz_ws(b[i])) {
+        i += 1;
+    }
+    if (i + 2 > b.len()) {
+        return null;
+    }
+    let c0 = b[i];
+    let c1 = b[i + 1];
+    if (!((c0 == ('g' as u8) || c0 == ('G' as u8)) && (c1 == ('o' as u8) || c1 == ('O' as u8)))) {
+        return null;
+    }
+    i += 2;
+    if (i < b.len() && b[i] != ('\n' as u8) && b[i] != ('\r' as u8)) {
+        if (!is_ascii_horiz_ws(b[i])) {
+            return null;
+        }
+        while (i < b.len() && is_ascii_horiz_ws(b[i])) {
+            i += 1;
+        }
+        // Optional batch repeat count (ignored cleanly).
+        if (i < b.len() && is_ascii_digit(b[i])) {
+            while (i < b.len() && is_ascii_digit(b[i])) {
+                i += 1;
+            }
+            while (i < b.len() && is_ascii_horiz_ws(b[i])) {
+                i += 1;
+            }
+        }
+        // Optional trailing line comment after GO.
+        if (i + 1 < b.len() && b[i] == ('-' as u8) && b[i + 1] == ('-' as u8)) {
+            while (i < b.len() && b[i] != ('\n' as u8) && b[i] != ('\r' as u8)) {
+                i += 1;
+            }
+        }
+    }
+    if (i == b.len()) {
+        return i;
+    }
+    if (b[i] == ('\r' as u8)) {
+        if (i + 1 < b.len() && b[i + 1] == ('\n' as u8)) {
+            return i + 2;
+        }
+        return i + 1;
+    }
+    if (b[i] == ('\n' as u8)) {
+        return i + 1;
+    }
+    return null;
+}
+
+fn split_mssql_batches(raw: StringView): ArrayList<String> {
+    let b = raw.bytes();
+    var out = ArrayList<String>.new();
+    var start: usize = 0;
+    var i: usize = 0;
+    var has_code = false;
+    var at_line_start = true;
+    var in_single = false;
+    var in_double = false;
+    var in_bracket = false;
+    var in_line_comment = false;
+    var in_block_comment = false;
+
+    while (i < b.len()) {
+        if (at_line_start && !in_single && !in_double && !in_bracket && !in_line_comment && !in_block_comment) {
+            if let next_line = match_mssql_go_line(b, i) {
+                if (has_code) {
+                    let chunk = trim_ascii_whitespace(raw.slice(start, i));
+                    if (!chunk.is_empty()) {
+                        out.push(String.from(chunk));
+                    }
+                }
+                has_code = false;
+                start = next_line;
+                i = next_line;
+                at_line_start = true;
+                continue;
+            }
+        }
+
+        let c = b[i];
+        let next: u8 = if (i + 1 < b.len()) { b[i + 1] } else { 0 };
+
+        if (c == ('\n' as u8)) {
+            in_line_comment = false;
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if (c == ('\r' as u8)) {
+            in_line_comment = false;
+            at_line_start = true;
+            if (next == ('\n' as u8)) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        at_line_start = false;
+
+        if (in_line_comment) {
+            i += 1;
+            continue;
+        }
+        if (in_block_comment) {
+            if (c == ('*' as u8) && next == ('/' as u8)) {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_single) {
+            if (c == ('\'' as u8)) {
+                if (next == ('\'' as u8)) {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_double) {
+            if (c == ('"' as u8)) {
+                if (next == ('"' as u8)) {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_bracket) {
+            if (c == (']' as u8)) {
+                if (next == (']' as u8)) {
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (c == ('-' as u8) && next == ('-' as u8)) {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if (c == ('/' as u8) && next == ('*' as u8)) {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if (c == ('\'' as u8)) {
+            has_code = true;
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if (c == ('"' as u8)) {
+            has_code = true;
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if (c == ('[' as u8)) {
+            has_code = true;
+            in_bracket = true;
+            i += 1;
+            continue;
+        }
+        if (!is_ascii_ws(c)) {
+            has_code = true;
+        }
+        i += 1;
+    }
+
+    if (has_code && start < b.len()) {
+        let tail = trim_ascii_whitespace(raw.slice(start, b.len()));
+        if (!tail.is_empty()) {
+            out.push(String.from(tail));
+        }
+    }
+    return move out;
+}
+
+/// Splits a migration script using dialect-appropriate batch/statement boundaries:
+/// - `Dialect.mssql`: splits on standalone `GO` batch separator lines while preserving `;`
+///   inside T-SQL batches and respecting `'...'`, `"..."`, `[...]`, `--`, and `/* ... */`.
+/// - Other dialects (`sqlite`, `postgres`, `mysql`): splits on `;` via `split_sql_statements`.
+pub fn split_sql_statements_for_dialect<ref S: Text>(dialect: Dialect, script: S): ArrayList<String> {
+    if (dialect == .mssql) {
+        return split_mssql_batches(script.view());
+    }
+    return split_sql_statements(script.view());
 }
 
 /// Splits a migration script on `;` separators while respecting quotes, escaped quotes/backticks,
@@ -215,6 +470,10 @@ pub struct MigrationRecord {
     pub name: String;
     /// Recorded SHA-256 hex digest of `up_sql` at apply time.
     pub checksum: String;
+    /// UTC ISO-8601 / RFC 3339 timestamp when the migration was applied (empty for legacy rows).
+    pub applied_at: String;
+    /// Optional actor recorded when applying the migration (empty if unset).
+    pub applied_by: String;
 }
 
 /// State of a registered migration compared to database history.
@@ -250,6 +509,10 @@ pub struct MigrationStatus {
 pub struct Migrator {
     table_name: String;
     migrations: ArrayList<Migration>;
+    strict_ledger: bool;
+    applied_by: String;
+    advisory_lock: bool;
+    lock_name: String;
 }
 
 /// Creates a `Migrator` storing history in `"_warp_migrations"`.
@@ -262,7 +525,50 @@ pub fn Migrator.with_table<ref T: Text>(table: T): Migrator {
     return Migrator {
         table_name: String.from(table.view()),
         migrations: ArrayList<Migration>.new(),
+        strict_ledger: false,
+        applied_by: String.new(),
+        advisory_lock: false,
+        lock_name: String.new(),
     };
+}
+
+/// Enables or disables strict-ledger mode.
+/// When `enabled` is `true`, `migrate_up`/`migrate` fails closed if the database history table
+/// contains any applied migration version that is not present in the registered migration set.
+pub fn Migrator.with_strict_ledger(self: Self, enabled: bool): Migrator {
+    var next = move self;
+    next.strict_ledger = enabled;
+    return move next;
+}
+
+/// Configures the `applied_by` actor recorded in the migration history table for newly applied migrations.
+pub fn Migrator.with_applied_by<ref S: Text>(self: Self, actor: S): Migrator {
+    var next = move self;
+    next.applied_by = String.from(actor.view());
+    return move next;
+}
+
+/// Enables or disables dialect-appropriate advisory locking around migration execution.
+pub fn Migrator.with_advisory_lock(self: Self, enabled: bool): Migrator {
+    var next = move self;
+    next.advisory_lock = enabled;
+    return move next;
+}
+
+/// Configures a custom advisory lock name (defaults to `"warp_migrate:<table_name>"`).
+pub fn Migrator.with_lock_name<ref S: Text>(self: Self, name: S): Migrator {
+    var next = move self;
+    next.lock_name = String.from(name.view());
+    return move next;
+}
+
+fn Migrator.effective_lock_name(self: &Self): String {
+    if (!self.lock_name.is_empty()) {
+        return String.from(self.lock_name.view());
+    }
+    var out = String.from("warp_migrate:");
+    out.push_str(self.table_name.view());
+    return move out;
 }
 
 /// Registers a migration, rejecting non-positive versions, empty names/SQL, or duplicate versions.
@@ -317,6 +623,50 @@ fn find_applied(applied: Slice<MigrationRecord>, version: i64): &MigrationRecord
     return null;
 }
 
+fn has_registered_version(migrations: Slice<Migration>, version: i64): bool {
+    var i: usize = 0;
+    while (i < migrations.len()) {
+        if (migrations[i].version == version) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn append_i64_decimal(out: &mut String, value: i64) {
+    if (value == 0) {
+        out.push('0');
+        return;
+    }
+    var mag: u64 = 0;
+    if (value < 0) {
+        out.push('-');
+        let i64_min: i64 = -9223372036854775808;
+        let i64_max: i64 = 9223372036854775807;
+        if (value == i64_min) {
+            mag = (i64_max as u64) + 1; // bounded: abs(i64::MIN) fits in u64
+        } else {
+            mag = (-value) as u64; // bounded: value < 0 and value != i64::MIN
+        }
+    } else {
+        mag = value as u64; // bounded: value > 0
+    }
+    var buf: u8[20] = [0; 20];
+    var n: usize = 0;
+    while (mag > 0) {
+        buf[n] = ('0' as u8) + ((mag % 10) as u8); // bounded: mag % 10 in 0..=9
+        mag /= 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        if let ch = char.from_u32(buf[n] as u32) {
+            out.push(ch);
+        }
+    }
+}
+
 fn append_sql_single_quoted_literal(out: &mut String, s: StringView) {
     out.push('\'');
     let b = s.bytes();
@@ -338,6 +688,82 @@ fn append_sql_single_quoted_literal(out: &mut String, s: StringView) {
     out.push('\'');
 }
 
+fn advisory_lock_key_i64(lock_name: StringView): i64 {
+    let digest = sha2::sha256(lock_name.bytes());
+    var acc: u64 = (digest[0] & 0x7f) as u64;
+    var i: usize = 1;
+    while (i < 8) {
+        acc = (acc << 8) | (digest[i] as u64);
+        i += 1;
+    }
+    return acc as i64; // bounded: top bit masked so acc <= i64::MAX
+}
+
+fn mysql_lock_name(lock_name: StringView): String {
+    if (lock_name.bytes().len() <= 64) {
+        return String.from(lock_name);
+    }
+    return checksum_sql(lock_name);
+}
+
+/// Returns the dialect-appropriate SQL statement to acquire a session-scoped advisory migration
+/// lock, or `null` for dialects that rely on database-level transaction locking (`Dialect.sqlite`).
+pub fn advisory_lock_sql(dialect: Dialect, lock_name: StringView): String? {
+    match dialect {
+        .sqlite => {
+            return null;
+        },
+        .postgres => {
+            var sql = String.from("SELECT pg_advisory_lock(");
+            append_i64_decimal(&mut sql, advisory_lock_key_i64(lock_name));
+            sql.push(')');
+            return move sql;
+        },
+        .mysql => {
+            let safe = mysql_lock_name(lock_name);
+            var sql = String.from("SELECT GET_LOCK(");
+            append_sql_single_quoted_literal(&mut sql, safe.view());
+            sql.push_str(", 30)");
+            return move sql;
+        },
+        .mssql => {
+            var sql = String.from("EXEC sp_getapplock @Resource = N");
+            append_sql_single_quoted_literal(&mut sql, lock_name);
+            sql.push_str(", @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 30000");
+            return move sql;
+        },
+    }
+}
+
+/// Returns the dialect-appropriate SQL statement to release a session-scoped advisory migration
+/// lock, or `null` for `Dialect.sqlite`.
+pub fn advisory_unlock_sql(dialect: Dialect, lock_name: StringView): String? {
+    match dialect {
+        .sqlite => {
+            return null;
+        },
+        .postgres => {
+            var sql = String.from("SELECT pg_advisory_unlock(");
+            append_i64_decimal(&mut sql, advisory_lock_key_i64(lock_name));
+            sql.push(')');
+            return move sql;
+        },
+        .mysql => {
+            let safe = mysql_lock_name(lock_name);
+            var sql = String.from("SELECT RELEASE_LOCK(");
+            append_sql_single_quoted_literal(&mut sql, safe.view());
+            sql.push(')');
+            return move sql;
+        },
+        .mssql => {
+            var sql = String.from("EXEC sp_releaseapplock @Resource = N");
+            append_sql_single_quoted_literal(&mut sql, lock_name);
+            sql.push_str(", @LockOwner = 'Session'");
+            return move sql;
+        },
+    }
+}
+
 fn create_table_sql(dialect: Dialect, table: StringView): String {
     var sql = String.new();
     if (dialect == .mssql) {
@@ -357,36 +783,172 @@ fn create_table_sql(dialect: Dialect, table: StringView): String {
         sql.push_str("BIGINT PRIMARY KEY, ");
     }
     if (dialect == .mssql) {
-        sql.push_str("name NVARCHAR(255) NOT NULL, checksum NVARCHAR(64) NOT NULL)");
+        sql.push_str(
+            "name NVARCHAR(255) NOT NULL, checksum NVARCHAR(64) NOT NULL, applied_at NVARCHAR(64) NOT NULL DEFAULT N'', applied_by NVARCHAR(255) NOT NULL DEFAULT N'')"
+        );
+    } else if (dialect == .mysql) {
+        sql.push_str(
+            "name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at VARCHAR(64) NOT NULL DEFAULT '', applied_by VARCHAR(255) NOT NULL DEFAULT '')"
+        );
     } else {
-        sql.push_str("name TEXT NOT NULL, checksum TEXT NOT NULL)");
+        sql.push_str(
+            "name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT '', applied_by TEXT NOT NULL DEFAULT '')"
+        );
     }
     return move sql;
 }
 
-/// Ensures the migration history table exists on `conn`.
-/// @fails SqlError on empty table name or DDL execution error.
-pub fn Migrator.ensure_table(self: &Self, conn: &mut Connection) fails SqlError {
-    if (self.table_name.is_empty()) {
+fn add_column_sql(dialect: Dialect, table: StringView, col: StringView, is_timestamp: bool): String {
+    var sql = String.new();
+    if (dialect == .mssql) {
+        let qtbl = dialect.quote_ident(table);
+        sql.push_str("IF COL_LENGTH(N");
+        append_sql_single_quoted_literal(&mut sql, qtbl.view());
+        sql.push_str(", N");
+        append_sql_single_quoted_literal(&mut sql, col);
+        sql.push_str(") IS NULL ALTER TABLE ");
+        sql.push_str(qtbl.view());
+        sql.push_str(" ADD ");
+        sql.push_str(col);
+        if (is_timestamp) {
+            sql.push_str(" NVARCHAR(64) NOT NULL DEFAULT N''");
+        } else {
+            sql.push_str(" NVARCHAR(255) NOT NULL DEFAULT N''");
+        }
+    } else if (dialect == .postgres) {
+        sql.push_str("ALTER TABLE ");
+        query::append_quoted_ident(&mut sql, dialect, table);
+        sql.push_str(" ADD COLUMN IF NOT EXISTS ");
+        sql.push_str(col);
+        sql.push_str(" TEXT NOT NULL DEFAULT ''");
+    } else if (dialect == .mysql) {
+        sql.push_str("ALTER TABLE ");
+        query::append_quoted_ident(&mut sql, dialect, table);
+        sql.push_str(" ADD COLUMN ");
+        sql.push_str(col);
+        if (is_timestamp) {
+            sql.push_str(" VARCHAR(64) NOT NULL DEFAULT ''");
+        } else {
+            sql.push_str(" VARCHAR(255) NOT NULL DEFAULT ''");
+        }
+    } else {
+        sql.push_str("ALTER TABLE ");
+        query::append_quoted_ident(&mut sql, dialect, table);
+        sql.push_str(" ADD COLUMN ");
+        sql.push_str(col);
+        sql.push_str(" TEXT NOT NULL DEFAULT ''");
+    }
+    return move sql;
+}
+
+fn probe_column_sql(dialect: Dialect, table: StringView, cols: StringView): String {
+    var sql = String.from("SELECT ");
+    sql.push_str(cols);
+    sql.push_str(" FROM ");
+    query::append_quoted_ident(&mut sql, dialect, table);
+    sql.push_str(" WHERE 1 = 0");
+    return move sql;
+}
+
+fn is_probe_fatal(e: &SqlError): bool {
+    return e.kind == .io_error || e.kind == .protocol_error || e.cause == .connection_lost;
+}
+
+fn ensure_table_exec<ref E: SqlExecutor>(mgr: &Migrator, db: &mut E) fails SqlError {
+    if (mgr.table_name.is_empty()) {
         return err(SqlError.with_detail(.invalid_argument, 0, "migration table name must not be empty"));
     }
-    let ddl = create_table_sql(conn.dialect(), self.table_name.view());
+    let dialect = db.dialect();
+    let ddl = create_table_sql(dialect, mgr.table_name.view());
     let empty: SqlParam[0] = [];
-    try conn.exec_sv(ddl.view(), &empty[..]);
+    try db.exec_sv(ddl.view(), &empty[..]);
+
+    // Auto-upgrade legacy 3-column migration tables missing applied_at / applied_by.
+    let probe_both = probe_column_sql(dialect, mgr.table_name.view(), "applied_at, applied_by");
+    match db.query_rows_sv(probe_both.view(), &empty[..]) {
+        ok(_) => {
+            return ok();
+        },
+        err(e) => {
+            if (is_probe_fatal(&e)) {
+                return err(move e);
+            }
+        },
+    }
+
+    let probe_at = probe_column_sql(dialect, mgr.table_name.view(), "applied_at");
+    match db.query_rows_sv(probe_at.view(), &empty[..]) {
+        ok(_) => {},
+        err(e) => {
+            if (is_probe_fatal(&e)) {
+                return err(move e);
+            }
+            let alter = add_column_sql(dialect, mgr.table_name.view(), "applied_at", true);
+            try db.exec_sv(alter.view(), &empty[..]);
+        },
+    }
+
+    let probe_by = probe_column_sql(dialect, mgr.table_name.view(), "applied_by");
+    match db.query_rows_sv(probe_by.view(), &empty[..]) {
+        ok(_) => {},
+        err(e) => {
+            if (is_probe_fatal(&e)) {
+                return err(move e);
+            }
+            let alter = add_column_sql(dialect, mgr.table_name.view(), "applied_by", false);
+            try db.exec_sv(alter.view(), &empty[..]);
+        },
+    }
     return ok();
+}
+
+/// Ensures the migration history table exists on `conn` (upgrading legacy tables with
+/// `applied_at` and `applied_by` columns if missing).
+/// @fails SqlError on empty table name or DDL execution error.
+pub fn Migrator.ensure_table(self: &Self, conn: &mut Connection) fails SqlError {
+    return ensure_table_exec(self, conn);
+}
+
+fn applied_exec<ref E: SqlExecutor>(mgr: &Migrator, db: &mut E): ArrayList<MigrationRecord> fails SqlError {
+    try ensure_table_exec(mgr, db);
+    let dialect = db.dialect();
+    var sql = String.from(
+        "SELECT version, name, checksum, COALESCE(applied_at, '') AS applied_at, COALESCE(applied_by, '') AS applied_by FROM "
+    );
+    query::append_quoted_ident(&mut sql, dialect, mgr.table_name.view());
+    sql.push_str(" ORDER BY version ASC");
+    let empty: SqlParam[0] = [];
+    var st = try db.prepare(sql.view());
+    return st.query<MigrationRecord>(&empty[..]);
 }
 
 /// Returns all applied migration records ordered by `version ASC`.
 /// @fails SqlError on database or decode failure.
 pub fn Migrator.applied(self: &Self, conn: &mut Connection): ArrayList<MigrationRecord> fails SqlError {
-    try self.ensure_table(conn);
-    let dialect = conn.dialect();
-    var sql = String.from("SELECT version, name, checksum FROM ");
-    query::append_quoted_ident(&mut sql, dialect, self.table_name.view());
-    sql.push_str(" ORDER BY version ASC");
-    let empty: SqlParam[0] = [];
-    var st = try conn.prepare(sql.view());
-    return st.query<MigrationRecord>(&empty[..]);
+    return applied_exec(self, conn);
+}
+
+/// Returns `true` iff every registered migration is applied with a matching checksum
+/// and no unregistered/extra migrations exist in the database history table.
+/// @fails SqlError on database failure.
+pub fn Migrator.is_current<ref E: SqlExecutor>(self: &Self, db: &mut E): bool fails SqlError {
+    let history = try applied_exec(self, db);
+    if (history.len() != self.migrations.len()) {
+        return ok(false);
+    }
+    var i: usize = 0;
+    while (i < self.migrations.len()) {
+        let m = &self.migrations[i];
+        if let rec = find_applied(history.as_slice(), m.version) {
+            if (rec.checksum != m.checksum) {
+                return ok(false);
+            }
+        } else {
+            return ok(false);
+        }
+        i += 1;
+    }
+    return ok(true);
 }
 
 /// Returns status of every registered migration sorted by `version ASC`.
@@ -425,7 +987,7 @@ pub fn Migrator.status(self: &Self, conn: &mut Connection): ArrayList<MigrationS
 fn insert_history_sql(dialect: Dialect, table: StringView): String {
     var sql = String.from("INSERT INTO ");
     query::append_quoted_ident(&mut sql, dialect, table);
-    sql.push_str(" (version, name, checksum) VALUES (?, ?, ?)");
+    sql.push_str(" (version, name, checksum, applied_at, applied_by) VALUES (?, ?, ?, ?, ?)");
     return move sql;
 }
 
@@ -439,16 +1001,29 @@ fn delete_history_sql(dialect: Dialect, table: StringView): String {
 fn run_migration_up(
     m: &Migration,
     table_name: StringView,
+    applied_by: StringView,
     conn: &mut Connection,
     tel: &WarpTelemetry?
 ) fails SqlError {
     let started = Instant.now();
     let dialect = conn.dialect();
-    let stmts = split_sql_statements(m.up_sql.view());
+    let stmts = split_sql_statements_for_dialect(dialect, m.up_sql.view());
+    if (stmts.is_empty()) {
+        return err(
+            SqlError.with_detail(
+                .invalid_argument,
+                0,
+                "migration up_sql contains no executable statements"
+            )
+        );
+    }
     let record_sql = insert_history_sql(dialect, table_name);
+    let applied_at = DateTime.now_utc().format_rfc3339();
     let ver = m.version;
     let mname = m.name.view();
     let mcsum = m.checksum.view();
+    let applied_at_sv = applied_at.view();
+    let applied_by_sv = applied_by;
 
     try tx::with_tx(
         conn,
@@ -459,10 +1034,12 @@ fn run_migration_up(
                 try tx.exec_sv(stmts[j].view(), &empty[..]);
                 j += 1;
             }
-            let params: SqlParam[3] = [
+            let params: SqlParam[5] = [
                 SqlParam.of_i64(ver),
                 SqlParam.of_text(mname),
                 SqlParam.of_text(mcsum),
+                SqlParam.of_text(applied_at_sv),
+                SqlParam.of_text(applied_by_sv),
             ];
             try tx.exec_sv(record_sql.view(), &params[..]);
             return ok(0 as u64);
@@ -481,8 +1058,40 @@ fn migrate_up_impl(
     conn: &mut Connection,
     tel: &WarpTelemetry?
 ): usize fails SqlError {
+    var unlock_sql: String? = null;
+    if (mgr.advisory_lock) {
+        let lname = mgr.effective_lock_name();
+        if let acq = advisory_lock_sql(conn.dialect(), lname.view()) {
+            let empty: SqlParam[0] = [];
+            try conn.exec_sv(acq.view(), &empty[..]);
+            unlock_sql = advisory_unlock_sql(conn.dialect(), lname.view());
+        }
+    }
+    defer {
+        if let rel = &unlock_sql {
+            let empty: SqlParam[0] = [];
+            discard conn.exec_sv(rel.view(), &empty[..]);
+        }
+    }
+
     let history = try mgr.applied(conn);
     let order = sorted_indices(mgr.migrations.as_slice());
+
+    // In strict-ledger mode, reject any applied DB version absent from the registered set.
+    if (mgr.strict_ledger) {
+        var h: usize = 0;
+        while (h < history.len()) {
+            if (!has_registered_version(mgr.migrations.as_slice(), history[h].version)) {
+                var msg = String.from("strict ledger: unknown applied migration version ");
+                append_i64_decimal(&mut msg, history[h].version);
+                msg.push_str(" (");
+                msg.push_str(history[h].name.view());
+                msg.push_str(") not present in registered migrations");
+                return err(SqlError.with_detail(.invalid_argument, 0, msg.view()));
+            }
+            h += 1;
+        }
+    }
 
     // Check every already-applied migration's SHA-256 digest before executing pending work.
     var i: usize = 0;
@@ -490,13 +1099,12 @@ fn migrate_up_impl(
         let m = &mgr.migrations[order[i]];
         if let rec = find_applied(history.as_slice(), m.version) {
             if (rec.checksum != m.checksum) {
-                return err(
-                    SqlError.with_detail(
-                        .invalid_argument,
-                        0,
-                        "applied migration checksum mismatch"
-                    )
-                );
+                var msg = String.from("applied migration checksum mismatch for version ");
+                append_i64_decimal(&mut msg, m.version);
+                msg.push_str(" (");
+                msg.push_str(m.name.view());
+                msg.push(')');
+                return err(SqlError.with_detail(.invalid_argument, 0, msg.view()));
             }
         }
         i += 1;
@@ -507,7 +1115,7 @@ fn migrate_up_impl(
     while (i < order.len()) {
         let m = &mgr.migrations[order[i]];
         if (find_applied(history.as_slice(), m.version) == null) {
-            try run_migration_up(m, mgr.table_name.view(), conn, tel);
+            try run_migration_up(m, mgr.table_name.view(), mgr.applied_by.view(), conn, tel);
             applied_count += 1;
         }
         i += 1;
@@ -518,13 +1126,13 @@ fn migrate_up_impl(
 /// Applies all pending migrations in version order inside individual transactions.
 /// Verifies SHA-256 checksums of all previously applied migrations before making changes.
 /// Returns the number of newly applied migrations.
-/// @fails SqlError on checksum mismatch, DDL error, or history table failure.
+/// @fails SqlError on checksum mismatch, strict-ledger violation, DDL error, or history table failure.
 pub fn Migrator.migrate_up(self: &Self, conn: &mut Connection): usize fails SqlError {
     return migrate_up_impl(self, conn, null);
 }
 
 /// Applies all pending migrations on a `Traced<Connection>`, recording `std::diag` migration metrics.
-/// @fails SqlError on checksum mismatch, DDL error, or history table failure.
+/// @fails SqlError on checksum mismatch, strict-ledger violation, DDL error, or history table failure.
 pub fn Migrator.migrate(self: &Self, db: &mut Traced<Connection>): usize fails SqlError {
     return migrate_up_impl(self, db.inner, db.tel);
 }
@@ -533,6 +1141,22 @@ pub fn Migrator.migrate(self: &Self, db: &mut Traced<Connection>): usize fails S
 /// Returns `null` when no migrations have been applied yet.
 /// @fails SqlError with `invalid_argument` if the latest applied migration has no `down_sql` or is unregistered.
 pub fn Migrator.rollback_last(self: &Self, conn: &mut Connection): MigrationRecord? fails SqlError {
+    var unlock_sql: String? = null;
+    if (self.advisory_lock) {
+        let lname = self.effective_lock_name();
+        if let acq = advisory_lock_sql(conn.dialect(), lname.view()) {
+            let empty: SqlParam[0] = [];
+            try conn.exec_sv(acq.view(), &empty[..]);
+            unlock_sql = advisory_unlock_sql(conn.dialect(), lname.view());
+        }
+    }
+    defer {
+        if let rel = &unlock_sql {
+            let empty: SqlParam[0] = [];
+            discard conn.exec_sv(rel.view(), &empty[..]);
+        }
+    }
+
     var history = try self.applied(conn);
     let last = if let rec = history.pop() {
         move rec
@@ -571,7 +1195,7 @@ pub fn Migrator.rollback_last(self: &Self, conn: &mut Connection): MigrationReco
         );
     };
 
-    let stmts = split_sql_statements(down);
+    let stmts = split_sql_statements_for_dialect(conn.dialect(), down);
     if (stmts.is_empty()) {
         return err(
             SqlError.with_detail(
@@ -624,4 +1248,79 @@ test "split_sql handles quotes, comments, escaping, and sha256 checksums" {
     assert(h1.len() == 64, "sha256 hex length mismatch");
     assert(h1 == h2, "deterministic checksum failed");
     assert(h1 != h3, "distinct SQL produced same checksum");
+}
+
+test "checksum_sql normalizes CRLF and standalone CR to LF" {
+    let lf = "CREATE TABLE t (\n  id INT PRIMARY KEY,\n  name TEXT\n);\n";
+    let crlf = "CREATE TABLE t (\r\n  id INT PRIMARY KEY,\r\n  name TEXT\r\n);\r\n";
+    let cr = "CREATE TABLE t (\r  id INT PRIMARY KEY,\r  name TEXT\r);\r";
+    let mixed = "CREATE TABLE t (\r\n  id INT PRIMARY KEY,\r  name TEXT\n);\r\n";
+
+    let h_lf = checksum_sql(lf);
+    assert(h_lf == checksum_sql(crlf), "CRLF checksum must match LF checksum");
+    assert(h_lf == checksum_sql(cr), "CR checksum must match LF checksum");
+    assert(h_lf == checksum_sql(mixed), "mixed line endings checksum must match LF checksum");
+}
+
+test "split_sql_statements_for_dialect handles MSSQL GO batches safely" {
+    let ms_script = "CREATE TABLE [audit\nGO\nlog] (id INT);\r\n  go  \r\nCREATE TRIGGER trg_audit ON [audit\nGO\nlog] AFTER INSERT AS\nBEGIN\n  DECLARE @msg NVARCHAR(100) = 'line1\nGO\nline2';\n  /* block comment\n  GO\n  still comment */\n  -- GO in line comment\n  INSERT INTO logs VALUES (@msg);\n  UPDATE stats SET n = n + 1;\nEND;\nGO 2 -- batch repeat ignored\nSELECT 1;\nGO\n-- trailing comment only\nGO";
+    let batches = split_sql_statements_for_dialect(.mssql, ms_script);
+    assert(batches.len() == 3, "expected 3 MSSQL batches");
+    assert(batches[0] == "CREATE TABLE [audit\nGO\nlog] (id INT);", "mssql batch 0 mismatch");
+    assert(batches[1].view().starts_with("CREATE TRIGGER trg_audit"), "mssql batch 1 trigger start");
+    assert(batches[1].view().contains("UPDATE stats SET n = n + 1;"), "mssql batch 1 keeps semicolons intact");
+    assert(batches[2] == "SELECT 1;", "mssql batch 2 mismatch");
+
+    // GOTO and non-standalone GO must not split.
+    let no_split = split_sql_statements_for_dialect(.mssql, "GOTO done;\nSELECT 'GO';\ndone: SELECT 1;");
+    assert(no_split.len() == 1, "GOTO must not split MSSQL batch");
+
+    // Non-MSSQL dialects continue splitting on semicolons.
+    let pg_stmts = split_sql_statements_for_dialect(.postgres, "SELECT 1; SELECT 2;");
+    assert(pg_stmts.len() == 2, "postgres must split on semicolons");
+}
+
+test "advisory_lock_sql generates dialect-appropriate lock and unlock statements" {
+    assert(advisory_lock_sql(.sqlite, "app_mig") == null, "sqlite advisory lock should be null");
+    assert(advisory_unlock_sql(.sqlite, "app_mig") == null, "sqlite advisory unlock should be null");
+
+    if let pg_acq = advisory_lock_sql(.postgres, "app_mig") {
+        assert(pg_acq.view().starts_with("SELECT pg_advisory_lock("), "postgres acquire SQL");
+        assert(pg_acq.view().ends_with(")"), "postgres acquire closing paren");
+    } else {
+        assert(false, "postgres advisory lock must not be null");
+    }
+    if let pg_rel = advisory_unlock_sql(.postgres, "app_mig") {
+        assert(pg_rel.view().starts_with("SELECT pg_advisory_unlock("), "postgres release SQL");
+    } else {
+        assert(false, "postgres advisory unlock must not be null");
+    }
+
+    if let my_acq = advisory_lock_sql(.mysql, "app'mig") {
+        assert(my_acq == "SELECT GET_LOCK('app''mig', 30)", "mysql acquire SQL with quote escaping");
+    } else {
+        assert(false, "mysql advisory lock must not be null");
+    }
+    if let my_rel = advisory_unlock_sql(.mysql, "app'mig") {
+        assert(my_rel == "SELECT RELEASE_LOCK('app''mig')", "mysql release SQL with quote escaping");
+    } else {
+        assert(false, "mysql advisory unlock must not be null");
+    }
+
+    if let ms_acq = advisory_lock_sql(.mssql, "app'mig") {
+        assert(
+            ms_acq == "EXEC sp_getapplock @Resource = N'app''mig', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 30000",
+            "mssql acquire SQL"
+        );
+    } else {
+        assert(false, "mssql advisory lock must not be null");
+    }
+    if let ms_rel = advisory_unlock_sql(.mssql, "app'mig") {
+        assert(
+            ms_rel == "EXEC sp_releaseapplock @Resource = N'app''mig', @LockOwner = 'Session'",
+            "mssql release SQL"
+        );
+    } else {
+        assert(false, "mssql advisory unlock must not be null");
+    }
 }
