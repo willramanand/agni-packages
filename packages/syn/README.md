@@ -1,45 +1,109 @@
-# Syn
+# syn
 
-Secrets for Clynx programs: one API over the OS credential stores (Windows Credential Manager, Linux
-Secret Service via `libsecret-1` with `GCancellable`) plus a read-only `DirectorySource` for mounted
-secret directories (systemd credentials, Docker / Kubernetes secrets). Design:
-[`docs/architecture/syn.md`](docs/architecture/syn.md).
+Cross-platform secrets for Clynx: one API over OS credential stores (Windows Credential Manager, Linux Secret Service via `libsecret-1` with `GCancellable`) and read-only mounted secret directories (systemd credentials, Docker / Kubernetes secrets).
 
-Status: Windows Credential Manager and Linux `libsecret` (`dev.clynx.syn` schema, D-Bus
-non-interactive locking & `GCancellable`) are live; macOS native Keychain returns
-`ErrorKind.unavailable` (macOS targets compile/type-check in CI).
+Design reference: [docs/architecture/syn.md](docs/architecture/syn.md).
 
-```crux
+## Capabilities
+
+- **OS credential stores (`Store`)** — Windows Credential Manager (`advapi32`) and Linux Secret Service (`libsecret-1` loaded via `std::dylib` with `dev.clynx.syn` schema and non-interactive lock preflight). macOS native Keychain currently returns `ErrorKind.unavailable` (macOS targets compile/type-check in CI).
+- **Mounted secret directories (`DirectorySource`)** — Read-only file source with leaf-name validation, `regular_only` opens, canonical containment checks (supporting Kubernetes `..data` atomic symlink swaps), and `directory_within(path, root)` for sibling-linked mounts.
+- **Unified `Source` interface** — Both `Store` and `DirectorySource` implement `syn::Source`, enabling shared helpers (`syn::require`, `syn::require_text`, and `*_with_context` variants).
+- **Zero-leak secret types** — Re-exports `SecretBytes` and `SecretString` from `std::memory::secret` (move-only, redacted `$"{secret}"` formatting, constant-time `.matches()` / `==`, `std::memory::secure_zero` wipe on drop).
+- **Deterministic test double** — `syn::open_memory(namespace)` provides an in-process store for headless unit tests without touching the OS keyring.
+
+## Quickstart
+
+Add `syn` to `clynx.toml`:
+
+```toml
+[dependencies]
+syn = { path = "../syn" }
+```
+
+## Examples
+
+### OS Credential Store (`open`, `probe`, `get_text`, `Source`)
+
+```cx
 import syn;
 
 fn demo(): i32 fails syn::Error {
     let store = try syn::open("com.vortex.launcher");
-    try store.probe();                                   // check daemon / logon availability once
+    try store.probe();                                   // verify daemon / logon availability once
+
     let key = try syn::key_for("registry.clynx.dev", "Alice");
     let k = key.view();
     try store.put(k, "token".bytes());
+
     if let token = try store.get_text(k) {
         discard token.expose();                          // StringView; `$"{token}"` prints SecretString(redacted)
     }
-    let required = try syn::require_text(&store, k);     // shared Source interface over Store & DirectorySource
+
+    // Shared Source interface works identically over Store and DirectorySource
+    let required = try syn::require_text(&store, k);
     discard required.expose();
+
     discard try store.remove(k);
     return ok(0);
 }
 ```
 
-For headless unit tests without touching the OS store, use `syn::open_memory("com.example.app")`.
+For GUI apps where an OS unlock prompt is acceptable, pass `Interaction.allow` via `syn::open_with`:
 
-## Rules
+```cx
+import syn;
 
-- Names: namespace = lowercase reverse-DNS (`com.vortex.launcher`, 3..=128 bytes); key = lowercase
-  segments `[a-z0-9._@+:-]+` joined by `/` (1..=256 bytes), or build canonical keys from arbitrary
-  account names with `syn::key_for(scope, account)` / `syn::encode_key_segment(raw)`.
-- Values: any bytes, 0..=2560 (`syn::MAX_VALUE_LEN`) on every OS; larger is `too_large` before any
-  native call. Use `get_text` / `require_text` for UTF-8 secrets (`SecretString`).
-- `SecretBytes` and `SecretString` (re-exported from `std::memory::secret`) are move-only, print
-  redacted, compare with `==` / `.matches()` in constant time, and wipe their buffers on drop /
-  `wipe()` with `std::memory::secure_zero`. Use `syn::strip_final_newline` on operator files.
+fn open_interactive(): syn::Store fails syn::Error {
+    let opts = syn::StoreOptions { interaction: .allow, provider: .native };
+    return syn::open_with("com.vortex.launcher", &opts);
+}
+```
+
+### Mounted Secret Directory (`DirectorySource`)
+
+```cx
+import syn;
+
+fn read_server_secret(dir_path: StringView) fails syn::Error {
+    let src = try syn::directory(dir_path);
+    var token = try src.require("registration-token");
+    discard syn::strip_final_newline(&mut token);        // strips one trailing \n or \r\n and wipes removed bytes
+    discard token.expose();
+    return ok();
+}
+```
+
+### Headless Testing (`open_memory`)
+
+```cx
+import syn;
+
+fn test_in_memory() fails syn::Error {
+    let store = try syn::open_memory("com.example.app");
+    try store.put("api/token", "dev-secret".bytes());
+    let tok = try store.require_text("api/token");
+    assert(tok.matches("dev-secret"), "roundtrip");
+    return ok();
+}
+```
+
+## Rules & Limits
+
+- **Namespace**: lowercase reverse-DNS (`com.vortex.launcher`, 3..=128 bytes).
+- **Key**: lowercase segments `[a-z0-9._@+:-]+` joined by `/` (1..=256 bytes); build canonical keys from arbitrary account names via `syn::key_for(scope, account)` or `syn::encode_key_segment(raw)`.
+- **Value cap**: `0..=2560` bytes (`syn::MAX_VALUE_LEN`) on every OS for `Store`; `0..=65536` bytes (`syn::DIRECTORY_MAX_LEN`) for `DirectorySource`.
+
+## API Quick Reference
+
+| Type / Function | Key Methods / Purpose |
+| --- | --- |
+| `Store` (impl `Source`) | `syn::open(ns)`, `syn::open_with(ns, &opts)`, `syn::open_memory(ns)`; `probe()`, `get(k)`, `get_text(k)`, `require(k)`, `require_text(k)`, `put(k, bytes)`, `remove(k)`, `namespace()`, `interaction()`, plus `*_with_context(&ctx, ...)` |
+| `StoreOptions` | `interaction: Interaction` (`.never` / `.allow`), `provider: Provider` (`.native` / `.memory`) |
+| `DirectorySource` (impl `Source`) | `syn::directory(path)`, `syn::directory_within(path, root)`; `path()`, `get(name)`, `get_text(name)`, `require(name)`, `require_text(name)`, plus `*_with_context(&ctx, ...)` |
+| `Source` helpers | `syn::require(&src, k)`, `syn::require_text(&src, k)`, `syn::require_with_context`, `syn::require_text_with_context` |
+| Names & secrets | `key_for(scope, account)`, `encode_key_segment(raw)`, `validate_namespace`, `validate_key`, `validate_leaf`, `strip_final_newline(&mut SecretBytes)`, `SecretBytes`, `SecretString` |
+| Error type | `syn::Error` (`kind: syn::ErrorKind`, `code: i64`, `description()`) |
 
 ## Checks
 
@@ -47,3 +111,7 @@ For headless unit tests without touching the OS store, use `syn::open_memory("co
 clynx test                                   # inline tests + tests/*.cx
 python tools/check.py --clynx PATH/clynx     # all 6 target profiles + tests/reject compile-fail + clynx test
 ```
+
+## License
+
+MIT

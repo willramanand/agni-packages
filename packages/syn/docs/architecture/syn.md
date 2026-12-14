@@ -1,6 +1,6 @@
 # Clynx Syn — design
 
-Status: draft for review (2026-12-08). Design only, no code yet. Package `packages/syn`, import name `syn`,
+Status: architecture reference (initial draft 2026-12-08; M1 Windows + DirectorySource and M2 Linux `libsecret` implemented; macOS M3 pending). Package `packages/syn`, import name `syn`,
 versioned on its own (not std).
 
 Repo refs: `cairn/` = `C:/repos/cairn` (compiler + std, read-only). Spec = `cairn/docs/Crux_Language_Spec.md`.

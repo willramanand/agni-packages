@@ -10,7 +10,7 @@ See runnable code for this chapter in:
 
 ## 1. Create a New Package Using Rhift
 
-Create a `crux.toml` manifest next to your `src/main.cx`:
+Create a `clynx.toml` manifest next to your `src/main.cx`:
 
 ```toml
 [package]
@@ -26,8 +26,8 @@ rhift_shaders = { path = "../path/to/rhift/shaders", version = "0.1.0" }
 Before building offline with `--locked`, generate your package lockfile once:
 
 ```powershell
-crux fetch --manifest-path crux.toml
-crux build --offline --locked --manifest-path crux.toml
+clynx fetch --manifest-path clynx.toml
+clynx build --offline --locked --manifest-path clynx.toml
 ```
 
 ---

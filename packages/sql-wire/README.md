@@ -1,0 +1,112 @@
+# sql-wire
+
+Pure-Clynx wire-protocol SQL drivers for **PostgreSQL**, **MySQL**, and **Microsoft SQL Server (TDS)** — supporting both synchronous (`std::sql::conn::Connection` / `Pool`) and asynchronous (`AsyncPgConn`, `AsyncMySqlConn`, `AsyncTdsConn`) execution with TLS, authentication, and URL-based routing.
+
+Use `sql-wire` when connecting to network SQL servers without installing native client libraries (`libpq`, `libmysqlclient`, or ODBC drivers).
+
+## Installation
+
+Add `sql-wire` to your `clynx.toml`:
+
+```toml
+[dependencies]
+sql-wire = "0.1.0"
+```
+
+Or reference a local checkout:
+
+```toml
+[dependencies]
+sql-wire = { path = "../clynx-packages/packages/sql-wire" }
+```
+
+Import as `sql_wire` in Clynx source files.
+
+## Quick Start
+
+### Connect by URL (PostgreSQL, MySQL, SQL Server)
+
+```clynx
+module main;
+
+import sql_wire;
+import std::sql::error::SqlError;
+import std::sql::pool::PoolConfig;
+
+fn connect_examples() fails SqlError {
+    // Supports postgres://, postgresql://, mysql://, and sqlserver://
+    let conn = try sql_wire::connect(
+        "postgres://appuser:secret@127.0.0.1:5432/appdb?sslmode=disable"
+    );
+    discard conn;
+
+    let pool = try sql_wire::open_pool(
+        "mysql://root:pass@127.0.0.1:3306/appdb",
+        PoolConfig.default()
+    );
+    discard pool;
+    return ok();
+}
+```
+
+### Parse & Validate Driver Configs
+
+```clynx
+module main;
+
+import sql_wire;
+import std::sql::error::SqlError;
+
+fn parse_configs() fails SqlError {
+    let pg = try sql_wire::PgConfig.from_url(
+        "postgres://appuser:secret@127.0.0.1:5432/appdb?sslmode=require"
+    );
+    try pg.validate();
+
+    let tds = try sql_wire::TdsConfig.from_url(
+        "sqlserver://sa:StrongPass@127.0.0.1:1433/master"
+    );
+    discard tds;
+    return ok();
+}
+```
+
+## API Quick Reference
+
+### URL Entrypoints
+
+| Symbol | Purpose |
+|---|---|
+| `sql_wire::connect(url)` | Opens a synchronous `std::sql::conn::Connection` for `postgres://`, `postgresql://`, `mysql://`, or `sqlserver://` |
+| `sql_wire::open_pool(url, cfg)` | Opens a synchronous `std::sql::pool::Pool` for any supported URL scheme |
+
+### PostgreSQL (`pg`)
+
+| Symbol | Purpose |
+|---|---|
+| `PgConfig` / `PgConn` | Sync PostgreSQL v3 wire config (`from_url`, `validate`) and connection |
+| `AsyncPgConn` / `AsyncPgConnector` | Async PostgreSQL connection and `AsyncWireConnect` factory |
+| `SslMode` / `SslNegotiation` / `ChannelBinding` | TLS mode, direct/ALPN negotiation, and SCRAM channel binding options |
+| `PgCopyIn` / `PgCopyOut` / `PgNotification` | Streaming `COPY` handles and `LISTEN`/`NOTIFY` payloads |
+
+### MySQL (`mysql`)
+
+| Symbol | Purpose |
+|---|---|
+| `MySqlConfig` / `MySqlConn` | Sync MySQL wire protocol config and connection |
+| `AsyncMySqlConn` / `AsyncMySqlConnector` | Async MySQL connection and `AsyncWireConnect` factory |
+| `MySqlSslMode` | TLS verification policy for MySQL connections |
+
+### Microsoft SQL Server (`tds`)
+
+| Symbol | Purpose |
+|---|---|
+| `TdsConfig` / `TdsConn` | Sync TDS 7.4+ config (`from_url`) and connection (SQL auth, NTLM, bulk copy) |
+| `AsyncTdsConn` / `AsyncTdsConnector` | Async TDS connection and `AsyncWireConnect` factory |
+| `TdsEncrypt` | TDS encryption negotiation mode |
+
+All fallible operations return `std::sql::error::SqlError`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

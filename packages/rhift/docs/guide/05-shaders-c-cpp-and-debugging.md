@@ -34,7 +34,7 @@ const MY_VS_DXIL: Slice<u8> = @build::embed("../shaders/out/triangle_vs.dxil");
 const MY_VS_SPV:  Slice<u8> = @build::embed("../shaders/out/triangle_vs.spv");
 ```
 
-Or depend on `rhift_shaders` (`shaders/crux.toml`) and call helpers such as `rhift_shaders::triangle_vs_dxil()` and `rhift_shaders::gen_triangle::verify_layout()`.
+Or depend on `rhift_shaders` (`shaders/clynx.toml`) and call helpers such as `rhift_shaders::triangle_vs_dxil()` and `rhift_shaders::gen_triangle::verify_layout()`.
 
 ---
 
@@ -45,8 +45,8 @@ Or depend on `rhift_shaders` (`shaders/crux.toml`) and call helpers such as `rhi
 ### Build the C Shared Library
 
 ```powershell
-crux build --offline --locked --manifest-path capi/crux.toml          # Dev
-crux build --offline --locked --manifest-path capi/crux.toml --release # Release
+clynx build --offline --locked --manifest-path capi/clynx.toml          # Dev
+clynx build --offline --locked --manifest-path capi/clynx.toml --release # Release
 ```
 
 ### Minimal C11 Pattern ([`capi/tests/test_c11.c`](../../capi/tests/test_c11.c))
@@ -91,11 +91,11 @@ int main(void) {
 
 Compile on Windows with Clang (`vcvars64.bat` environment):
 ```cmd
-clang -std=c11 -Wall -Wextra -Werror -Icapi\include my_app.c capi\.crux\build\release\rhift.lib -o my_app.exe
+clang -std=c11 -Wall -Wextra -Werror -Icapi\include my_app.c capi\.clynx\build\release\rhift.lib -o my_app.exe
 ```
 Compile on Linux:
 ```bash
-clang -std=c11 -pthread -Wall -Wextra -Werror -Icapi/include my_app.c -Lcapi/.crux/build/release -lrhift -Wl,-rpath,capi/.crux/build/release -o my_app
+clang -std=c11 -pthread -Wall -Wextra -Werror -Icapi/include my_app.c -Lcapi/.clynx/build/release -lrhift -Wl,-rpath,capi/.clynx/build/release -o my_app
 ```
 Remember to place `rhift.dll` alongside `my_app.exe` on Windows.
 

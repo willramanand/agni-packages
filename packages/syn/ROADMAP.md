@@ -68,4 +68,4 @@ reviewer effort high for those steps.
   - accept: two processes racing first start → both end with the same key; crash mid-create → next start sees
     no key or a complete key; `must_exist` + missing key → `missing`, never regenerates
 - [ ] S16 Key enumeration (`Store.keys()`), if a caller needs account pickers
-- [ ] S17 std S-P7 (`SecretBytes` in std, merged with sql `Secret`) → Syn re-exports it
+- [x] S17 std S-P7 (`SecretBytes`/`SecretString` in `std::memory::secret`) → Syn re-exports both in `src/lib.cx`

@@ -16,8 +16,8 @@ Companion files:
 Build and launch `lit_shadow_3d.exe` with no extra flags to open an `800x600` desktop window immediately (uses D3D12 by default on Windows and Vulkan 1.3 on Linux):
 
 ```powershell
-crux build --offline --locked --manifest-path samples/lit_shadow_3d/crux.toml
-.\samples\lit_shadow_3d\.crux\build\dev\lit_shadow_3d.exe
+clynx build --offline --locked --manifest-path samples/lit_shadow_3d/clynx.toml
+.\samples\lit_shadow_3d\.clynx\build\dev\lit_shadow_3d.exe
 ```
 
 Useful CLI flags:
@@ -31,7 +31,7 @@ Useful CLI flags:
 You can also run its automated verification suite (Null + D3D12 WARP vs Vulkan pixel parity + shadow contrast assertions + hidden-window swapchain smoke test):
 
 ```powershell
-crux test --offline --locked --manifest-path samples/lit_shadow_3d/crux.toml
+clynx test --offline --locked --manifest-path samples/lit_shadow_3d/clynx.toml
 ```
 
 ---

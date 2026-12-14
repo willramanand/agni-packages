@@ -1,75 +1,152 @@
-# Veyl
+# veyl
 
-Independent native desktop UI engine and language-agnostic UI framework written in **Crux**.
+Independent native desktop and embedded UI engine + language-agnostic UI framework written in **Clynx** and rendered on GPU via **Rhift** (Direct3D 12 + Vulkan 1.3).
 
-Veyl separates authoring from host logic across two layers:
+Use `veyl` to build hardware-accelerated desktop applications, embedded engine UIs (`EmbeddedHost<B>`), or multi-language UI hosts (C11, C++17, Clynx, C#) authored in declarative `.uix` markup with compile-time reactivity, Flexbox/Grid layout, native text shaping, and OS accessibility (Windows UIA & Linux AT-SPI2).
 
-1. **Retained UI Engine (`src/`):** Crux-native event loop/timers & scoped `TaskScheduler` (`core`, OS `monotonic_ms`), generational SoA scene tree + sparse cold `PaintExt`/`TextExt`/`StyleExt` (`tree`), Flexbox + CSS Grid (`repeat(auto-fit/auto-fill, minmax(...))`) + Block + `position: fixed`/`sticky` + `calc()`/`min()`/`max()`/`clamp()`/`vw`/`vh` + `@container` queries (`layout`), DirectWrite (`IDWriteFactory5` custom font collections, OpenType `'tnum'` tabular numerals, 4-bin subpixel positioning)/FreeType/HarfBuzz/ICU text shaping, BiDi/RTL multi-span rich text + variable font axes (`text::rich`), scalable piece-table `TextDocument` with line indexing & undo/redo (`text::document`), clipboard/drag/multi-click editing & `Format.r8_unorm` sub-rect + RGBA8 color emoji `GlyphAtlas` (`text`), `z-index` + unclipped `top-layer` portals + `OVERFLOW_AUTO` overlay scrollbars + thumb drag + key-context/chord `Keymap` (`input`), accessibility tree + live UIA value updates (`a11y`), display list + `box-shadow: inset` + multi-stop gradients + `clip-path` + `DevToolsInspector` (`F12`) + `MultiWindowHub` (`render`), OS platform seams including Win32 `WM_DROPFILES` & live IMM IME (`platform/win32`, `platform/linux`), and GPU rendering directly on **Rhift** (`../rhift`, pure Crux package dep).
-2. **Framework, Controls, Tooling & ABI (`controls`, `uix`, `bundle`, `framework`, `behavior`, `cli`, `abi`):** Razor-flavored `.uix` markup (single-file & multi-file `@import`, `<slot>`/`<fill>`, CSS `:root`/`[data-theme]` design tokens, `var()`, `rgba()`, `:hover`/`:active`/`:focus`/`:focus-visible`/`:focus-within`/`:disabled`, `@container`, `pointer-events`, `box-shadow`, `outline`, `transform`, `cursor`, `transition`, `@keyframes`, `font-family`/`font-variant-numeric`, `<text-input placeholder>` + multi-line `<textarea>` with caret/selection/clipboard/IME/wheel scroll, interactive `<slider>` with pointer drag + keyboard `@bind:value`, `key-context` + `on:action.<name>` chords, `draggable`/`drag-mime`/`drop-accept` + `on:drop`, anchored flip/clamp overlays with toggleable `dismiss-on-outside-click` + `Esc` dismissal, `<svg>`/`<img>`, `class:*`/`style:*`, and `@import plugin`) with a typed expression language and compile-time reactivity, 14 headless primitives + 8 enterprise control state machines (`src/controls/enterprise.cx`: `DataGridControl`, `TreeViewControl`, `ComboboxControl`, `DatePickerControl`, `ColorPickerControl`, `SplitPaneControl`, `DockTabsControl`, `ContextMenuControl`) & `.uix` templates verified against exact VeryaOS Lumen (with bundled Geist/Geist Mono fonts & stroke SVG icons) and Vortex Ember & Ash design systems, `veyl.json` project builds, state-preserving `hot_reload_uix`, validated `.uib` bytecode bundles, `.meta.json` contract metadata, and a single versioned, never-abort C ABI (`veyl_get_api` Framework `1.1` in `include/veyl/`) with generated typed host veneers for **C11**, **C++17** (RAII), **Crux** (`c enum` sets, closed `VeylError`, RAII `drop fn` handles), and **C#**.
+## Architecture Overview
 
-Windows x64 is first-class; Linux (WSL/Vulkan 1.3/XCB/`xkbcommon`/Wayland seam/Fontconfig/HarfBuzz/FreeType/ICU/AT-SPI2) has verified engine, GPU, text, and AT-SPI2 foundations; macOS (P7) is planned. The archived C3 prototype history lives at git tag `c3-final` (with idle baseline preserved at `docs/prototype-idle-baseline.json`).
+1. **Retained UI Engine (`src/`):** Scoped `TaskScheduler` & timers (`core`), generational SoA scene tree (`tree`), Flexbox + CSS Grid + `fixed`/`sticky` + `calc()`/`clamp()` + `@container` layout (`layout`), DirectWrite / FreeType+HarfBuzz+ICU text shaping, BiDi rich text, piece-table `TextDocument`, and `GlyphAtlas` (`text`), hit-testing/scrollbars/keymaps (`input`), accessibility tree (`a11y`), display list, shadows/gradients/clip-path, `DevToolsInspector` (`F12`), `MultiWindowHub`, and GPU rendering on `rhift` (`render`), plus Win32 and Linux (XCB + Wayland) platform seams.
+2. **Framework, Controls, Tooling & ABI (`controls`, `uix`, `bundle`, `framework`, `behavior`, `cli`, `abi`):** Razor-flavored `.uix` compiler with design tokens (`:root`/`[data-theme]`, `var()`), state-preserving `hot_reload_uix`, validated `.uib` bytecode bundles, 14 headless primitives + 8 enterprise controls (`DataGridControl`, `TreeViewControl`, `ComboboxControl`, `DatePickerControl`, `ColorPickerControl`, `SplitPaneControl`, `DockTabsControl`, `ContextMenuControl`), reusable design systems (**Lumen**, **Material Design 3**, **Fluent 2**), `veyl-cli` (`check`, `build`, `inspect`, `watch`, `bindgen`, `lsp`), and a single versioned, never-abort C11 ABI (`veyl_get_api` in `include/veyl/`).
 
-## Repository Layout
+## Installation
 
-- `src/` — Crux engine & framework modules: `core`, `tree`, `layout`, `text`, `input`, `a11y`, `render`, `bundle`, `framework`, `behavior`, `controls`, `uix`, `cli`, `abi`, `platform/{win32,linux}`, `lib.cx`.
-- `design_systems/` — Reusable multi-file `.uix` design-system packages: `lumen/` (VeryaOS Lumen), `material/` (Material Design 3), and `fluent/` (Microsoft Fluent 2).
-- `shaders/` — Offline P3.1–P3.3 `.slang` shaders (`common`, `quad`, `path_slug`, `composite`, `backdrop_blur_down`, `backdrop_blur_up`) compiled to DXIL (`sm_6_0`) + SPIR-V 1.6 (`spirv-val --target-env vulkan1.3`).
-- `include/veyl/` — Versioned C11 ABI headers (`veyl.h`, `veyl_framework.h`).
-- `bindings/` — External typed runtime veneers (`cpp/veyl.hpp`, `crux/veyl.cx`, `csharp/Veyl.cs`).
-- `tools/` — `veyl-cli` (`check`, `build`, `inspect`, `watch`, `bindgen`, `lsp`), `veyl-bench`, `veyl-gpu-bench`, `veyl-showcase` (live interactive desktop showcase app), `bindgen/gen.py`, `compile_shaders.py`, `bench_baselines.py`, `check_perf_gate.py`, `check.ps1`, `check-linux.sh`.
-- `examples/` — `examples/samples/` runnable multi-file apps (`settings_app`, `tasks_app`, `system_monitor`, `hello_crux`), `examples/workbench/` proof screens (`workbench.uix`, `lumen_shell.uix`, `ember_ash_hud.uix`), and `examples/design_systems/` legacy single-file/headless showcases.
-- `tests/` — Cross-process C/C++/Crux/C# ABI hosts, UIA probe (`tests/uia/`), Linux AT-SPI2 D-Bus probe (`tests/linux/`), and Python test suites (`tests/tools/`).
+Add `veyl` (and `rhift` when opening a GPU host directly) to your `clynx.toml`:
 
-## Build & Verify
+```toml
+[dependencies]
+veyl = "0.1.0"
+rhift = "0.1.0"
+```
 
-### Windows (PowerShell 7)
+Or reference local checkouts:
 
-Requires Crux (`C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/crux.exe` / `cruxc.exe` or `CRUX_BIN`), Python 3.13+, MSVC/LLVM, .NET 10 SDK (`dotnet`), and Vulkan SDK / `slangc`.
+```toml
+[dependencies]
+veyl = { path = "../clynx-packages/packages/veyl" }
+rhift = { path = "../clynx-packages/packages/rhift" }
+```
+
+## Quick Start
+
+### Compile & Mount a `.uix` Component in a Native Window (Windows D3D12)
+
+```clynx
+module main;
+
+import rhift::DebugLevel;
+import rhift::D3d12;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import veyl::RendererConfig;
+import veyl::Win32DesktopHost;
+import veyl::monotonic_ms;
+
+fn run_window(): i32 {
+    var idesc = InstanceDesc { .. };
+    idesc.debug = DebugLevel.off;
+    idesc.allow_software = true;
+
+    let inst = match Instance<D3d12>.create(idesc) {
+        ok(i) => move i,
+        err(_) => { return 1; },
+    };
+
+    var host = match Win32DesktopHost<D3d12>.open(
+        &inst,
+        0,
+        "Hello Veyl",
+        920,
+        580,
+        false,
+        true,
+        RendererConfig.defaults()
+    ) {
+        ok(h) => move h,
+        err(_) => { return 1; },
+    };
+
+    let uix = "@ui 1\n@component App\n<div><span>Hello from Veyl</span></div>\n";
+    if (!host.scene.compile_and_mount_uix(uix)) {
+        (move host).close();
+        return 1;
+    }
+
+    let bg: f32[4] = [0.96, 0.96, 0.97, 1.0];
+    discard host.tick_present(bg);
+    host.window.show();
+
+    while (!host.scene.close_requested) {
+        discard host.scene.tick_animations(monotonic_ms());
+        match host.tick_present(bg) {
+            ok(res) => {
+                if (res.skipped_idle && !host.scene.has_active_animations()) {
+                    let wait_ms = host.scene.next_wake_delay_ms(monotonic_ms()) ?? 250;
+                    if (wait_ms > 0) {
+                        host.wait_idle(wait_ms);
+                    }
+                }
+            },
+            err(_) => {},
+        }
+    }
+
+    (move host).close();
+    return 0;
+}
+```
+
+### Build & Verify
 
 ```powershell
-# Engine & framework Crux test suite (Debug and Release)
+# Run the Clynx test suite (Windows Debug & Release)
 pwsh -File tools/check.ps1
 pwsh -File tools/check.ps1 -Release
 
-# Full tool/host/shader/bindgen/UIA suite
-C:/Users/willr/AppData/Local/Programs/Python/Python313/python.exe -I -m unittest discover -s tests/tools -v
+# Run the live interactive design-system showcase
+clynx build --offline --release --manifest-path tools/veyl-showcase/clynx.toml
+.\tools\veyl-showcase\.clynx\build\release\veyl_showcase.exe
+# Flags: --mode <lumen-light|lumen-dark|ember|material-light|fluent-dark|...>, --vulkan, --warp, --smoke
 
-# Individual gates
-C:/Users/willr/AppData/Local/Programs/Python/Python313/python.exe tools/compile_shaders.py --check
-C:/Users/willr/AppData/Local/Programs/Python/Python313/python.exe tools/check_perf_gate.py
-
-# Live interactive design-system showcase window (Windows D3D12 / Vulkan)
-# Modes: lumen-light (default), lumen-dark, lumen-lite, ember, lumen-pkg-light, lumen-pkg-dark,
-#        material-light, material-dark, material-teal, fluent-light, fluent-dark, fluent-hc
-# Hotkeys (when no text field is focused): 1-4 / Numpad 1-4 switch theme, F12 toggles Inspector, S saves QOI screenshot, Esc exits
-C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/crux.exe build --offline --release --manifest-path tools/veyl-showcase/crux.toml
-tools/veyl-showcase/.crux/build/release/veyl_showcase.exe
-# Useful flags: --mode <name>, --vulkan, --warp, --smoke, --dump-dir <dir>
-```
-
-### Linux (WSL Ubuntu)
-
-Requires `cruxc` built for Linux, `xvfb-run`, `dbus-run-session`, `clang`, and runtime libraries (`libfontconfig1`, `libharfbuzz0b`, `libfreetype6`, `libicu74`, `libxkbcommon0`, `libxcb1`, `libwayland-client0`, `libdbus-1-3`).
-
-```bash
+# Linux (WSL / XCB + Wayland + Vulkan 1.3 + AT-SPI2)
 bash tools/check-linux.sh
 ```
 
-## Documentation & Status
+## API Quick Reference
 
-- [Documentation Index (`docs/README.md`)](docs/README.md) — Central entry point for author guides, design systems, samples, and specs.
+### Hosts, Rendering & Scene
+
+| Symbol | Purpose |
+|---|---|
+| `Win32DesktopHost<B>` / `LinuxDesktopHost<B>` | Full desktop window + input + text + GPU swapchain host (`open`, `tick_present`, `wait_idle`, `close`) |
+| `EmbeddedHost<B>` / `Win32EmbeddedHost<B>` / `LinuxEmbeddedHost<B>` | Overlay/embedded UI host rendering into a caller-owned Rhift texture or command list (`AdoptedTarget`, `RecordedUiFrame`) |
+| `MultiWindowHub` / `Win32MultiWindowHost<B>` | Multi-window lifecycle and event routing |
+| `SceneHost` / `HotReloadReport` | Headless UI scene driver (`compile_and_mount_uix`, `hot_reload_uix`, `tick_animations`, `take_keys`) |
+| `RhiftRenderer<B>` / `RendererConfig` / `GpuTelemetry` | GPU renderer over Rhift (`NullRenderer` for headless tests) |
+| `NodeStore` / `NodeId` / `NodeStyle` / `LayoutEngine` | Generational SoA scene tree and Flexbox/Grid layout engine |
+| `DevToolsInspector` | Built-in `F12` live tree/layout/style inspector |
+
+### `.uix` Compiler, Bundles, Runtime & Controls
+
+| Symbol | Purpose |
+|---|---|
+| `compile_uix` / `compile_uix_project` | Compiles single-file or multi-file `.uix` into `CompileOutput` / `ProjectCompileOutput` (`.uib` bytecode + diagnostics) |
+| `Bundle` / `BundleWriter` / `ComponentInstance` | Validated `.uib` bytecode loader, writer, and reactive component store (`BatchTxn`, `KeyedList`, `VirtualModel`, `Value`) |
+| Primitives (`controls::primitives`) | `ButtonControl`, `CheckboxControl`, `SwitchControl`, `RadioGroupControl`, `SliderControl`, `TextFieldControl`, `NumberStepperControl`, `TabsControl`, `DialogControl`, `MenuControl`, `DisclosureControl`, `ProgressControl`, `ToastQueueControl`, `TooltipControl`, `TableControl`, `GridControl`, `ScrollListControl`, `CompassControl` |
+| Enterprise Controls (`controls::enterprise`) | `DataGridControl`, `TreeViewControl`, `ComboboxControl`, `DatePickerControl`, `ColorPickerControl`, `SplitPaneControl`, `DockTabsControl`, `ContextMenuControl` |
+| Text & A11y | `TextDocument`, `EditController`, `RichTextDoc`, `GlyphAtlas`, `DirectWriteBackend` (Win32), `PortableTextBackend` (Linux), `A11yRegistry`, `UiaAdapter` (Win32), `AtspiAdapter` (Linux) |
+| C ABI & CLI | `veyl_get_api` (`include/veyl/veyl.h`, `veyl_framework.h`), `run_cli`, `generate_veneer`, `lsp_handle_message` |
+| Errors | `AppError`, `DesktopHostError`, `RenderError`, `TreeError`, `StoreError`, `VmError`, `ImageError`, `PathError` |
+
+## Documentation & Samples
+
+- [Documentation Index (`docs/README.md`)](docs/README.md) — Central entry point for author guides, design systems, samples, and architecture specs.
 - [Author Guides (`docs/guides/`)](docs/guides/getting-started.md) — Getting Started, [`.uix` Language](docs/guides/uix-language.md), [Styling & Theming](docs/guides/styling-and-theming.md), [Controls & A11y](docs/guides/controls-and-accessibility.md), [Design Systems](docs/guides/design-systems.md), and [Host Integration](docs/guides/host-integration.md).
 - [Reusable Design Systems (`design_systems/`)](design_systems/README.md) — Lumen, Material Design 3, and Fluent 2 `.uix` packages.
-- [Sample Apps (`examples/samples/`)](examples/samples/README.md) — Multi-file desktop UI samples and `hello_crux` starter.
-- [Current Status (`STATE.md`)](STATE.md) — Current verified state (`<= 40` lines) and blockers.
-- [Roadmap (`ROADMAP.md`)](ROADMAP.md) — Phases P0–P8 completion and remaining Rhift G2 / platform gates.
-- [G0 Architecture Design](docs/architecture/veyl-design.md) — Core decisions (D1–D10).
-- [Framework Direction (F1–F17)](docs/architecture/framework-direction.md) — Language, bundle, ABI, and behavior specs under `docs/architecture/`.
-- [Crux Friction Log](docs/crux-friction.md) — Toolchain gaps and workarounds (`P-001..`).
-- [Performance Baselines (P4.3)](docs/perf-baselines-p4.json) — Headless/Win32 benchmarks & memory footprint vs C3.
+- [Sample Apps (`examples/samples/`)](examples/samples/README.md) — Multi-file desktop UI samples.
+- [Architecture Specs (`docs/architecture/`)](docs/architecture/veyl-design.md) — Engine design, framework direction, `.uix` language, `.uib` bundle, ABI, and accessibility specs.
 - [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Attributions for adapted algorithms and system libraries.
 
-## Current Qualification Limits
+## License
 
-- **Verified today:** P0–P2 headless engine + C/C++/Crux/C# ABI hosts & 1M ABI fuzz; P3.0–P3.3 `RhiftRenderer<B>` GPU pipeline, `GpuTelemetry`, `MultiWindowHub`/`Win32MultiWindowHost<B>`, & `Win32DesktopHost<B>`/`LinuxDesktopHost<B>` (XCB + native Wayland swapchain & `wl_seat`/fractional-scale input) across `Validated<Null>` (`0` hazards), `Faulty<Null>` (OOM sweeps + `device_lost` rebuild, `0` HAL leaks), Windows D3D12 WARP + HW + HWND/DComp premultiplied live swapchain readback + `DamageTracker` `submit_and_present_dirty` + Windows Vulkan 1.3 parity, and WSL Linux Vulkan 1.3 + XCB/Wayland live swapchain readback (`0` debug/validation messages); P4 framework/layout/controls/DX (`z-index`, `top-layer` portals, `OVERFLOW_AUTO` scrollbars + thumb drag + `scroll_node_into_view`, `fixed`/`sticky`, `calc`/`clamp`/`vw`/`vh`, Grid `auto-fit`/`auto-fill`, `@container` queries, `inset` shadows, multi-stop gradients, `clip-path`, BiDi/rich spans/variable font axes, piece-table `TextDocument`, clipboard/drag/multi-click editing, live IMM/`text_input_v3` IME preedit, `key-context` + `on:action.<name>` chords, in-app & `WM_DROPFILES` DnD, scoped `TaskScheduler`, state-preserving `hot_reload_uix`, `F12` `DevToolsInspector`, DPI atlas reset, 14 primitives + 8 enterprise controls) verified against exact VeryaOS Lumen Light/Dark/Lite & Vortex Ember & Ash showcases (`0/255` D3D12-vs-Vk diff), `veyl_showcase` live app + `--smoke` D3D12 & Vulkan (**125/125** Windows Debug & Release, **115/115** WSL Linux), CLI/workbench parity, and `tools/veyl-gpu-bench/` Release CPU+GPU perf gate (`24/24` `tests/tools`, `failures: []`); P5 Win32 desktop + COM UIA (`IUIAutomation`); P6.1/P6.2 Linux F15 text stack + XCB/`xkbcommon` + native Wayland (`xdg-shell`, `wlr-layer-shell`, `fractional-scale`, `text-input-v3`) with live WSLg Weston `xdg-shell` configure + D-Bus AT-SPI2 Lumen probe.
-- **Remaining / unexecuted:** Hardware DRM `dmabuf`/`sync_fd`/`syncobj` swapchain roundtrip (beyond capability check returning `.unsupported` on software Mesa), live wlroots compositor verification for `wlr-layer-shell`/`fractional-scale`/`text-input-v3`/`ext-background-effect-v1` (only `xdg-shell` tested live on WSLg Weston), macOS P7, Windows desktop-session tray/dialog/Mica visual UI, dedicated-HW GPU golden frames beyond WARP/lavapipe/llvmpipe, and human assistive-technology testing (Narrator, NVDA, Magnifier, Voice Access, Orca).
+MIT — see [LICENSE](LICENSE).

@@ -6,10 +6,7 @@ Gate `tools/check.py` green (6 targets x2, reject fixtures, weft + todo_api test
 checklist: ROADMAP "M3 sign-off" (user runs it).
 
 Next:
-1. Phase A audit fixes (ROADMAP "A", `docs/audit-2026-12-11.md` #n): A1 done; A2 done (request Context,
-   health probe ctx, `Host.run_as_service` + systemd notify + SCM stop hint; `m3-platform.md` §3
-   invariant 3). A2 needs cairn A0 merged (std `into_parts` 3-tuple, `run_service_with_options`,
-   `std::os::systemd`). Next A3 -> A5.
+1. Phase A audit fixes (ROADMAP "A", `docs/audit-2026-12-11.md` #n): A1, A2, A6 (`knot`), A8 (`enable_cors`), A9 (`loom`) done. Next A3 -> A5.
 2. Then wait: D14 async handlers start only after std G5.A (async v2) + G5.1 (reworked std server) land.
    No `block_on` stopgap.
 

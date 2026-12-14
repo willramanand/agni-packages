@@ -4,8 +4,8 @@ This guide covers building the `veyl` CLI, authoring and inspecting `.uix` UI fi
 
 ## Prerequisites (Windows)
 
-- **Crux compiler / driver:** `C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/crux.exe` (`cruxc.exe` for single-file builds)
-- **Sibling Rhift checkout:** `packages/rhift` in this monorepo (referenced via `../rhift` in `crux.toml`)
+- **Clynx compiler / driver:** `clynx` (`clynxc` for single-file builds) on `PATH`
+- **Sibling Rhift checkout:** `packages/rhift` in this monorepo (referenced via `../rhift` in `clynx.toml`)
 - **Python 3.13+**, MSVC / LLVM, and Vulkan SDK / `slangc` (for tool tests and shader checks)
 
 On Linux (WSL Ubuntu), you also need `clang`, `libfontconfig1`, `libharfbuzz0b`, `libfreetype6`, `libicu74`, `libxkbcommon0`, `libxcb1`, `libwayland-client0`, and `libdbus-1-3`.
@@ -13,7 +13,7 @@ On Linux (WSL Ubuntu), you also need `clang`, `libfontconfig1`, `libharfbuzz0b`,
 ## 1. Build the `veyl` CLI
 
 ```powershell
-C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/cruxc.exe build `
+clynxc build `
   tools/veyl-cli/main.cx `
   --module-root src `
   -o build/veyl.exe
@@ -88,14 +88,14 @@ build/veyl.exe build veyl.json -o app.uib --meta-dir meta/
 Look at [examples/samples/hello_crux/](../examples/samples/hello_crux/README.md) for a minimal runnable Crux desktop app:
 
 ```powershell
-C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/crux.exe run --offline --release --manifest-path examples/samples/hello_crux/crux.toml
+clynx run --offline --release --manifest-path examples/samples/hello_crux/clynx.toml
 ```
 
 Or launch the built-in multi-design-system GPU showcase:
 
 ```powershell
-C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/crux.exe build --offline --release --manifest-path tools/veyl-showcase/crux.toml
-tools/veyl-showcase/.crux/build/release/veyl_showcase.exe
+clynx build --offline --release --manifest-path tools/veyl-showcase/clynx.toml
+tools/veyl-showcase/.clynx/build/release/veyl_showcase.exe
 ```
 
 Showcase hotkeys (when no text input is focused):

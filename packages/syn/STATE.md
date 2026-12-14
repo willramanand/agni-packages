@@ -22,7 +22,7 @@ Key paths:
 - Dynamic-load pattern: `../veyl/src/platform/linux/text_f15.cx:224`; link libs: cairn `docs/manual/17-c-interop.md:556`
 
 Decisions (doc §8): 2560 B portable value cap; lowercase names; `Interaction.never` default; `get` → `T?`,
-`require` only on DirectorySource; no fallback; no provider interface (`Provider.memory` test double);
+`require` / `require_text` on `Store`, `DirectorySource`, and `Source`; no fallback; `Provider.memory` test double;
 libsecret + Security via `std::dylib`, advapi32 linked; macOS file keychain default.
 
 Gotchas:

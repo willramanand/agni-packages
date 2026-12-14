@@ -1,56 +1,117 @@
-# Rhift
+# rhift
 
-**Rhift** is a thin, zero-overhead GPU hardware abstraction layer written in [Crux](https://github.com/cairn-lang) targeting **Direct3D 12** (Windows), **Vulkan 1.3** (Windows & Linux), and a deterministic headless **Null** backend for testing. It also exports a panic-free **C11 ABI** ([`capi/include/rhift.h`](capi/include/rhift.h)) and header-only **C++20 / C++23 RAII** wrapper ([`capi/include/rhift.hpp`](capi/include/rhift.hpp)).
+Thin, zero-overhead GPU hardware abstraction layer for **Clynx**, targeting **Direct3D 12** (Windows), **Vulkan 1.3** (Windows & Linux), and a deterministic headless **Null** backend for testing. Also exports a panic-free **C11 ABI** ([`capi/include/rhift.h`](capi/include/rhift.h)) and header-only **C++20 / C++23 RAII** wrapper ([`capi/include/rhift.hpp`](capi/include/rhift.hpp)).
+
+Use `rhift` when building custom 2D/3D renderers, compute pipelines, or desktop UI engines (such as `veyl`) that require explicit GPU lifetime control without virtual-dispatch overhead.
 
 ## Key Characteristics
 
-- **Static monomorphization**: Backends implement [`hal::backend::Backend`](src/hal/backend.cx) (`D3d12`, `Vulkan`, `Null`, plus opt-in wrappers `Validated<B>`, `Faulty<B>`, `Profiled<B>`, `Traced<B>`, `Budgeted<B>`) with zero virtual dispatch overhead on hot draw/dispatch loops.
-- **Compile-time safety via Crux linear & borrow types**: `Buffer`, `Texture`, `TextureView`, `Sampler`, pipelines, `CommandList`, and `FrameImage` are `linear` — dropping them without retiring (`retire_*` + fence serial) or calling `.abandon()` fails compilation (`E0208`). Active render/compute passes and acquired swapchain images lock overlapping operations via mutable borrows (`E0202`).
-- **Explicit GPU lifetime control + opt-in conveniences**: Core types never hide synchronization or allocation behind hidden queues. When you want convenience, opt in to [`FrameRing`](src/frame.cx), [`UploadRing`](src/frame.cx) + [`WriteSlice`](src/frame.cx), [`FrameGraph`](src/graph.cx), [`TransferBatch`](src/transfer.cx), [`GpuAllocator`](src/gpu_alloc.cx), [`PipelineCache`](src/cache.cx), and Crux R9 async waits ([`FenceWait`](src/async_wait.cx) / [`PresentWait`](src/async_wait.cx)).
-- **Audited C/C++ FFI**: Every exported `rhift_*` function validates pointers, descriptor `size_bytes`, bounds, and generation-tagged handles, and is verified by `cruxc --deny-panic-from` + a 1,000,000-iteration C ABI fuzzer.
+- **Static monomorphization**: Backends implement [`hal::backend::Backend`](src/hal/backend.cx) (`D3d12`, `Vulkan`, `Null`, plus opt-in decorators `Validated<B>`, `Faulty<B>`, `Profiled<B>`, `Traced<B>`, `Budgeted<B>`) with zero virtual dispatch on hot draw/dispatch loops.
+- **Compile-time resource safety**: `Buffer`, `Texture`, `TextureView`, `Sampler`, pipelines, `CommandList`, and `FrameImage` are `linear` — dropping them without retiring (`retire_*` + fence serial) or calling `.abandon()` fails compilation. Active passes and acquired swapchain images prevent overlapping operations via mutable borrows.
+- **Explicit control + opt-in conveniences**: Core types never hide synchronization or allocation. Opt in to [`FrameRing`](src/frame.cx), [`UploadRing`](src/frame.cx) + [`WriteSlice`](src/frame.cx), [`FrameGraph`](src/graph.cx), [`TransferBatch`](src/transfer.cx), [`GpuAllocator`](src/gpu_alloc.cx), [`PipelineCache`](src/cache.cx), and async waits ([`FenceWait`](src/async_wait.cx) / [`PresentWait`](src/async_wait.cx)).
+- **Audited C/C++ FFI**: Exported `rhift_*` functions validate pointers, descriptor `size_bytes`, bounds, and generation-tagged handles, verified by `clynxc --deny-panic-from` and a 1M-iteration C ABI fuzzer.
 
----
+## Installation
+
+Add `rhift` to your `clynx.toml`:
+
+```toml
+[dependencies]
+rhift = "0.1.0"
+```
+
+Or reference a local checkout:
+
+```toml
+[dependencies]
+rhift = { path = "../clynx-packages/packages/rhift" }
+```
 
 ## Quick Start
 
-### 1. Set Up the Environment (Windows)
+### Adapter Discovery & Backend Selection
 
-```powershell
-$env:CRUX_STDLIB = "C:/repos/cairn/.claude/worktrees/rhift-cc/stdlib"
-$env:PATH = "C:/repos/cairn/.claude/worktrees/rhift-cc/build-release;$env:PATH"
+```clynx
+module main;
+
+import rhift;
+import rhift::Backend;
+import rhift::GpuError;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import rhift::Null;
+import rhift::Preference;
+import rhift::Vulkan;
+import std::io;
+import std::string::StringView;
+
+@target::os("windows")
+import rhift::D3d12;
+
+fn list_adapters<B: Backend>(label: StringView) fails GpuError {
+    let inst = try Instance<B>.create(InstanceDesc {
+        allow_software: true,
+        ..
+    });
+    let adapters = inst.adapters();
+    discard io::println($"[{label}] {adapters.len()} adapter(s)");
+    return ok();
+}
+
+fn main(): i32 {
+    match rhift::pick(Preference.auto) {
+        ok(p) => { discard p; },
+        err(_) => { return 1; },
+    }
+    discard list_adapters<Null>("Null");
+    discard list_adapters<Vulkan>("Vulkan");
+    return 0;
+}
 ```
 
-*(On Linux, see [`tools/check-linux.sh`](tools/check-linux.sh) for `CRUX_LINUX_BIN` and Xvfb usage.)*
-
-### 2. Run the Follow-Along Tutorials
-
-Start with the standalone `rhift_tutorials` package in [`samples/tutorials/`](samples/tutorials/):
+### Run Tutorials & Samples
 
 ```powershell
-# 1. Inspect available backends & hardware/software adapters
-crux build --offline --locked --manifest-path samples/tutorials/crux.toml
-.\samples\tutorials\.crux\build\dev\rhift_tutorials.exe
+# Inspect available backends & adapters
+clynx build --offline --locked --manifest-path samples/tutorials/clynx.toml
+.\samples\tutorials\.clynx\build\dev\rhift_tutorials.exe
 
-# 2. Run all 4 interactive GPU tutorials (Triangle, Compute, FrameGraph, Async)
-crux test --offline --locked --manifest-path samples/tutorials/crux.toml
-```
+# Run interactive GPU tutorials (Triangle, Compute, FrameGraph, Async)
+clynx test --offline --locked --manifest-path samples/tutorials/clynx.toml
 
-### 3. Build & Verify Everything
-
-```powershell
-# Run the full Windows verification suite (bindings, shaders, 19 GPU tests, samples, C11/C++20/C++23 C ABI)
+# Run the full Windows verification suite
 pwsh -NoProfile -File tools/check.ps1 -SkipLinux
 
-# Run the windowed 3D cube & mesh point-light shadow demo (opens a live 800x600 window)
-crux build --offline --locked --manifest-path samples/lit_shadow_3d/crux.toml
-.\samples\lit_shadow_3d\.crux\build\dev\lit_shadow_3d.exe
-
-# Run the windowed/offscreen 3D multi-pass FrameGraph demo
-crux build --offline --locked --manifest-path samples/vortex_demo/crux.toml
-.\samples\vortex_demo\.crux\build\dev\vortex_demo.exe --window
+# Run the windowed 3D lit shadow demo
+clynx build --offline --locked --manifest-path samples/lit_shadow_3d/clynx.toml
+.\samples\lit_shadow_3d\.clynx\build\dev\lit_shadow_3d.exe
 ```
 
----
+## API Quick Reference
+
+### Core GPU & Execution
+
+| Symbol | Purpose |
+|---|---|
+| `Instance<B>` / `InstanceDesc` | Backend entry point and adapter enumeration (`adapters()`) |
+| `Device<B>` / `DeviceCore<B>` / `Queue<B>` | Logical device, linear resource factory/retirement, and command submission |
+| `CommandPool<B>` / `CommandList<B>` / `CommandBatch` | Command recording (`RenderPass`, `ComputePass`, barriers, copies) |
+| `Swapchain<B>` / `FrameImage<B>` / `Acquired<B>` | Presentation surfaces (Win32 HWND/DComp, Linux XCB/Wayland) and dirty-rect present |
+| `Buffer<B>` / `Texture<B>` / `TextureView<B>` / `Sampler<B>` | Linear GPU resources with explicit fence-tracked retirement (`RetireQueue`) |
+| `GraphicsPipeline<B>` / `ComputePipeline<B>` / `MeshPipeline<B>` | Pipeline state objects, `BindGroupLayout<B>`, `BindGroup<B>`, `AccelStruct<B>` |
+| `pick(Preference): Picked` | Selects platform-default backend (`D3d12` on Windows, `Vulkan` on Linux, or `Null`) |
+
+### Opt-In Helpers & Backends
+
+| Symbol | Purpose |
+|---|---|
+| `FrameRing<B>` / `FrameContext<B>` / `UploadRing<B>` / `WriteSlice<T>` | Per-frame ring management and affine staging uploads |
+| `FrameGraph<B>` / `GraphRenderPass` / `GraphComputePass` | Declarative pass scheduling, barrier synthesis, and transient resource aliasing |
+| `GpuAllocator<B>` / `OffsetAllocator` / `TransferBatch<B>` | Sub-allocation over `GpuHeap` and batched staging uploads |
+| `PipelineCache<B>` / `load_cache_file` / `save_cache_file` | SHA-256 verified atomic on-disk pipeline cache |
+| `fence_wait` / `present_wait` / `visibility_wait` | Async GPU completion waits (`FenceWait`, `PresentWait`, `VisibilityWait`) |
+| Backends & Decorators | `D3d12` (Windows), `Vulkan`, `Null`, `Validated<B>`, `Faulty<B>`, `Profiled<B>`, `Traced<B>`, `Budgeted<B>` |
+| Errors | `GpuError`, `GraphError`, `InvalidKind`, `LostReason`, `NativeError` |
 
 ## Learning Path
 
@@ -59,22 +120,22 @@ Follow the guides in order alongside the runnable tutorials in [`samples/tutoria
 | Guide | Topic | Companion Example |
 |---|---|---|
 | [01. Getting Started](docs/guide/01-getting-started.md) | Package setup, instances, adapters, devices, capability tokens, linear resource retirement | [`samples/tutorials/src/main.cx`](samples/tutorials/src/main.cx) |
-| [02. Graphics & Compute](docs/guide/02-graphics-and-compute.md) | Render passes, push constants, bind groups, compute dispatches, `const fn` vertex layouts | [`01_hello_triangle.cx`](samples/tutorials/tests/01_hello_triangle.cx), [`02_compute_buffer.cx`](samples/tutorials/tests/02_compute_buffer.cx) |
-| [03. Frames, Swapchains & Async](docs/guide/03-frames-swapchains-and-async.md) | `FrameRing` + `WriteSlice`, swapchain resize/occlusion/dirty rects, Crux R9 `await fence_wait` / `present_wait` | [`04_async_frame_loop.cx`](samples/tutorials/tests/04_async_frame_loop.cx), [`tests/swapchain_render.cx`](tests/swapchain_render.cx) |
-| [04. FrameGraph & Opt-In Helpers](docs/guide/04-frame-graph-and-helpers.md) | `FrameGraph`, `TransferBatch`, `GpuAllocator`, `PipelineCache`, HAL decorators (`Validated`, `Faulty`, `Profiled`, `Traced`, `Budgeted`) | [`03_frame_graph_and_uploads.cx`](samples/tutorials/tests/03_frame_graph_and_uploads.cx), [`samples/vortex_demo/src/main.cx`](samples/vortex_demo/src/main.cx) |
-| [05. Shaders, C11/C++ & Debugging](docs/guide/05-shaders-c-cpp-and-debugging.md) | Slang workflow & reflection, `rhift.h` (C11) & `rhift.hpp` (C++20/23), validation & crash diagnostics | [`capi/tests/test_c11.c`](capi/tests/test_c11.c), [`capi/tests/test_cpp.cpp`](capi/tests/test_cpp.cpp) |
-| [06. 3D Lighting, Shadows & Camera](docs/guide/06-3d-lighting-shadows-and-camera.md) | Live windowed 3D cube & crystal mesh, moving point light, `d32_float` 3x3 PCF shadow mapping, orbiting camera & resize | [`samples/lit_shadow_3d/src/main.cx`](samples/lit_shadow_3d/src/main.cx), [`shaders/lit_shadow.slang`](shaders/lit_shadow.slang) |
-
----
+| [02. Graphics & Compute](docs/guide/02-graphics-and-compute.md) | Render passes, push constants, bind groups, compute dispatches, vertex layouts | [`01_hello_triangle.cx`](samples/tutorials/tests/01_hello_triangle.cx), [`02_compute_buffer.cx`](samples/tutorials/tests/02_compute_buffer.cx) |
+| [03. Frames, Swapchains & Async](docs/guide/03-frames-swapchains-and-async.md) | `FrameRing` + `WriteSlice`, swapchain resize/occlusion/dirty rects, async waits | [`04_async_frame_loop.cx`](samples/tutorials/tests/04_async_frame_loop.cx), [`tests/swapchain_render.cx`](tests/swapchain_render.cx) |
+| [04. FrameGraph & Opt-In Helpers](docs/guide/04-frame-graph-and-helpers.md) | `FrameGraph`, `TransferBatch`, `GpuAllocator`, `PipelineCache`, HAL decorators | [`03_frame_graph_and_uploads.cx`](samples/tutorials/tests/03_frame_graph_and_uploads.cx), [`samples/vortex_demo/src/main.cx`](samples/vortex_demo/src/main.cx) |
+| [05. Shaders, C11/C++ & Debugging](docs/guide/05-shaders-c-cpp-and-debugging.md) | Slang workflow & reflection, `rhift.h` (C11) & `rhift.hpp` (C++20/23), validation & diagnostics | [`capi/tests/test_c11.c`](capi/tests/test_c11.c), [`capi/tests/test_cpp.cpp`](capi/tests/test_cpp.cpp) |
+| [06. 3D Lighting, Shadows & Camera](docs/guide/06-3d-lighting-shadows-and-camera.md) | Windowed 3D cube & mesh, moving point light, `d32_float` PCF shadow mapping, orbiting camera | [`samples/lit_shadow_3d/src/main.cx`](samples/lit_shadow_3d/src/main.cx), [`shaders/lit_shadow.slang`](shaders/lit_shadow.slang) |
 
 ## Repository Layout
 
-- [`src/`](src/) — Core Crux library (`lib.cx`, [`core.cx`](src/core.cx) + [`src/core/`](src/core/), [`types.cx`](src/types.cx) + [`src/types/`](src/types/), [`graph.cx`](src/graph.cx) + [`src/graph/`](src/graph/), `error.cx`, `frame.cx`, `transfer.cx`, `gpu_alloc.cx`, `cache.cx`, `async_wait.cx`, `retire.cx`, `slot_table.cx`, and [`src/hal/`](src/hal/) with modular [`null_backend/`](src/hal/null_backend/), [`d3d12/`](src/hal/d3d12/), [`vulkan/`](src/hal/vulkan/), and split decorator wrappers).
-- [`shaders/`](shaders/) — Precompiled Slang DXIL/SPIR-V shaders (`out/`), Crux reflection modules (`src/gen_*.cx`), and lockfile (`shaders.lock.json`).
-- [`bindings/`](bindings/) — Generated `rhift_d3d12` (`bind-c --com`) and `rhift_vulkan` bindings plus COM overlay TOML.
-- [`samples/`](samples/) — Runnable samples: [`tutorials/`](samples/tutorials/), [`lit_shadow_3d/`](samples/lit_shadow_3d/), [`consumer_smoke/`](samples/consumer_smoke/), [`triangle/`](samples/triangle/), [`vortex_demo/`](samples/vortex_demo/), and windowing/golden helpers in [`common/`](samples/common/).
-- [`capi/`](capi/) — Shared library (`rhift.dll` / `librhift.so`), modular C ABI implementation ([`capi/src/`](capi/src/): `lib.cx`, `registry.cx`, `generic_state.cx`, `slots.cx`, `ops_*.cx`, `types.cx`, `d3d12_*.cx`), C11 header (`include/rhift.h`), C++20/23 RAII header (`include/rhift.hpp`), panic allowlist, and C/C++/fuzz tests.
-- [`tests/`](tests/) — Integration tests across Null, D3D12 (WARP + HW), and Vulkan 1.3, plus compile-fail fixtures in [`tests/reject/`](tests/reject/).
-- [`tools/`](tools/) — Verification scripts (`check.ps1`, `check-linux.sh`), shader compiler (`compile-shaders.py`), bindings generator (`gen-bindings.py`), and benchmarks (`bench.py`).
-- [`docs/architecture/rhift-design.md`](docs/architecture/rhift-design.md) — Architecture specification; [`docs/crux-friction.md`](docs/crux-friction.md) — Crux compiler feedback & active workarounds.
-- Archived C3 reference implementation preserved in git history at tag `c3-final` (live shader pins migrated to [`shaders/dependencies.json`](shaders/dependencies.json)).
+- [`src/`](src/) — Core Clynx library (`lib.cx`, `core/`, `types/`, `graph/`, `hal/{null_backend,d3d12,vulkan}/`, `frame.cx`, `transfer.cx`, `gpu_alloc.cx`, `cache.cx`, `async_wait.cx`, `retire.cx`).
+- [`shaders/`](shaders/) — Precompiled Slang DXIL/SPIR-V shaders (`out/`), Clynx reflection modules (`src/gen_*.cx`), and lockfile (`shaders.lock.json`).
+- [`bindings/`](bindings/) — Generated `rhift_d3d12` (`bind-c --com`) and `rhift_vulkan` bindings.
+- [`samples/`](samples/) — Runnable samples (`tutorials/`, `lit_shadow_3d/`, `consumer_smoke/`, `triangle/`, `vortex_demo/`).
+- [`capi/`](capi/) — Shared library (`rhift.dll` / `librhift.so`), C11 header (`include/rhift.h`), C++20/23 RAII header (`include/rhift.hpp`), and C/C++/fuzz tests.
+- [`tests/`](tests/) — Integration tests across Null, D3D12, and Vulkan 1.3, plus compile-fail fixtures (`tests/reject/`).
+- [`docs/architecture/rhift-design.md`](docs/architecture/rhift-design.md) — Architecture specification.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

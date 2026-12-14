@@ -88,22 +88,9 @@ Manual (user, from `samples/todo_api`, `clynx run`):
 - [ ] A4 weft vocab: StringView helpers (#21), SystemTime (#17), std Duration/Secret (#16, #22), std http types / cookie jar (#18, #20)
 - [ ] A5 design: DescribeResponse (#24), ws borrows/logger + same-origin default (#25, #2), trusted proxy (#27), raw_json (#28), docs escape/CSP (#9)
 - [ ] A7 Range planner → std conditional (pending cairn): weft `plan_ranges` / `if_range_allows` switch to the std multi-range planner + If-Range helper in `std::http::conditional` once it lands
-- [ ] A8 CORS registration hook: no HostBuilder / App CORS hook exists, so `CorsConfig.validate()` is manual (doc says call at startup); add `HostBuilder.cors(cfg)` that validates -> ConfigError
-- [ ] A9 Extract config + DI + host → own package `loom` (user 2026-12-11: loom = DI / config / host;
-      CLI package = `cord`). After A5, before D14. Inject by default (drop per-field `@di::Inject`), borrowed `&T` injection
-      into `ref struct` controllers / filters (spike), eager validation, soundness review of `unsafe Share / Transfer`
-      on ServiceProvider, lazy scopes, primitive-impl boilerplate (~25 `inject_dep_type_id` impls) → blanket impl
-      or std gap row. DI opt-in: weft app without DI must build + run (test).
-      Registration ergonomics (user 2026-12-11, todo_api `main` too verbose): no overloading → ~20 names today
-      (lifetime × instance / shared / copy / auto / factory × err / try). Target: chain on `hb.services()`;
-      per lifetime `singleton(x)` (value or `AtomicShared` via a `ServiceSource` interface, T inferred) /
-      `singleton_with(factory)` / `scoped<T>()` / `transient<T>()` (auto = default); `try_` → `.if_absent()`.
-      `configure<T>()` always validates (drop `_validated`; default no-op validate). App name + version set once
-      (`hb.app_info`) → ops + openapi read it. Configs = chainable `with_*` (OpsConfig like OpenApiConfig), or
-      bound from `[ops]` / `[openapi]`. Auth from config (`[auth.api_keys]` key + principal + roles) → no
-      `early_settings` pre-read. Ready checks resolve services (`ready_check<TodoRepoState>(name, fn(repo, ctx))`)
-      → no store clone + capture. Sweep weft samples / tests / docs.
-- [x] A6 JOSE home (#23): stays in weft `auth.cx` now; moves to `knot` right after warp completes (user 2026-12-11)
+- [x] A8 CORS registration hook: `HostBuilder.enable_cors(cfg)` and `middleware::install_cors(&mut app, cfg)` validate `CorsConfig` at build/install time -> `ConfigError`
+- [x] A9 Extract config + DI + host → own package `loom` (implemented in `packages/loom`; `weft` depends on `loom` and bridges `loom::HealthRegistry` via `use_loom_health` and `LoomError`/`HostedService` re-exports). Remaining weft-side DI/config ergonomics follow-ups tracked separately.
+- [x] A6 JOSE home (#23): extracted to `packages/knot`; `weft::auth` delegates JWT/JWS/JWKS verification to `knot`
 
 ## M4 — Later
 - [ ] D13 Views

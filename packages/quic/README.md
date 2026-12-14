@@ -1,0 +1,100 @@
+# quic
+
+QUIC v1 (RFC 9000 / 9001 / 9221) transport engine and UDP endpoint for Clynx, powered by vendored `ngtcp2` and `aws-lc` (TLS 1.3).
+
+Provides both:
+- **Sans-I/O `Engine`**: deterministic packet processing, stream/datagram multiplexing, timers, and connection migration with zero socket assumptions.
+- **UDP `Endpoint`**: ready-to-use client/server socket loop with `Poller` integration, async `Endpoint.next()` (`task::Operation`), and multi-core `split` sharding via `ShardRouter`.
+
+Use `quic` to build custom QUIC protocols, multiplexed RPC/game transports, or as the transport foundation for `http3`.
+
+## Installation
+
+Add `quic` to your `clynx.toml`:
+
+```toml
+[dependencies]
+quic = "0.1.0"
+```
+
+Or reference a local checkout:
+
+```toml
+[dependencies]
+quic = { path = "../clynx-packages/packages/quic" }
+```
+
+## Quick Start
+
+### Server & Client Config with Self-Signed TLS 1.3 + Certificate Pinning
+
+```clynx
+module main;
+
+import quic;
+import std::net::addr as net;
+import std::string::StringView;
+import std::time::duration::Duration;
+
+fn setup_endpoints() fails quic::QuicError {
+    let names: StringView[1] = ["127.0.0.1"];
+    let identity = try quic::Identity.self_signed(&names[..], Duration.from_secs(86400));
+    let cert_hash = identity.cert_hash();
+
+    let alpn: StringView[1] = ["my-proto"];
+    let server_cfg = try quic::ServerConfig.new(move identity, &alpn[..]);
+    let client_cfg = try quic::ClientConfig.new(quic::Trust.pinned_one(cert_hash), &alpn[..]);
+
+    var server = try quic::Endpoint.server(net::SocketAddr.v4(127, 0, 0, 1, 0), move server_cfg);
+    var client = try quic::Endpoint.client(net::SocketAddr.v4(127, 0, 0, 1, 0), move client_cfg);
+
+    let server_addr = try server.local_addr();
+    discard server_addr;
+    discard client;
+    return ok();
+}
+```
+
+### Transport Limits, Stream IDs, and Transmit Buffers
+
+```clynx
+import quic;
+
+fn inspect_types(): bool {
+    let limits = quic::TransportLimits.default();
+    let sid = quic::StreamId.from_raw(4);
+    let tx = quic::Transmit.new();
+    return limits.max_connections == 1024
+        && sid.is_bidi()
+        && sid.is_client_initiated()
+        && tx.payload.is_empty();
+}
+```
+
+## API Quick Reference
+
+### Transport & Socket Layer
+
+| Symbol | Purpose |
+|---|---|
+| `Endpoint` | UDP-backed QUIC endpoint: `server`, `client`, `bind`, `local_addr`, `engine`, `pump`, `pump_once`, `pump_with`, `pump_with_limit`, `register`, `next` (async `NextEvent`), `split`, `demux`, `demux_ctx` |
+| `Engine` | Sans-I/O QUIC state machine: `server`, `client`, `connect`, `handle_datagram`, `poll_transmit`, `poll_event`, `next_timeout`, `open_bidi_stream`, `open_uni_stream`, `read`, `write`, `stream_finished`, `reset_stream`, `stop_sending`, `send_datagram`, `recv_datagram`, `migrate`, `close`, `split`, `router` |
+| `ShardRouter` | Stateless CID-based datagram router (`single`, `count`, `route`, `first_flight_key`) |
+| `NextEvent` / `NextOutcome` | Async `task::Operation` returned by `Endpoint.next()` |
+| `Transmit` | Outbound UDP datagram / GSO-coalesced batch (`to`, `ecn`, `segment_size`, `payload`) |
+| `TransportLimits` | Connection, stream, flow-control, idle/handshake timeout, and datagram limits (`TransportLimits.default()`) |
+
+### TLS 1.3 & Identifiers
+
+| Symbol | Purpose |
+|---|---|
+| `Identity` | P-256 TLS 1.3 keypair + X.509 cert (`self_signed`, `from_der`, `from_pem`, `cert_hash`, `cert_der`, `cert_pem`, `key_der`, `key_pem`); scrubs private key on drop |
+| `Trust` | Certificate verification policy (e.g. `Trust.pinned_one(sha256)`) |
+| `ServerConfig` / `ClientConfig` | TLS + ALPN configuration (`ServerConfig.new`, `ClientConfig.new`) |
+| `ConnId` / `StreamId` | Generation-tagged connection handle and RFC 9000 stream ID (`from_raw`, `is_bidi`, `is_uni`, `is_client_initiated`, `is_server_initiated`) |
+| `Event` / `CloseReason` | Connection lifecycle & stream/datagram events (`connected`, `incoming`, `stream_opened`, `readable`, `writable`, `stream_reset`, `stop_sending`, `datagram`, `datagram_lost`, `closed`) |
+| `QuicError` / `ErrorKind` | Error struct (`kind`, `code`, `new`, `with_code`, `from_io`, `description`) |
+
+## License
+
+MIT — see [LICENSE](LICENSE).
