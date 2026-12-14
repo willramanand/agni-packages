@@ -1,0 +1,1056 @@
+/// Cross-platform OS services for Windows and Linux, plus an in-memory `HeadlessPlatform` test double.
+module platform;
+
+import error::SeamError;
+import error::SeamErrorKind;
+import std::collection::ArrayList;
+import std::env;
+import std::fs;
+import std::io::stream::Write;
+import std::memory;
+import std::path::Path;
+import std::path::PathView;
+import std::process::Command;
+import std::process::Stdio;
+import std::process::find_program;
+import std::string::String;
+import std::string::StringView;
+import std::string::ascii;
+
+@target::os("windows")
+import std::dylib::Library;
+@target::os("windows")
+import std::string::utf16;
+@target::os("windows")
+import veyl::query_os_preferences;
+
+// ============================================================================
+// App ID Sanitization & Standard App Directories (AppData / XDG)
+// ============================================================================
+
+/// Sanitizes an application identifier into a single safe directory name without path traversal.
+pub fn sanitize_app_id(raw: StringView): String {
+    let bytes = raw.bytes();
+    var out = String.new();
+    var prev_dot = false;
+    var prev_underscore = false;
+
+    for (var i: usize = 0; i < bytes.len(); i += 1) {
+        if (out.len() >= 128) {
+            break;
+        }
+        let b = bytes[i];
+        if (b == 0 || b < 32 || b == 127) {
+            continue;
+        }
+        let is_alnum = (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9');
+        if (is_alnum || b == b'-') {
+            out.push_byte(b);
+            prev_dot = false;
+            prev_underscore = false;
+        } else if (b == b'.') {
+            // Disallow leading dots and consecutive dots (`..` traversal).
+            if (!out.is_empty() && !prev_dot) {
+                out.push_byte(b'.');
+                prev_dot = true;
+                prev_underscore = false;
+            }
+        } else if (b == b'_' || b == b'/' || b == b'\\' || b == b':' || b == b' ') {
+            if (!out.is_empty() && !prev_underscore) {
+                out.push_byte(b'_');
+                prev_underscore = true;
+                prev_dot = false;
+            }
+        }
+    }
+
+    // Strip any trailing dots or underscores.
+    while (!out.is_empty()) {
+        let len = out.len();
+        let last = out.view().bytes()[len - 1];
+        if (last == b'.' || last == b'_') {
+            out.truncate(len - 1);
+        } else {
+            break;
+        }
+    }
+    return move out;
+}
+
+fn join_dir(base: StringView, sep: u8, child: StringView): String {
+    var out = String.from(base);
+    let bs = base.bytes();
+    if (!bs.is_empty() && bs[bs.len() - 1] != b'/' && bs[bs.len() - 1] != b'\\') {
+        out.push_byte(sep);
+    }
+    out.push_str(child);
+    return move out;
+}
+
+fn non_empty_view(s: &(String?)): StringView? {
+    if let v = s {
+        if (!v.is_empty()) {
+            return v.view();
+        }
+    }
+    return null;
+}
+
+fn env_var_nonempty(name: StringView): String? {
+    match env::var_str(name) {
+        ok(v) => {
+            if let s = move v {
+                if (!s.is_empty()) {
+                    return move s;
+                }
+            }
+        },
+        err(_) => {},
+    };
+    return null;
+}
+
+/// Standard per-application config, data, and cache directories.
+pub struct AppDirs {
+    pub config_dir: String;
+    pub data_dir: String;
+    pub cache_dir: String;
+}
+
+/// Clones `AppDirs`.
+pub fn AppDirs.clone(self: &AppDirs): AppDirs {
+    return {
+        config_dir: String.from(self.config_dir.view()),
+        data_dir: String.from(self.data_dir.view()),
+        cache_dir: String.from(self.cache_dir.view()),
+    };
+}
+
+/// Resolves Windows `%APPDATA%` / `%LOCALAPPDATA%` directories from explicit env values.
+pub fn AppDirs.resolve_windows_with_env(
+    app_id: StringView,
+    appdata: StringView?,
+    localappdata: StringView?,
+    userprofile: StringView?,
+): AppDirs fails SeamError {
+    let safe = sanitize_app_id(app_id);
+    if (safe.is_empty()) {
+        return err(SeamError.invalid_config("app_id is empty or invalid after sanitization"));
+    }
+
+    var roaming_root = String.new();
+    if let ad = appdata {
+        if (!ad.bytes().is_empty()) {
+            roaming_root = String.from(ad);
+        }
+    }
+    var local_root = String.new();
+    if let lad = localappdata {
+        if (!lad.bytes().is_empty()) {
+            local_root = String.from(lad);
+        }
+    }
+    if (roaming_root.is_empty() || local_root.is_empty()) {
+        if let up = userprofile {
+            if (!up.bytes().is_empty()) {
+                if (roaming_root.is_empty()) {
+                    roaming_root = join_dir(up, b'\\', "AppData\\Roaming");
+                }
+                if (local_root.is_empty()) {
+                    local_root = join_dir(up, b'\\', "AppData\\Local");
+                }
+            }
+        }
+    }
+    if (roaming_root.is_empty() || local_root.is_empty()) {
+        return err(SeamError.new(.platform_unavailable, "APPDATA/LOCALAPPDATA/USERPROFILE not set"));
+    }
+
+    let cfg = join_dir(roaming_root.view(), b'\\', safe.view());
+    let app_local = join_dir(local_root.view(), b'\\', safe.view());
+    let data = join_dir(app_local.view(), b'\\', "data");
+    let cache = join_dir(app_local.view(), b'\\', "cache");
+    return ok(AppDirs {
+        config_dir: move cfg,
+        data_dir: move data,
+        cache_dir: move cache,
+    });
+}
+
+/// Resolves XDG Base Directory paths (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`)
+/// with `~/.config`, `~/.local/share`, `~/.cache` fallbacks.
+pub fn AppDirs.resolve_linux_with_env(
+    app_id: StringView,
+    xdg_config: StringView?,
+    xdg_data: StringView?,
+    xdg_cache: StringView?,
+    home: StringView?,
+): AppDirs fails SeamError {
+    let safe = sanitize_app_id(app_id);
+    if (safe.is_empty()) {
+        return err(SeamError.invalid_config("app_id is empty or invalid after sanitization"));
+    }
+
+    var cfg_base = String.new();
+    if let xc = xdg_config {
+        if (!xc.bytes().is_empty()) {
+            cfg_base = String.from(xc);
+        }
+    }
+    var data_base = String.new();
+    if let xd = xdg_data {
+        if (!xd.bytes().is_empty()) {
+            data_base = String.from(xd);
+        }
+    }
+    var cache_base = String.new();
+    if let xca = xdg_cache {
+        if (!xca.bytes().is_empty()) {
+            cache_base = String.from(xca);
+        }
+    }
+
+    if (cfg_base.is_empty() || data_base.is_empty() || cache_base.is_empty()) {
+        if let hm = home {
+            if (!hm.bytes().is_empty()) {
+                if (cfg_base.is_empty()) {
+                    cfg_base = join_dir(hm, b'/', ".config");
+                }
+                if (data_base.is_empty()) {
+                    data_base = join_dir(hm, b'/', ".local/share");
+                }
+                if (cache_base.is_empty()) {
+                    cache_base = join_dir(hm, b'/', ".cache");
+                }
+            }
+        }
+    }
+
+    if (cfg_base.is_empty() || data_base.is_empty() || cache_base.is_empty()) {
+        return err(SeamError.new(.platform_unavailable, "XDG base dirs and HOME are unset"));
+    }
+
+    return ok(AppDirs {
+        config_dir: join_dir(cfg_base.view(), b'/', safe.view()),
+        data_dir: join_dir(data_base.view(), b'/', safe.view()),
+        cache_dir: join_dir(cache_base.view(), b'/', safe.view()),
+    });
+}
+
+/// Resolves platform standard directories for `app_id` using live OS environment variables.
+@target::os("windows")
+pub fn AppDirs.resolve(app_id: StringView): AppDirs fails SeamError {
+    let appdata = env_var_nonempty("APPDATA");
+    let localappdata = env_var_nonempty("LOCALAPPDATA");
+    let userprofile = env_var_nonempty("USERPROFILE");
+    return AppDirs.resolve_windows_with_env(
+        app_id,
+        non_empty_view(&appdata),
+        non_empty_view(&localappdata),
+        non_empty_view(&userprofile),
+    );
+}
+
+/// Resolves platform standard directories for `app_id` using live OS environment variables.
+@target::os("linux")
+pub fn AppDirs.resolve(app_id: StringView): AppDirs fails SeamError {
+    let xdg_cfg = env_var_nonempty("XDG_CONFIG_HOME");
+    let xdg_data = env_var_nonempty("XDG_DATA_HOME");
+    let xdg_cache = env_var_nonempty("XDG_CACHE_HOME");
+    let home = env_var_nonempty("HOME");
+    return AppDirs.resolve_linux_with_env(
+        app_id,
+        non_empty_view(&xdg_cfg),
+        non_empty_view(&xdg_data),
+        non_empty_view(&xdg_cache),
+        non_empty_view(&home),
+    );
+}
+
+/// Ensures `config_dir`, `data_dir`, and `cache_dir` exist on disk.
+pub fn AppDirs.ensure_all(self: &AppDirs) fails SeamError {
+    match fs::create_dir_all(PathView.new(self.config_dir.view())) {
+        ok() => {},
+        err(e) => { return err(SeamError.storage_io(e.description())); },
+    };
+    match fs::create_dir_all(PathView.new(self.data_dir.view())) {
+        ok() => {},
+        err(e) => { return err(SeamError.storage_io(e.description())); },
+    };
+    match fs::create_dir_all(PathView.new(self.cache_dir.view())) {
+        ok() => {},
+        err(e) => { return err(SeamError.storage_io(e.description())); },
+    };
+    return ok();
+}
+
+// ============================================================================
+// System Dark-Mode Detection (Win32 Personalize / Linux GTK+COLORFGBG+Portal)
+// ============================================================================
+
+fn sv_contains_ci(haystack: StringView, needle: StringView): bool {
+    let hb = haystack.bytes();
+    let nb = needle.bytes();
+    if (nb.is_empty()) {
+        return true;
+    }
+    if (hb.len() < nb.len()) {
+        return false;
+    }
+    let limit = hb.len() - nb.len();
+    for (var i: usize = 0; i <= limit; i += 1) {
+        var matched = true;
+        for (var j: usize = 0; j < nb.len(); j += 1) {
+            if (hb[i + j].to_ascii_lowercase() != nb[j].to_ascii_lowercase()) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn parse_colorfgbg_is_dark(val: StringView): bool? {
+    let b = val.bytes();
+    if (b.is_empty()) {
+        return null;
+    }
+    // Format is typically `fg;bg` or `fg;idx;bg`; inspect the last `;`-separated number.
+    var start: usize = 0;
+    for (var i: usize = 0; i < b.len(); i += 1) {
+        if (b[i] == b';') {
+            start = i + 1;
+        }
+    }
+    if (start >= b.len()) {
+        return null;
+    }
+    var bg: i32 = 0;
+    var digits: usize = 0;
+    for (var i: usize = start; i < b.len(); i += 1) {
+        let ch = b[i];
+        if (ch >= b'0' && ch <= b'9') {
+            if (digits >= 6) {
+                return null;
+            }
+            bg = bg * 10 + ((ch - b'0') as i32);
+            digits += 1;
+        } else if (ch == b' ' || ch == b'\t') {
+            break;
+        } else {
+            return null;
+        }
+    }
+    if (digits == 0) {
+        return null;
+    }
+    // ANSI terminal background indices 0..6 and 8 are dark; 7 and 9..15 are light.
+    return (bg >= 0 && bg <= 6) || bg == 8;
+}
+
+/// Evaluates Linux dark-mode preference from `GTK_THEME`, `COLORFGBG`, and portal/override env values.
+pub fn detect_linux_dark_mode_from_env(
+    gtk_theme: StringView?,
+    colorfgbg: StringView?,
+    portal_pref: StringView?,
+): bool {
+    if let p = portal_pref {
+        if (sv_contains_ci(p, "prefer-dark") || sv_contains_ci(p, "dark")) {
+            return true;
+        }
+        if (sv_contains_ci(p, "prefer-light") || sv_contains_ci(p, "light")) {
+            return false;
+        }
+    }
+    if let gt = gtk_theme {
+        if (sv_contains_ci(gt, ":dark") || sv_contains_ci(gt, "-dark")) {
+            return true;
+        }
+        if (sv_contains_ci(gt, ":light") || sv_contains_ci(gt, "-light")) {
+            return false;
+        }
+    }
+    if let cfg = colorfgbg {
+        if let dark = parse_colorfgbg_is_dark(cfg) {
+            return dark;
+        }
+    }
+    return false;
+}
+
+/// Detects whether the current OS session prefers dark mode.
+@target::os("windows")
+pub fn detect_system_dark_mode(): bool {
+    return query_os_preferences().dark_mode;
+}
+
+/// Detects whether the current OS session prefers dark mode via Linux env & GTK settings.
+@target::os("linux")
+pub fn detect_system_dark_mode(): bool {
+    let portal = env_var_nonempty("ADW_DEBUG_COLOR_SCHEME");
+    let xdg_pref = env_var_nonempty("XDG_THEME_PREFERENCE");
+    let gtk_theme = env_var_nonempty("GTK_THEME");
+    let colorfgbg = env_var_nonempty("COLORFGBG");
+
+    var p_view: StringView? = non_empty_view(&portal);
+    if (p_view == null) {
+        p_view = non_empty_view(&xdg_pref);
+    }
+    if (p_view != null || gtk_theme != null || colorfgbg != null) {
+        return detect_linux_dark_mode_from_env(
+            non_empty_view(&gtk_theme),
+            non_empty_view(&colorfgbg),
+            p_view,
+        );
+    }
+
+    // Fallback: inspect `$XDG_CONFIG_HOME/gtk-3.0/settings.ini` or `$HOME/.config/gtk-3.0/settings.ini`.
+    var ini_path = String.new();
+    if let xc = env_var_nonempty("XDG_CONFIG_HOME") {
+        ini_path = join_dir(xc.view(), b'/', "gtk-3.0/settings.ini");
+    } else if let hm = env_var_nonempty("HOME") {
+        ini_path = join_dir(hm.view(), b'/', ".config/gtk-3.0/settings.ini");
+    }
+    if (!ini_path.is_empty()) {
+        match fs::read_to_string(PathView.new(ini_path.view())) {
+            ok(text) => {
+                if (sv_contains_ci(text.view(), "gtk-application-prefer-dark-theme=1")
+                    || sv_contains_ci(text.view(), "gtk-application-prefer-dark-theme=true")) {
+                    return true;
+                }
+            },
+            err(_) => {},
+        };
+    }
+    return false;
+}
+
+// ============================================================================
+// Safe URL Validation & Opener (`http://`, `https://`, `mailto:` only)
+// ============================================================================
+
+fn starts_with_ci(s: StringView, prefix: StringView): bool {
+    let sb = s.bytes();
+    let pb = prefix.bytes();
+    if (sb.len() < pb.len()) {
+        return false;
+    }
+    for (var i: usize = 0; i < pb.len(); i += 1) {
+        if (sb[i].to_ascii_lowercase() != pb[i].to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Validates that `url` uses `http://`, `https://`, or `mailto:` and contains no control/shell-injection characters.
+pub fn validate_open_url(url: StringView) fails SeamError {
+    let bytes = url.bytes();
+    if (bytes.is_empty() || bytes.len() > 4096) {
+        return err(SeamError.invalid_config("url must be between 1 and 4096 bytes"));
+    }
+    for (var i: usize = 0; i < bytes.len(); i += 1) {
+        let c = bytes[i];
+        // Reject NUL, ASCII control characters, whitespace, quotes, backticks, pipes, semicolons, redirects, backslashes.
+        if (c <= 32 || c == 127 || c == b'"' || c == b'\'' || c == b'`' || c == b';'
+            || c == b'|' || c == b'<' || c == b'>' || c == b'$' || c == b'\\') {
+            return err(SeamError.invalid_config("url contains disallowed control or shell character"));
+        }
+    }
+    let is_http = starts_with_ci(url, "http://");
+    let is_https = starts_with_ci(url, "https://");
+    let is_mailto = starts_with_ci(url, "mailto:");
+    if (!is_http && !is_https && !is_mailto) {
+        return err(SeamError.invalid_config("only http://, https://, and mailto: URLs are permitted"));
+    }
+    if (is_http || is_https) {
+        let prefix_len: usize = if (is_https) { 8 } else { 7 };
+        if (bytes.len() <= prefix_len) {
+            return err(SeamError.invalid_config("http/https url missing host"));
+        }
+        let first = bytes[prefix_len];
+        if (first == b'/' || first == b'?' || first == b'#' || first == b':') {
+            return err(SeamError.invalid_config("http/https url missing host"));
+        }
+    } else {
+        // mailto: requires a non-empty local@domain address before optional `?`.
+        var at_pos: usize? = null;
+        for (var i: usize = 7; i < bytes.len(); i += 1) {
+            if (bytes[i] == b'?') {
+                break;
+            }
+            if (bytes[i] == b'@') {
+                at_pos = i;
+                break;
+            }
+        }
+        if let at = at_pos {
+            if (at <= 7 || at + 1 >= bytes.len() || bytes[at + 1] == b'?') {
+                return err(SeamError.invalid_config("mailto url has invalid address"));
+            }
+        } else {
+            return err(SeamError.invalid_config("mailto url missing '@' address"));
+        }
+    }
+    return ok();
+}
+
+@target::os("windows")
+type FnShellExecuteW = extern C fn(
+    void*?,
+    const u16*,
+    const u16*,
+    (const u16*)?,
+    (const u16*)?,
+    i32,
+): usize;
+
+/// Opens a validated `http://`, `https://`, or `mailto:` URL in the OS default handler without shell execution.
+@target::os("windows")
+pub fn open_url(url: StringView) fails SeamError {
+    try validate_open_url(url);
+    var sh_opt: Library? = null;
+    unsafe {
+        match Library.open("shell32.dll") {
+            ok(l) => { sh_opt = move l; },
+            err(_) => {},
+        };
+    }
+    if let sh = move sh_opt {
+        var exec_opt: FnShellExecuteW? = null;
+        unsafe {
+            match sh.symbol<FnShellExecuteW>("ShellExecuteW") {
+                ok(s) => { exec_opt = s.get(); },
+                err(_) => {},
+            };
+        }
+        if let exec_fn = exec_opt {
+            let verb_w = match utf16::to_wide_nul("open".bytes()) {
+                ok(v) => move v,
+                err(_) => { return err(SeamError.invalid_config("invalid UTF-8 verb")); },
+            };
+            let url_w = match utf16::to_wide_nul(url.bytes()) {
+                ok(v) => move v,
+                err(_) => { return err(SeamError.invalid_config("invalid UTF-8 url")); },
+            };
+            var rc: usize = 0;
+            unsafe {
+                rc = exec_fn(
+                    null,
+                    verb_w.as_slice().as_ptr(),
+                    url_w.as_slice().as_ptr(),
+                    null,
+                    null,
+                    1, // SW_SHOWNORMAL
+                );
+            }
+            if (rc <= 32) {
+                return err(SeamError.new(.platform_unavailable, "ShellExecuteW failed to launch URL"));
+            }
+            return ok();
+        }
+        return err(SeamError.new(.platform_unavailable, "ShellExecuteW symbol missing"));
+    }
+    return err(SeamError.new(.platform_unavailable, "failed to load shell32.dll"));
+}
+
+/// Opens a validated `http://`, `https://`, or `mailto:` URL via `xdg-open` without shell execution.
+@target::os("linux")
+pub fn open_url(url: StringView) fails SeamError {
+    try validate_open_url(url);
+    var prog_opt: Path? = null;
+    match find_program("xdg-open") {
+        ok(p) => { prog_opt = move p; },
+        err(e) => { return err(SeamError.new(.platform_unavailable, e.description())); },
+    };
+    if let prog = move prog_opt {
+        match Command.new(&prog).arg(url).stdin(.null_io).stdout(.null_io).stderr(.null_io).start() {
+            ok(_child) => { return ok(); },
+            err(e) => { return err(SeamError.new(.platform_unavailable, e.description())); },
+        };
+    }
+    return err(SeamError.new(.platform_unavailable, "xdg-open not found in PATH"));
+}
+
+// ============================================================================
+// OS Clipboard (`OpenClipboard`/`CF_UNICODETEXT` on Windows, `wl-*`/`xclip`/`xsel` on Linux)
+// ============================================================================
+
+@target::os("windows")
+const CF_UNICODETEXT: u32 = 13;
+@target::os("windows")
+const GMEM_MOVEABLE: u32 = 0x0002;
+
+@target::os("windows")
+type FnOpenClipboard = extern C fn(void*?): i32;
+@target::os("windows")
+type FnCloseClipboard = extern C fn(): i32;
+@target::os("windows")
+type FnEmptyClipboard = extern C fn(): i32;
+@target::os("windows")
+type FnGetClipboardData = extern C fn(u32): void*?;
+@target::os("windows")
+type FnSetClipboardData = extern C fn(u32, void*?): void*?;
+@target::os("windows")
+type FnGlobalAlloc = extern C fn(u32, usize): void*?;
+@target::os("windows")
+type FnGlobalFree = extern C fn(void*?): void*?;
+@target::os("windows")
+type FnGlobalLock = extern C fn(void*?): void*?;
+@target::os("windows")
+type FnGlobalUnlock = extern C fn(void*?): i32;
+@target::os("windows")
+type FnGlobalSize = extern C fn(void*?): usize;
+
+/// Reads UTF-8 text from the Windows clipboard (`CF_UNICODETEXT`).
+@target::os("windows")
+pub fn os_clipboard_get(): String? fails SeamError {
+    var u32_opt: Library? = null;
+    var k32_opt: Library? = null;
+    unsafe {
+        match Library.open("user32.dll") { ok(l) => { u32_opt = move l; }, err(_) => {}, };
+        match Library.open("kernel32.dll") { ok(l) => { k32_opt = move l; }, err(_) => {}, };
+    }
+    if let u32_lib = move u32_opt {
+    if let k32_lib = move k32_opt {
+        var open_cb: FnOpenClipboard? = null;
+        var close_cb: FnCloseClipboard? = null;
+        var get_cb: FnGetClipboardData? = null;
+        var glock: FnGlobalLock? = null;
+        var gunlock: FnGlobalUnlock? = null;
+        var gsize: FnGlobalSize? = null;
+        unsafe {
+            match u32_lib.symbol<FnOpenClipboard>("OpenClipboard") { ok(s) => { open_cb = s.get(); }, err(_) => {}, };
+            match u32_lib.symbol<FnCloseClipboard>("CloseClipboard") { ok(s) => { close_cb = s.get(); }, err(_) => {}, };
+            match u32_lib.symbol<FnGetClipboardData>("GetClipboardData") { ok(s) => { get_cb = s.get(); }, err(_) => {}, };
+            match k32_lib.symbol<FnGlobalLock>("GlobalLock") { ok(s) => { glock = s.get(); }, err(_) => {}, };
+            match k32_lib.symbol<FnGlobalUnlock>("GlobalUnlock") { ok(s) => { gunlock = s.get(); }, err(_) => {}, };
+            match k32_lib.symbol<FnGlobalSize>("GlobalSize") { ok(s) => { gsize = s.get(); }, err(_) => {}, };
+        }
+
+        if let f_open = open_cb {
+        if let f_close = close_cb {
+        if let f_get = get_cb {
+        if let f_lock = glock {
+        if let f_unlock = gunlock {
+        if let f_size = gsize {
+            unsafe {
+                if (f_open(null) == 0) {
+                    return err(SeamError.new(.clipboard_failed, "OpenClipboard failed"));
+                }
+                var out: String? = null;
+                if let hmem = f_get(CF_UNICODETEXT) {
+                    let alloc_bytes = f_size(hmem);
+                    var max_units = alloc_bytes / 2;
+                    if (max_units > 4_194_304) {
+                        max_units = 4_194_304;
+                    }
+                    if (max_units > 0) {
+                        if let ptr = f_lock(hmem) {
+                            let u16_ptr = ptr.cast<u16>();
+                            var len: usize = 0;
+                            while (len < max_units && *(u16_ptr.add(len)) != 0) {
+                                len += 1;
+                            }
+                            var units = ArrayList<u16>.with_capacity(len);
+                            for (var i: usize = 0; i < len; i += 1) {
+                                units.push(*(u16_ptr.add(i)));
+                            }
+                            var utf8_bytes = ArrayList<u8>.new();
+                            match utf16::to_wtf8(units.as_slice(), &mut utf8_bytes) {
+                                ok() => {
+                                    out = String.from_utf8_lossy(utf8_bytes.as_slice());
+                                },
+                                err(_) => {},
+                            };
+                            discard f_unlock(hmem);
+                        }
+                    }
+                }
+                discard f_close();
+                return ok(move out);
+            }
+        } } } } } }
+        return err(SeamError.new(.clipboard_failed, "clipboard Win32 symbols unavailable"));
+    }
+    return err(SeamError.new(.clipboard_failed, "failed to load kernel32.dll"));
+    }
+    return err(SeamError.new(.clipboard_failed, "failed to load user32.dll"));
+}
+
+/// Writes UTF-8 text to the Windows clipboard (`CF_UNICODETEXT`).
+@target::os("windows")
+pub fn os_clipboard_set(text: StringView) fails SeamError {
+    var u32_opt: Library? = null;
+    var k32_opt: Library? = null;
+    unsafe {
+        match Library.open("user32.dll") { ok(l) => { u32_opt = move l; }, err(_) => {}, };
+        match Library.open("kernel32.dll") { ok(l) => { k32_opt = move l; }, err(_) => {}, };
+    }
+    if let u32_lib = move u32_opt {
+    if let k32_lib = move k32_opt {
+        var open_cb: FnOpenClipboard? = null;
+        var close_cb: FnCloseClipboard? = null;
+        var empty_cb: FnEmptyClipboard? = null;
+        var set_cb: FnSetClipboardData? = null;
+        var galloc: FnGlobalAlloc? = null;
+        var gfree: FnGlobalFree? = null;
+        var glock: FnGlobalLock? = null;
+        var gunlock: FnGlobalUnlock? = null;
+        unsafe {
+            match u32_lib.symbol<FnOpenClipboard>("OpenClipboard") { ok(s) => { open_cb = s.get(); }, err(_) => {}, };
+            match u32_lib.symbol<FnCloseClipboard>("CloseClipboard") { ok(s) => { close_cb = s.get(); }, err(_) => {}, };
+            match u32_lib.symbol<FnEmptyClipboard>("EmptyClipboard") { ok(s) => { empty_cb = s.get(); }, err(_) => {}, };
+            match u32_lib.symbol<FnSetClipboardData>("SetClipboardData") { ok(s) => { set_cb = s.get(); }, err(_) => {}, };
+            match k32_lib.symbol<FnGlobalAlloc>("GlobalAlloc") { ok(s) => { galloc = s.get(); }, err(_) => {}, };
+            match k32_lib.symbol<FnGlobalFree>("GlobalFree") { ok(s) => { gfree = s.get(); }, err(_) => {}, };
+            match k32_lib.symbol<FnGlobalLock>("GlobalLock") { ok(s) => { glock = s.get(); }, err(_) => {}, };
+            match k32_lib.symbol<FnGlobalUnlock>("GlobalUnlock") { ok(s) => { gunlock = s.get(); }, err(_) => {}, };
+        }
+
+        let wide = match utf16::to_wide_nul(text.bytes()) {
+            ok(w) => move w,
+            err(_) => { return err(SeamError.new(.clipboard_failed, "invalid UTF-8 for clipboard")); },
+        };
+
+        if let f_open = open_cb {
+        if let f_close = close_cb {
+        if let f_empty = empty_cb {
+        if let f_set = set_cb {
+        if let f_alloc = galloc {
+        if let f_free = gfree {
+        if let f_lock = glock {
+        if let f_unlock = gunlock {
+            unsafe {
+                if (f_open(null) == 0) {
+                    return err(SeamError.new(.clipboard_failed, "OpenClipboard failed"));
+                }
+                if (f_empty() == 0) {
+                    discard f_close();
+                    return err(SeamError.new(.clipboard_failed, "EmptyClipboard failed"));
+                }
+                let byte_len = wide.len() * 2;
+                if let hmem = f_alloc(GMEM_MOVEABLE, byte_len) {
+                    if let dst = f_lock(hmem) {
+                        let d16 = dst.cast<u16>();
+                        for (var i: usize = 0; i < wide.len(); i += 1) {
+                            *(d16.add(i)) = wide[i];
+                        }
+                        discard f_unlock(hmem);
+                        let res = f_set(CF_UNICODETEXT, hmem);
+                        discard f_close();
+                        if (res == null) {
+                            discard f_free(hmem);
+                            return err(SeamError.new(.clipboard_failed, "SetClipboardData failed"));
+                        }
+                        return ok();
+                    }
+                    discard f_free(hmem);
+                }
+                discard f_close();
+                return err(SeamError.new(.clipboard_failed, "GlobalAlloc/GlobalLock failed"));
+            }
+        } } } } } } } }
+        return err(SeamError.new(.clipboard_failed, "clipboard Win32 symbols unavailable"));
+    }
+    return err(SeamError.new(.clipboard_failed, "failed to load kernel32.dll"));
+    }
+    return err(SeamError.new(.clipboard_failed, "failed to load user32.dll"));
+}
+
+@target::os("linux")
+fn try_clipboard_read_cmd(prog: &Path, args: Slice<StringView>): String? {
+    var cmd = Command.new(prog);
+    for (var i: usize = 0; i < args.len(); i += 1) {
+        let next_cmd = (move cmd).arg(args[i]);
+        cmd = move next_cmd;
+    }
+    match cmd.output() {
+        ok(out) => {
+            if (out.status.success()) {
+                return String.from_utf8_lossy(out.stdout.as_slice());
+            }
+        },
+        err(_) => {},
+    };
+    return null;
+}
+
+@target::os("linux")
+fn try_clipboard_write_cmd(prog: &Path, args: Slice<StringView>, bytes: Slice<u8>): bool {
+    var cmd = Command.new(prog);
+    for (var i: usize = 0; i < args.len(); i += 1) {
+        let next_cmd = (move cmd).arg(args[i]);
+        cmd = move next_cmd;
+    }
+    let piped_cmd = (move cmd).stdin(.piped).stdout(.null_io).stderr(.null_io);
+    match piped_cmd.start() {
+        ok(child_val) => {
+            var child = move child_val;
+            var write_ok = true;
+            if let stdin_val = child.take_stdin() {
+                var stdin = move stdin_val;
+                var off: usize = 0;
+                while (off < bytes.len()) {
+                    match stdin.write(bytes[off..bytes.len()]) {
+                        ok(n) => {
+                            if (n == 0) { break; }
+                            off += n;
+                        },
+                        err(_) => { break; },
+                    };
+                }
+                write_ok = off == bytes.len();
+            } else if (!bytes.is_empty()) {
+                write_ok = false;
+            }
+            match child.wait() {
+                ok(st) => { return write_ok && st.success(); },
+                err(_) => { return false; },
+            };
+        },
+        err(_) => { return false; },
+    };
+}
+
+@target::os("linux")
+fn find_program_opt(name: StringView): Path? {
+    var out: Path? = null;
+    match find_program(name) {
+        ok(v) => { out = move v; },
+        err(_) => {},
+    };
+    return move out;
+}
+
+/// Reads UTF-8 text from the Linux clipboard (`wl-paste`, `xclip`, or `xsel`).
+@target::os("linux")
+pub fn os_clipboard_get(): String? fails SeamError {
+    let wayland = env_var_nonempty("WAYLAND_DISPLAY") != null;
+    if (wayland) {
+        let wp = find_program_opt("wl-paste");
+        if let p = move wp {
+            let args: StringView[1] = ["--no-newline"];
+            return ok(try_clipboard_read_cmd(&p, &args[..]));
+        }
+    }
+    let xc = find_program_opt("xclip");
+    if let p = move xc {
+        let args: StringView[3] = ["-o", "-selection", "clipboard"];
+        return ok(try_clipboard_read_cmd(&p, &args[..]));
+    }
+    let xs = find_program_opt("xsel");
+    if let p = move xs {
+        let args: StringView[2] = ["--clipboard", "--output"];
+        return ok(try_clipboard_read_cmd(&p, &args[..]));
+    }
+    if (!wayland) {
+        let wp = find_program_opt("wl-paste");
+        if let p = move wp {
+            let args: StringView[1] = ["--no-newline"];
+            return ok(try_clipboard_read_cmd(&p, &args[..]));
+        }
+    }
+    return err(SeamError.new(.clipboard_failed, "no clipboard tool found (wl-paste, xclip, or xsel)"));
+}
+
+/// Writes UTF-8 text to the Linux clipboard (`wl-copy`, `xclip`, or `xsel`).
+@target::os("linux")
+pub fn os_clipboard_set(text: StringView) fails SeamError {
+    let wayland = env_var_nonempty("WAYLAND_DISPLAY") != null;
+    let empty_args: StringView[0] = [];
+    if (wayland) {
+        let wc = find_program_opt("wl-copy");
+        if let p = move wc {
+            if (try_clipboard_write_cmd(&p, &empty_args[..], text.bytes())) {
+                return ok();
+            }
+            return err(SeamError.new(.clipboard_failed, "wl-copy failed"));
+        }
+    }
+    let xc = find_program_opt("xclip");
+    if let p = move xc {
+        let args: StringView[3] = ["-i", "-selection", "clipboard"];
+        if (try_clipboard_write_cmd(&p, &args[..], text.bytes())) {
+            return ok();
+        }
+        return err(SeamError.new(.clipboard_failed, "xclip failed"));
+    }
+    let xs = find_program_opt("xsel");
+    if let p = move xs {
+        let args: StringView[2] = ["--clipboard", "--input"];
+        if (try_clipboard_write_cmd(&p, &args[..], text.bytes())) {
+            return ok();
+        }
+        return err(SeamError.new(.clipboard_failed, "xsel failed"));
+    }
+    if (!wayland) {
+        let wc = find_program_opt("wl-copy");
+        if let p = move wc {
+            if (try_clipboard_write_cmd(&p, &empty_args[..], text.bytes())) {
+                return ok();
+            }
+            return err(SeamError.new(.clipboard_failed, "wl-copy failed"));
+        }
+    }
+    return err(SeamError.new(.clipboard_failed, "no clipboard tool found (wl-copy, xclip, or xsel)"));
+}
+
+// ============================================================================
+// HeadlessPlatform Test Double & Unified PlatformServices
+// ============================================================================
+
+/// In-memory platform service test double (never touches OS clipboard or launches browsers).
+pub struct HeadlessPlatform {
+    pub app_dirs: AppDirs;
+    pub dark_mode: bool;
+    pub clipboard_text: String;
+    pub has_clipboard: bool;
+    pub opened_urls: ArrayList<String>;
+}
+
+/// Constructs an in-memory `HeadlessPlatform` with deterministic app directories and dark-mode flag.
+pub fn HeadlessPlatform.new(app_id: StringView, dark_mode: bool): HeadlessPlatform fails SeamError {
+    let safe = sanitize_app_id(app_id);
+    if (safe.is_empty()) {
+        return err(SeamError.invalid_config("app_id is empty or invalid after sanitization"));
+    }
+    let root = join_dir("/tmp/seam-headless", b'/', safe.view());
+    let dirs = AppDirs {
+        config_dir: join_dir(root.view(), b'/', "config"),
+        data_dir: join_dir(root.view(), b'/', "data"),
+        cache_dir: join_dir(root.view(), b'/', "cache"),
+    };
+    return ok(HeadlessPlatform {
+        app_dirs: move dirs,
+        dark_mode: dark_mode,
+        clipboard_text: String.new(),
+        has_clipboard: false,
+        opened_urls: ArrayList<String>.new(),
+    });
+}
+
+/// Reads the in-memory clipboard contents.
+pub fn HeadlessPlatform.clipboard_get(self: &HeadlessPlatform): String? {
+    if (!self.has_clipboard) {
+        return null;
+    }
+    return String.from(self.clipboard_text.view());
+}
+
+/// Writes UTF-8 text to the in-memory clipboard.
+pub fn HeadlessPlatform.clipboard_set(self: &mut HeadlessPlatform, text: StringView) {
+    self.clipboard_text = String.from(text);
+    self.has_clipboard = true;
+}
+
+/// Validates and records a URL open without spawning an OS browser.
+pub fn HeadlessPlatform.open_url(self: &mut HeadlessPlatform, url: StringView) fails SeamError {
+    try validate_open_url(url);
+    self.opened_urls.push(String.from(url));
+    return ok();
+}
+
+enum PlatformBackendKind {
+    native { dirs: AppDirs },
+    headless { inner: HeadlessPlatform },
+}
+
+/// Unified OS services facade supporting live native mode and isolated in-memory test mode.
+pub struct PlatformServices {
+    backend: PlatformBackendKind;
+}
+
+/// Creates a live native `PlatformServices` instance for `app_id`.
+pub fn PlatformServices.native(app_id: StringView): PlatformServices fails SeamError {
+    let dirs = try AppDirs.resolve(app_id);
+    return ok(PlatformServices {
+        backend: .native { dirs: move dirs },
+    });
+}
+
+/// Creates an isolated in-memory `PlatformServices` test instance (safe for CI tests).
+pub fn PlatformServices.headless(app_id: StringView, dark_mode: bool): PlatformServices fails SeamError {
+    let hp = try HeadlessPlatform.new(app_id, dark_mode);
+    return ok(PlatformServices {
+        backend: .headless { inner: move hp },
+    });
+}
+
+/// Returns `true` when running against the in-memory `HeadlessPlatform`.
+pub fn PlatformServices.is_headless(self: &PlatformServices): bool {
+    return match &self.backend {
+        .headless { inner: _ } => true,
+        .native { dirs: _ } => false,
+    };
+}
+
+/// Returns the resolved `AppDirs` for this application.
+pub fn PlatformServices.dirs(self: &PlatformServices): &AppDirs {
+    return match &self.backend {
+        .native { dirs } => dirs,
+        .headless { inner } => &inner.app_dirs,
+    };
+}
+
+/// Detects dark-mode preference (from OS in native mode, or configured value in headless mode).
+pub fn PlatformServices.detect_dark_mode(self: &PlatformServices): bool {
+    return match &self.backend {
+        .native { dirs: _ } => detect_system_dark_mode(),
+        .headless { inner } => inner.dark_mode,
+    };
+}
+
+/// Updates the simulated dark-mode preference when running in headless mode.
+pub fn PlatformServices.set_headless_dark_mode(self: &mut PlatformServices, dark_mode: bool) {
+    match &mut self.backend {
+        .headless { inner } => { inner.dark_mode = dark_mode; },
+        .native { dirs: _ } => {},
+    };
+}
+
+/// Reads clipboard text (in-memory in headless mode; OS clipboard in native mode).
+pub fn PlatformServices.clipboard_get(self: &PlatformServices): String? fails SeamError {
+    return match &self.backend {
+        .headless { inner } => ok(inner.clipboard_get()),
+        .native { dirs: _ } => os_clipboard_get(),
+    };
+}
+
+/// Writes clipboard text (in-memory in headless mode; OS clipboard in native mode).
+pub fn PlatformServices.clipboard_set(self: &mut PlatformServices, text: StringView) fails SeamError {
+    return match &mut self.backend {
+        .headless { inner } => {
+            inner.clipboard_set(text);
+            return ok();
+        },
+        .native { dirs: _ } => os_clipboard_set(text),
+    };
+}
+
+/// Validates and opens a URL (`http://`, `https://`, `mailto:` only).
+pub fn PlatformServices.open_url(self: &mut PlatformServices, url: StringView) fails SeamError {
+    return match &mut self.backend {
+        .headless { inner } => inner.open_url(url),
+        .native { dirs: _ } => open_url(url),
+    };
+}
+
+/// Returns URLs recorded by `open_url` in headless mode (empty in native mode).
+pub fn PlatformServices.opened_urls(self: &PlatformServices): ArrayList<String> {
+    var out = ArrayList<String>.new();
+    match &self.backend {
+        .headless { inner } => {
+            for (var i: usize = 0; i < inner.opened_urls.len(); i += 1) {
+                out.push(String.from(inner.opened_urls[i].view()));
+            }
+        },
+        .native { dirs: _ } => {},
+    };
+    return move out;
+}
