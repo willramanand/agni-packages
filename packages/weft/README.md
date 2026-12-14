@@ -1,16 +1,38 @@
 # weft
 
-Opinionated web application framework for Clynx built on `std::http` (`server`, `conditional`, `h3`, `websocket`, `compress`, `multipart`).
+Opinionated HTTP/1.1, HTTP/2, HTTP/3, and WebSocket web framework for Clynx, backed by `knot` (JWT/JWS/JWKS), `loom` (lifecycle/health), `validate`, and `http_conditional`.
 
-Provides:
-- `App` router, `{param}` / `{*wildcard}` `RouteTemplate`, composable onion `MiddlewareFn` / `Next`, `RouteMeta` Stage 1 policies & Stage 5 after-hooks, `RequestContext` typed extensions (`set<T>` / `get<T>` / `get_mut<T>` / `remove<T>`), `App.ws(...)`, and `App.serve*` / `try_serve*` / `serve_tls*` / `serve_tls_reloadable`.
-- `weft::controller` declarative attribute-based routing (`@Controller`, `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Endpoint`, `@Route`), parameter binding (`@Path`, `@Query`, `@Header`, `@Body`, `Bindable`, `FromParam`), validation (`std::validate`), `ControllerGroup`, `Json<T>`, `Created<T>`, `NoContent`, `HttpProblem`, `IntoResponse`, `IntoHttpError`, `register`, `register_with`.
-- `weft::middleware` `CorsConfig`, `apply_cors`, `SecurityHeadersConfig`, `apply_security_headers`.
-- `weft::static_files` `StaticConfig`, `StaticDir`, `StaticAssets`, `mime_for_path`.
-- `weft::h3` HTTP/3 `App` serving wrappers (`serve`, `serve_with_drain`, `serve_endpoint`, `serve_endpoint_with_drain`).
+## 5-Line Hello World
 
-## Check
+```cx
+import weft;
+
+fn main(): i32 {
+    var hb = weft::Host.builder();
+    hb.get("/", fn(_ctx: &mut weft::RequestContext): weft::Response { return weft::Response.text(200, "hello, weft"); });
+    return match hb.run("127.0.0.1:8080") { ok() => 0, err(_) => 1 };
+}
+```
+
+## Controller Example
+
+```cx
+import weft;
+import weft::controller as ctrl;
+
+@ctrl::Controller { prefix: "/api/items" }
+struct ItemsController {}
+
+@ctrl::Get { path: "/{id}" }
+pub fn ItemsController.get(self: &Self, _ctx: &mut weft::RequestContext, id: weft::Route<i64>): weft::Response {
+    return weft::Response.text(200, "ok");
+}
+```
+
+## Check & Test
 
 ```sh
-python tools/check.py --clynx /path/to/crux
+clynx check --target windows-x64 --test --lint
+clynx check --target linux-x64 --test --lint
+clynx test --test-jobs 4
 ```

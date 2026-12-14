@@ -1,19 +1,30 @@
 module test_fable_p0_ergonomics;
 
+import loom;
 import std::atomic::Atomic;
 import std::collection::ArrayList;
+import std::context::Context;
+import std::crypto::ed25519;
+import std::encoding::base64;
+import std::fs;
 import std::http::message::Request;
 import std::http::message::Response;
 import std::http::types::Method;
 import std::json::document as jdoc;
 import std::json::typed::Decode;
 import std::json::typed::Encode;
+import std::path::Path;
+import std::random::os as os_rand;
 import std::string::String;
 import std::string::StringView;
 import std::sync::AtomicShared;
+import std::time::duration::Duration;
+import std::time::system::SystemTime;
+import weft::auth;
 import weft::binding;
 import weft::controller as ctrl;
 import weft::filter;
+import weft::host::Host;
 import weft::host::HostBuilder;
 import weft::middleware;
 import weft::negotiate;
@@ -387,10 +398,210 @@ fn test_openapi_inference_fixes() {
     srv.shutdown();
 }
 
+@ctrl::Controller { prefix: "/sec" }
+struct AdditiveAuthCtrl {}
+
+@ctrl::Get { path: "/public" }
+@auth::AllowAnonymous {}
+pub fn AdditiveAuthCtrl.pub_ok(self: &Self, _ctx: &mut RequestContext): Response {
+    return Response.text(200, "public");
+}
+
+@ctrl::Get { path: "/private" }
+pub fn AdditiveAuthCtrl.priv_default(self: &Self, ctx: &mut RequestContext): Response {
+    if let sp = auth::shared_principal(&*ctx) {
+        return Response.text(200, sp.get().subject.view());
+    }
+    return Response.text(500, "missing principal");
+}
+
+@ctrl::Get { path: "/admin" }
+@auth::RequireRole { roles: "admin" }
+pub fn AdditiveAuthCtrl.admin_only(self: &Self, ctx: &mut RequestContext): Response {
+    if let p = auth::principal(&*ctx) {
+        return Response.text(200, p.subject.view());
+    }
+    return Response.text(500, "missing principal");
+}
+
+fn req_of(m: Method, path: StringView): Request {
+    match Request.new(m, path) {
+        ok(r) => { return move r; },
+        err(_) => { assert(false, "Request.new failed"); while (true) {} },
+    }
+}
+
+fn test_host_builder_ergonomics() {
+    var rnd: u8[8] = [0; 8];
+    discard os_rand::fill(&mut rnd[..]);
+    var dir_name = String.from("weft_hb_static_");
+    for (b in rnd[..]) {
+        let bv = *b;
+        let hex_chars = "0123456789abcdef";
+        dir_name.push_str(hex_chars.slice(((bv >> 4) & 0x0f) as usize, (((bv >> 4) & 0x0f) + 1) as usize));
+        dir_name.push_str(hex_chars.slice((bv & 0x0f) as usize, ((bv & 0x0f) + 1) as usize));
+    }
+    var dir_str = String.from(".clynx/");
+    dir_str.push_str(dir_name.view());
+    let static_dir = Path.from(dir_str.view());
+    match fs::create_dir_all(&static_dir) {
+        ok() => {},
+        err(_) => { assert(false, "create temp static_dir"); return; },
+    }
+    let index_path = static_dir.view().join("index.html");
+    discard fs::write_file(&index_path, "<h1>hello weft</h1>".bytes());
+
+    let lh = AtomicShared.new(loom::HealthRegistry.new());
+    lh.get().register_fn("loom-db", .readiness, Duration.from_secs(1), fn(_c: &Context): loom::HealthCheckResult {
+        return loom::HealthCheckResult.healthy();
+    });
+    var ops_cfg = ops::OpsConfig.with_service("hb-ergo", "0.1.0");
+    ops_cfg.log_requests = false;
+    ops_cfg.expose_health_details = true;
+    ops_cfg.health_cache_ttl = Duration.from_secs(0);
+
+    var hb = Host.builder();
+    hb.enable_ops(move ops_cfg)
+        .use_loom_health(lh.clone())
+        .enable_security_headers(middleware::SecurityHeadersConfig.new())
+        .enable_cors(middleware::CorsConfig.new().with_allow_all_origins(true))
+        .get("/api/ping", fn(_c: &mut RequestContext): Response { return Response.text(200, "get-ok"); })
+        .post("/api/ping", fn(_c: &mut RequestContext): Response { return Response.text(200, "post-ok"); })
+        .put("/api/ping", fn(_c: &mut RequestContext): Response { return Response.text(200, "put-ok"); })
+        .delete("/api/ping", fn(_c: &mut RequestContext): Response { return Response.text(200, "del-ok"); })
+        .patch("/api/ping", fn(_c: &mut RequestContext): Response { return Response.text(200, "patch-ok"); })
+        .serve_static(dir_str.view(), StaticConfig.new().with_spa_fallback(true));
+
+    let host = match hb.build() {
+        ok(h) => move h,
+        err(_) => {
+            discard fs::remove_file(&index_path);
+            discard fs::remove_dir(&static_dir);
+            assert(false, "HostBuilder ergonomics build failed");
+            return;
+        },
+    };
+
+    let r_get = host.dispatch(req_of(.get, "/api/ping"));
+    assert(r_get.status.code == 200 && r_get.headers.get("X-Content-Type-Options") != null);
+    assert(host.dispatch(req_of(.post, "/api/ping")).status.code == 200);
+    assert(host.dispatch(req_of(.put, "/api/ping")).status.code == 200);
+    assert(host.dispatch(req_of(.delete, "/api/ping")).status.code == 200);
+    assert(host.dispatch(req_of(.patch, "/api/ping")).status.code == 200);
+    let r_idx = host.dispatch(req_of(.get, "/"));
+    assert(r_idx.status.code == 200);
+    let r_spa = host.dispatch(req_of(.get, "/ui/dashboard"));
+    assert(r_spa.status.code == 200);
+    let r_ready = host.dispatch(req_of(.get, "/health/ready"));
+    assert(r_ready.status.code == 200);
+    lh.get().mark_draining();
+    let r_drain = host.dispatch(req_of(.get, "/health/ready"));
+    assert(r_drain.status.code == 503);
+
+    discard fs::remove_file(&index_path);
+    discard fs::remove_dir(&static_dir);
+
+    // Additive enable_auth + require_auth_by_default + add_jwt_auth preserving both schemes
+    var sec_bytes = ArrayList<u8>.with_capacity(32);
+    for (_i in 0..32) { sec_bytes.push(0x42); }
+    let key = match auth::JwtVerifyKey.hs256(sec_bytes.as_slice()) {
+        ok(k) => move k,
+        err(_) => { assert(false); return; },
+    };
+    let signer = match auth::JwtSigner.hs256("k1", sec_bytes.as_slice()) {
+        ok(s) => move s,
+        err(_) => { assert(false); return; },
+    };
+    var extra_reg = auth::AuthRegistry.new();
+    extra_reg.add_scheme(
+        auth::ApiKeyAuth.new().add_key("key-123", auth::Principal.new("svc-user", "ApiKey").with_role("admin"))
+    );
+
+    var auth_hb = Host.builder();
+    auth_hb.add_jwt_auth(auth::JwtVerifyConfig.new().with_key("k1", move key))
+        .enable_auth(move extra_reg)
+        .require_auth_by_default()
+        .add_controller<AdditiveAuthCtrl>();
+    let auth_host = match auth_hb.build() {
+        ok(h) => move h,
+        err(_) => { assert(false, "additive auth host build failed"); return; },
+    };
+
+    assert(auth_host.dispatch(req_of(.get, "/sec/public")).status.code == 200);
+    assert(auth_host.dispatch(req_of(.get, "/sec/private")).status.code == 401);
+
+    let tok = match signer.sign(&auth::Principal.new("jwt-alice", "Bearer").with_role("admin"), Duration.from_secs(60)) {
+        ok(t) => move t,
+        err(_) => { assert(false); return; },
+    };
+    var bearer_hdr = String.from("Bearer ");
+    bearer_hdr.push_str(tok.view());
+    var jwt_req = req_of(.get, "/sec/private");
+    discard jwt_req.headers.set("Authorization", bearer_hdr.view());
+    assert(auth_host.dispatch(move jwt_req).status.code == 200);
+
+    var api_req = req_of(.get, "/sec/admin");
+    discard api_req.headers.set("X-API-Key", "key-123");
+    assert(auth_host.dispatch(move api_req).status.code == 200);
+}
+
+fn test_knot_jwks_cache_and_shared_principal() {
+    // RFC 8037 Ed25519 JWKS verification via knot::JwksCache + JwtVerifyConfig.with_jwks_cache
+    let now = SystemTime.now().unix_secs();
+    let jwks_json = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"ed-k1\",\"use\":\"sig\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}";
+    let cache = auth::JwksCache.new(Duration.from_secs(60), Duration.from_secs(5));
+    match cache.update_from_json(jwks_json, now) {
+        ok() => {},
+        err(_) => { assert(false, "JwksCache.update_from_json"); return; },
+    }
+    let d_bytes = match base64::decode_url_nopad("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A") {
+        ok(b) => move b,
+        err(_) => { assert(false); return; },
+    };
+    var seed: u8[32] = [0; 32];
+    for (i in 0 as usize..32 as usize) { seed[i] = d_bytes[i]; }
+    let sk = ed25519::SigningKey.from_seed(&seed);
+    let signer = auth::JwtSigner.ed25519("ed-k1", move sk);
+    let tok = match signer.sign_at(&auth::Principal.new("jwks-bob", "Bearer").with_role("reader"), now, now + 300, null) {
+        ok(t) => move t,
+        err(_) => { assert(false); return; },
+    };
+    let verifier = match auth::JwtVerifier.new(
+        auth::JwtVerifyConfig.new()
+            .allow_alg(.eddsa)
+            .with_jwks_cache(move cache)
+    ) {
+        ok(v) => move v,
+        err(_) => { assert(false, "JwtVerifier with JwksCache"); return; },
+    };
+    let verified = match verifier.verify_at(tok.view(), now) {
+        ok(p) => move p,
+        err(_) => { assert(false, "JWKS JWT verify failed"); return; },
+    };
+    assert(verified.subject.view() == "jwks-bob" && verified.has_role("reader"));
+
+    // AtomicShared<Principal> zero-clone storage on RequestContext
+    var ctx = RequestContext.from_request(req_of(.get, "/"), 1024);
+    let shared_p = AtomicShared.new(move verified);
+    auth::set_shared_principal(&mut ctx, shared_p.clone());
+    if let got_sp = auth::shared_principal(&ctx) {
+        assert(got_sp.ptr_eq(&shared_p));
+    } else {
+        assert(false, "shared_principal missing");
+    }
+    if let p_ref = auth::principal(&ctx) {
+        assert(p_ref.subject.view() == "jwks-bob");
+    } else {
+        assert(false, "principal missing");
+    }
+}
+
 fn main(): i32 {
     test_fluent_middleware_and_cors_preflight();
     test_cached_filter_plan_and_ops_fast_path();
     test_negotiate_builtin_zero_alloc_paths();
     test_openapi_inference_fixes();
+    test_host_builder_ergonomics();
+    test_knot_jwks_cache_and_shared_principal();
     return 0;
 }
