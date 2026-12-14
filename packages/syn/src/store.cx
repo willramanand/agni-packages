@@ -11,8 +11,11 @@ import error::Error;
 import error::ErrorKind;
 import name::key_ok;
 import name::namespace_ok;
-import secret::SecretBytes;
+import secret::to_secret_string;
+import source::Source;
 import std::context::Context;
+import std::memory::secret::SecretBytes;
+import std::memory::secret::SecretString;
 import std::ops as ops;
 import std::string::String;
 import std::string::StringView;
@@ -114,7 +117,7 @@ pub struct StoreOptions impl Copy {
 }
 
 /// One namespace in one provider. `&self` methods; no mutable state after `open`.
-pub struct Store {
+pub struct Store impl Source {
     ns: String;
     policy: Interaction;
     provider: Provider;
@@ -127,6 +130,11 @@ pub struct Store {
 /// Opens `namespace` in the native store with `Interaction.never`.
 pub fn open(namespace: StringView): Store fails Error {
     return open_with(namespace, &StoreOptions { .. });
+}
+
+/// Opens an isolated in-process `Provider.memory` store for tests and headless verification.
+pub fn open_memory(namespace: StringView): Store fails Error {
+    return open_with(namespace, &StoreOptions { provider: Provider.memory, .. });
 }
 
 /// Opens `namespace` with `options`. Validates the namespace; never contacts a daemon and
@@ -189,53 +197,106 @@ fn Store.provider_label(self: &Self): StringView {
     return if (self.provider == Provider.memory) { "memory" } else { "native" };
 }
 
-fn Store.get_backend(self: &Self, key: StringView): SecretBytes? fails Error {
+fn Store.get_backend(self: &Self, ctx: &Context, key: StringView): SecretBytes? fails Error {
     if (self.provider == Provider.memory) {
         return ok(self.memory.get(key));
     }
     @target::os("windows") {
+        discard ctx;
         return credman::get(self.ns.view(), key);
     }
     @target::os("linux") {
         if let b = &self.native.inner {
-            return b.get(self.ns.view(), key, self.policy == Interaction.allow, MAX_VALUE_LEN);
+            return b.get(ctx, self.ns.view(), key, self.policy == Interaction.allow, MAX_VALUE_LEN);
         }
         return err(Error.of(ErrorKind.unavailable));
     }
+    discard ctx;
     return err(Error.of(ErrorKind.unavailable));
 }
 
-fn Store.put_backend(self: &Self, key: StringView, value: Slice<u8>) fails Error {
+fn Store.put_backend(self: &Self, ctx: &Context, key: StringView, value: Slice<u8>) fails Error {
     if (self.provider == Provider.memory) {
         self.memory.put(key, value);
         return ok();
     }
     @target::os("windows") {
+        discard ctx;
         return credman::put(self.ns.view(), key, value);
     }
     @target::os("linux") {
         if let b = &self.native.inner {
-            return b.put(self.ns.view(), key, value, self.policy == Interaction.allow, MAX_VALUE_LEN);
+            return b.put(ctx, self.ns.view(), key, value, self.policy == Interaction.allow, MAX_VALUE_LEN);
         }
         return err(Error.of(ErrorKind.unavailable));
     }
+    discard ctx;
     return err(Error.of(ErrorKind.unavailable));
 }
 
-fn Store.remove_backend(self: &Self, key: StringView): bool fails Error {
+fn Store.remove_backend(self: &Self, ctx: &Context, key: StringView): bool fails Error {
     if (self.provider == Provider.memory) {
         return ok(self.memory.remove(key));
     }
     @target::os("windows") {
+        discard ctx;
         return credman::remove(self.ns.view(), key);
     }
     @target::os("linux") {
         if let b = &self.native.inner {
-            return b.remove(self.ns.view(), key, self.policy == Interaction.allow);
+            return b.remove(ctx, self.ns.view(), key, self.policy == Interaction.allow);
         }
         return err(Error.of(ErrorKind.unavailable));
     }
+    discard ctx;
     return err(Error.of(ErrorKind.unavailable));
+}
+
+fn Store.probe_backend(self: &Self, ctx: &Context) fails Error {
+    if (self.provider == Provider.memory) {
+        return ok();
+    }
+    @target::os("windows") {
+        discard ctx;
+        return credman::probe();
+    }
+    @target::os("linux") {
+        if let b = &self.native.inner {
+            return b.probe(ctx, self.policy == Interaction.allow);
+        }
+        return err(Error.of(ErrorKind.unavailable));
+    }
+    discard ctx;
+    return err(Error.of(ErrorKind.unavailable));
+}
+
+/// Probes backend / daemon availability once at startup without modifying entries or prompting
+/// UI when opened with `Interaction.never`.
+pub fn Store.probe(self: &Self) fails Error {
+    return self.probe_with_context(&Context.none());
+}
+
+/// Context-aware `probe`: checks `ctx` for cancellation or expiry before hitting the backend.
+pub fn Store.probe_with_context(self: &Self, ctx: &Context) fails Error {
+    let prov = self.provider_label();
+    let span = diag::start_span("store.probe", prov);
+    match diag::check_ctx(ctx) {
+        ok() => {},
+        err(e) => {
+            diag::finish_err(move span, "store.probe", prov, e);
+            return err(e);
+        },
+    }
+    match self.probe_backend(ctx) {
+        ok() => {
+            diag::finish_ok(move span, "store.probe", prov, "ok");
+            return ok();
+        },
+        err(e) => {
+            diag::finish_err(move span, "store.probe", prov, e);
+            return err(e);
+        },
+    }
 }
 
 /// The stored value, or `null` when the entry is confirmed absent.
@@ -261,7 +322,7 @@ pub fn Store.get_with_context(self: &Self, ctx: &Context, key: StringView): Secr
             return err(e);
         },
     }
-    match self.get_backend(key) {
+    match self.get_backend(ctx, key) {
         ok(found) => {
             let outcome = if (found == null) { "missing" } else { "ok" };
             diag::finish_ok(move span, "store.get", prov, outcome);
@@ -272,6 +333,57 @@ pub fn Store.get_with_context(self: &Self, ctx: &Context, key: StringView): Secr
             return err(e);
         },
     }
+}
+
+/// Returns the stored entry decoded as UTF-8 `SecretString`, or `null` when absent.
+/// @fails invalid_utf8 when the stored bytes are not valid UTF-8; else as `get`.
+pub fn Store.get_text(self: &Self, key: StringView): SecretString? fails Error {
+    return self.get_text_with_context(&Context.none(), key);
+}
+
+/// Context-aware `get_text`: checks `ctx`, hits the backend, and validates UTF-8.
+pub fn Store.get_text_with_context(
+    self: &Self,
+    ctx: &Context,
+    key: StringView
+): SecretString? fails Error {
+    let found = try self.get_with_context(ctx, key);
+    if let bytes = move found {
+        return ok(try to_secret_string(move bytes));
+    }
+    return ok(null);
+}
+
+/// `get`, with absence as `ErrorKind.missing`.
+pub fn Store.require(self: &Self, key: StringView): SecretBytes fails Error {
+    return self.require_with_context(&Context.none(), key);
+}
+
+/// Context-aware `require`: checks `ctx`, fails `missing` when absent.
+pub fn Store.require_with_context(self: &Self, ctx: &Context, key: StringView): SecretBytes fails Error {
+    let found = try self.get_with_context(ctx, key);
+    if let v = move found {
+        return ok(move v);
+    }
+    return err(Error.of(ErrorKind.missing));
+}
+
+/// `get_text`, with absence as `ErrorKind.missing`.
+pub fn Store.require_text(self: &Self, key: StringView): SecretString fails Error {
+    return self.require_text_with_context(&Context.none(), key);
+}
+
+/// Context-aware `require_text`: checks `ctx`, validates UTF-8, fails `missing` when absent.
+pub fn Store.require_text_with_context(
+    self: &Self,
+    ctx: &Context,
+    key: StringView
+): SecretString fails Error {
+    let found = try self.get_text_with_context(ctx, key);
+    if let s = move found {
+        return ok(move s);
+    }
+    return err(Error.of(ErrorKind.missing));
 }
 
 /// Creates or replaces the entry with `value` (0..=`MAX_VALUE_LEN` bytes, any byte values).
@@ -303,7 +415,7 @@ pub fn Store.put_with_context(self: &Self, ctx: &Context, key: StringView, value
         diag::finish_err(move span, "store.put", prov, e);
         return err(e);
     }
-    match self.put_backend(key, value) {
+    match self.put_backend(ctx, key, value) {
         ok() => {
             diag::finish_ok(move span, "store.put", prov, "ok");
             return ok();
@@ -338,7 +450,7 @@ pub fn Store.remove_with_context(self: &Self, ctx: &Context, key: StringView): b
             return err(e);
         },
     }
-    match self.remove_backend(key) {
+    match self.remove_backend(ctx, key) {
         ok(removed) => {
             let outcome = if (removed) { "ok" } else { "missing" };
             diag::finish_ok(move span, "store.remove", prov, outcome);
