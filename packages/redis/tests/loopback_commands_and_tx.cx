@@ -1,0 +1,1403 @@
+module main;
+
+import redis;
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::context::CancelSource;
+import std::context::Context;
+import std::io::error::IoError;
+import std::io::stream::write_all;
+import std::net::addr::SocketAddr;
+import std::net::tcp::TcpListener;
+import std::net::tcp::TcpStream;
+import std::option;
+import std::result;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+import std::thread;
+import std::time::duration::Duration;
+
+struct SockByteSource impl redis::ByteSource {
+    sock: TcpStream;
+}
+
+fn SockByteSource.read_chunk(self: &mut Self, out: SliceMut<u8>): usize fails redis::RedisError {
+    return match self.sock.read(out) {
+        ok(n) => ok(n),
+        err(e) => err(redis::RedisError.from_io(e)),
+    };
+}
+
+struct MockServerConfig {
+    allow_resp3: bool;
+    expected_user: String?;
+    expected_pass: String?;
+}
+
+struct ZEntry {
+    score: f64;
+    member: String;
+}
+
+struct MockDb {
+    kv: Map<String, ArrayList<u8>>;
+    ttl_ms: Map<String, i64>;
+    versions: Map<String, u64>;
+    hashes: Map<String, Map<String, String>>;
+    lists: Map<String, ArrayList<String>>;
+    sets: Map<String, ArrayList<String>>;
+    zsets: Map<String, ArrayList<ZEntry>>;
+    scripts: Map<String, String>;
+    last_client_name: String?;
+    last_db: u32;
+}
+
+fn MockDb.new(): MockDb {
+    return MockDb {
+        kv: Map<String, ArrayList<u8>>.new(),
+        ttl_ms: Map<String, i64>.new(),
+        versions: Map<String, u64>.new(),
+        hashes: Map<String, Map<String, String>>.new(),
+        lists: Map<String, ArrayList<String>>.new(),
+        sets: Map<String, ArrayList<String>>.new(),
+        zsets: Map<String, ArrayList<ZEntry>>.new(),
+        scripts: Map<String, String>.new(),
+        last_client_name: null,
+        last_db: 0,
+    };
+}
+
+fn MockDb.bump_version(self: &mut Self, key: StringView) {
+    let k = String.from(key);
+    let cur = if let v = self.versions.get(&k) { *v } else { 0 };
+    discard self.versions.insert(move k, cur + 1);
+}
+
+fn clone_bytes(s: Slice<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>.with_capacity(s.len());
+    out.extend_from_slice(s);
+    return move out;
+}
+
+fn ascii_upper(s: StringView): String {
+    let b = s.bytes();
+    var out = String.with_capacity(b.len());
+    var i: usize = 0;
+    while (i < b.len()) {
+        var c = b[i];
+        if (c >= 97 && c <= 122) {
+            c = c - 32;
+        }
+        out.push_byte(c);
+        i += 1;
+    }
+    return move out;
+}
+
+fn parse_i64_val(s: StringView): i64? {
+    let b = s.bytes();
+    if (b.len() == 0) {
+        return null;
+    }
+    var i: usize = 0;
+    var neg = false;
+    if (b[0] == 45) {
+        neg = true;
+        i = 1;
+    }
+    if (i >= b.len()) {
+        return null;
+    }
+    var acc: i64 = 0;
+    while (i < b.len()) {
+        if (b[i] < 48 || b[i] > 57) {
+            return null;
+        }
+        acc = acc * 10 + ((b[i] - 48) as i64);
+        i += 1;
+    }
+    return if (neg) { -acc } else { acc };
+}
+
+fn parse_i64_or(s: StringView, default_val: i64): i64 {
+    return if let v = parse_i64_val(s) { v } else { default_val };
+}
+
+fn i64_to_string(v: i64): String {
+    if (v == 0) {
+        return String.from("0");
+    }
+    var neg = false;
+    var u: u64 = 0;
+    if (v < 0) {
+        neg = true;
+        u = (0 - v) as u64;
+    } else {
+        u = v as u64;
+    }
+    var rev = ArrayList<u8>.new();
+    while (u > 0) {
+        rev.push(((u % 10) as u8) + 48);
+        u = u / 10;
+    }
+    var out = String.new();
+    if (neg) {
+        out.push_byte(45);
+    }
+    var i: usize = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push_byte(rev[i]);
+    }
+    return move out;
+}
+
+fn must_str(opt: StringView?): StringView {
+    if let v = opt {
+        return v;
+    }
+    assert(false, "expected Some(StringView)");
+    return "";
+}
+
+fn must_i64(opt: i64?): i64 {
+    if let v = opt {
+        return v;
+    }
+    assert(false, "expected Some(i64)");
+    return 0;
+}
+
+fn parse_f64_val(s: StringView): f64? {
+    let b = s.bytes();
+    if (b.len() == 0) {
+        return null;
+    }
+    var i: usize = 0;
+    var neg = false;
+    if (b[0] == 45) {
+        neg = true;
+        i = 1;
+    }
+    var whole: f64 = 0.0;
+    var frac: f64 = 0.0;
+    var div: f64 = 1.0;
+    var seen_dot = false;
+    while (i < b.len()) {
+        let c = b[i];
+        if (c == 46 && !seen_dot) {
+            seen_dot = true;
+        } else if (c >= 48 && c <= 57) {
+            let d = (c - 48) as f64;
+            if (seen_dot) {
+                div = div * 10.0;
+                frac = frac + (d / div);
+            } else {
+                whole = whole * 10.0 + d;
+            }
+        } else {
+            return null;
+        }
+        i += 1;
+    }
+    let v = whole + frac;
+    return if (neg) { -v } else { v };
+}
+
+struct ConnSession {
+    resp3: bool;
+    authed: bool;
+    tx_active: bool;
+    tx_queue: ArrayList<ArrayList<ArrayList<u8>>>;
+    watched: ArrayList<(String, u64)>;
+}
+
+fn check_auth(cfg: &MockServerConfig, user: StringView?, pass: StringView): bool {
+    if let ep = &cfg.expected_pass {
+        if (pass != ep.view()) {
+            return false;
+        }
+        if let eu = &cfg.expected_user {
+            if let gu = user {
+                return gu == eu.view();
+            }
+            return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+fn arg_str(args: &ArrayList<ArrayList<u8>>, idx: usize): StringView {
+    return match utf8::view(args[idx].as_slice()) {
+        ok(v) => v,
+        err(_) => "",
+    };
+}
+
+fn exec_db_cmd(db: &mut MockDb, sess: &ConnSession, cv: StringView, args: &ArrayList<ArrayList<u8>>): redis::RespValue {
+    if (cv == "SELECT") {
+        if (args.len() >= 2) {
+            if let dbn = parse_i64_val(arg_str(args, 1)) {
+                db.last_db = dbn as u32;
+                return redis::RespValue.simple_string { text: String.from("OK") };
+            }
+        }
+        return redis::RespValue.error { code: String.from("ERR"), message: String.from("invalid DB index") };
+    }
+
+    if (cv == "CLIENT") {
+        if (args.len() >= 3 && ascii_upper(arg_str(args, 1)).view() == "SETNAME") {
+            db.last_client_name = String.from(arg_str(args, 2));
+        }
+        return redis::RespValue.simple_string { text: String.from("OK") };
+    }
+
+    if (cv == "GET") {
+        let k = String.from(arg_str(args, 1));
+        if let v = db.kv.get(&k) {
+            return redis::RespValue.bulk_string { bytes: clone_bytes(v.as_slice()) };
+        }
+        return redis::RespValue.null_val;
+    }
+
+    if (cv == "SET") {
+        let ks = arg_str(args, 1);
+        let k = String.from(ks);
+        var has_nx = false;
+        var has_ex: i64? = null;
+        var has_px: i64? = null;
+        var i: usize = 3;
+        while (i < args.len()) {
+            let opt = ascii_upper(arg_str(args, i));
+            if (opt.view() == "NX") {
+                has_nx = true;
+            } else if (opt.view() == "EX" && i + 1 < args.len()) {
+                has_ex = parse_i64_val(arg_str(args, i + 1));
+                i += 1;
+            } else if (opt.view() == "PX" && i + 1 < args.len()) {
+                has_px = parse_i64_val(arg_str(args, i + 1));
+                i += 1;
+            }
+            i += 1;
+        }
+        if (has_nx && db.kv.contains_key(&k)) {
+            return redis::RespValue.null_val;
+        }
+        discard db.kv.insert(String.from(ks), clone_bytes(args[2].as_slice()));
+        if let px = has_px {
+            discard db.ttl_ms.insert(String.from(ks), px);
+        } else if let ex = has_ex {
+            discard db.ttl_ms.insert(String.from(ks), ex * 1000);
+        }
+        db.bump_version(ks);
+        return redis::RespValue.simple_string { text: String.from("OK") };
+    }
+
+    if (cv == "MGET") {
+        var items = ArrayList<redis::RespValue>.new();
+        var i: usize = 1;
+        while (i < args.len()) {
+            let k = String.from(arg_str(args, i));
+            if let v = db.kv.get(&k) {
+                items.push(redis::RespValue.bulk_string { bytes: clone_bytes(v.as_slice()) });
+            } else {
+                items.push(redis::RespValue.null_val);
+            }
+            i += 1;
+        }
+        return redis::RespValue.array { items: move items };
+    }
+
+    if (cv == "MSET") {
+        var i: usize = 1;
+        while (i + 1 < args.len()) {
+            let ks = arg_str(args, i);
+            discard db.kv.insert(String.from(ks), clone_bytes(args[i + 1].as_slice()));
+            db.bump_version(ks);
+            i += 2;
+        }
+        return redis::RespValue.simple_string { text: String.from("OK") };
+    }
+
+    if (cv == "DEL") {
+        var removed: i64 = 0;
+        var i: usize = 1;
+        while (i < args.len()) {
+            let ks = arg_str(args, i);
+            let k = String.from(ks);
+            if (db.kv.contains_key(&k)) {
+                discard db.kv.remove(&k);
+                discard db.ttl_ms.remove(&k);
+                db.bump_version(ks);
+                removed += 1;
+            }
+            i += 1;
+        }
+        return redis::RespValue.integer { value: removed };
+    }
+
+    if (cv == "EXISTS") {
+        var count: i64 = 0;
+        var i: usize = 1;
+        while (i < args.len()) {
+            let k = String.from(arg_str(args, i));
+            if (db.kv.contains_key(&k) || db.hashes.contains_key(&k) || db.lists.contains_key(&k)) {
+                count += 1;
+            }
+            i += 1;
+        }
+        return redis::RespValue.integer { value: count };
+    }
+
+    if (cv == "EXPIRE") {
+        let ks = arg_str(args, 1);
+        let k = String.from(ks);
+        if (!db.kv.contains_key(&k)) {
+            return redis::RespValue.integer { value: 0 };
+        }
+        let secs = parse_i64_or(arg_str(args, 2), 0);
+        discard db.ttl_ms.insert(move k, secs * 1000);
+        return redis::RespValue.integer { value: 1 };
+    }
+
+    if (cv == "TTL" || cv == "PTTL") {
+        let k = String.from(arg_str(args, 1));
+        if (!db.kv.contains_key(&k)) {
+            return redis::RespValue.integer { value: -2 };
+        }
+        if let ms = db.ttl_ms.get(&k) {
+            let res = if (cv == "TTL") { *ms / 1000 } else { *ms };
+            return redis::RespValue.integer { value: res };
+        }
+        return redis::RespValue.integer { value: -1 };
+    }
+
+    if (cv == "INCR" || cv == "INCRBY" || cv == "DECR") {
+        let ks = arg_str(args, 1);
+        let k = String.from(ks);
+        var cur: i64 = 0;
+        if let v = db.kv.get(&k) {
+            let sv = match utf8::view(v.as_slice()) {
+                ok(s) => s,
+                err(_) => "",
+            };
+            if let parsed = parse_i64_val(sv) {
+                cur = parsed;
+            } else {
+                return redis::RespValue.error { code: String.from("ERR"), message: String.from("not an integer") };
+            }
+        }
+        var delta: i64 = 1;
+        if (cv == "DECR") {
+            delta = -1;
+        } else if (cv == "INCRBY" && args.len() >= 3) {
+            delta = parse_i64_or(arg_str(args, 2), 0);
+        }
+        let next = cur + delta;
+        let next_str = i64_to_string(next);
+        discard db.kv.insert(move k, clone_bytes(next_str.view().bytes()));
+        db.bump_version(ks);
+        return redis::RespValue.integer { value: next };
+    }
+
+    if (cv == "HSET") {
+        let ks = arg_str(args, 1);
+        let k = String.from(ks);
+        if (!db.hashes.contains_key(&k)) {
+            discard db.hashes.insert(String.from(ks), Map<String, String>.new());
+        }
+        var added: i64 = 0;
+        if let hm = db.hashes.get_mut(&k) {
+            var i: usize = 2;
+            while (i + 1 < args.len()) {
+                let fk = String.from(arg_str(args, i));
+                if (!hm.contains_key(&fk)) {
+                    added += 1;
+                }
+                discard hm.insert(move fk, String.from(arg_str(args, i + 1)));
+                i += 2;
+            }
+        }
+        return redis::RespValue.integer { value: added };
+    }
+
+    if (cv == "HGET") {
+        let k = String.from(arg_str(args, 1));
+        let f = String.from(arg_str(args, 2));
+        if let hm = db.hashes.get(&k) {
+            if let val = hm.get(&f) {
+                return redis::RespValue.from_text(val.view());
+            }
+        }
+        return redis::RespValue.null_val;
+    }
+
+    if (cv == "HEXISTS") {
+        let k = String.from(arg_str(args, 1));
+        let f = String.from(arg_str(args, 2));
+        var exists: i64 = 0;
+        if let hm = db.hashes.get(&k) {
+            if (hm.contains_key(&f)) {
+                exists = 1;
+            }
+        }
+        return redis::RespValue.integer { value: exists };
+    }
+
+    if (cv == "HDEL") {
+        let k = String.from(arg_str(args, 1));
+        var removed: i64 = 0;
+        if let hm = db.hashes.get_mut(&k) {
+            var i: usize = 2;
+            while (i < args.len()) {
+                let f = String.from(arg_str(args, i));
+                if (hm.contains_key(&f)) {
+                    discard hm.remove(&f);
+                    removed += 1;
+                }
+                i += 1;
+            }
+        }
+        return redis::RespValue.integer { value: removed };
+    }
+
+    if (cv == "HGETALL") {
+        let k = String.from(arg_str(args, 1));
+        if (sess.resp3) {
+            var pairs = ArrayList<redis::RespPair>.new();
+            if let hm = db.hashes.get(&k) {
+                for (kv in hm) {
+                    pairs.push(redis::RespPair {
+                        key: redis::RespValue.from_text(kv.key.view()),
+                        value: redis::RespValue.from_text(kv.value.view()),
+                    });
+                }
+            }
+            return redis::RespValue.map { entries: move pairs };
+        }
+        var items = ArrayList<redis::RespValue>.new();
+        if let hm = db.hashes.get(&k) {
+            for (kv in hm) {
+                items.push(redis::RespValue.from_text(kv.key.view()));
+                items.push(redis::RespValue.from_text(kv.value.view()));
+            }
+        }
+        return redis::RespValue.array { items: move items };
+    }
+
+    if (cv == "LPUSH" || cv == "RPUSH") {
+        let ks = arg_str(args, 1);
+        let k = String.from(ks);
+        if (!db.lists.contains_key(&k)) {
+            discard db.lists.insert(String.from(ks), ArrayList<String>.new());
+        }
+        var total: i64 = 0;
+        if let lst = db.lists.get_mut(&k) {
+            var i: usize = 2;
+            while (i < args.len()) {
+                let s = String.from(arg_str(args, i));
+                if (cv == "LPUSH") {
+                    lst.insert(0, move s);
+                } else {
+                    lst.push(move s);
+                }
+                i += 1;
+            }
+            total = lst.len() as i64;
+        }
+        return redis::RespValue.integer { value: total };
+    }
+
+    if (cv == "LPOP" || cv == "RPOP") {
+        let k = String.from(arg_str(args, 1));
+        if let lst = db.lists.get_mut(&k) {
+            if (!lst.is_empty()) {
+                let item = if (cv == "LPOP") {
+                    lst.remove(0)
+                } else {
+                    let idx = lst.len() - 1;
+                    lst.remove(idx)
+                };
+                return redis::RespValue.from_text(item.view());
+            }
+        }
+        return redis::RespValue.null_val;
+    }
+
+    if (cv == "LRANGE") {
+        let k = String.from(arg_str(args, 1));
+        var items = ArrayList<redis::RespValue>.new();
+        if let lst = db.lists.get(&k) {
+            let n = lst.len() as i64;
+            var s = parse_i64_or(arg_str(args, 2), 0);
+            var e = parse_i64_or(arg_str(args, 3), -1);
+            if (s < 0) { s = n + s; }
+            if (e < 0) { e = n + e; }
+            if (s < 0) { s = 0; }
+            if (e >= n) { e = n - 1; }
+            var i = s;
+            while (i <= e) {
+                items.push(redis::RespValue.from_text(lst[i as usize].view()));
+                i += 1;
+            }
+        }
+        return redis::RespValue.array { items: move items };
+    }
+
+    if (cv == "LLEN") {
+        let k = String.from(arg_str(args, 1));
+        let len: i64 = if let lst = db.lists.get(&k) { lst.len() as i64 } else { 0 };
+        return redis::RespValue.integer { value: len };
+    }
+
+    if (cv == "SADD") {
+        let ks = arg_str(args, 1);
+        let k = String.from(ks);
+        if (!db.sets.contains_key(&k)) {
+            discard db.sets.insert(String.from(ks), ArrayList<String>.new());
+        }
+        var added: i64 = 0;
+        if let st = db.sets.get_mut(&k) {
+            var i: usize = 2;
+            while (i < args.len()) {
+                let m = arg_str(args, i);
+                var found = false;
+                var j: usize = 0;
+                while (j < st.len()) {
+                    if (st[j].view() == m) {
+                        found = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if (!found) {
+                    st.push(String.from(m));
+                    added += 1;
+                }
+                i += 1;
+            }
+        }
+        return redis::RespValue.integer { value: added };
+    }
+
+    if (cv == "SREM") {
+        let k = String.from(arg_str(args, 1));
+        var removed: i64 = 0;
+        if let st = db.sets.get_mut(&k) {
+            var i: usize = 2;
+            while (i < args.len()) {
+                let m = arg_str(args, i);
+                var j: usize = 0;
+                while (j < st.len()) {
+                    if (st[j].view() == m) {
+                        discard st.remove(j);
+                        removed += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+        return redis::RespValue.integer { value: removed };
+    }
+
+    if (cv == "SMEMBERS") {
+        let k = String.from(arg_str(args, 1));
+        var items = ArrayList<redis::RespValue>.new();
+        if let st = db.sets.get(&k) {
+            var i: usize = 0;
+            while (i < st.len()) {
+                items.push(redis::RespValue.from_text(st[i].view()));
+                i += 1;
+            }
+        }
+        if (sess.resp3) {
+            return redis::RespValue.set { items: move items };
+        }
+        return redis::RespValue.array { items: move items };
+    }
+
+    if (cv == "SISMEMBER") {
+        let k = String.from(arg_str(args, 1));
+        let m = arg_str(args, 2);
+        var found: i64 = 0;
+        if let st = db.sets.get(&k) {
+            var i: usize = 0;
+            while (i < st.len()) {
+                if (st[i].view() == m) {
+                    found = 1;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        return redis::RespValue.integer { value: found };
+    }
+
+    if (cv == "SCARD") {
+        let k = String.from(arg_str(args, 1));
+        let n: i64 = if let st = db.sets.get(&k) { st.len() as i64 } else { 0 };
+        return redis::RespValue.integer { value: n };
+    }
+
+    if (cv == "ZADD") {
+        let ks = arg_str(args, 1);
+        let k = String.from(ks);
+        let score = if let sc = parse_f64_val(arg_str(args, 2)) { sc } else { 0.0 };
+        let mem = arg_str(args, 3);
+        if (!db.zsets.contains_key(&k)) {
+            discard db.zsets.insert(String.from(ks), ArrayList<ZEntry>.new());
+        }
+        var added: i64 = 0;
+        if let zs = db.zsets.get_mut(&k) {
+            var found_idx: usize? = null;
+            var i: usize = 0;
+            while (i < zs.len()) {
+                if (zs[i].member.view() == mem) {
+                    found_idx = i;
+                    break;
+                }
+                i += 1;
+            }
+            if let idx = found_idx {
+                zs[idx].score = score;
+            } else {
+                zs.push(ZEntry { score: score, member: String.from(mem) });
+                added = 1;
+            }
+            var a: usize = 0;
+            while (a < zs.len()) {
+                var b = a + 1;
+                while (b < zs.len()) {
+                    let swap_it = (zs[b].score < zs[a].score)
+                        || (zs[b].score == zs[a].score && zs[b].member < zs[a].member);
+                    if (swap_it) {
+                        let moved_b = zs.remove(b);
+                        zs.insert(a, move moved_b);
+                    }
+                    b += 1;
+                }
+                a += 1;
+            }
+        }
+        return redis::RespValue.integer { value: added };
+    }
+
+    if (cv == "ZREM") {
+        let k = String.from(arg_str(args, 1));
+        var removed: i64 = 0;
+        if let zs = db.zsets.get_mut(&k) {
+            var i: usize = 2;
+            while (i < args.len()) {
+                let m = arg_str(args, i);
+                var j: usize = 0;
+                while (j < zs.len()) {
+                    if (zs[j].member.view() == m) {
+                        discard zs.remove(j);
+                        removed += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+        return redis::RespValue.integer { value: removed };
+    }
+
+    if (cv == "ZSCORE") {
+        let k = String.from(arg_str(args, 1));
+        let m = arg_str(args, 2);
+        if let zs = db.zsets.get(&k) {
+            var i: usize = 0;
+            while (i < zs.len()) {
+                if (zs[i].member.view() == m) {
+                    if (sess.resp3) {
+                        return redis::RespValue.double { value: zs[i].score };
+                    }
+                    let sc = zs[i].score as i64;
+                    let sc_s = i64_to_string(sc);
+                    return redis::RespValue.from_text(sc_s.view());
+                }
+                i += 1;
+            }
+        }
+        return redis::RespValue.null_val;
+    }
+
+    if (cv == "ZCARD") {
+        let k = String.from(arg_str(args, 1));
+        let n: i64 = if let zs = db.zsets.get(&k) { zs.len() as i64 } else { 0 };
+        return redis::RespValue.integer { value: n };
+    }
+
+    if (cv == "ZRANGE") {
+        let k = String.from(arg_str(args, 1));
+        var with_scores = false;
+        if (args.len() >= 5 && ascii_upper(arg_str(args, 4)).view() == "WITHSCORES") {
+            with_scores = true;
+        }
+        var items = ArrayList<redis::RespValue>.new();
+        if let zs = db.zsets.get(&k) {
+            let n = zs.len() as i64;
+            var s = parse_i64_or(arg_str(args, 2), 0);
+            var e = parse_i64_or(arg_str(args, 3), -1);
+            if (s < 0) { s = n + s; }
+            if (e < 0) { e = n + e; }
+            if (s < 0) { s = 0; }
+            if (e >= n) { e = n - 1; }
+            var i = s;
+            while (i <= e) {
+                items.push(redis::RespValue.from_text(zs[i as usize].member.view()));
+                if (with_scores) {
+                    let sc = zs[i as usize].score as i64;
+                    let sc_s = i64_to_string(sc);
+                    items.push(redis::RespValue.from_text(sc_s.view()));
+                }
+                i += 1;
+            }
+        }
+        return redis::RespValue.array { items: move items };
+    }
+
+    if (cv == "EVAL") {
+        let script = arg_str(args, 1);
+        discard db.scripts.insert(String.from("sha-test-1"), String.from(script));
+        var items = ArrayList<redis::RespValue>.new();
+        items.push(redis::RespValue.from_text(script));
+        var nk: usize = 0;
+        if (args.len() >= 3) {
+            nk = parse_i64_or(arg_str(args, 2), 0) as usize;
+        }
+        if (nk > 0 && args.len() >= 4) {
+            items.push(redis::RespValue.from_text(arg_str(args, 3)));
+        }
+        if (args.len() > 3 + nk) {
+            items.push(redis::RespValue.from_text(arg_str(args, 3 + nk)));
+        }
+        return redis::RespValue.array { items: move items };
+    }
+
+    if (cv == "EVALSHA") {
+        let sha = String.from(arg_str(args, 1));
+        if let sc = db.scripts.get(&sha) {
+            var items = ArrayList<redis::RespValue>.new();
+            items.push(redis::RespValue.from_text(sc.view()));
+            return redis::RespValue.array { items: move items };
+        }
+        return redis::RespValue.error { code: String.from("NOSCRIPT"), message: String.from("No matching script") };
+    }
+
+    if (cv == "SCAN") {
+        var keys_arr = ArrayList<redis::RespValue>.new();
+        var pat: StringView? = null;
+        var i: usize = 2;
+        while (i + 1 < args.len()) {
+            if (ascii_upper(arg_str(args, i)).view() == "MATCH") {
+                pat = arg_str(args, i + 1);
+            }
+            i += 2;
+        }
+        for (kv_entry in db.kv) {
+            let kv = kv_entry.key.view();
+            var keep = true;
+            if let p = pat {
+                if (p.ends_with("*")) {
+                    let prefix = p.slice(0, p.bytes().len() - 1);
+                    keep = kv.starts_with(prefix);
+                } else {
+                    keep = kv == p;
+                }
+            }
+            if (keep) {
+                keys_arr.push(redis::RespValue.from_text(kv));
+            }
+        }
+        var pair = ArrayList<redis::RespValue>.new();
+        pair.push(redis::RespValue.from_text("0"));
+        pair.push(redis::RespValue.array { items: move keys_arr });
+        return redis::RespValue.array { items: move pair };
+    }
+
+    return redis::RespValue.error { code: String.from("ERR"), message: String.from("unknown command") };
+}
+
+fn exec_single_cmd(
+    db_arc: &AtomicShared<Mutex<MockDb>>,
+    cfg: &MockServerConfig,
+    sess: &mut ConnSession,
+    args: &ArrayList<ArrayList<u8>>
+): redis::RespValue {
+    if (args.is_empty()) {
+        return redis::RespValue.error { code: String.from("ERR"), message: String.from("empty command") };
+    }
+    let cmd = ascii_upper(arg_str(args, 0));
+    let cv = cmd.view();
+
+    if (cv == "QUIT") {
+        return redis::RespValue.simple_string { text: String.from("OK") };
+    }
+    if (cv == "HELLO") {
+        if (!cfg.allow_resp3) {
+            return redis::RespValue.error { code: String.from("ERR"), message: String.from("unknown command 'HELLO'") };
+        }
+        if (args.len() >= 2 && arg_str(args, 1) == "3") {
+            var idx: usize = 2;
+            while (idx < args.len()) {
+                let opt = ascii_upper(arg_str(args, idx));
+                if (opt.view() == "AUTH" && idx + 2 < args.len()) {
+                    if (!check_auth(cfg, arg_str(args, idx + 1), arg_str(args, idx + 2))) {
+                        return redis::RespValue.error { code: String.from("WRONGPASS"), message: String.from("invalid password") };
+                    }
+                    sess.authed = true;
+                    idx += 3;
+                } else if (opt.view() == "SETNAME" && idx + 1 < args.len()) {
+                    var guard = db_arc.get().lock();
+                    guard.get_mut().last_client_name = String.from(arg_str(args, idx + 1));
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            sess.resp3 = true;
+            var entries = ArrayList<redis::RespPair>.new();
+            entries.push(redis::RespPair { key: redis::RespValue.from_text("proto"), value: redis::RespValue.integer { value: 3 } });
+            entries.push(redis::RespPair { key: redis::RespValue.from_text("role"), value: redis::RespValue.from_text("master") });
+            return redis::RespValue.map { entries: move entries };
+        }
+        return redis::RespValue.error { code: String.from("NOPROTO"), message: String.from("unsupported protocol") };
+    }
+    if (cv == "AUTH") {
+        let ok_auth = if (args.len() >= 3) {
+            check_auth(cfg, arg_str(args, 1), arg_str(args, 2))
+        } else if (args.len() == 2) {
+            check_auth(cfg, null, arg_str(args, 1))
+        } else {
+            false
+        };
+        if (!ok_auth) {
+            return redis::RespValue.error { code: String.from("WRONGPASS"), message: String.from("invalid auth") };
+        }
+        sess.authed = true;
+        return redis::RespValue.simple_string { text: String.from("OK") };
+    }
+    if (!sess.authed && cfg.expected_pass != null) {
+        return redis::RespValue.error { code: String.from("NOAUTH"), message: String.from("Authentication required") };
+    }
+    if (cv == "PING") {
+        if (args.len() >= 2) {
+            return redis::RespValue.bulk_string { bytes: clone_bytes(args[1].as_slice()) };
+        }
+        return redis::RespValue.simple_string { text: String.from("PONG") };
+    }
+    if (cv == "WATCH") {
+        var guard = db_arc.get().lock();
+        let db = guard.get();
+        var i: usize = 1;
+        while (i < args.len()) {
+            let k = String.from(arg_str(args, i));
+            let ver = if let v = db.versions.get(&k) { *v } else { 0 };
+            sess.watched.push((move k, ver));
+            i += 1;
+        }
+        return redis::RespValue.simple_string { text: String.from("OK") };
+    }
+    if (cv == "UNWATCH") {
+        sess.watched.clear();
+        return redis::RespValue.simple_string { text: String.from("OK") };
+    }
+    if (cv == "SLOW") {
+        var ms: i64 = 50;
+        if (args.len() >= 2) {
+            ms = parse_i64_or(arg_str(args, 1), 50);
+        }
+        thread::sleep(Duration.from_millis(ms as u64));
+        return redis::RespValue.simple_string { text: String.from("OK") };
+    }
+
+    var guard = db_arc.get().lock();
+    return exec_db_cmd(guard.get_mut(), sess, cv, args);
+}
+
+fn clone_args(args: &ArrayList<ArrayList<u8>>): ArrayList<ArrayList<u8>> {
+    var out = ArrayList<ArrayList<u8>>.with_capacity(args.len());
+    var i: usize = 0;
+    while (i < args.len()) {
+        out.push(clone_bytes(args[i].as_slice()));
+        i += 1;
+    }
+    return move out;
+}
+
+fn handle_conn(sock: TcpStream, db_arc: AtomicShared<Mutex<MockDb>>, cfg: MockServerConfig) {
+    var src = SockByteSource { sock: move sock };
+    var reader = redis::RespReader.new(redis::RespLimits.default());
+    var sess = ConnSession {
+        resp3: false,
+        authed: false,
+        tx_active: false,
+        tx_queue: ArrayList<ArrayList<ArrayList<u8>>>.new(),
+        watched: ArrayList<(String, u64)>.new(),
+    };
+
+    while (true) {
+        var frame = redis::RespValue.null_val;
+        var ok_read = false;
+        match reader.read_value(&mut src) {
+            ok(v) => {
+                frame = move v;
+                ok_read = true;
+            },
+            err(_) => {},
+        }
+        if (!ok_read) {
+            break;
+        }
+        var raw_args = ArrayList<ArrayList<u8>>.new();
+        match move frame {
+            .array { items } => {
+                var i: usize = 0;
+                while (i < items.len()) {
+                    match &items[i] {
+                        .bulk_string { bytes } => { raw_args.push(clone_bytes(bytes.as_slice())); },
+                        .simple_string { text } => { raw_args.push(clone_bytes(text.view().bytes())); },
+                        _ => {},
+                    }
+                    i += 1;
+                }
+            },
+            _ => { continue; },
+        }
+
+        if (raw_args.is_empty()) {
+            continue;
+        }
+        let upper = ascii_upper(arg_str(&raw_args, 0));
+        let uv = upper.view();
+
+        var reply = redis::RespValue.null_val;
+        if (uv == "MULTI") {
+            if (sess.tx_active) {
+                reply = redis::RespValue.error { code: String.from("ERR"), message: String.from("MULTI calls can not be nested") };
+            } else {
+                sess.tx_active = true;
+                sess.tx_queue.clear();
+                reply = redis::RespValue.simple_string { text: String.from("OK") };
+            }
+        } else if (uv == "DISCARD") {
+            if (!sess.tx_active) {
+                reply = redis::RespValue.error { code: String.from("ERR"), message: String.from("DISCARD without MULTI") };
+            } else {
+                sess.tx_active = false;
+                sess.tx_queue.clear();
+                sess.watched.clear();
+                reply = redis::RespValue.simple_string { text: String.from("OK") };
+            }
+        } else if (uv == "EXEC") {
+            if (!sess.tx_active) {
+                reply = redis::RespValue.error { code: String.from("ERR"), message: String.from("EXEC without MULTI") };
+            } else {
+                sess.tx_active = false;
+                var aborted = false;
+                {
+                    var guard = db_arc.get().lock();
+                    let db = guard.get();
+                    var wi: usize = 0;
+                    while (wi < sess.watched.len()) {
+                        let wk = &sess.watched[wi].0;
+                        let wv = sess.watched[wi].1;
+                        let cur_v = if let v = db.versions.get(wk) { *v } else { 0 };
+                        if (cur_v != wv) {
+                            aborted = true;
+                            break;
+                        }
+                        wi += 1;
+                    }
+                }
+                sess.watched.clear();
+
+                if (aborted) {
+                    sess.tx_queue.clear();
+                    reply = redis::RespValue.null_val;
+                } else {
+                    var queue = ArrayList<ArrayList<ArrayList<u8>>>.new();
+                    while (!sess.tx_queue.is_empty()) {
+                        queue.push(sess.tx_queue.remove(0));
+                    }
+                    var results = ArrayList<redis::RespValue>.new();
+                    var qi: usize = 0;
+                    while (qi < queue.len()) {
+                        results.push(exec_single_cmd(&db_arc, &cfg, &mut sess, &queue[qi]));
+                        qi += 1;
+                    }
+                    reply = redis::RespValue.array { items: move results };
+                }
+            }
+        } else if (sess.tx_active) {
+            sess.tx_queue.push(clone_args(&raw_args));
+            reply = redis::RespValue.simple_string { text: String.from("QUEUED") };
+        } else {
+            reply = exec_single_cmd(&db_arc, &cfg, &mut sess, &raw_args);
+        }
+
+        var out = ArrayList<u8>.new();
+        redis::encode_value(&reply, &mut out);
+        match write_all(&mut src.sock, out.as_slice()) {
+            ok() => {},
+            err(_) => { break; },
+        }
+        if (uv == "QUIT") {
+            break;
+        }
+    }
+}
+
+struct MockServer {
+    port: u16;
+    db: AtomicShared<Mutex<MockDb>>;
+    stop: AtomicShared<Atomic<bool>>;
+}
+
+fn MockServer.start(allow_resp3: bool, expected_user: String?, expected_pass: String?): MockServer fails IoError {
+    let listener = try TcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    let local = try listener.local_addr();
+    let port = local.port;
+    try listener.set_nonblocking(true);
+
+    let db = AtomicShared.new(Mutex<MockDb>.new(MockDb.new()));
+    let db_bg = db.clone();
+    let stop = AtomicShared.new(Atomic<bool>.new(false));
+    let stop_bg = stop.clone();
+    let base_cfg = AtomicShared.new(MockServerConfig {
+        allow_resp3: allow_resp3,
+        expected_user: move expected_user,
+        expected_pass: move expected_pass,
+    });
+
+    discard thread::spawn_void(fn [move listener, move db_bg, move stop_bg, move base_cfg](): void {
+        while (!stop_bg.get().load_explicit(.acquire)) {
+            match listener.accept() {
+                ok((sock, _)) => {
+                    let db_c = db_bg.clone();
+                    let bcfg = base_cfg.get();
+                    let eu: String? = if let u = &bcfg.expected_user { u.clone() } else { null };
+                    let ep: String? = if let p = &bcfg.expected_pass { p.clone() } else { null };
+                    let cfg_c = MockServerConfig {
+                        allow_resp3: bcfg.allow_resp3,
+                        expected_user: move eu,
+                        expected_pass: move ep,
+                    };
+                    discard thread::spawn_void(fn [move sock, move db_c, move cfg_c](): void {
+                        handle_conn(move sock, move db_c, move cfg_c);
+                    });
+                },
+                err(_) => {
+                    thread::sleep(Duration.from_millis(2));
+                },
+            }
+        }
+    });
+
+    return ok(MockServer { port: port, db: move db, stop: move stop });
+}
+
+fn MockServer.shutdown(self: &Self) {
+    self.stop.get().store_explicit(true, .release);
+}
+
+fn test_handshake_resp3_auth_select_and_kv() fails redis::RedisError {
+    let srv = match MockServer.start(true, String.from("app"), String.from("s3cr3t")) {
+        ok(s) => move s,
+        err(e) => { return err(redis::RedisError.from_io(e)); },
+    };
+
+    let cfg = redis::RedisConfig.new("127.0.0.1", srv.port)
+        .with_auth("app", "s3cr3t")
+        .with_db(4)
+        .with_client_name("svc-a");
+    var client = try redis::RedisClient.connect(move cfg);
+    assert(client.protocol_version() == 3, "expected RESP3 negotiation");
+    assert(client.db() == 4, "expected selected DB 4");
+
+    {
+        let g = srv.db.get().lock();
+        assert(g.get().last_db == 4, "server DB mismatch");
+        if let cn = &g.get().last_client_name {
+            assert(cn.view() == "svc-a", "client_name mismatch");
+        } else {
+            assert(false, "expected CLIENT SETNAME");
+        }
+    }
+
+    try client.ping();
+    assert((try client.ping_msg("hi")).view() == "hi", "PING msg mismatch");
+
+    try client.set("k:1", "hello\r\nworld");
+    if let v = try client.get("k:1") {
+        assert(v.view() == "hello\r\nworld", "GET value mismatch");
+    } else {
+        assert(false, "expected k:1");
+    }
+    assert(try client.get("missing") == null, "missing key must be null");
+
+    try client.set_ex("k:ttl", "tmp", 30);
+    assert(try client.ttl("k:ttl") == 30, "TTL mismatch");
+    assert(try client.expire("k:ttl", 60), "EXPIRE must return true");
+    assert(try client.pttl("k:ttl") == 60000, "PTTL mismatch");
+
+    assert(try client.set_nx_px("k:nx", "first", 500), "first SET NX PX must win");
+    assert(!(try client.set_nx_px("k:nx", "second", 500)), "second SET NX PX must lose");
+
+    let mset_pairs: (StringView, StringView)[2] = [("m:a", "va"), ("m:b", "vb")];
+    try client.mset(&mset_pairs[..]);
+    let mk: StringView[3] = ["m:a", "missing", "m:b"];
+    let mv = try client.mget(&mk[..]);
+    assert(mv.len() == 3, "MGET len mismatch");
+    assert(mv[1] == null, "MGET missing element must be null");
+    if let s0 = &mv[0] { assert(s0.view() == "va", "MGET[0] mismatch"); } else { assert(false, "m:a missing"); }
+
+    assert(try client.incr("cnt") == 1, "INCR 1");
+    assert(try client.incr_by("cnt", 9) == 10, "INCRBY 9");
+    assert(try client.decr("cnt") == 9, "DECR 1");
+
+    let ex_k: StringView[2] = ["k:1", "nope"];
+    assert(try client.exists(&ex_k[..]) == 1, "EXISTS mismatch");
+    let del_k: StringView[2] = ["k:1", "nope"];
+    assert(try client.del(&del_k[..]) == 1, "DEL mismatch");
+    assert(try client.get("k:1") == null, "deleted key must be null");
+
+    client.close();
+    srv.shutdown();
+    return ok();
+}
+
+fn test_resp2_fallback_and_bad_auth() fails redis::RedisError {
+    let srv = match MockServer.start(false, null, String.from("pw123")) {
+        ok(s) => move s,
+        err(e) => { return err(redis::RedisError.from_io(e)); },
+    };
+
+    match redis::RedisClient.connect(redis::RedisConfig.new("127.0.0.1", srv.port).with_password("wrong")) {
+        ok(_) => { assert(false, "wrong auth must fail"); },
+        err(e) => { assert(e.kind == .auth_failed, "expected auth_failed"); },
+    }
+
+    var c = try redis::RedisClient.connect(redis::RedisConfig.new("127.0.0.1", srv.port).with_password("pw123"));
+    assert(c.protocol_version() == 2, "expected RESP2 fallback");
+    try c.ping();
+    assert(try c.hset("user:1", "role", "admin") == 1, "HSET mismatch");
+    let all = try c.hgetall("user:1");
+    assert(all.len() == 1 && all[0].0.view() == "role" && all[0].1.view() == "admin", "RESP2 HGETALL mismatch");
+    c.close();
+    srv.shutdown();
+    return ok();
+}
+
+fn test_collections_lua_and_scan() fails redis::RedisError {
+    let srv = match MockServer.start(true, null, null) {
+        ok(s) => move s,
+        err(e) => { return err(redis::RedisError.from_io(e)); },
+    };
+
+    var c = try redis::RedisClient.connect(redis::RedisConfig.new("127.0.0.1", srv.port));
+
+    // Hash
+    assert(try c.hset("h:1", "a", "1") == 1, "HSET a");
+    assert(try c.hset("h:1", "b", "2") == 1, "HSET b");
+    assert(try c.hexists("h:1", "a"), "HEXISTS a");
+    if let hv = try c.hget("h:1", "b") { assert(hv.view() == "2", "HGET b"); } else { assert(false, "missing h:1 b"); }
+    let hf: StringView[1] = ["a"];
+    assert(try c.hdel("h:1", &hf[..]) == 1, "HDEL a");
+    let hall = try c.hgetall("h:1");
+    assert(hall.len() == 1 && hall[0].0.view() == "b", "RESP3 HGETALL mismatch");
+
+    // List
+    let lv1: StringView[2] = ["x", "y"];
+    assert(try c.rpush("l:1", &lv1[..]) == 2, "RPUSH");
+    let lv2: StringView[1] = ["head"];
+    assert(try c.lpush("l:1", &lv2[..]) == 3, "LPUSH");
+    assert(try c.llen("l:1") == 3, "LLEN");
+    let rng = try c.lrange("l:1", 0, -1);
+    assert(rng.len() == 3 && rng[0].view() == "head" && rng[2].view() == "y", "LRANGE");
+    if let lp = try c.lpop("l:1") { assert(lp.view() == "head", "LPOP"); } else { assert(false, "expected LPOP"); }
+    if let rp = try c.rpop("l:1") { assert(rp.view() == "y", "RPOP"); } else { assert(false, "expected RPOP"); }
+
+    // Set
+    let sm1: StringView[3] = ["red", "green", "red"];
+    assert(try c.sadd("s:1", &sm1[..]) == 2, "SADD dedup");
+    assert(try c.sismember("s:1", "green"), "SISMEMBER green");
+    assert(try c.scard("s:1") == 2, "SCARD");
+    let smems = try c.smembers("s:1");
+    assert(smems.len() == 2, "SMEMBERS");
+    let srm: StringView[1] = ["red"];
+    assert(try c.srem("s:1", &srm[..]) == 1, "SREM");
+
+    // ZSet
+    assert(try c.zadd("z:1", 20.5, "bob") == 1, "ZADD bob");
+    assert(try c.zadd("z:1", 10.0, "ada") == 1, "ZADD ada");
+    assert(try c.zcard("z:1") == 2, "ZCARD");
+    if let sc = try c.zscore("z:1", "ada") { assert(sc > 9.9 && sc < 10.1, "ZSCORE ada"); } else { assert(false, "expected ZSCORE"); }
+    let zr = try c.zrange("z:1", 0, -1);
+    assert(zr.len() == 2 && zr[0].view() == "ada" && zr[1].view() == "bob", "ZRANGE order");
+    let zrm: StringView[1] = ["bob"];
+    assert(try c.zrem("z:1", &zrm[..]) == 1, "ZREM bob");
+
+    // Lua EVAL + EVALSHA
+    let ek: StringView[1] = ["k1"];
+    let ea: StringView[1] = ["a1"];
+    let ev = try c.eval("return KEYS[1]", &ek[..], &ea[..]);
+    if let ev_arr = ev.as_array() {
+        assert(ev_arr.len() == 3 && must_str(ev_arr[1].as_str()) == "k1" && must_str(ev_arr[2].as_str()) == "a1", "EVAL mismatch");
+    } else {
+        assert(false, "expected EVAL array");
+    }
+    let sha_res = try c.evalsha("sha-test-1", &ek[..], &ea[..]);
+    if let sha_arr = sha_res.as_array() {
+        assert(must_str(sha_arr[0].as_str()) == "return KEYS[1]", "EVALSHA mismatch");
+    } else {
+        assert(false, "expected EVALSHA array");
+    }
+
+    // SCAN with prefix
+    try c.set("user:1", "u1");
+    try c.set("user:2", "u2");
+    try c.set("other:1", "o1");
+    let scan_res = try c.scan(0, "user:*", 10);
+    assert(scan_res.next_cursor == 0 && scan_res.keys.len() == 2, "SCAN pattern mismatch");
+
+    c.close();
+    srv.shutdown();
+    return ok();
+}
+
+fn test_pipeline_transactions_and_context() fails redis::RedisError {
+    let srv = match MockServer.start(true, null, null) {
+        ok(s) => move s,
+        err(e) => { return err(redis::RedisError.from_io(e)); },
+    };
+
+    var c = try redis::RedisClient.connect(redis::RedisConfig.new("127.0.0.1", srv.port));
+
+    // Pipeline with mid-pipeline server error preserves stream sync.
+    {
+        var pipe = c.pipeline();
+        let empty_cmd: StringView[0] = [];
+        pipe.push(&empty_cmd[..]);
+        assert(pipe.len() == 0, "empty push must be ignored");
+
+        pipe.set("p:k", "val1");
+        pipe.incr("p:cnt");
+        let bad: StringView[1] = ["NO_SUCH_CMD"];
+        pipe.push(&bad[..]);
+        pipe.get("p:k");
+        assert(pipe.len() == 4, "pipeline len must be 4");
+
+        var results = try pipe.exec_results();
+        assert(pipe.len() == 0, "pipeline must reset after exec_results");
+        assert(results.len() == 4, "pipeline results len mismatch");
+        assert(results[0].is_ok(), "pipeline[0] must be ok");
+        match &results[1] {
+            ok(v) => { assert(must_i64(v.as_i64()) == 1, "pipeline[1] incr mismatch"); },
+            err(_) => { assert(false, "pipeline[1] must be ok"); },
+        }
+        match &results[2] {
+            ok(_) => { assert(false, "pipeline[2] must fail"); },
+            err(e) => { assert(e.kind == .server_error, "pipeline[2] expected server_error"); },
+        }
+        match &results[3] {
+            ok(v) => { assert(must_str(v.as_str()) == "val1", "pipeline[3] must stay synchronized"); },
+            err(_) => { assert(false, "pipeline[3] must be ok"); },
+        }
+
+        // Reuse cleared Pipeline with exec_with_context
+        pipe.set("p:k2", "v2");
+        pipe.get("p:k2");
+        let ctx_p = Context.timeout(Duration.from_secs(2));
+        let vals = try pipe.exec_with_context(&ctx_p);
+        assert(vals.len() == 2 && must_str(vals[1].as_str()) == "v2", "Pipeline.exec_with_context mismatch");
+        assert(pipe.len() == 0, "pipeline must reset after exec_with_context");
+    }
+    try c.ping();
+
+    // Cancelled context aborts connect_with_context before handshake finishes
+    {
+        let c_src = CancelSource.new();
+        c_src.cancel();
+        match redis::RedisClient.connect_with_context(redis::RedisConfig.new("127.0.0.1", srv.port), &c_src.context()) {
+            ok(_) => { assert(false, "pre-cancelled connect_with_context must fail"); },
+            err(e) => { assert(e.kind == .cancelled, "expected cancelled on connect_with_context"); },
+        }
+    }
+
+    // MULTI / EXEC commit
+    let wk: StringView[1] = ["tx:key"];
+    try c.watch(&wk[..]);
+    try c.multi();
+    assert(c.in_transaction(), "must be in_transaction");
+    let set_args: StringView[3] = ["SET", "tx:key", "committed"];
+    discard try c.cmd(&set_args[..]);
+    let incr_args: StringView[2] = ["INCR", "tx:seq"];
+    discard try c.cmd(&incr_args[..]);
+    if let exec_vals = try c.exec_tx() {
+        assert(exec_vals.len() == 2, "EXEC len mismatch");
+        assert(must_i64(exec_vals[1].as_i64()) == 1, "EXEC INCR mismatch");
+    } else {
+        assert(false, "EXEC must commit when uncontended");
+    }
+    assert(!c.in_transaction(), "must clear in_transaction after EXEC");
+
+    // DISCARD
+    try c.multi();
+    let set_disc: StringView[3] = ["SET", "tx:key", "should_not_apply"];
+    discard try c.cmd(&set_disc[..]);
+    try c.discard_tx();
+    if let v = try c.get("tx:key") {
+        assert(v.view() == "committed", "DISCARD must not mutate key");
+    } else {
+        assert(false, "tx:key missing");
+    }
+
+    // WATCH optimistic abort when another client modifies watched key
+    try c.watch(&wk[..]);
+    var contender = try redis::RedisClient.connect(redis::RedisConfig.new("127.0.0.1", srv.port));
+    try contender.set("tx:key", "raced");
+    contender.close();
+
+    try c.multi();
+    let set_abort: StringView[3] = ["SET", "tx:key", "stale_write"];
+    discard try c.cmd(&set_abort[..]);
+    let aborted = try c.exec_tx();
+    assert(aborted == null, "WATCH conflict must abort EXEC with null");
+
+    // Context cancellation during slow server command
+    let cs = CancelSource.new();
+    let stopper = cs.canceller();
+    discard thread::spawn_void(fn [move stopper](): void {
+        thread::sleep(Duration.from_millis(25));
+        stopper.cancel();
+    });
+    let slow_args: StringView[2] = ["SLOW", "250"];
+    match c.cmd_with_context(&cs.context(), &slow_args[..]) {
+        ok(_) => { assert(false, "cancelled slow command must fail"); },
+        err(e) => { assert(e.kind == .cancelled || e.kind == .timed_out, "expected cancelled error"); },
+    }
+
+    c.close();
+    srv.shutdown();
+    return ok();
+}
+
+fn main() fails redis::RedisError {
+    try test_handshake_resp3_auth_select_and_kv();
+    try test_resp2_fallback_and_bad_auth();
+    try test_collections_lua_and_scan();
+    try test_pipeline_transactions_and_context();
+    return ok();
+}

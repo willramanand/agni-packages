@@ -1,0 +1,584 @@
+/// S3 client configuration, provider presets (AWS, R2, MinIO), retry policy, and URL addressing.
+module config;
+
+import error::S3Error;
+import error::S3ErrorKind;
+import sigv4::canonical_query_string;
+import sigv4::canonical_uri;
+import std::env;
+import std::http::types::QueryParam;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import std::time::duration::Duration;
+
+/// Default overall request timeout (30 seconds).
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// Default TCP/TLS connect timeout (10 seconds).
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Default minimum multipart upload part size (5 MiB, AWS S3 minimum except last part).
+pub const MIN_MULTIPART_PART_SIZE: usize = 5242880;
+
+/// Exponential backoff retry policy for transient S3 errors (429/500/502/503/504/network).
+pub struct RetryPolicy impl Copy {
+    /// Total attempts including the initial request (`1` disables retries).
+    pub max_attempts: usize;
+    /// Initial backoff delay before the first retry.
+    pub base_delay: Duration;
+    /// Maximum backoff cap between retries.
+    pub max_delay: Duration;
+    /// Whether to apply jitter to retry delays.
+    pub jitter: bool;
+}
+
+/// Returns the default `RetryPolicy` (3 attempts, 100ms base, 5s max, jitter enabled).
+pub fn RetryPolicy.default(): Self {
+    return RetryPolicy {
+        max_attempts: 3,
+        base_delay: Duration.from_millis(100),
+        max_delay: Duration.from_secs(5),
+        jitter: true,
+    };
+}
+
+/// Returns a `RetryPolicy` that executes at most 1 attempt (no retries).
+pub fn RetryPolicy.none(): Self {
+    return RetryPolicy {
+        max_attempts: 1,
+        base_delay: Duration.from_millis(0),
+        max_delay: Duration.from_millis(0),
+        jitter: false,
+    };
+}
+
+/// Sets `max_attempts` (clamped to >= 1).
+pub fn RetryPolicy.with_max_attempts(self: Self, max_attempts: usize): Self {
+    var next = self;
+    next.max_attempts = if (max_attempts == 0) { 1 } else { max_attempts };
+    return next;
+}
+
+/// Sets the base backoff delay.
+pub fn RetryPolicy.with_base_delay(self: Self, delay: Duration): Self {
+    var next = self;
+    next.base_delay = delay;
+    return next;
+}
+
+/// Sets the maximum backoff delay cap.
+pub fn RetryPolicy.with_max_delay(self: Self, delay: Duration): Self {
+    var next = self;
+    next.max_delay = delay;
+    return next;
+}
+
+/// Enables or disables retry jitter.
+pub fn RetryPolicy.with_jitter(self: Self, jitter: bool): Self {
+    var next = self;
+    next.jitter = jitter;
+    return next;
+}
+
+/// Connection, credential, addressing, and retry configuration for `S3Client`.
+pub struct S3Config {
+    /// Base endpoint URL (for example `"https://s3.us-east-1.amazonaws.com"` or `"http://127.0.0.1:9000"`).
+    pub endpoint: String;
+    /// AWS signing region (for example `"us-east-1"`, `"auto"` for Cloudflare R2).
+    pub region: String;
+    /// AWS access key ID.
+    pub access_key: String;
+    /// AWS secret access key.
+    pub secret_key: String;
+    /// Optional STS temporary session token (`x-amz-security-token`).
+    pub session_token: String?;
+    /// Use path-style URLs (`endpoint/bucket/key`) instead of virtual-hosted (`bucket.endpoint/key`).
+    pub force_path_style: bool;
+    /// Send `x-amz-content-sha256: UNSIGNED-PAYLOAD` instead of hashing request bodies.
+    pub unsigned_payload: bool;
+    /// Overall HTTP request timeout.
+    pub timeout: Duration;
+    /// TCP/TLS connection timeout.
+    pub connect_timeout: Duration;
+    /// Retry policy for transient failures.
+    pub retry: RetryPolicy;
+    /// SigV4 signing service name (default `"s3"`).
+    pub service_name: String;
+}
+
+/// Clones this `S3Config`.
+pub fn S3Config.clone(self: &Self): Self {
+    let tok: String? = if let t = &self.session_token {
+        String.from(t.view())
+    } else {
+        null
+    };
+    return S3Config {
+        endpoint: String.from(self.endpoint.view()),
+        region: String.from(self.region.view()),
+        access_key: String.from(self.access_key.view()),
+        secret_key: String.from(self.secret_key.view()),
+        session_token: move tok,
+        force_path_style: self.force_path_style,
+        unsigned_payload: self.unsigned_payload,
+        timeout: self.timeout,
+        connect_timeout: self.connect_timeout,
+        retry: self.retry,
+        service_name: String.from(self.service_name.view()),
+    };
+}
+
+/// Creates an AWS S3 configuration targeting `https://s3.<region>.amazonaws.com` (virtual-hosted-style).
+pub fn S3Config.aws<ref R: Text, ref AK: Text, ref SK: Text>(
+    region: R,
+    access_key: AK,
+    secret_key: SK
+): Self {
+    var ep = String.from("https://s3.");
+    ep.push_str(region.view());
+    ep.push_str(".amazonaws.com");
+    return S3Config {
+        endpoint: move ep,
+        region: String.from(region.view()),
+        access_key: String.from(access_key.view()),
+        secret_key: String.from(secret_key.view()),
+        session_token: null,
+        force_path_style: false,
+        unsigned_payload: false,
+        timeout: Duration.from_secs(DEFAULT_TIMEOUT_SECS),
+        connect_timeout: Duration.from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        retry: RetryPolicy.default(),
+        service_name: String.from("s3"),
+    };
+}
+
+/// Creates a Cloudflare R2 configuration targeting `https://<account_id>.r2.cloudflarestorage.com`.
+pub fn S3Config.r2<ref A: Text, ref AK: Text, ref SK: Text>(
+    account_id: A,
+    access_key: AK,
+    secret_key: SK
+): Self {
+    var ep = String.from("https://");
+    ep.push_str(account_id.view());
+    ep.push_str(".r2.cloudflarestorage.com");
+    return S3Config {
+        endpoint: move ep,
+        region: String.from("auto"),
+        access_key: String.from(access_key.view()),
+        secret_key: String.from(secret_key.view()),
+        session_token: null,
+        force_path_style: true,
+        unsigned_payload: false,
+        timeout: Duration.from_secs(DEFAULT_TIMEOUT_SECS),
+        connect_timeout: Duration.from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        retry: RetryPolicy.default(),
+        service_name: String.from("s3"),
+    };
+}
+
+/// Creates a MinIO / local S3-compatible configuration with `force_path_style = true` and `region = "us-east-1"`.
+pub fn S3Config.minio<ref E: Text, ref AK: Text, ref SK: Text>(
+    endpoint: E,
+    access_key: AK,
+    secret_key: SK
+): Self {
+    return S3Config.custom(endpoint.view(), "us-east-1", access_key.view(), secret_key.view());
+}
+
+/// Creates a custom S3-compatible endpoint configuration (`force_path_style = true` by default).
+pub fn S3Config.custom<ref E: Text, ref R: Text, ref AK: Text, ref SK: Text>(
+    endpoint: E,
+    region: R,
+    access_key: AK,
+    secret_key: SK
+): Self {
+    return S3Config {
+        endpoint: String.from(endpoint.view()),
+        region: String.from(region.view()),
+        access_key: String.from(access_key.view()),
+        secret_key: String.from(secret_key.view()),
+        session_token: null,
+        force_path_style: true,
+        unsigned_payload: false,
+        timeout: Duration.from_secs(DEFAULT_TIMEOUT_SECS),
+        connect_timeout: Duration.from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        retry: RetryPolicy.default(),
+        service_name: String.from("s3"),
+    };
+}
+
+fn read_env_opt(name: StringView): String? {
+    match env::var_str(name) {
+        ok(opt) => {
+            if let s = move opt {
+                if (!s.is_empty()) {
+                    return move s;
+                }
+            }
+            return null;
+        },
+        err(_) => {
+            return null;
+        },
+    }
+}
+
+/// Loads S3 configuration from standard environment variables:
+/// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`,
+/// `AWS_REGION` / `AWS_DEFAULT_REGION` (default `"us-east-1"`),
+/// `AWS_ENDPOINT_URL` / `S3_ENDPOINT_URL`, and `S3_FORCE_PATH_STYLE`.
+pub fn S3Config.from_env(): Self fails S3Error {
+    var ak = String.new();
+    if let v = read_env_opt("AWS_ACCESS_KEY_ID") {
+        ak = move v;
+    } else {
+        return err(
+            S3Error.with_detail(.invalid_config, "missing AWS_ACCESS_KEY_ID environment variable")
+        );
+    }
+    var sk = String.new();
+    if let v = read_env_opt("AWS_SECRET_ACCESS_KEY") {
+        sk = move v;
+    } else {
+        return err(
+            S3Error.with_detail(
+                .invalid_config,
+                "missing AWS_SECRET_ACCESS_KEY environment variable"
+            )
+        );
+    }
+    var region = String.from("us-east-1");
+    if let r = read_env_opt("AWS_REGION") {
+        region = move r;
+    } else if let r2 = read_env_opt("AWS_DEFAULT_REGION") {
+        region = move r2;
+    }
+    var ep_opt: String? = read_env_opt("AWS_ENDPOINT_URL");
+    if (ep_opt == null) {
+        ep_opt = read_env_opt("S3_ENDPOINT_URL");
+    }
+
+    var cfg = if let ep = move ep_opt {
+        S3Config.custom(ep.view(), region.view(), ak.view(), sk.view())
+    } else {
+        S3Config.aws(region.view(), ak.view(), sk.view())
+    };
+    if let tok = read_env_opt("AWS_SESSION_TOKEN") {
+        cfg.session_token = move tok;
+    }
+    if let ps = read_env_opt("S3_FORCE_PATH_STYLE") {
+        let v = ps.view();
+        cfg.force_path_style = v == "1" || v.eq_ignore_ascii_case("true");
+    }
+    try validate_config(&cfg);
+    return ok(move cfg);
+}
+
+/// Sets an STS session token (`x-amz-security-token`).
+pub fn S3Config.with_session_token<ref T: Text>(self: Self, token: T): Self {
+    var next = move self;
+    next.session_token = String.from(token.view());
+    return move next;
+}
+
+/// Sets path-style vs virtual-hosted-style addressing.
+pub fn S3Config.with_path_style(self: Self, force_path_style: bool): Self {
+    var next = move self;
+    next.force_path_style = force_path_style;
+    return move next;
+}
+
+/// Enables or disables `UNSIGNED-PAYLOAD` mode.
+pub fn S3Config.with_unsigned_payload(self: Self, unsigned_payload: bool): Self {
+    var next = move self;
+    next.unsigned_payload = unsigned_payload;
+    return move next;
+}
+
+/// Sets the overall per-request HTTP timeout.
+pub fn S3Config.with_timeout(self: Self, timeout: Duration): Self {
+    var next = move self;
+    next.timeout = timeout;
+    return move next;
+}
+
+/// Sets the TCP/TLS connection timeout.
+pub fn S3Config.with_connect_timeout(self: Self, timeout: Duration): Self {
+    var next = move self;
+    next.connect_timeout = timeout;
+    return move next;
+}
+
+/// Sets the retry policy.
+pub fn S3Config.with_retry(self: Self, retry: RetryPolicy): Self {
+    var next = move self;
+    next.retry = retry;
+    return move next;
+}
+
+/// Overrides the endpoint URL.
+pub fn S3Config.with_endpoint<ref E: Text>(self: Self, endpoint: E): Self {
+    var next = move self;
+    next.endpoint = String.from(endpoint.view());
+    return move next;
+}
+
+/// Overrides the AWS signing region.
+pub fn S3Config.with_region<ref R: Text>(self: Self, region: R): Self {
+    var next = move self;
+    next.region = String.from(region.view());
+    return move next;
+}
+
+fn has_whitespace_or_ctl(s: StringView): bool {
+    let raw = s.bytes();
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        if (b <= 32 || b == 127) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Resolved endpoint scheme, HTTP `Host` header, and raw unencoded URI path.
+pub struct ResolvedTarget {
+    /// `"http"` or `"https"`.
+    pub scheme: String;
+    /// Host header value (`host` or `host:port`, including bucket prefix in virtual-hosted mode).
+    pub host_header: String;
+    /// Unencoded request path starting with `'/'`.
+    pub raw_path: String;
+}
+
+struct ParsedEndpoint {
+    scheme: String;
+    host_header: String;
+    base_path: String;
+}
+
+fn parse_endpoint(raw: StringView): ParsedEndpoint fails S3Error {
+    let ep = raw.trim();
+    if (ep.is_empty() || has_whitespace_or_ctl(ep)) {
+        return err(S3Error.with_detail(.invalid_config, "invalid S3 endpoint URL"));
+    }
+    var scheme = String.new();
+    var rest_start: usize = 0;
+    if (ep.starts_with_ignore_ascii_case("https://")) {
+        scheme = String.from("https");
+        rest_start = 8;
+    } else if (ep.starts_with_ignore_ascii_case("http://")) {
+        scheme = String.from("http");
+        rest_start = 7;
+    } else {
+        return err(
+            S3Error.with_detail(.invalid_config, "S3 endpoint must use http:// or https://")
+        );
+    }
+    let rest = ep.slice(rest_start, ep.byte_len());
+    if (rest.is_empty()) {
+        return err(S3Error.with_detail(.invalid_config, "S3 endpoint missing host"));
+    }
+
+    var auth_end = rest.byte_len();
+    var i: usize = 0;
+    let bytes = rest.bytes();
+    while (i < bytes.len()) {
+        if (bytes[i] == b'/' || bytes[i] == b'?' || bytes[i] == b'#') {
+            auth_end = i;
+            break;
+        }
+        i += 1;
+    }
+    let host_part = rest.slice(0, auth_end);
+    if (host_part.is_empty() || host_part.byte(0) == b':') {
+        return err(S3Error.with_detail(.invalid_config, "S3 endpoint missing host"));
+    }
+    let hp_bytes = host_part.bytes();
+    var hi: usize = 0;
+    while (hi < hp_bytes.len()) {
+        if (hp_bytes[hi] == b'@' || hp_bytes[hi] == b'\\') {
+            return err(
+                S3Error.with_detail(.invalid_config, "S3 endpoint host contains invalid character")
+            );
+        }
+        hi += 1;
+    }
+
+    var base_path = String.new();
+    if (auth_end < bytes.len() && bytes[auth_end] == b'/') {
+        var path_end = bytes.len();
+        var j = auth_end;
+        while (j < bytes.len()) {
+            if (bytes[j] == b'?' || bytes[j] == b'#') {
+                path_end = j;
+                break;
+            }
+            j += 1;
+        }
+        while (path_end > auth_end && bytes[path_end - 1] == b'/') {
+            path_end -= 1;
+        }
+        if (path_end > auth_end) {
+            base_path = String.from(rest.slice(auth_end, path_end));
+        }
+    }
+
+    return ok(
+        ParsedEndpoint {
+            scheme: move scheme,
+            host_header: String.from(host_part),
+            base_path: move base_path,
+        }
+    );
+}
+
+fn is_valid_token_field(s: StringView): bool {
+    let t = s.trim();
+    if (t.is_empty()) {
+        return false;
+    }
+    let raw = t.bytes();
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        if (
+            b <= 32
+                || b == 127
+                || b == b'/'
+                || b == b'\\'
+                || b == b'?'
+                || b == b'#'
+                || b == b'<'
+                || b == b'>'
+                || b == b'&'
+                || b == b'"'
+                || b == b'\''
+        ) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Validates `cfg` endpoint, region, credentials, and timeouts.
+pub fn validate_config(cfg: &S3Config) fails S3Error {
+    discard try parse_endpoint(cfg.endpoint.view());
+    if (!is_valid_token_field(cfg.region.view())) {
+        return err(
+            S3Error.with_detail(.invalid_config, "S3 region is empty or contains invalid characters")
+        );
+    }
+    if (cfg.access_key.is_empty() || cfg.secret_key.is_empty()) {
+        return err(
+            S3Error.with_detail(.invalid_config, "S3 access_key and secret_key are required")
+        );
+    }
+    if (!is_valid_token_field(cfg.service_name.view())) {
+        return err(
+            S3Error.with_detail(
+                .invalid_config,
+                "S3 service_name is empty or contains invalid characters"
+            )
+        );
+    }
+    if (cfg.timeout.is_zero() || cfg.connect_timeout.is_zero()) {
+        return err(
+            S3Error.with_detail(.invalid_config, "S3 timeout and connect_timeout must be > 0")
+        );
+    }
+    return ok();
+}
+
+/// Validates a bucket name for structural safety (non-empty, no traversal, no delimiters/control bytes).
+pub fn validate_bucket_name(bucket: StringView) fails S3Error {
+    if (bucket.is_empty() || bucket == "." || bucket == ".." || has_whitespace_or_ctl(bucket)) {
+        return err(S3Error.with_detail(.invalid_input, "invalid S3 bucket name"));
+    }
+    let raw = bucket.bytes();
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        if (b == b'/' || b == b'\\' || b == b'?' || b == b'#' || b == b'@') {
+            return err(
+                S3Error.with_detail(
+                    .invalid_input,
+                    "S3 bucket name must not contain '/', '\\', '?', '#', or '@'"
+                )
+            );
+        }
+        i += 1;
+    }
+    return ok();
+}
+
+/// Resolves scheme, `Host` header, and raw URI path for `(bucket, key)` under `cfg`.
+pub fn resolve_target(
+    cfg: &S3Config,
+    bucket: StringView?,
+    key: StringView?
+): ResolvedTarget fails S3Error {
+    let ParsedEndpoint { scheme, host_header: ep_host, base_path } = try parse_endpoint(
+        cfg.endpoint.view()
+    );
+    var host_header = move ep_host;
+    var raw_path = String.from(base_path.view());
+
+    if let b = bucket {
+        try validate_bucket_name(b);
+        if (cfg.force_path_style) {
+            raw_path.push_byte(b'/');
+            raw_path.push_str(b);
+        } else {
+            var vhost = String.with_capacity(b.byte_len() + 1 + host_header.len());
+            vhost.push_str(b);
+            vhost.push_byte(b'.');
+            vhost.push_str(host_header.view());
+            host_header = move vhost;
+        }
+    }
+
+    if let k = key {
+        let kb = k.bytes();
+        var start: usize = 0;
+        while (start < kb.len() && kb[start] == b'/') {
+            start += 1;
+        }
+        let clean_k = k.slice(start, kb.len());
+        if (clean_k.is_empty()) {
+            return err(S3Error.with_detail(.invalid_input, "S3 object key must not be empty"));
+        }
+        raw_path.push_byte(b'/');
+        raw_path.push_str(clean_k);
+    } else if (raw_path.is_empty()) {
+        raw_path.push_byte(b'/');
+    }
+
+    return ok(
+        ResolvedTarget {
+            scheme: move scheme,
+            host_header: move host_header,
+            raw_path: move raw_path,
+        }
+    );
+}
+
+/// Builds a canonical full URL from `target` and `query` parameters.
+pub fn build_target_url(target: &ResolvedTarget, query: Slice<QueryParam>): String {
+    let curi = canonical_uri(target.raw_path.view());
+    let cquery = canonical_query_string(query);
+    var url = String.with_capacity(
+        target.scheme.len() + 3 + target.host_header.len() + curi.len() + cquery.len() + 1
+    );
+    url.push_str(target.scheme.view());
+    url.push_str("://");
+    url.push_str(target.host_header.view());
+    url.push_str(curi.view());
+    if (!cquery.is_empty()) {
+        url.push_byte(b'?');
+        url.push_str(cquery.view());
+    }
+    return move url;
+}

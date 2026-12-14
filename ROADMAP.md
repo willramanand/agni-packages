@@ -600,18 +600,22 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 
 | Pkg | Scope | Status |
 | --- | --- | --- |
-| weft | web framework (MVC, DI, config, auth, OpenAPI) | M0 in progress |
-| syn | secret storage | M1 in progress |
-| warp + pg / mysql / mssql | sql framework (Typed SQL Toolkit + Micro-ORM + Migrations: Dapper+ `meta` mapping, dialect query builder, migrations, `with_tx` + `std::diag`) + drivers split from std::sql | design pass (locked 2026-12-10) |
-| SQLite and ODBC drivers, SMTP and policy helpers | First-party packages. The SQL interface and pool stay in std | L5.7 migration and target coverage |
+| weft | web framework (MVC, DI, config, auth, OpenAPI, async WS) | shipped (`packages/weft`) |
+| syn | secret storage | shipped (`packages/syn`) |
+| warp + sql-wire / sql-sqlite / sql-odbc / sql-table | sql framework (Typed SQL Toolkit + Micro-ORM + Migrations) + drivers | shipped (`packages/warp`, `sql-*`) |
+| smtp + http-conditional + quic + http3 + validate + jobs | network, email, validation, and worker utilities | shipped (`packages/*`) |
+| rhift + veyl | GPU HAL + native desktop UI engine | shipped (`packages/rhift`, `veyl`) |
+| knot | auth tokens: JOSE / JWT, OAuth2 + OIDC client | shipped (`packages/knot`) |
+| loom | DI + config + host lifecycle | shipped (`packages/loom`) |
+| tally | OpenTelemetry (OTLP/HTTP) & Prometheus exporters for `std::diag` | shipped (`packages/tally`) |
+| spool | durable background jobs: queues, retries, cron schedules, DLQ | shipped (`packages/spool`) |
+| redis | pure-Clynx RESP2/RESP3 client, pipelines, transactions, Pub/Sub, pool | shipped (`packages/redis`) |
+| s3 | AWS SigV4 S3 / R2 / MinIO object storage client + presigned URLs + multipart | shipped (`packages/s3`) |
+| cord | CLI framework (subcommands, `@meta` parsing, completions) + TUI widgets on `std::term` | shipped (`packages/cord`) |
+| yaml | YAML 1.2 Core Schema parser/emitter + `@serial::*` typed `decode<T>`/`encode<T>` | shipped (`packages/yaml`) |
+| skein | auto-escaped HTML + text templating (inheritance, partials, filters) | shipped (`packages/skein`) |
 | shuttle | gRPC + protobuf: `protoc` plugin / `meta` codegen, h2 transport | — |
-| skein | templating (text + auto-escaped html), feeds weft D13 views | — |
-| knot | auth tokens: JOSE / JWT, OAuth2 + OIDC client, feeds weft D11 | — |
-| spool | background jobs: queues, retries, cron schedules, durable store | — |
-| loom | DI + config + host (extracted from weft, weft A9; user 2026-12-11) | after weft A5 |
-| cord | CLI framework (subcommands, completion, help) + TUI widgets on `std::term` (named user 2026-12-11) | — |
-| tally | OpenTelemetry exporters for `std::diag` (OTLP over http / grpc) | after G1.5 |
-| clients | redis, nats, kafka, amqp, s3-compatible object store (sigv4) — one pkg each | — |
+| clients (remaining) | nats, kafka, amqp — one pkg each | — |
 | i18n | locale data (CLDR), number / date / plural formatting, message catalogs | — |
 | image | png / jpeg / webp / gif codecs (lift veyl png / qoi) | — |
 

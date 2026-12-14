@@ -1,0 +1,117 @@
+module main;
+
+import spool;
+import std::string::String;
+import std::time::duration::Duration;
+
+fn test_priority_and_delayed_run_at(st: &spool::SqlSpoolStore) fails spool::SpoolError {
+    let base_ms: i64 = 1700001000000;
+
+    // Enqueue out of priority order, all eligible at base_ms, plus one delayed job.
+    discard try st.enqueue_with(
+        "task",
+        "low",
+        spool::EnqueueOptions.default().with_queue("prio").with_priority(1).with_run_at_ms(base_ms)
+    );
+    discard try st.enqueue_with(
+        "task",
+        "high-1",
+        spool::EnqueueOptions.default().with_queue("prio").with_priority(10).with_run_at_ms(base_ms)
+    );
+    discard try st.enqueue_with(
+        "task",
+        "med",
+        spool::EnqueueOptions.default().with_queue("prio").with_priority(5).with_run_at_ms(base_ms)
+    );
+    discard try st.enqueue_with(
+        "task",
+        "high-2",
+        spool::EnqueueOptions.default().with_queue("prio").with_priority(10).with_run_at_ms(base_ms + 10)
+    );
+    discard try st.enqueue_with(
+        "task",
+        "delayed-super",
+        spool::EnqueueOptions.default().with_queue("prio").with_priority(100).with_run_at_ms(base_ms + 5000)
+    );
+
+    // At base_ms + 1000: delayed-super is NOT eligible yet; claim order is high-1, high-2, med, low.
+    let j1 = try st.claim_at("prio", "w1", Duration.from_secs(10), base_ms + 1000);
+    if let a = move j1 { assert(a.payload == "high-1", "1st claim must be high-1"); } else { assert(false, "1st missing"); }
+
+    let j2 = try st.claim_at("prio", "w1", Duration.from_secs(10), base_ms + 1000);
+    if let b = move j2 { assert(b.payload == "high-2", "2nd claim must be high-2"); } else { assert(false, "2nd missing"); }
+
+    let j3 = try st.claim_at("prio", "w1", Duration.from_secs(10), base_ms + 1000);
+    if let c = move j3 { assert(c.payload == "med", "3rd claim must be med"); } else { assert(false, "3rd missing"); }
+
+    let j4 = try st.claim_at("prio", "w1", Duration.from_secs(10), base_ms + 1000);
+    if let d = move j4 { assert(d.payload == "low", "4th claim must be low"); } else { assert(false, "4th missing"); }
+
+    // Delayed job still ineligible at base_ms + 4999.
+    assert(try st.claim_at("prio", "w1", Duration.from_secs(10), base_ms + 4999) == null, "delayed job must wait");
+
+    // Eligible at base_ms + 5000.
+    let j5 = try st.claim_at("prio", "w1", Duration.from_secs(10), base_ms + 5000);
+    if let e = move j5 { assert(e.payload == "delayed-super", "5th claim must be delayed-super"); } else { assert(false, "5th missing"); }
+    return ok();
+}
+
+fn test_heartbeat_and_stale_lease_recovery(st: &spool::SqlSpoolStore) fails spool::SpoolError {
+    let t0: i64 = 1700002000000;
+
+    // Job A: max_attempts = 2 -> stale lease recovers back to pending.
+    let ja = try st.enqueue_with(
+        "long.job",
+        "A",
+        spool::EnqueueOptions.default().with_queue("leases").with_max_attempts(2).with_run_at_ms(t0)
+    );
+    let ca = try st.claim_at("leases", "worker-alpha", Duration.from_millis(1000), t0);
+    assert(ca != null, "claim A");
+
+    // Heartbeat by wrong worker fails; heartbeat by owner extends lease to t0 + 500 + 2000 = t0 + 2500.
+    assert(!(try st.heartbeat_at(ja.job.id.view(), "worker-wrong", Duration.from_millis(2000), t0 + 500)), "wrong worker heartbeat must fail");
+    assert(try st.heartbeat_at(ja.job.id.view(), "worker-alpha", Duration.from_millis(2000), t0 + 500), "owner heartbeat must succeed");
+
+    // At t0 + 1200 (past original t0 + 1000 lease), heartbeat keeps job A alive!
+    assert(try st.recover_stale_leases_at("leases", t0 + 1200) == 0, "extended lease must not be recovered");
+
+    // At t0 + 2500, extended lease expires -> recovered back to pending.
+    assert(try st.recover_stale_leases_at("leases", t0 + 2500) == 1, "expired extended lease must recover");
+
+    if let after_rec = try st.get_job(ja.job.id.view()) {
+        assert(after_rec.state == .pending, "recovered job must be pending");
+        assert(after_rec.worker_id == null && after_rec.locked_until_ms == null, "lease fields cleared");
+        assert(after_rec.attempts == 1, "attempts count preserved");
+    } else {
+        assert(false, "job A missing");
+    }
+
+    // Old worker can no longer ack or heartbeat once lease was recovered.
+    assert(!(try st.ack(ja.job.id.view(), "worker-alpha")), "stale worker ack must fail");
+
+    // New worker claims job A (now attempt 2 of 2) and lets it expire again -> moves directly to DLQ!
+    let ca2 = try st.claim_at("leases", "worker-beta", Duration.from_millis(1000), t0 + 2600);
+    if let j = move ca2 {
+        assert(j.attempts == 2, "second claim attempt == 2");
+    } else {
+        assert(false, "re-claim A failed");
+    }
+
+    assert(try st.recover_stale_leases_at("leases", t0 + 3700) == 1, "poison job stale recovery");
+    if let dead_a = try st.get_job(ja.job.id.view()) {
+        assert(dead_a.state == .dead, "exhausted stale job must transition to dead");
+    } else {
+        assert(false, "dead job A missing");
+    }
+    let dlq = try st.list_dead_letters("leases", false, 10);
+    assert(dlq.len() == 1 && dlq[0].original_job_id == ja.job.id, "poison stale job must enter DLQ");
+    return ok();
+}
+
+fn main() fails spool::SpoolError {
+    let st = try spool::SqlSpoolStore.open_memory();
+    try test_priority_and_delayed_run_at(&st);
+    try test_heartbeat_and_stale_lease_recovery(&st);
+    st.close();
+    return ok();
+}

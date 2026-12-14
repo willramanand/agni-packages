@@ -1,0 +1,332 @@
+module main;
+
+import spool;
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::diag::listener::MetricListener;
+import std::diag::listener::TraceListener;
+import std::diag::listener::register_metric_listener;
+import std::diag::listener::register_trace_listener;
+import std::diag::metric::InstrumentInfo;
+import std::diag::metric::MetricValue;
+import std::diag::trace::SpanRecord;
+import std::diag::value::Tag;
+import std::env;
+import std::fs;
+import std::json;
+import std::string::String;
+import std::string::StringView;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+import std::thread;
+import std::time::duration::Duration;
+import std::uuid::Uuid;
+
+struct EmailPayload impl json::Decode, json::Encode {
+    pub index: usize;
+    pub to: String;
+}
+
+struct DiagStats {
+    pub spans: Atomic<u64>;
+    pub enqueued: Atomic<u64>;
+    pub claimed: Atomic<u64>;
+    pub completed: Atomic<u64>;
+    pub retried: Atomic<u64>;
+    pub dead: Atomic<u64>;
+    pub durations: Atomic<u64>;
+}
+
+struct SpoolDiagListener impl TraceListener, MetricListener {
+    stats: AtomicShared<DiagStats>;
+}
+
+pub fn SpoolDiagListener.on_span_end(self: &Self, span: &SpanRecord) {
+    if (span.tracer_name.view() == "spool" && span.name.view() == "spool.job.process") {
+        self.stats.get().spans.fetch_add_wrapping_explicit(1, .relaxed);
+    }
+}
+
+pub fn SpoolDiagListener.on_metric(
+    self: &Self,
+    info: &InstrumentInfo,
+    value: MetricValue,
+    tags: Slice<Tag>
+) {
+    let _v = &value;
+    let _t = tags;
+    if (info.meter_name.view() != "spool") {
+        return;
+    }
+    let st = self.stats.get();
+    let name = info.name.view();
+    if (name == "spool.jobs.enqueued") {
+        st.enqueued.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "spool.jobs.claimed") {
+        st.claimed.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "spool.jobs.completed") {
+        st.completed.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "spool.jobs.retried") {
+        st.retried.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "spool.jobs.dead") {
+        st.dead.fetch_add_wrapping_explicit(1, .relaxed);
+    } else if (name == "spool.job.duration") {
+        st.durations.fetch_add_wrapping_explicit(1, .relaxed);
+    }
+}
+
+fn make_temp_db_path(): String {
+    var out = match env::temp_dir() {
+        ok(d) => d.to_string_lossy(),
+        err(_) => String.from("."),
+    };
+    let bytes = out.view().bytes();
+    if (!bytes.is_empty()) {
+        let last = bytes[bytes.len() - 1];
+        if (last != b'\\' && last != b'/') {
+            out.push('/');
+        }
+    }
+    out.push_str("spool_test_");
+    match Uuid.v4() {
+        ok(u) => { out.push_str(u.to_string().view()); },
+        err(_) => { out.push_str("fallback"); },
+    }
+    out.push_str(".db");
+    return move out;
+}
+
+fn remove_db_files(path: StringView) {
+    discard fs::remove_file(path);
+    var wal = String.from(path);
+    wal.push_str("-wal");
+    discard fs::remove_file(wal.view());
+    var shm = String.from(path);
+    shm.push_str("-shm");
+    discard fs::remove_file(shm.view());
+}
+
+fn main() fails spool::SpoolError {
+    let dstats = AtomicShared.new(DiagStats {
+        spans: Atomic<u64>.new(0),
+        enqueued: Atomic<u64>.new(0),
+        claimed: Atomic<u64>.new(0),
+        completed: Atomic<u64>.new(0),
+        retried: Atomic<u64>.new(0),
+        dead: Atomic<u64>.new(0),
+        durations: Atomic<u64>.new(0),
+    });
+    let tg = register_trace_listener(SpoolDiagListener { stats: dstats.clone() });
+    let mg = register_metric_listener(SpoolDiagListener { stats: dstats.clone() });
+    let _tg = &tg;
+    let _mg = &mg;
+
+    let db_path = make_temp_db_path();
+    let cfg = spool::SpoolConfig.default()
+        .with_queue("work")
+        .with_concurrency(4)
+        .with_poll_interval(Duration.from_millis(10))
+        .with_lease_duration(Duration.from_secs(5))
+        .with_heartbeat_interval(Duration.from_millis(500))
+        .with_stale_recovery_interval(Duration.from_millis(200))
+        .with_schedule_poll_interval(Duration.from_millis(200))
+        .with_retry_policy(spool::RetryPolicy.fixed(Duration.from_millis(10)));
+
+    let sp = try spool::Spool.open_sqlite_with(db_path.view(), move cfg);
+
+    // Track exact execution count for 30 typed jobs (zero duplicates, zero misses).
+    let job_total: usize = 30;
+    var init_counts = ArrayList<u32>.with_capacity(job_total);
+    var k: usize = 0;
+    while (k < job_total) {
+        init_counts.push(0);
+        k += 1;
+    }
+    let seen = AtomicShared.new(Mutex<ArrayList<u32>>.new(move init_counts));
+    let done_count = AtomicShared.new(Atomic<u32>.new(0));
+    let flaky_hits = AtomicShared.new(Atomic<u32>.new(0));
+
+    let seen_h = seen.clone();
+    let done_h = done_count.clone();
+    sp.typed<EmailPayload>().register(
+        "send_email",
+        fn [move seen_h, move done_h](ctx: &spool::JobContext, msg: EmailPayload): Result<void, String> {
+            assert(!ctx.is_cancelled(), "handler should not see cancelled before shutdown");
+            {
+                var g = seen_h.get().lock();
+                g.get_mut()[msg.index] += 1;
+            }
+            done_h.get().fetch_add_wrapping_explicit(1, .acq_rel);
+            return ok();
+        }
+    );
+
+    let flaky_h = flaky_hits.clone();
+    sp.register(
+        "flaky",
+        fn [move flaky_h](ctx: &spool::JobContext, _payload: StringView): Result<void, String> {
+            flaky_h.get().fetch_add_wrapping_explicit(1, .acq_rel);
+            if (ctx.attempt == 1) {
+                return err(String.from("transient failure"));
+            }
+            return ok();
+        }
+    );
+
+    sp.register(
+        "always_fail",
+        fn(_ctx: &spool::JobContext, _payload: StringView): Result<void, String> {
+            return err(String.from("permanent boom"));
+        }
+    );
+
+    // Enqueue 30 typed jobs, 1 flaky job (succeeds on attempt 2), and 1 always-fail job (max_attempts=2 -> DLQ).
+    var i: usize = 0;
+    while (i < job_total) {
+        let p = EmailPayload { index: i, to: String.from("user@example.com") };
+        discard try sp.enqueue_json("send_email", &p);
+        i += 1;
+    }
+    discard try sp.enqueue("flaky", "retry-me");
+    // Omit .with_queue(...) to verify Spool.enqueue_with inherits SpoolConfig.queue ("work").
+    discard try sp.enqueue_with(
+        "always_fail",
+        "bad",
+        spool::EnqueueOptions.default().with_max_attempts(2)
+    );
+
+    let src = CancelSource.new();
+    let ctx = src.context();
+    var handle = try sp.start(&ctx);
+
+    // Wait up to 10s for all jobs to settle.
+    var waits: usize = 0;
+    while (waits < 500) {
+        let st = try sp.stats();
+        if (st.pending == 0 && st.running == 0 && st.dead_letters_unreplayed == 1 && st.completed == (job_total as u64) + 1) {
+            break;
+        }
+        thread::sleep(Duration.from_millis(20));
+        waits += 1;
+    }
+
+    // Graceful shutdown via std::context::CancelSource
+    src.cancel();
+    handle.join();
+
+    // Verify every single typed job ran exactly once across the 4 workers.
+    assert(done_count.get().load_explicit(.acquire) == (job_total as u32), "all 30 typed jobs must complete");
+    {
+        var g = seen.get().lock();
+        let arr = g.get();
+        var idx: usize = 0;
+        while (idx < job_total) {
+            assert(arr[idx] == 1, "each job must execute exactly once");
+            idx += 1;
+        }
+    }
+    assert(flaky_hits.get().load_explicit(.acquire) == 2, "flaky job must run twice (fail then succeed)");
+
+    let final_stats = try sp.stats();
+    assert(final_stats.completed == 31, "30 typed + 1 flaky completed");
+    assert(final_stats.dead == 1 && final_stats.dead_letters_unreplayed == 1, "1 dead-lettered job");
+
+    // Verify Spool.run(&timeout_ctx) exits promptly when deadline passes.
+    let timeout_ctx = Context.timeout(Duration.from_millis(80));
+    try sp.run(&timeout_ctx);
+
+    // Verify std::diag telemetry captured spans & metrics.
+    let ds = dstats.get();
+    assert(ds.enqueued.load_explicit(.relaxed) >= 32, "enqueued metrics recorded");
+    assert(ds.claimed.load_explicit(.relaxed) >= 34, "claimed metrics recorded");
+    assert(ds.completed.load_explicit(.relaxed) == 31, "completed metrics recorded");
+    assert(ds.retried.load_explicit(.relaxed) == 2, "retried metrics recorded (1 flaky + 1 always_fail attempt 1)");
+    assert(ds.dead.load_explicit(.relaxed) == 1, "dead metrics recorded");
+    assert(ds.spans.load_explicit(.relaxed) == 34, "process spans recorded");
+    assert(ds.durations.load_explicit(.relaxed) == 34, "duration histograms recorded");
+
+    sp.close();
+    remove_db_files(db_path.view());
+    try test_slow_heartbeat_and_run_once();
+    return ok();
+}
+
+fn test_slow_heartbeat_and_run_once() fails spool::SpoolError {
+    // 1. Synchronous run_once / drain / schedule / dead_letters / replay on in-memory Spool.
+    let mem = try spool::Spool.open_memory();
+    let sync_hits = AtomicShared.new(Atomic<u32>.new(0));
+    let sh = sync_hits.clone();
+    mem.register(
+        "sync_job",
+        fn [move sh](_ctx: &spool::JobContext, _payload: StringView): Result<void, String> {
+            sh.get().fetch_add_wrapping_explicit(1, .acq_rel);
+            return ok();
+        }
+    );
+    discard try mem.schedule("sync_job", "*/15 * * * *", "{}");
+    discard try mem.enqueue("sync_job", "one");
+    discard try mem.enqueue("sync_job", "two");
+    assert(try mem.drain(10) == 2, "drain should process 2 jobs");
+    assert(!(try mem.run_once()), "run_once should return false when empty");
+    assert(sync_hits.get().load_explicit(.acquire) == 2, "2 sync jobs executed");
+    mem.close();
+
+    // 2. Slow handler exceeding initial lease_duration stays alive via automatic heartbeat.
+    let hb_cfg = spool::SpoolConfig.default()
+        .with_queue("slowq")
+        .with_concurrency(2)
+        .with_poll_interval(Duration.from_millis(10))
+        .with_lease_duration(Duration.from_millis(200))
+        .with_heartbeat_interval(Duration.from_millis(50))
+        .with_stale_recovery_interval(Duration.from_millis(75));
+    let hb_sp = try spool::Spool.open_memory_with(move hb_cfg);
+    let slow_runs = AtomicShared.new(Atomic<u32>.new(0));
+    let sr = slow_runs.clone();
+    hb_sp.register(
+        "slow_task",
+        fn [move sr](_ctx: &spool::JobContext, _payload: StringView): Result<void, String> {
+            sr.get().fetch_add_wrapping_explicit(1, .acq_rel);
+            // Sleep 350ms (> 200ms lease_duration), kept alive by 50ms coordinator heartbeats.
+            thread::sleep(Duration.from_millis(350));
+            return ok();
+        }
+    );
+    discard try hb_sp.enqueue("slow_task", "hold-lease");
+
+    let hb_src = CancelSource.new();
+    let hb_ctx = hb_src.context();
+    var hb_handle = try hb_sp.start(&hb_ctx);
+
+    var w: usize = 0;
+    while (w < 200) {
+        let st = try hb_sp.stats();
+        if (st.completed == 1 && st.running == 0 && st.pending == 0) {
+            break;
+        }
+        thread::sleep(Duration.from_millis(20));
+        w += 1;
+    }
+    hb_src.cancel();
+    hb_handle.join();
+
+    assert(slow_runs.get().load_explicit(.acquire) == 1, "slow task must run once without stale-lease steal");
+    let hb_stats = try hb_sp.stats();
+    assert(hb_stats.completed == 1, "slow task must complete cleanly");
+
+    // 3. Pre-cancelled context exits immediately without spinning, and invalid SpoolConfig is rejected.
+    let pre_src = CancelSource.new();
+    pre_src.cancel();
+    let pre_ctx = pre_src.context();
+    try hb_sp.run(&pre_ctx);
+
+    let bad_cfg = spool::SpoolConfig.default().with_queue("");
+    match spool::Spool.open_memory_with(move bad_cfg) {
+        ok(_) => { assert(false, "empty queue config must fail"); },
+        err(e) => { assert(e.kind == .invalid_argument, "expected invalid_argument for empty queue"); },
+    }
+
+    hb_sp.close();
+    return ok();
+}

@@ -1,0 +1,654 @@
+/// AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request signing and presigned URL generation.
+module sigv4;
+
+import error::S3Error;
+import error::S3ErrorKind;
+import std::collection::array_list::ArrayList;
+import std::crypto::cleanse;
+import std::crypto::hmac::Algorithm;
+import std::crypto::hmac::mac as hmac_mac;
+import std::crypto::sha2::sha256;
+import std::encoding::hex;
+import std::http::types::Headers;
+import std::http::types::QueryParam;
+import std::ops::Ordering;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import std::time::system::DateTime;
+import std::time::system::SystemTime;
+
+/// Payload hash sentinel for unsigned payloads (presigned URLs or streaming HTTPS).
+pub const UNSIGNED_PAYLOAD: StringView = "UNSIGNED-PAYLOAD";
+/// Maximum AWS SigV4 presigned URL validity duration (7 days = 604800 seconds).
+pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604800;
+
+fn to_hex_upper(nibble: u8): u8 {
+    return if (nibble < 10) { b'0' + nibble } else { b'A' + (nibble - 10) };
+}
+
+fn is_unreserved_rfc3986(b: u8): bool {
+    return (b >= b'A' && b <= b'Z')
+        || (b >= b'a' && b <= b'z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'-'
+        || b == b'_'
+        || b == b'.'
+        || b == b'~';
+}
+
+/// Strict RFC 3986 percent-encoding with uppercase hex (`%20`, `%2F`) per AWS SigV4.
+pub fn uri_encode(input: StringView, encode_slash: bool): String {
+    let raw = input.bytes();
+    var out = String.with_capacity(raw.len());
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        if (is_unreserved_rfc3986(b) || (!encode_slash && b == b'/')) {
+            out.push_byte(b);
+        } else {
+            out.push_byte(b'%');
+            out.push_byte(to_hex_upper((b >> 4) & 0x0F));
+            out.push_byte(to_hex_upper(b & 0x0F));
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+/// Computes lowercase 64-char hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: Slice<u8>): String {
+    let digest = sha256(bytes);
+    return hex::encode(&digest[..]);
+}
+
+fn push_u64_dec(out: &mut String, value: u64) {
+    if (value == 0) {
+        out.push_byte(b'0');
+        return;
+    }
+    var tmp: u8[24] = [0; 24];
+    var n: usize = 0;
+    var v = value;
+    while (v > 0) {
+        tmp[n] = ((v % 10) as u8) + b'0';
+        v = v / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push_byte(tmp[n]);
+    }
+}
+
+fn push_2digits(out: &mut String, val: u8) {
+    out.push_byte(b'0' + (val / 10));
+    out.push_byte(b'0' + (val % 10));
+}
+
+fn push_4digits(out: &mut String, val: i32) {
+    let v: u32 = if (val < 0) { 0 as u32 } else { val as u32 };
+    out.push_byte(b'0' + (((v / 1000) % 10) as u8));
+    out.push_byte(b'0' + (((v / 100) % 10) as u8));
+    out.push_byte(b'0' + (((v / 10) % 10) as u8));
+    out.push_byte(b'0' + ((v % 10) as u8));
+}
+
+/// UTC timestamp formatted for AWS SigV4 (`amz_date = YYYYMMDDTHHMMSSZ`, `date_stamp = YYYYMMDD`).
+pub struct SigV4Timestamp {
+    /// ISO-8601 basic UTC timestamp (`YYYYMMDDTHHMMSSZ`).
+    pub amz_date: String;
+    /// Short UTC date stamp (`YYYYMMDD`).
+    pub date_stamp: String;
+}
+
+/// Clones a `SigV4Timestamp`.
+pub fn SigV4Timestamp.clone(self: &Self): Self {
+    return SigV4Timestamp {
+        amz_date: String.from(self.amz_date.view()),
+        date_stamp: String.from(self.date_stamp.view()),
+    };
+}
+
+/// Captures current UTC wall-clock time formatted as a `SigV4Timestamp`.
+pub fn SigV4Timestamp.now(): Self {
+    return SigV4Timestamp.from_system_time(SystemTime.now());
+}
+
+/// Formats `t` in UTC as a `SigV4Timestamp`.
+pub fn SigV4Timestamp.from_system_time(t: SystemTime): Self {
+    let dt = t.to_utc();
+    var yr: i32 = 1970;
+    var mo: u8 = 1;
+    var dy: u8 = 1;
+    var hr: u8 = 0;
+    var mn: u8 = 0;
+    var sc: u8 = 0;
+    if let d = dt.date() {
+        yr = d.year();
+        mo = d.month();
+        dy = d.day();
+    }
+    if let tm = dt.time() {
+        hr = tm.hour();
+        mn = tm.minute();
+        sc = tm.second();
+    }
+    var date_stamp = String.with_capacity(8);
+    push_4digits(&mut date_stamp, yr);
+    push_2digits(&mut date_stamp, mo);
+    push_2digits(&mut date_stamp, dy);
+
+    var amz_date = String.with_capacity(16);
+    amz_date.push_str(date_stamp.view());
+    amz_date.push_byte(b'T');
+    push_2digits(&mut amz_date, hr);
+    push_2digits(&mut amz_date, mn);
+    push_2digits(&mut amz_date, sc);
+    amz_date.push_byte(b'Z');
+
+    return SigV4Timestamp { amz_date: move amz_date, date_stamp: move date_stamp };
+}
+
+fn is_digit(b: u8): bool {
+    return b >= b'0' && b <= b'9';
+}
+
+/// Parses a `YYYYMMDDTHHMMSSZ` string into a `SigV4Timestamp`, or `null` if invalid.
+pub fn SigV4Timestamp.parse<ref S: Text>(amz_date: S): Self? {
+    let v = amz_date.view();
+    let raw = v.bytes();
+    if (raw.len() != 16 || raw[8] != b'T' || raw[15] != b'Z') {
+        return null;
+    }
+    var i: usize = 0;
+    while (i < 15) {
+        if (i != 8 && !is_digit(raw[i])) {
+            return null;
+        }
+        i += 1;
+    }
+    return SigV4Timestamp {
+        amz_date: String.from(v),
+        date_stamp: String.from(v.slice(0, 8)),
+    };
+}
+
+fn compare_bytes(a: Slice<u8>, b: Slice<u8>): Ordering {
+    let n = if (a.len() < b.len()) { a.len() } else { b.len() };
+    var i: usize = 0;
+    while (i < n) {
+        if (a[i] < b[i]) {
+            return .less;
+        }
+        if (a[i] > b[i]) {
+            return .greater;
+        }
+        i += 1;
+    }
+    if (a.len() < b.len()) {
+        return .less;
+    }
+    if (a.len() > b.len()) {
+        return .greater;
+    }
+    return .equal;
+}
+
+/// Builds the AWS SigV4 canonical URI from a raw decoded path (defaults empty to `"/"`).
+pub fn canonical_uri(raw_path: StringView): String {
+    if (raw_path.is_empty() || raw_path == "/") {
+        return String.from("/");
+    }
+    let encoded = uri_encode(raw_path, false);
+    if (encoded.view().starts_with("/")) {
+        return move encoded;
+    }
+    var out = String.with_capacity(encoded.len() + 1);
+    out.push_byte(b'/');
+    out.push_str(encoded.view());
+    return move out;
+}
+
+struct EncodedQueryPair {
+    key: String;
+    value: String;
+}
+
+/// Builds the sorted AWS SigV4 canonical query string from `params`.
+pub fn canonical_query_string(params: Slice<QueryParam>): String {
+    if (params.len() == 0) {
+        return String.new();
+    }
+    var pairs = ArrayList<EncodedQueryPair>.with_capacity(params.len());
+    var i: usize = 0;
+    while (i < params.len()) {
+        pairs.push(
+            EncodedQueryPair {
+                key: uri_encode(params[i].key.view(), true),
+                value: uri_encode(params[i].value.view(), true),
+            }
+        );
+        i += 1;
+    }
+    pairs.as_mut_slice().sort_by(
+        fn(a: &EncodedQueryPair, b: &EncodedQueryPair): Ordering {
+            let ck = compare_bytes(a.key.as_bytes(), b.key.as_bytes());
+            if (ck != .equal) {
+                return ck;
+            }
+            return compare_bytes(a.value.as_bytes(), b.value.as_bytes());
+        }
+    );
+    var out = String.new();
+    var j: usize = 0;
+    while (j < pairs.len()) {
+        if (j > 0) {
+            out.push_byte(b'&');
+        }
+        out.push_str(pairs[j].key.view());
+        out.push_byte(b'=');
+        out.push_str(pairs[j].value.view());
+        j += 1;
+    }
+    return move out;
+}
+
+fn normalize_header_value(val: StringView): String {
+    let trimmed = val.trim_ows();
+    let raw = trimmed.bytes();
+    var out = String.with_capacity(raw.len());
+    var in_quotes = false;
+    var prev_space = false;
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        if (b == b'"' && (i == 0 || raw[i - 1] != b'\\')) {
+            in_quotes = !in_quotes;
+            out.push_byte(b);
+            prev_space = false;
+        } else if (!in_quotes && (b == b' ' || b == b'\t')) {
+            if (!prev_space) {
+                out.push_byte(b' ');
+                prev_space = true;
+            }
+        } else {
+            out.push_byte(b);
+            prev_space = false;
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+struct CanonicalHeaderEntry {
+    name: String;
+    value: String;
+}
+
+/// Builds `(canonical_headers, signed_headers)` from `headers` per AWS SigV4 rules.
+pub fn canonicalize_headers(headers: &Headers): (String, String) {
+    let raw = headers.as_slice();
+    var entries = ArrayList<CanonicalHeaderEntry>.with_capacity(raw.len());
+    var i: usize = 0;
+    while (i < raw.len()) {
+        entries.push(
+            CanonicalHeaderEntry {
+                name: raw[i].name.view().to_ascii_lowercase(),
+                value: normalize_header_value(raw[i].value.view()),
+            }
+        );
+        i += 1;
+    }
+    entries.as_mut_slice().sort_by(
+        fn(a: &CanonicalHeaderEntry, b: &CanonicalHeaderEntry): Ordering {
+            return compare_bytes(a.name.as_bytes(), b.name.as_bytes());
+        }
+    );
+
+    var canon = String.new();
+    var signed = String.new();
+    var j: usize = 0;
+    while (j < entries.len()) {
+        if (j > 0) {
+            signed.push_byte(b';');
+        }
+        signed.push_str(entries[j].name.view());
+        canon.push_str(entries[j].name.view());
+        canon.push_byte(b':');
+        canon.push_str(entries[j].value.view());
+        // Merge duplicate header names with `,`.
+        while (j + 1 < entries.len() && entries[j + 1].name == entries[j].name) {
+            j += 1;
+            canon.push_byte(b',');
+            canon.push_str(entries[j].value.view());
+        }
+        canon.push_byte(b'\n');
+        j += 1;
+    }
+    return (move canon, move signed);
+}
+
+/// Builds the AWS SigV4 `CanonicalRequest` string.
+pub fn build_canonical_request(
+    method: StringView,
+    raw_path: StringView,
+    query: Slice<QueryParam>,
+    headers: &Headers,
+    payload_sha256: StringView
+): (String, String) {
+    let curi = canonical_uri(raw_path);
+    let cquery = canonical_query_string(query);
+    let (cheaders, signed_headers) = canonicalize_headers(headers);
+
+    var out = String.new();
+    out.push_str(method);
+    out.push_byte(b'\n');
+    out.push_str(curi.view());
+    out.push_byte(b'\n');
+    out.push_str(cquery.view());
+    out.push_byte(b'\n');
+    out.push_str(cheaders.view());
+    out.push_byte(b'\n');
+    out.push_str(signed_headers.view());
+    out.push_byte(b'\n');
+    out.push_str(payload_sha256);
+    return (move out, move signed_headers);
+}
+
+/// Builds the AWS SigV4 `CredentialScope` (`YYYYMMDD/region/service/aws4_request`).
+pub fn credential_scope(
+    date_stamp: StringView,
+    region: StringView,
+    service: StringView
+): String {
+    var out = String.with_capacity(
+        date_stamp.byte_len() + region.byte_len() + service.byte_len() + 16
+    );
+    out.push_str(date_stamp);
+    out.push_byte(b'/');
+    out.push_str(region);
+    out.push_byte(b'/');
+    out.push_str(service);
+    out.push_str("/aws4_request");
+    return move out;
+}
+
+/// Builds the AWS SigV4 `StringToSign`.
+pub fn build_string_to_sign(
+    amz_date: StringView,
+    scope: StringView,
+    canonical_request: StringView
+): String {
+    let hashed_req = sha256_hex(canonical_request.bytes());
+    var out = String.new();
+    out.push_str("AWS4-HMAC-SHA256\n");
+    out.push_str(amz_date);
+    out.push_byte(b'\n');
+    out.push_str(scope);
+    out.push_byte(b'\n');
+    out.push_str(hashed_req.view());
+    return move out;
+}
+
+fn hmac_sha256_32(key: Slice<u8>, data: Slice<u8>): u8[32] fails S3Error {
+    var out: u8[32] = [0; 32];
+    match hmac_mac(.sha256, key, data, &mut out[..]) {
+        ok(_) => {
+            return ok(out);
+        },
+        err(_) => {
+            return err(S3Error.with_detail(.signing_error, "HMAC-SHA256 failed"));
+        },
+    }
+}
+
+/// Derives the 32-byte AWS SigV4 signing key (`kSigning`) and cleanses intermediate keys.
+pub fn derive_signing_key(
+    secret_key: StringView,
+    date_stamp: StringView,
+    region: StringView,
+    service: StringView
+): u8[32] fails S3Error {
+    var k_secret = ArrayList<u8>.with_capacity(4 + secret_key.byte_len());
+    k_secret.extend_from_slice("AWS4".bytes());
+    k_secret.extend_from_slice(secret_key.bytes());
+
+    var k_date = try hmac_sha256_32(k_secret.as_slice(), date_stamp.bytes());
+    cleanse(k_secret.as_mut_slice());
+
+    var k_region = try hmac_sha256_32(&k_date[..], region.bytes());
+    cleanse(&mut k_date[..]);
+
+    var k_service = try hmac_sha256_32(&k_region[..], service.bytes());
+    cleanse(&mut k_region[..]);
+
+    let k_signing = try hmac_sha256_32(&k_service[..], "aws4_request".bytes());
+    cleanse(&mut k_service[..]);
+
+    return ok(k_signing);
+}
+
+/// Computes the 64-char lowercase hex AWS SigV4 signature for `string_to_sign`.
+pub fn compute_signature(
+    secret_key: StringView,
+    date_stamp: StringView,
+    region: StringView,
+    service: StringView,
+    string_to_sign: StringView
+): String fails S3Error {
+    var k_signing = try derive_signing_key(secret_key, date_stamp, region, service);
+    let sig = try hmac_sha256_32(&k_signing[..], string_to_sign.bytes());
+    cleanse(&mut k_signing[..]);
+    return ok(hex::encode(&sig[..]));
+}
+
+/// Signed request artifacts produced by `sign_request`.
+pub struct SignedRequest {
+    /// `x-amz-date` value (`YYYYMMDDTHHMMSSZ`).
+    pub amz_date: String;
+    /// `x-amz-content-sha256` value (hex SHA-256 or `"UNSIGNED-PAYLOAD"`).
+    pub payload_sha256: String;
+    /// Full `Authorization` header value (`AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`).
+    pub authorization: String;
+    /// Semicolon-separated lowercase signed header names.
+    pub signed_headers: String;
+    /// Hex signature string.
+    pub signature: String;
+    /// Canonical request string (useful for debugging / vector tests).
+    pub canonical_request: String;
+    /// String-to-sign (useful for debugging / vector tests).
+    pub string_to_sign: String;
+}
+
+/// Signs an HTTP request using AWS SigV4 and populates `x-amz-date`, `x-amz-content-sha256`,
+/// optional `x-amz-security-token`, and `Authorization` on `headers`.
+pub fn sign_request(
+    method: StringView,
+    raw_path: StringView,
+    query: Slice<QueryParam>,
+    headers: &mut Headers,
+    payload_sha256: StringView,
+    access_key: StringView,
+    secret_key: StringView,
+    session_token: StringView?,
+    region: StringView,
+    service: StringView,
+    ts: &SigV4Timestamp
+): SignedRequest fails S3Error {
+    if (access_key.is_empty() || secret_key.is_empty()) {
+        return err(
+            S3Error.with_detail(.invalid_config, "AWS access_key and secret_key are required")
+        );
+    }
+    headers.remove("Authorization");
+    match headers.set("x-amz-date", ts.amz_date.view()) {
+        ok() => {},
+        err(e) => { return err(S3Error.from_http(move e)); },
+    }
+    match headers.set("x-amz-content-sha256", payload_sha256) {
+        ok() => {},
+        err(e) => { return err(S3Error.from_http(move e)); },
+    }
+    if let tok = session_token {
+        if (!tok.is_empty()) {
+            match headers.set("x-amz-security-token", tok) {
+                ok() => {},
+                err(e) => { return err(S3Error.from_http(move e)); },
+            }
+        }
+    }
+
+    let (canon_req, signed_headers) = build_canonical_request(
+        method,
+        raw_path,
+        query,
+        headers,
+        payload_sha256
+    );
+    let scope = credential_scope(ts.date_stamp.view(), region, service);
+    let sts = build_string_to_sign(ts.amz_date.view(), scope.view(), canon_req.view());
+    let sig = try compute_signature(
+        secret_key,
+        ts.date_stamp.view(),
+        region,
+        service,
+        sts.view()
+    );
+
+    var auth = String.from("AWS4-HMAC-SHA256 Credential=");
+    auth.push_str(access_key);
+    auth.push_byte(b'/');
+    auth.push_str(scope.view());
+    auth.push_str(", SignedHeaders=");
+    auth.push_str(signed_headers.view());
+    auth.push_str(", Signature=");
+    auth.push_str(sig.view());
+
+    match headers.set("Authorization", auth.view()) {
+        ok() => {},
+        err(e) => { return err(S3Error.from_http(move e)); },
+    }
+
+    return ok(
+        SignedRequest {
+            amz_date: String.from(ts.amz_date.view()),
+            payload_sha256: String.from(payload_sha256),
+            authorization: move auth,
+            signed_headers: move signed_headers,
+            signature: move sig,
+            canonical_request: move canon_req,
+            string_to_sign: move sts,
+        }
+    );
+}
+
+/// Generates an AWS SigV4 presigned URL at `ts` using `UNSIGNED-PAYLOAD`.
+///
+/// @fails Returns `S3ErrorKind.invalid_input` if `expires_secs` is not in `1..=604800`.
+pub fn presign_url_at(
+    scheme: StringView,
+    host_header: StringView,
+    method: StringView,
+    raw_path: StringView,
+    extra_query: Slice<QueryParam>,
+    extra_headers: &Headers?,
+    access_key: StringView,
+    secret_key: StringView,
+    session_token: StringView?,
+    region: StringView,
+    service: StringView,
+    expires_secs: u64,
+    ts: &SigV4Timestamp
+): String fails S3Error {
+    if (expires_secs == 0 || expires_secs > MAX_PRESIGN_EXPIRES_SECS) {
+        return err(
+            S3Error.with_detail(
+                .invalid_input,
+                "presigned URL expires_secs must be in 1..=604800"
+            )
+        );
+    }
+    if (access_key.is_empty() || secret_key.is_empty()) {
+        return err(
+            S3Error.with_detail(.invalid_config, "AWS access_key and secret_key are required")
+        );
+    }
+
+    var hdrs = Headers.new();
+    if let eh = extra_headers {
+        let slice = eh.as_slice();
+        var i: usize = 0;
+        while (i < slice.len()) {
+            match hdrs.set(slice[i].name.view(), slice[i].value.view()) {
+                ok() => {},
+                err(e) => { return err(S3Error.from_http(move e)); },
+            }
+            i += 1;
+        }
+    }
+    match hdrs.set("host", host_header) {
+        ok() => {},
+        err(e) => { return err(S3Error.from_http(move e)); },
+    }
+    let (_, signed_headers) = canonicalize_headers(&hdrs);
+
+    let scope = credential_scope(ts.date_stamp.view(), region, service);
+    var cred = String.from(access_key);
+    cred.push_byte(b'/');
+    cred.push_str(scope.view());
+
+    var exp_str = String.new();
+    push_u64_dec(&mut exp_str, expires_secs);
+
+    var qparams = ArrayList<QueryParam>.with_capacity(extra_query.len() + 6);
+    var qi: usize = 0;
+    while (qi < extra_query.len()) {
+        qparams.push(
+            QueryParam {
+                key: String.from(extra_query[qi].key.view()),
+                value: String.from(extra_query[qi].value.view()),
+            }
+        );
+        qi += 1;
+    }
+    qparams.push(QueryParam { key: String.from("X-Amz-Algorithm"), value: String.from("AWS4-HMAC-SHA256") });
+    qparams.push(QueryParam { key: String.from("X-Amz-Credential"), value: move cred });
+    qparams.push(QueryParam { key: String.from("X-Amz-Date"), value: String.from(ts.amz_date.view()) });
+    qparams.push(QueryParam { key: String.from("X-Amz-Expires"), value: move exp_str });
+    qparams.push(QueryParam { key: String.from("X-Amz-SignedHeaders"), value: String.from(signed_headers.view()) });
+    if let tok = session_token {
+        if (!tok.is_empty()) {
+            qparams.push(QueryParam { key: String.from("X-Amz-Security-Token"), value: String.from(tok) });
+        }
+    }
+
+    let cquery = canonical_query_string(qparams.as_slice());
+    let (canon_req, _) = build_canonical_request(
+        method,
+        raw_path,
+        qparams.as_slice(),
+        &hdrs,
+        UNSIGNED_PAYLOAD
+    );
+    let sts = build_string_to_sign(ts.amz_date.view(), scope.view(), canon_req.view());
+    let sig = try compute_signature(
+        secret_key,
+        ts.date_stamp.view(),
+        region,
+        service,
+        sts.view()
+    );
+
+    let curi = canonical_uri(raw_path);
+    var url = String.new();
+    url.push_str(scheme);
+    url.push_str("://");
+    url.push_str(host_header);
+    url.push_str(curi.view());
+    url.push_byte(b'?');
+    url.push_str(cquery.view());
+    url.push_str("&X-Amz-Signature=");
+    url.push_str(sig.view());
+    return ok(move url);
+}

@@ -1,0 +1,535 @@
+/// Bounded, thread-safe Redis connection pool with RAII checkout, health checks, and `Context` cancellation.
+module pool;
+
+import std::collection::array_list::ArrayList;
+import std::context::Context;
+import std::context::DoneHook;
+import std::context::Reason;
+import std::diag::value::Tag;
+import std::memory::core as memory;
+import std::net::tls;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Condvar;
+import std::sync::mutex::Mutex;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+import client::Pipeline;
+import client::RedisClient;
+import config::RedisConfig;
+import diag::RedisTelemetry;
+import error::RedisError;
+import error::RedisErrorKind;
+import resp::RespValue;
+
+/// Configuration options for `RedisPool`.
+pub struct PoolConfig impl Copy {
+    /// Maximum simultaneous checked-out + idle connections (clamped to `>= 1`, default `8`).
+    pub max_size: usize;
+    /// Maximum wait duration in `acquire()` before failing with `pool_timeout` (default `5s`).
+    pub acquire_timeout: Duration;
+    /// Optional maximum age of a pooled connection since creation (`null` = unlimited).
+    pub max_lifetime: Duration?;
+    /// Optional maximum idle time before an idle connection is evicted (`null` = unlimited).
+    pub idle_timeout: Duration?;
+    /// When `true`, `acquire()` sends `PING` on idle connections before returning them (default `false`).
+    pub test_on_acquire: bool;
+}
+
+/// Default `PoolConfig` (`max_size = 8`, `acquire_timeout = 5s`, `test_on_acquire = false`).
+pub fn PoolConfig.default(): PoolConfig {
+    return PoolConfig {
+        max_size: 8,
+        acquire_timeout: Duration.from_secs(5),
+        max_lifetime: null,
+        idle_timeout: null,
+        test_on_acquire: false,
+    };
+}
+
+/// Point-in-time snapshot of `RedisPool` utilization and counters.
+pub struct PoolMetrics impl Eq, Copy, Plain {
+    /// Currently checked-out connections.
+    pub active: usize;
+    /// Currently idle connections buffered in the pool.
+    pub idle: usize;
+    /// Threads currently waiting in `acquire`.
+    pub waiters: usize;
+    /// Cumulative `acquire` calls that timed out.
+    pub total_timeouts: u64;
+    /// Cumulative expired or unhealthy connections evicted.
+    pub total_evicted: u64;
+}
+
+struct IdleEntry {
+    client: RedisClient;
+    created_at: Instant;
+    idle_since: Instant;
+}
+
+struct PoolState {
+    idle: ArrayList<IdleEntry>;
+    in_use: usize;
+    closed: bool;
+    waiters: usize;
+    total_timeouts: u64;
+    total_evicted: u64;
+}
+
+struct PoolInner {
+    cfg: RedisConfig;
+    pool_cfg: PoolConfig;
+    tel: RedisTelemetry;
+    state: Mutex<PoolState>;
+    available: Condvar;
+}
+
+/// SAFETY(sync): `cfg` and `pool_cfg` are read-only after construction (`RedisConfig` has only value fields and `ClientConfig`), `tel` is `Share+Transfer`, `state` is mutex-guarded (`IdleEntry` contains `RedisClient`, which is `Transfer`), and `available` is `Condvar`.
+PoolInner impl unsafe Share, unsafe Transfer;
+
+/// Thread-safe, clonable handle to a bounded Redis connection pool.
+pub struct RedisPool {
+    inner: AtomicShared<PoolInner>;
+    max_conns: usize;
+}
+
+/// RAII checked-out lease from `RedisPool`. Automatically returns the connection on drop
+/// unless broken, closed, or marked via `.discard_conn()`.
+pub struct PooledRedis {
+    inner: AtomicShared<PoolInner>;
+    raw_client: RedisClient?;
+    created_at: Instant;
+    discard_flag: bool;
+}
+
+fn reset_for_reuse(client: &mut RedisClient): bool {
+    if (client.is_broken()) {
+        return false;
+    }
+    if (client.in_transaction()) {
+        discard client.discard_tx();
+    }
+    if (client.has_watch()) {
+        match client.unwatch() {
+            ok() => {},
+            err(_) => { return false; },
+        }
+    }
+    if (client.db() != client.default_db()) {
+        match client.select_db(client.default_db()) {
+            ok() => {},
+            err(_) => { return false; },
+        }
+    }
+    if (client.is_broken() || client.in_transaction() || client.has_watch()) {
+        return false;
+    }
+    return true;
+}
+
+drop fn PooledRedis(self: &mut PooledRedis) {
+    var taken = memory::replace(&mut self.raw_client, null);
+    if (!self.discard_flag) {
+        if let c = &mut taken {
+            if (!reset_for_reuse(c)) {
+                self.discard_flag = true;
+            }
+        }
+    }
+    let inner = self.inner.get();
+    var to_drop: RedisClient? = null;
+    {
+        var guard = inner.state.lock();
+        let st = guard.get_mut();
+        if (st.in_use > 0) {
+            st.in_use -= 1;
+        }
+        if (self.discard_flag) {
+            st.total_evicted += 1;
+        }
+        if (!st.closed && !self.discard_flag) {
+            if let c = move taken {
+                st.idle.push(IdleEntry {
+                    client: move c,
+                    created_at: self.created_at,
+                    idle_since: Instant.now(),
+                });
+            }
+        } else {
+            to_drop = move taken;
+        }
+        if (st.waiters > 0) {
+            inner.available.notify_one();
+        }
+    }
+    discard move to_drop;
+}
+
+/// Opens a `RedisPool` from a `redis://` or `rediss://` URL, verifying connectivity with one initial connection.
+pub fn RedisPool.connect_url<ref S: Text>(url_str: S, pool_cfg: PoolConfig): RedisPool fails RedisError {
+    let cfg = try RedisConfig.from_url(url_str.view());
+    return RedisPool.connect(move cfg, pool_cfg);
+}
+
+/// Opens a `RedisPool` with `cfg` and `pool_cfg`, verifying connectivity with one initial connection.
+pub fn RedisPool.connect(var cfg: RedisConfig, pool_cfg: PoolConfig): RedisPool fails RedisError {
+    try cfg.validate();
+    if (cfg.use_tls && cfg.tls_ctx == null) {
+        let tc = match tls::ClientContext.from_config_ref(cfg.tls.get()) {
+            ok(c) => move c,
+            err(e) => { return err(RedisError.from_tls(move e)); },
+        };
+        cfg.tls_ctx = AtomicShared.new(move tc);
+    }
+    let max_conns: usize = if (pool_cfg.max_size == 0) { 1 } else { pool_cfg.max_size };
+    let tel = RedisTelemetry.new();
+
+    var first = (try RedisClient.connect(cfg.clone())).with_telemetry(tel.clone());
+    let now = Instant.now();
+    var idle = ArrayList<IdleEntry>.new();
+    idle.push(IdleEntry { client: move first, created_at: now, idle_since: now });
+
+    let inner = PoolInner {
+        cfg: move cfg,
+        pool_cfg: pool_cfg,
+        tel: move tel,
+        state: Mutex<PoolState>.new(PoolState {
+            idle: move idle,
+            in_use: 0,
+            closed: false,
+            waiters: 0,
+            total_timeouts: 0,
+            total_evicted: 0,
+        }),
+        available: Condvar.new(),
+    };
+    return ok(RedisPool {
+        inner: AtomicShared<PoolInner>.new(move inner),
+        max_conns: max_conns,
+    });
+}
+
+/// Clones this `RedisPool` handle (shares the same underlying pool).
+pub fn RedisPool.clone(self: &Self): RedisPool {
+    return RedisPool {
+        inner: self.inner.clone(),
+        max_conns: self.max_conns,
+    };
+}
+
+fn is_entry_expired(entry: &IdleEntry, pcfg: &PoolConfig, now: Instant): bool {
+    if let max_life = pcfg.max_lifetime {
+        if (now.duration_since(entry.created_at) >= max_life) {
+            return true;
+        }
+    }
+    if let idle_max = pcfg.idle_timeout {
+        if (now.duration_since(entry.idle_since) >= idle_max) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn evict_expired(st: &mut PoolState, pcfg: &PoolConfig, evicted: &mut ArrayList<RedisClient>) {
+    if (st.idle.is_empty() || (pcfg.max_lifetime == null && pcfg.idle_timeout == null)) {
+        return;
+    }
+    let now = Instant.now();
+    var i: usize = st.idle.len();
+    while (i > 0) {
+        i -= 1;
+        if (is_entry_expired(&st.idle[i], pcfg, now)) {
+            let dead = st.idle.remove(i);
+            st.total_evicted += 1;
+            evicted.push(move dead.client);
+        }
+    }
+}
+
+enum PopStep {
+    got { client: RedisClient, created_at: Instant },
+    open_new,
+}
+
+fn check_ctx_err(ctx: &Context) fails RedisError {
+    if let r = ctx.reason() {
+        return match r {
+            .cancelled => err(RedisError.of(.cancelled)),
+            .deadline_exceeded => err(RedisError.of(.timed_out)),
+        };
+    }
+    return ok();
+}
+
+fn min_dur(a: Duration, b: Duration): Duration {
+    return if (a < b) { a } else { b };
+}
+
+fn pop_or_reserve(
+    inner: &PoolInner,
+    max_conns: usize,
+    ctx: &Context,
+    initial_started: Instant?
+): PopStep fails RedisError {
+    var evicted = ArrayList<RedisClient>.new();
+    var guard = inner.state.lock();
+    var started = initial_started;
+
+    while (true) {
+        let st = guard.get_mut();
+        if (st.closed) {
+            return err(RedisError.of(.closed));
+        }
+        try check_ctx_err(ctx);
+        evict_expired(st, &inner.pool_cfg, &mut evicted);
+
+        if (!st.idle.is_empty()) {
+            if let entry = st.idle.pop() {
+                st.in_use += 1;
+                return ok(PopStep.got { client: move entry.client, created_at: entry.created_at });
+            }
+        }
+        if (st.in_use < max_conns) {
+            st.in_use += 1;
+            return ok(PopStep.open_new);
+        }
+
+        var rem = inner.pool_cfg.acquire_timeout;
+        if let t0 = started {
+            let elapsed = t0.elapsed();
+            if (elapsed >= rem) {
+                st.total_timeouts += 1;
+                let empty_tags: Tag[0] = [];
+                inner.tel.pool_timeouts_total.inc(&empty_tags[..]);
+                return err(RedisError.of(.pool_timeout));
+            }
+            rem = rem - elapsed;
+        } else {
+            started = Instant.now();
+        }
+        if let ctx_rem = ctx.remaining() {
+            if (ctx_rem.is_zero()) {
+                try check_ctx_err(ctx);
+                return err(RedisError.of(.timed_out));
+            }
+            rem = min_dur(rem, ctx_rem);
+        }
+
+        st.waiters += 1;
+        discard inner.available.wait_timeout(&mut guard, rem);
+        guard.get_mut().waiters -= 1;
+    }
+    return err(RedisError.of(.pool_timeout));
+}
+
+/// Checks out a pooled `RedisClient` (`PooledRedis`), waiting up to `acquire_timeout`.
+pub fn RedisPool.acquire(self: &Self): PooledRedis fails RedisError {
+    return self.acquire_with_context(&Context.none());
+}
+
+/// Checks out a pooled `RedisClient` under cooperative cancellation/deadline `ctx`.
+pub fn RedisPool.acquire_with_context(self: &Self, ctx: &Context): PooledRedis fails RedisError {
+    try check_ctx_err(ctx);
+
+    // Wake sleeping waiters immediately if `ctx` is cancelled from another thread.
+    let wake_inner = self.inner.clone();
+    let hook: DoneHook = ctx.on_done(
+        fn [move wake_inner](_r: Reason) {
+            let _g = wake_inner.get().state.lock();
+            wake_inner.get().available.notify_all();
+        }
+    );
+    let _hook_guard = &hook;
+
+    let inner = self.inner.get();
+    var started: Instant? = null;
+    while (true) {
+        let step = try pop_or_reserve(inner, self.max_conns, ctx, started);
+        match move step {
+            .got { client, created_at } => {
+                var c = move client;
+                let healthy = if (c.is_broken()) {
+                    false
+                } else if (inner.pool_cfg.test_on_acquire) {
+                    match c.ping() {
+                        ok() => !c.is_broken(),
+                        err(_) => false,
+                    }
+                } else {
+                    true
+                };
+                if (!healthy) {
+                    discard move c;
+                    {
+                        var guard = inner.state.lock();
+                        let st = guard.get_mut();
+                        if (st.in_use > 0) {
+                            st.in_use -= 1;
+                        }
+                        st.total_evicted += 1;
+                        if (st.waiters > 0) {
+                            inner.available.notify_one();
+                        }
+                    }
+                    if (started == null) {
+                        started = Instant.now();
+                    }
+                    continue;
+                }
+                return ok(PooledRedis {
+                    inner: self.inner.clone(),
+                    raw_client: move c,
+                    created_at: created_at,
+                    discard_flag: false,
+                });
+            },
+            .open_new => {
+                let res = RedisClient.connect_with_context(inner.cfg.clone(), ctx);
+                match move res {
+                    ok(c) => {
+                        let wired = (move c).with_telemetry(inner.tel.clone());
+                        return ok(PooledRedis {
+                            inner: self.inner.clone(),
+                            raw_client: move wired,
+                            created_at: Instant.now(),
+                            discard_flag: false,
+                        });
+                    },
+                    err(e) => {
+                        {
+                            var guard = inner.state.lock();
+                            let st = guard.get_mut();
+                            if (st.in_use > 0) {
+                                st.in_use -= 1;
+                            }
+                            if (st.waiters > 0) {
+                                inner.available.notify_one();
+                            }
+                        }
+                        return err(move e);
+                    },
+                }
+            },
+        }
+    }
+    return err(RedisError.of(.pool_timeout));
+}
+
+/// Returns point-in-time pool utilization and lifecycle counters.
+pub fn RedisPool.metrics(self: &Self): PoolMetrics {
+    let inner = self.inner.get();
+    var guard = inner.state.lock();
+    let st = guard.get();
+    return PoolMetrics {
+        active: st.in_use,
+        idle: st.idle.len(),
+        waiters: st.waiters,
+        total_timeouts: st.total_timeouts,
+        total_evicted: st.total_evicted,
+    };
+}
+
+/// Closes the pool, disconnects all idle connections, and wakes any waiting callers.
+pub fn RedisPool.close(self: &Self) {
+    let inner = self.inner.get();
+    var to_drop = ArrayList<RedisClient>.new();
+    {
+        var guard = inner.state.lock();
+        let st = guard.get_mut();
+        st.closed = true;
+        while (!st.idle.is_empty()) {
+            if let entry = st.idle.pop() {
+                to_drop.push(move entry.client);
+            }
+        }
+        inner.available.notify_all();
+    }
+    discard move to_drop;
+}
+
+// -----------------------------------------------------------------------------
+// PooledRedis accessors & convenience delegates
+// -----------------------------------------------------------------------------
+
+/// Borrows the underlying `&mut RedisClient`.
+pub fn PooledRedis.conn(self: &mut Self): &mut RedisClient {
+    if let c = &mut self.raw_client {
+        return move c;
+    }
+    assert(false, "PooledRedis: connection already released");
+    while (true) {}
+}
+
+/// Marks this connection to be closed and evicted instead of returned to the pool on drop.
+pub fn PooledRedis.discard_conn(self: &mut Self) {
+    self.discard_flag = true;
+}
+
+/// Sends `PING` on the checked-out connection.
+pub fn PooledRedis.ping(self: &mut Self) fails RedisError {
+    return self.conn().ping();
+}
+
+/// Executes a raw command on the checked-out connection.
+pub fn PooledRedis.cmd(self: &mut Self, args: Slice<StringView>): RespValue fails RedisError {
+    return self.conn().cmd(args);
+}
+
+/// `GET key` on the checked-out connection.
+pub fn PooledRedis.get<ref K: Text>(self: &mut Self, key: K): String? fails RedisError {
+    return self.conn().get(key.view());
+}
+
+/// `SET key val` on the checked-out connection.
+pub fn PooledRedis.set<ref K: Text, ref V: Text>(self: &mut Self, key: K, val: V) fails RedisError {
+    return self.conn().set(key.view(), val.view());
+}
+
+/// `SET key val EX ttl_secs` on the checked-out connection.
+pub fn PooledRedis.set_ex<ref K: Text, ref V: Text>(
+    self: &mut Self,
+    key: K,
+    val: V,
+    ttl_secs: u64
+) fails RedisError {
+    return self.conn().set_ex(key.view(), val.view(), ttl_secs);
+}
+
+/// `DEL key` on the checked-out connection.
+pub fn PooledRedis.del_one<ref K: Text>(self: &mut Self, key: K): bool fails RedisError {
+    return self.conn().del_one(key.view());
+}
+
+/// `INCR key` on the checked-out connection.
+pub fn PooledRedis.incr<ref K: Text>(self: &mut Self, key: K): i64 fails RedisError {
+    return self.conn().incr(key.view());
+}
+
+/// `HGET key field` on the checked-out connection.
+pub fn PooledRedis.hget<ref K: Text, ref F: Text>(
+    self: &mut Self,
+    key: K,
+    field: F
+): String? fails RedisError {
+    return self.conn().hget(key.view(), field.view());
+}
+
+/// `HSET key field val` on the checked-out connection.
+pub fn PooledRedis.hset<ref K: Text, ref F: Text, ref V: Text>(
+    self: &mut Self,
+    key: K,
+    field: F,
+    val: V
+): i64 fails RedisError {
+    return self.conn().hset(key.view(), field.view(), val.view());
+}
+
+/// Begins a `Pipeline` on the checked-out connection.
+pub fn PooledRedis.pipeline(self: &mut Self): Pipeline from self {
+    return self.conn().pipeline();
+}

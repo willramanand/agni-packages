@@ -1,0 +1,710 @@
+/// Typed YAML `decode` / `encode` via compile-time `const for` and `@serial::*` / `@yaml::Rename` annotations.
+module typed;
+
+import std::collection::array_list::ArrayList;
+import std::collection::array_list;
+import std::collection::hash_map;
+import std::collection::ordered_map;
+import std::hash;
+import std::io::stream::Write;
+import std::memory::core as memory;
+import std::meta;
+import std::ops;
+import std::serial;
+import std::string::String;
+import std::string::StringView;
+import std::string;
+
+import emitter;
+import error::Limits;
+import error::YamlError;
+import error::YamlErrorKind;
+import parser;
+import value;
+import value::Value;
+import value::YamlEntry;
+
+/// YAML-only override for a struct field or enum variant key name (takes precedence over `@serial::Rename`).
+@meta::annotation("field", "variant")
+pub ref struct Rename impl Copy {
+    /// Wire key name used in YAML.
+    pub name: StringView;
+}
+
+const SERIAL: serial::Support = serial::Support {
+    rename: true,
+    skip: true,
+    default: true,
+    deny_unknown: true,
+};
+
+type BytePtr = u8*;
+type FieldPtr<T> = T*;
+const F64_EXP_MASK: u64 = 0x7FF0000000000000;
+
+struct FieldMask {
+    inline_words: u64[4];
+    extra: ArrayList<u64>;
+    inline_only: bool;
+}
+
+fn FieldMask.new(field_count: usize): Self fails YamlError {
+    if (field_count <= 256) {
+        return ok(FieldMask {
+            inline_words: [0; 4],
+            extra: ArrayList<u64>.new(),
+            inline_only: true,
+        });
+    }
+    let words = (field_count + 63) / 64;
+    var extra = ArrayList<u64>.new();
+    match extra.try_resize_zeroed(words) {
+        ok() => {
+            return ok(FieldMask { inline_words: [0; 4], extra: move extra, inline_only: false });
+        },
+        err(_) => { return err(YamlError.from_kind(.out_of_memory)); },
+    }
+}
+
+fn FieldMask.get(self: &Self, idx: usize): bool {
+    let word = idx / 64;
+    let bit = (idx % 64) as u64;
+    let mask = (1 as u64) << bit;
+    if (self.inline_only) {
+        return (self.inline_words[word] & mask) != 0;
+    }
+    return (self.extra[word] & mask) != 0;
+}
+
+fn FieldMask.set(self: &mut Self, idx: usize) {
+    let word = idx / 64;
+    let bit = (idx % 64) as u64;
+    let mask = (1 as u64) << bit;
+    if (self.inline_only) {
+        self.inline_words[word] = self.inline_words[word] | mask;
+        return;
+    }
+    self.extra[word] = self.extra[word] | mask;
+}
+
+fn decode_signed_range(val: &Value, min_v: i64, max_v: i64): i64 fails YamlError {
+    if let iv = val.as_i64() {
+        if (iv < min_v || iv > max_v) {
+            return err(YamlError.from_kind(.number_out_of_range));
+        }
+        return ok(iv);
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+
+fn decode_unsigned_range(val: &Value, max_v: u64): u64 fails YamlError {
+    if let iv = val.as_i64() {
+        if (iv < 0) {
+            return err(YamlError.from_kind(.number_out_of_range));
+        }
+        let uv = iv as u64;
+        if (uv > max_v) {
+            return err(YamlError.from_kind(.number_out_of_range));
+        }
+        return ok(uv);
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+
+/// Typed YAML decoder. Structs implementing `Decode` without custom methods derive a
+/// `const for` mapping decoder honoring `@serial::{Rename, Skip, Default, DenyUnknown}` and `@yaml::Rename`.
+pub interface Decode {
+    /// Returns `true` when this field type treats an absent mapping key or `null` as `null` (`Option<T>`).
+    fn is_optional_yaml(): bool {
+        return false;
+    }
+
+    /// Returns the default value used for `@serial::Skip`, `@serial::Default`, or optional fields.
+    fn default_yaml(): Self fails YamlError {
+        return err(YamlError.from_kind(.missing_field));
+    }
+
+    /// Decodes `Self` from a YAML `Value`.
+    fn decode_yaml(val: &Value): Self fails YamlError {
+        static_assert(
+            !meta::has_hidden<Self>(),
+            "derived yaml::Decode needs every field pub or @meta::fields(\"all\")"
+        );
+        static_assert(!serial::unsupported<Self>(SERIAL), "yaml honors @serial::{Rename, Skip, Default, DenyUnknown} only");
+        if (meta::has_hidden<Self>()) {
+            return err(YamlError.from_kind(.type_mismatch));
+        }
+        if let entries = val.as_map() {
+            if (meta::of<Self>().has<serial::DenyUnknown>()) {
+                var ei: usize = 0;
+                while (ei < entries.len()) {
+                    let k = entries[ei].key.view();
+                    var known = false;
+                    const for <F: Decode>(f in meta::fields<Self>()) {
+                        if (!known && !f.has<serial::Skip>()) {
+                            var wire_name = f.name();
+                            if let rn = f.annotation<serial::Rename>() {
+                                wire_name = rn.name;
+                            }
+                            if let rn = f.annotation<Rename>() {
+                                wire_name = rn.name;
+                            }
+                            if (k == wire_name) {
+                                known = true;
+                            }
+                        }
+                    }
+                    if (!known) {
+                        return err(YamlError.from_kind(.unknown_field));
+                    }
+                    ei += 1;
+                }
+            }
+
+            var field_count: usize = 0;
+            const for (_f in meta::fields<Self>()) {
+                field_count += 1;
+            }
+            var seen = try FieldMask.new(field_count);
+            var slot = memory::Uninit<Self>.new();
+            var failed: YamlError? = null;
+
+            const for <F: Decode>(f in meta::fields<Self>()) {
+                if (failed == null) {
+                    let fidx = f.index();
+                    if (f.has<serial::Skip>()) {
+                        if (f.has_default()) {
+                            let dv = f.default();
+                            /// SAFETY(init): Initializes skipped `f.offset()` slot inside `Uninit<Self>` via declared field default before marking `seen`.
+                            unsafe {
+                                let base = memory::transmute<BytePtr>(slot.as_mut_ptr());
+                                let fp = memory::transmute<FieldPtr<F>>(base.add(f.offset()));
+                                fp.write(move dv);
+                            }
+                            seen.set(fidx);
+                        } else {
+                            match F.default_yaml() {
+                                ok(dv) => {
+                                    /// SAFETY(init): Initializes skipped `f.offset()` slot inside `Uninit<Self>` via `default_yaml` before marking `seen`.
+                                    unsafe {
+                                        let base = memory::transmute<BytePtr>(slot.as_mut_ptr());
+                                        let fp = memory::transmute<FieldPtr<F>>(base.add(f.offset()));
+                                        fp.write(move dv);
+                                    }
+                                    seen.set(fidx);
+                                },
+                                err(e) => {
+                                    failed = move e;
+                                },
+                            }
+                        }
+                    } else {
+                        var wire_name = f.name();
+                        if let rn = f.annotation<serial::Rename>() {
+                            wire_name = rn.name;
+                        }
+                        if let rn = f.annotation<Rename>() {
+                            wire_name = rn.name;
+                        }
+                        if let fval = val.get(wire_name) {
+                            // If a field has declared default and YAML explicitly has `null` and type isn't optional, decode fails cleanly;
+                            // if `F` is `Option<T>`, `F.decode_yaml(&null)` returns `ok(null)`.
+                            match F.decode_yaml(fval) {
+                                ok(v) => {
+                                    /// SAFETY(init): Initializes `f.offset()` slot inside `Uninit<Self>` from decoded YAML value before marking `seen`.
+                                    unsafe {
+                                        let base = memory::transmute<BytePtr>(slot.as_mut_ptr());
+                                        let fp = memory::transmute<FieldPtr<F>>(base.add(f.offset()));
+                                        fp.write(move v);
+                                    }
+                                    seen.set(fidx);
+                                },
+                                err(e) => {
+                                    failed = move e;
+                                },
+                            }
+                        } else if (f.has_default()) {
+                            let dv = f.default();
+                            /// SAFETY(init): Initializes omitted `f.offset()` slot inside `Uninit<Self>` via declared field default before marking `seen`.
+                            unsafe {
+                                let base = memory::transmute<BytePtr>(slot.as_mut_ptr());
+                                let fp = memory::transmute<FieldPtr<F>>(base.add(f.offset()));
+                                fp.write(move dv);
+                            }
+                            seen.set(fidx);
+                        } else if (f.has<serial::Default>() || F.is_optional_yaml()) {
+                            match F.default_yaml() {
+                                ok(dv) => {
+                                    /// SAFETY(init): Initializes omitted `f.offset()` slot inside `Uninit<Self>` via `default_yaml` before marking `seen`.
+                                    unsafe {
+                                        let base = memory::transmute<BytePtr>(slot.as_mut_ptr());
+                                        let fp = memory::transmute<FieldPtr<F>>(base.add(f.offset()));
+                                        fp.write(move dv);
+                                    }
+                                    seen.set(fidx);
+                                },
+                                err(e) => {
+                                    failed = move e;
+                                },
+                            }
+                        } else {
+                            failed = YamlError.from_kind(.missing_field);
+                        }
+                    }
+                }
+            }
+
+            if let e = move failed {
+                const for <F: Decode>(f in meta::fields<Self>()) {
+                    if (seen.get(f.index())) {
+                        /// SAFETY(init): Drops only initialized `seen` field slots inside `Uninit<Self>` on decode failure.
+                        unsafe {
+                            let base = memory::transmute<BytePtr>(slot.as_mut_ptr());
+                            let fp = memory::transmute<FieldPtr<F>>(base.add(f.offset()));
+                            let _drop = fp.read();
+                        }
+                    }
+                }
+                return err(move e);
+            }
+
+            /// SAFETY(init): All fields of `Self` were initialized before `slot.assume_init()`.
+            unsafe {
+                return ok(slot.assume_init());
+            }
+        }
+        return err(YamlError.from_kind(.type_mismatch));
+    }
+}
+
+/// Typed YAML encoder. Structs implementing `Encode` without custom methods derive a
+/// `const for` mapping encoder honoring `@serial::{Rename, Skip}` and `@yaml::Rename`.
+pub interface Encode {
+    /// Returns `true` when this value should be omitted from its parent YAML mapping (e.g. `null` `Option<T>`).
+    fn should_skip_yaml(self: &Self): bool {
+        return false;
+    }
+
+    /// Encodes `self` into a YAML `Value`.
+    fn encode_yaml(self: &Self): Value fails YamlError {
+        static_assert(
+            !meta::has_hidden<Self>(),
+            "derived yaml::Encode needs every field pub or @meta::fields(\"all\")"
+        );
+        static_assert(!serial::unsupported<Self>(SERIAL), "yaml honors @serial::{Rename, Skip, Default, DenyUnknown} only");
+        var entries = ArrayList<YamlEntry>.new();
+        const for <F: Encode>(f in meta::fields<Self>()) {
+            if (!f.has<serial::Skip>()) {
+                let val = f.get(self);
+                if (!(*val).should_skip_yaml()) {
+                    var wire_name = f.name();
+                    if let rn = f.annotation<serial::Rename>() {
+                        wire_name = rn.name;
+                    }
+                    if let rn = f.annotation<Rename>() {
+                        wire_name = rn.name;
+                    }
+                    let encoded = try (*val).encode_yaml();
+                    entries.push(YamlEntry {
+                        key: String.from(wire_name),
+                        value: move encoded,
+                    });
+                }
+            }
+        }
+        return ok(Value.mapping { entries: move entries });
+    }
+}
+
+// ---- Primitive & Stdlib Conformances ----
+
+bool impl Decode, Encode;
+pub fn bool.default_yaml(): bool fails YamlError { return ok(false); }
+pub fn bool.decode_yaml(val: &Value): bool fails YamlError {
+    if let b = val.as_bool() {
+        return ok(b);
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+pub fn bool.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.boolean { value: *self });
+}
+
+i8 impl Decode, Encode;
+pub fn i8.default_yaml(): i8 fails YamlError { return ok(0); }
+pub fn i8.decode_yaml(val: &Value): i8 fails YamlError {
+    return ok((try decode_signed_range(val, -128, 127)) as i8);
+}
+pub fn i8.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.integer { value: (*self) as i64 });
+}
+
+i16 impl Decode, Encode;
+pub fn i16.default_yaml(): i16 fails YamlError { return ok(0); }
+pub fn i16.decode_yaml(val: &Value): i16 fails YamlError {
+    return ok((try decode_signed_range(val, -32768, 32767)) as i16);
+}
+pub fn i16.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.integer { value: (*self) as i64 });
+}
+
+i32 impl Decode, Encode;
+pub fn i32.default_yaml(): i32 fails YamlError { return ok(0); }
+pub fn i32.decode_yaml(val: &Value): i32 fails YamlError {
+    return ok((try decode_signed_range(val, -2147483648, 2147483647)) as i32);
+}
+pub fn i32.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.integer { value: (*self) as i64 });
+}
+
+i64 impl Decode, Encode;
+pub fn i64.default_yaml(): i64 fails YamlError { return ok(0); }
+pub fn i64.decode_yaml(val: &Value): i64 fails YamlError {
+    if let iv = val.as_i64() {
+        return ok(iv);
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+pub fn i64.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.integer { value: *self });
+}
+
+isize impl Decode, Encode;
+pub fn isize.default_yaml(): isize fails YamlError { return ok(0); }
+pub fn isize.decode_yaml(val: &Value): isize fails YamlError {
+    let min_i: i64 = -9223372036854775808;
+    let max_i: i64 = 9223372036854775807;
+    return ok((try decode_signed_range(val, min_i, max_i)) as isize);
+}
+pub fn isize.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.integer { value: (*self) as i64 });
+}
+
+u8 impl Decode, Encode;
+pub fn u8.default_yaml(): u8 fails YamlError { return ok(0); }
+pub fn u8.decode_yaml(val: &Value): u8 fails YamlError {
+    return ok((try decode_unsigned_range(val, 255)) as u8);
+}
+pub fn u8.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.integer { value: (*self) as i64 });
+}
+
+u16 impl Decode, Encode;
+pub fn u16.default_yaml(): u16 fails YamlError { return ok(0); }
+pub fn u16.decode_yaml(val: &Value): u16 fails YamlError {
+    return ok((try decode_unsigned_range(val, 65535)) as u16);
+}
+pub fn u16.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.integer { value: (*self) as i64 });
+}
+
+u32 impl Decode, Encode;
+pub fn u32.default_yaml(): u32 fails YamlError { return ok(0); }
+pub fn u32.decode_yaml(val: &Value): u32 fails YamlError {
+    return ok((try decode_unsigned_range(val, 4294967295)) as u32);
+}
+pub fn u32.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.integer { value: (*self) as i64 });
+}
+
+u64 impl Decode, Encode;
+pub fn u64.default_yaml(): u64 fails YamlError { return ok(0); }
+pub fn u64.decode_yaml(val: &Value): u64 fails YamlError {
+    let max_i: u64 = 9223372036854775807;
+    return decode_unsigned_range(val, max_i);
+}
+pub fn u64.encode_yaml(self: &Self): Value fails YamlError {
+    let max_i: u64 = 9223372036854775807;
+    if (*self > max_i) {
+        return err(YamlError.from_kind(.number_out_of_range));
+    }
+    return ok(Value.integer { value: (*self) as i64 });
+}
+
+usize impl Decode, Encode;
+pub fn usize.default_yaml(): usize fails YamlError { return ok(0); }
+pub fn usize.decode_yaml(val: &Value): usize fails YamlError {
+    let max_i: u64 = 9223372036854775807;
+    return ok((try decode_unsigned_range(val, max_i)) as usize);
+}
+pub fn usize.encode_yaml(self: &Self): Value fails YamlError {
+    let max_i: u64 = 9223372036854775807;
+    if ((*self as u64) > max_i) {
+        return err(YamlError.from_kind(.number_out_of_range));
+    }
+    return ok(Value.integer { value: (*self) as i64 });
+}
+
+f32 impl Decode, Encode;
+pub fn f32.default_yaml(): f32 fails YamlError { return ok(0.0); }
+pub fn f32.decode_yaml(val: &Value): f32 fails YamlError {
+    if let fv = val.as_f64() {
+        var bits: u64 = 0;
+        /// SAFETY(bits): inspecting IEEE-754 exponent bits of finite `f64` before range check.
+        unsafe {
+            bits = memory::transmute<u64>(fv);
+        }
+        if ((bits & F64_EXP_MASK) != F64_EXP_MASK) {
+            if (fv > 3.4028234663852886e38 || fv < -3.4028234663852886e38) {
+                return err(YamlError.from_kind(.number_out_of_range));
+            }
+        }
+        return ok(fv as f32);
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+pub fn f32.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.float { value: (*self) as f64 });
+}
+
+f64 impl Decode, Encode;
+pub fn f64.default_yaml(): f64 fails YamlError { return ok(0.0); }
+pub fn f64.decode_yaml(val: &Value): f64 fails YamlError {
+    if let fv = val.as_f64() {
+        return ok(fv);
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+pub fn f64.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.float { value: *self });
+}
+
+std::string::String impl Decode, Encode;
+pub fn std::string::String.default_yaml(): String fails YamlError {
+    return ok(String.new());
+}
+pub fn std::string::String.decode_yaml(val: &Value): String fails YamlError {
+    if let sv = val.as_str() {
+        return ok(String.from(sv));
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+pub fn std::string::String.encode_yaml(self: &Self): Value fails YamlError {
+    return ok(Value.from_str(self.view()));
+}
+
+value::Value impl Decode, Encode;
+pub fn value::Value.default_yaml(): Value fails YamlError { return ok(Value.null_val); }
+pub fn value::Value.decode_yaml(val: &Value): Value fails YamlError { return ok(val.clone()); }
+pub fn value::Value.encode_yaml(self: &Self): Value fails YamlError { return ok(self.clone()); }
+
+Option<T: Decode> impl Decode;
+pub fn Option<T: Decode>.is_optional_yaml(): bool { return true; }
+pub fn Option<T: Decode>.default_yaml(): Self fails YamlError { return ok(null); }
+pub fn Option<T: Decode>.decode_yaml(val: &Value): Self fails YamlError {
+    if (val.is_null()) {
+        return ok(null);
+    }
+    let inner = try T.decode_yaml(val);
+    return ok(move inner);
+}
+
+Option<T: Encode> impl Encode;
+pub fn Option<T: Encode>.should_skip_yaml(self: &Self): bool {
+    if let _inner = self {
+        return false;
+    }
+    return true;
+}
+pub fn Option<T: Encode>.encode_yaml(self: &Self): Value fails YamlError {
+    if let inner = self {
+        return inner.encode_yaml();
+    }
+    return ok(Value.null_val);
+}
+
+array_list::ArrayList<T: Decode> impl Decode;
+pub fn array_list::ArrayList<T: Decode>.default_yaml(): Self fails YamlError {
+    return ok(ArrayList<T>.new());
+}
+pub fn array_list::ArrayList<T: Decode>.decode_yaml(val: &Value): Self fails YamlError {
+    if let items = val.as_seq() {
+        var out = ArrayList<T>.with_capacity(items.len());
+        var i: usize = 0;
+        while (i < items.len()) {
+            out.push(try T.decode_yaml(&items[i]));
+            i += 1;
+        }
+        return ok(move out);
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+
+array_list::ArrayList<T: Encode> impl Encode;
+pub fn array_list::ArrayList<T: Encode>.encode_yaml(self: &Self): Value fails YamlError {
+    var items = ArrayList<Value>.with_capacity(self.len());
+    var i: usize = 0;
+    while (i < self.len()) {
+        items.push(try self[i].encode_yaml());
+        i += 1;
+    }
+    return ok(Value.sequence { items: move items });
+}
+
+/// Mapping-key conversion interface enabling `Map<K, V>` and `OrderedMap<K, V>` YAML `Decode` / `Encode`.
+pub interface YamlKey {
+    /// Converts an owned `String` mapping key into `Self`.
+    fn from_yaml_key(key: String): Self;
+    /// Borrows `self` as a `StringView` key.
+    fn as_yaml_key(self: &Self): StringView from self;
+}
+
+std::string::String impl YamlKey;
+pub fn std::string::String.from_yaml_key(key: String): String { return move key; }
+pub fn std::string::String.as_yaml_key(self: &Self): StringView { return self.view(); }
+
+hash_map::Map<K: hash::Hash + ops::Eq + YamlKey, V: Decode> impl Decode;
+pub fn hash_map::Map<K: hash::Hash + ops::Eq + YamlKey, V: Decode>.default_yaml(): Self fails YamlError {
+    return ok(hash_map::Map<K, V>.new());
+}
+pub fn hash_map::Map<K: hash::Hash + ops::Eq + YamlKey, V: Decode>.decode_yaml(val: &Value): Self fails YamlError {
+    if let entries = val.as_map() {
+        var out = hash_map::Map<K, V>.new();
+        var i: usize = 0;
+        while (i < entries.len()) {
+            let key = K.from_yaml_key(String.from(entries[i].key.view()));
+            let v = try V.decode_yaml(&entries[i].value);
+            discard out.insert(move key, move v);
+            i += 1;
+        }
+        return ok(move out);
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+
+hash_map::Map<K: hash::Hash + ops::Eq + YamlKey, V: Encode> impl Encode;
+pub fn hash_map::Map<K: hash::Hash + ops::Eq + YamlKey, V: Encode>.encode_yaml(self: &Self): Value fails YamlError {
+    var entries = ArrayList<YamlEntry>.new();
+    for (kv in self.iter()) {
+        if (!kv.value.should_skip_yaml()) {
+            entries.push(YamlEntry {
+                key: String.from(kv.key.as_yaml_key()),
+                value: try kv.value.encode_yaml(),
+            });
+        }
+    }
+    return ok(Value.mapping { entries: move entries });
+}
+
+ordered_map::OrderedMap<K: ops::Eq + ops::Order + YamlKey, V: Decode> impl Decode;
+pub fn ordered_map::OrderedMap<K: ops::Eq + ops::Order + YamlKey, V: Decode>.default_yaml(): Self fails YamlError {
+    return ok(ordered_map::OrderedMap<K, V>.new());
+}
+pub fn ordered_map::OrderedMap<K: ops::Eq + ops::Order + YamlKey, V: Decode>.decode_yaml(val: &Value): Self fails YamlError {
+    if let entries = val.as_map() {
+        var out = ordered_map::OrderedMap<K, V>.new();
+        var i: usize = 0;
+        while (i < entries.len()) {
+            let key = K.from_yaml_key(String.from(entries[i].key.view()));
+            let v = try V.decode_yaml(&entries[i].value);
+            discard out.insert(move key, move v);
+            i += 1;
+        }
+        return ok(move out);
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+
+ordered_map::OrderedMap<K: ops::Eq + ops::Order + YamlKey, V: Encode> impl Encode;
+pub fn ordered_map::OrderedMap<K: ops::Eq + ops::Order + YamlKey, V: Encode>.encode_yaml(self: &Self): Value fails YamlError {
+    var entries = ArrayList<YamlEntry>.new();
+    for (kv in self.iter()) {
+        if (!(*kv.1).should_skip_yaml()) {
+            entries.push(YamlEntry {
+                key: String.from((*kv.0).as_yaml_key()),
+                value: try (*kv.1).encode_yaml(),
+            });
+        }
+    }
+    return ok(Value.mapping { entries: move entries });
+}
+
+// ---- Enum & Top-Level Entry Points ----
+
+/// Serializes an enum value into a YAML `Value` using `meta::variants<E>()`:
+/// unit variants become strings (`"variant"`), and payload variants become single-key mappings
+/// (`variant: { ... }`), honoring `@serial::{Rename, Skip}` and `@yaml::Rename`.
+pub fn encode_enum<E: meta::Enum>(value: &E): Value fails YamlError {
+    static_assert(!serial::unsupported_enum<E>(SERIAL), "yaml honors @serial::{Rename, Skip, Default, DenyUnknown} only");
+    const for (v in meta::variants<E>()) {
+        if (v.is(value)) {
+            var vname = v.name();
+            if let vm = v.annotation<serial::Rename>() {
+                vname = vm.name;
+            }
+            if let vm = v.annotation<Rename>() {
+                vname = vm.name;
+            }
+            var has_fields = false;
+            const for <F: Encode>(f in v.fields()) {
+                if (!f.has<serial::Skip>()) {
+                    has_fields = true;
+                }
+            }
+            if (!has_fields) {
+                return ok(Value.from_str(vname));
+            }
+            var inner = ArrayList<YamlEntry>.new();
+            const for <F: Encode>(f in v.fields()) {
+                if (!f.has<serial::Skip>()) {
+                    if let pf = f.get_in(value) {
+                        if (!(*pf).should_skip_yaml()) {
+                            var fname = f.name();
+                            if let fm = f.annotation<serial::Rename>() {
+                                fname = fm.name;
+                            }
+                            if let fm = f.annotation<Rename>() {
+                                fname = fm.name;
+                            }
+                            inner.push(YamlEntry {
+                                key: String.from(fname),
+                                value: try (*pf).encode_yaml(),
+                            });
+                        }
+                    }
+                }
+            }
+            var outer = ArrayList<YamlEntry>.new();
+            outer.push(YamlEntry {
+                key: String.from(vname),
+                value: Value.mapping { entries: move inner },
+            });
+            return ok(Value.mapping { entries: move outer });
+        }
+    }
+    return err(YamlError.from_kind(.type_mismatch));
+}
+
+/// Decodes `T` from an already-parsed YAML `Value`.
+pub fn decode_value<T: Decode>(val: &Value): T fails YamlError {
+    return T.decode_yaml(val);
+}
+
+/// Parses YAML `src` using default `Limits` and decodes it into `T`.
+pub fn decode<T: Decode>(src: StringView): T fails YamlError {
+    let val = try parser::parse(src);
+    return T.decode_yaml(&val);
+}
+
+/// Parses YAML `src` enforcing `limits` and decodes it into `T`.
+pub fn decode_with_limits<T: Decode>(src: StringView, limits: Limits): T fails YamlError {
+    let val = try parser::parse_with_limits(src, limits);
+    return T.decode_yaml(&val);
+}
+
+/// Encodes `value` into a YAML `Value` tree.
+pub fn encode_value<T: Encode>(value: &T): Value fails YamlError {
+    return value.encode_yaml();
+}
+
+/// Serializes `value` into a YAML 1.2 `String`.
+pub fn encode<T: Encode>(value: &T): String fails YamlError {
+    let val = try value.encode_yaml();
+    return emitter::to_string(&val);
+}
+
+/// Serializes `value` directly to `out`.
+pub fn encode_to<T: Encode, ref W: Write>(out: &mut W, value: &T) fails YamlError {
+    let val = try value.encode_yaml();
+    return emitter::to_writer(out, &val);
+}

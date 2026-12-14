@@ -1,0 +1,1387 @@
+/// S3 / Cloudflare R2 / MinIO object storage client with AWS SigV4 signing, retries,
+/// cancellation (`std::context`), and `std::diag` instrumentation.
+module client;
+
+import config;
+import config::S3Config;
+import config::build_target_url;
+import config::resolve_target;
+import config::validate_config;
+import diag::S3Telemetry;
+import error::S3Error;
+import error::S3ErrorKind;
+import error::parse_s3_error;
+import sigv4::SigV4Timestamp;
+import sigv4::UNSIGNED_PAYLOAD;
+import sigv4::presign_url_at;
+import sigv4::sha256_hex;
+import sigv4::sign_request;
+import sigv4::uri_encode;
+import std::collection::array_list::ArrayList;
+import std::context::Context;
+import std::crypto::legacy::md5;
+import std::encoding::base64;
+import std::http::client::Client;
+import std::http::client::ClientConfig;
+import std::http::client::ClientRequest;
+import std::http::client::ClientResponse;
+import std::http::types::Headers;
+import std::http::types::Method;
+import std::http::types::QueryParam;
+import std::random::os as os_rng;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import std::sync::arc::AtomicShared;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+import types::CompleteMultipartUploadOutput;
+import types::CompletedPart;
+import types::CopyObjectOutput;
+import types::CreateMultipartUploadOutput;
+import types::DeleteObjectEntry;
+import types::DeleteObjectError;
+import types::DeleteObjectsOutput;
+import types::DeletedObject;
+import types::GetObjectOptions;
+import types::GetObjectOutput;
+import types::HeadObjectOutput;
+import types::ListBucketsOutput;
+import types::ListObjectsV2Options;
+import types::ListObjectsV2Output;
+import types::MetadataEntry;
+import types::PutObjectOptions;
+import types::PutObjectOutput;
+import types::UploadPartOutput;
+import xml_codec::encode_complete_multipart_upload;
+import xml_codec::encode_create_bucket_configuration;
+import xml_codec::encode_delete_objects;
+import xml_codec::parse_complete_multipart_upload;
+import xml_codec::parse_copy_object;
+import xml_codec::parse_create_multipart_upload;
+import xml_codec::parse_delete_objects;
+import xml_codec::parse_list_buckets;
+import xml_codec::parse_list_objects_v2;
+
+const META_PREFIX: StringView = "x-amz-meta-";
+const MAX_PART_NUMBER: u32 = 10000;
+
+struct S3ClientInner {
+    cfg: S3Config;
+    http: Client;
+    tel: S3Telemetry;
+}
+
+/// Thread-safe S3-compatible object storage client (`Share + Transfer`, cloneable handle).
+pub struct S3Client {
+    inner: AtomicShared<S3ClientInner>;
+}
+
+/// Creates an `S3Client` from `config` (validating endpoint, region, credentials, and timeouts).
+///
+/// @fails Returns `S3Error` if `config` is invalid or HTTP/TLS initialization fails.
+pub fn S3Client.new(config: S3Config): Self fails S3Error {
+    try validate_config(&config);
+    var http_cfg = ClientConfig.default();
+    http_cfg.connect_timeout = config.connect_timeout;
+    http_cfg.read_timeout = config.timeout;
+    http_cfg.total_timeout = config.timeout;
+    http_cfg.redirect = .none;
+
+    let http = match Client.with_config(http_cfg) {
+        ok(c) => move c,
+        err(e) => {
+            return err(S3Error.with_detail(.http_error, e.description()));
+        },
+    };
+    return ok(
+        S3Client {
+            inner: AtomicShared.new(
+                S3ClientInner {
+                    cfg: move config,
+                    http: move http,
+                    tel: S3Telemetry.new(),
+                }
+            ),
+        }
+    );
+}
+
+/// Creates an `S3Client` from standard `AWS_*` / `S3_*` environment variables.
+pub fn S3Client.from_env(): Self fails S3Error {
+    let cfg = try S3Config.from_env();
+    return S3Client.new(move cfg);
+}
+
+/// Clones this `S3Client` handle (shares the underlying connection pool and config).
+pub fn S3Client.clone(self: &Self): Self {
+    return S3Client { inner: self.inner.clone() };
+}
+
+/// Borrows this client's `S3Config`.
+pub fn S3Client.config(self: &Self): &S3Config {
+    return &self.inner.get().cfg;
+}
+
+fn check_ctx(ctx: &Context) fails S3Error {
+    if let reason = ctx.reason() {
+        return match reason {
+            .cancelled => err(S3Error.of(.cancelled)),
+            .deadline_exceeded => err(S3Error.of(.timed_out)),
+        };
+    }
+    return ok();
+}
+
+fn push_u64_dec(out: &mut String, value: u64) {
+    if (value == 0) {
+        out.push_byte(b'0');
+        return;
+    }
+    var tmp: u8[24] = [0; 24];
+    var n: usize = 0;
+    var v = value;
+    while (v > 0) {
+        tmp[n] = ((v % 10) as u8) + b'0';
+        v = v / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push_byte(tmp[n]);
+    }
+}
+
+const U64_MAX: u64 = 18446744073709551615;
+
+fn parse_u64_header(s: StringView): u64 {
+    let raw = s.trim().bytes();
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        if (b < b'0' || b > b'9') {
+            return acc;
+        }
+        let d = (b - b'0') as u64;
+        if (acc > (U64_MAX - d) / 10) {
+            return U64_MAX;
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    return acc;
+}
+
+fn extract_metadata(headers: &Headers): ArrayList<MetadataEntry> {
+    var out = ArrayList<MetadataEntry>.new();
+    let slice = headers.as_slice();
+    var i: usize = 0;
+    while (i < slice.len()) {
+        let name = slice[i].name.view();
+        if (name.starts_with_ignore_ascii_case(META_PREFIX)) {
+            let key_view = name.slice(META_PREFIX.byte_len(), name.byte_len());
+            out.push(
+                MetadataEntry {
+                    key: key_view.to_ascii_lowercase(),
+                    value: String.from(slice[i].value.view()),
+                }
+            );
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+fn set_header_s3(hdrs: &mut Headers, name: StringView, val: StringView) fails S3Error {
+    match hdrs.set(name, val) {
+        ok() => {
+            return ok();
+        },
+        err(e) => {
+            return err(S3Error.from_http(move e));
+        },
+    }
+}
+
+fn compute_retry_delay(cfg: &S3Config, attempt: usize): Duration {
+    var base_ms = cfg.retry.base_delay.as_millis();
+    let max_ms = cfg.retry.max_delay.as_millis();
+    if (base_ms == 0 || max_ms == 0) {
+        return Duration.from_millis(0);
+    }
+    if (base_ms > max_ms) {
+        base_ms = max_ms;
+    }
+    var shift = attempt;
+    if (shift > 10) {
+        shift = 10;
+    }
+    var i: usize = 0;
+    var delay_ms = base_ms;
+    while (i < shift) {
+        if (delay_ms >= max_ms / 2) {
+            delay_ms = max_ms;
+            break;
+        }
+        delay_ms = delay_ms * 2;
+        i += 1;
+    }
+    if (delay_ms > max_ms) {
+        delay_ms = max_ms;
+    }
+    if (cfg.retry.jitter && delay_ms > 1) {
+        var rnd: u8[4] = [0; 4];
+        os_rng::fill(&mut rnd[..]);
+        let r32 = ((rnd[0] as u64) << 24)
+            | ((rnd[1] as u64) << 16)
+            | ((rnd[2] as u64) << 8)
+            | (rnd[3] as u64);
+        let half = delay_ms / 2;
+        let span = delay_ms - half;
+        if (span > 0) {
+            delay_ms = half + (r32 % span);
+        }
+    }
+    return Duration.from_millis(delay_ms);
+}
+
+fn clone_headers(src: &Headers): Headers fails S3Error {
+    var out = Headers.new();
+    let slice = src.as_slice();
+    var i: usize = 0;
+    while (i < slice.len()) {
+        try set_header_s3(&mut out, slice[i].name.view(), slice[i].value.view());
+        i += 1;
+    }
+    return ok(move out);
+}
+
+fn execute_signed(
+    client: &S3Client,
+    ctx: &Context,
+    op: StringView,
+    method: Method,
+    bucket: StringView?,
+    key: StringView?,
+    query: Slice<QueryParam>,
+    extra_headers: &Headers,
+    body: Slice<u8>
+): ClientResponse fails S3Error {
+    try check_ctx(ctx);
+    let inner = client.inner.get();
+    let cfg = &inner.cfg;
+    let target = try resolve_target(cfg, bucket, key);
+    let url = build_target_url(&target, query);
+
+    let payload_hash = if (cfg.unsigned_payload) {
+        String.from(UNSIGNED_PAYLOAD)
+    } else {
+        sha256_hex(body)
+    };
+
+    let started = Instant.now();
+    let span = inner.tel.start_span(op, bucket, key);
+    let max_attempts: usize = if (cfg.retry.max_attempts == 0) {
+        1 as usize
+    } else {
+        cfg.retry.max_attempts
+    };
+
+    var attempt: usize = 0;
+    while (attempt < max_attempts) {
+        if (attempt > 0) {
+            if let reason = ctx.reason() {
+                let ce = match reason {
+                    .cancelled => S3Error.of(.cancelled),
+                    .deadline_exceeded => S3Error.of(.timed_out),
+                };
+                inner.tel.finish_err(move span, started, op, ce.description());
+                return err(move ce);
+            }
+        }
+
+        var hdrs = match clone_headers(extra_headers) {
+            ok(h) => move h,
+            err(e) => {
+                inner.tel.finish_err(move span, started, op, e.description());
+                return err(move e);
+            },
+        };
+        match set_header_s3(&mut hdrs, "Host", target.host_header.view()) {
+            ok() => {},
+            err(e) => {
+                inner.tel.finish_err(move span, started, op, e.description());
+                return err(move e);
+            },
+        }
+        let ts = SigV4Timestamp.now();
+        let tok_view: StringView? = if let t = &cfg.session_token { t.view() } else { null };
+
+        match sign_request(
+            method.as_str(),
+            target.raw_path.view(),
+            query,
+            &mut hdrs,
+            payload_hash.view(),
+            cfg.access_key.view(),
+            cfg.secret_key.view(),
+            tok_view,
+            cfg.region.view(),
+            cfg.service_name.view(),
+            &ts
+        ) {
+            ok(_) => {},
+            err(e) => {
+                inner.tel.finish_err(move span, started, op, e.description());
+                return err(move e);
+            },
+        }
+
+        var req = ClientRequest.new(method, url.view());
+        req.headers = move hdrs;
+        if (body.len() > 0) {
+            req.body.extend_from_slice(body);
+        }
+
+        var attempt_err: S3Error? = null;
+        match inner.http.send(ctx, move req) {
+            ok(resp) => {
+                if (resp.status.code >= 200 && resp.status.code < 300) {
+                    let xfer = if (method == .put || method == .post) {
+                        body.len() as u64
+                    } else {
+                        resp.body.len() as u64
+                    };
+                    inner.tel.finish_ok(move span, started, op, xfer);
+                    return ok(move resp);
+                }
+                attempt_err = parse_s3_error(
+                    resp.status.code,
+                    &resp.headers,
+                    resp.body.as_slice()
+                );
+            },
+            err(he) => {
+                attempt_err = S3Error.from_http(move he);
+            },
+        }
+
+        if let e = move attempt_err {
+            if (attempt + 1 < max_attempts && e.is_retryable() && !ctx.is_done()) {
+                let delay = compute_retry_delay(cfg, attempt);
+                inner.tel.record_retry(op);
+                if (!delay.is_zero()) {
+                    if let reason = ctx.wait(delay) {
+                        let ce = match reason {
+                            .cancelled => S3Error.of(.cancelled),
+                            .deadline_exceeded => S3Error.of(.timed_out),
+                        };
+                        inner.tel.finish_err(move span, started, op, ce.description());
+                        return err(move ce);
+                    }
+                }
+                attempt += 1;
+                continue;
+            }
+            inner.tel.finish_err(move span, started, op, e.description());
+            return err(move e);
+        }
+        attempt += 1;
+    }
+
+    let fallback = S3Error.of(.http_error);
+    inner.tel.finish_err(move span, started, op, fallback.description());
+    return err(move fallback);
+}
+
+fn default_ctx(client: &S3Client): Context {
+    return Context.timeout(client.inner.get().cfg.timeout);
+}
+
+fn apply_put_options(hdrs: &mut Headers, opts: &PutObjectOptions) fails S3Error {
+    if let ct = &opts.content_type {
+        try set_header_s3(hdrs, "Content-Type", ct.view());
+    }
+    if let cc = &opts.cache_control {
+        try set_header_s3(hdrs, "Cache-Control", cc.view());
+    }
+    if let cd = &opts.content_disposition {
+        try set_header_s3(hdrs, "Content-Disposition", cd.view());
+    }
+    if let ce = &opts.content_encoding {
+        try set_header_s3(hdrs, "Content-Encoding", ce.view());
+    }
+    if let im = &opts.if_match {
+        try set_header_s3(hdrs, "If-Match", im.view());
+    }
+    if let inm = &opts.if_none_match {
+        try set_header_s3(hdrs, "If-None-Match", inm.view());
+    }
+    var i: usize = 0;
+    while (i < opts.metadata.len()) {
+        var name = String.from(META_PREFIX);
+        name.push_str(opts.metadata[i].key.view());
+        try set_header_s3(hdrs, name.view(), opts.metadata[i].value.view());
+        i += 1;
+    }
+    return ok();
+}
+
+// ---------- Bucket Operations ----------
+
+/// Lists all buckets owned by the authenticated caller.
+pub fn S3Client.list_buckets(self: &Self): ListBucketsOutput fails S3Error {
+    let ctx = default_ctx(self);
+    return self.list_buckets_ctx(&ctx);
+}
+
+/// Lists all buckets owned by the authenticated caller using `ctx`.
+pub fn S3Client.list_buckets_ctx(self: &Self, ctx: &Context): ListBucketsOutput fails S3Error {
+    let empty_q: QueryParam[0] = [];
+    let hdrs = Headers.new();
+    let empty_b: u8[0] = [];
+    let resp = try execute_signed(
+        self,
+        ctx,
+        "list_buckets",
+        .get,
+        null,
+        null,
+        &empty_q[..],
+        &hdrs,
+        &empty_b[..]
+    );
+    return parse_list_buckets(resp.body.as_slice());
+}
+
+/// Creates a new bucket named `bucket`.
+pub fn S3Client.create_bucket<ref B: Text>(self: &Self, bucket: B): void fails S3Error {
+    let ctx = default_ctx(self);
+    return self.create_bucket_ctx(&ctx, bucket.view());
+}
+
+/// Creates a new bucket named `bucket` using `ctx`.
+pub fn S3Client.create_bucket_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView
+): void fails S3Error {
+    let empty_q: QueryParam[0] = [];
+    var hdrs = Headers.new();
+    let region = self.inner.get().cfg.region.view();
+    var xml_body = String.new();
+    if (region != "us-east-1" && region != "auto") {
+        xml_body = try encode_create_bucket_configuration(region);
+        try set_header_s3(&mut hdrs, "Content-Type", "application/xml");
+    }
+    discard try execute_signed(
+        self,
+        ctx,
+        "create_bucket",
+        .put,
+        bucket,
+        null,
+        &empty_q[..],
+        &hdrs,
+        xml_body.as_bytes()
+    );
+    return ok();
+}
+
+/// Deletes an empty bucket named `bucket`.
+pub fn S3Client.delete_bucket<ref B: Text>(self: &Self, bucket: B): void fails S3Error {
+    let ctx = default_ctx(self);
+    return self.delete_bucket_ctx(&ctx, bucket.view());
+}
+
+/// Deletes an empty bucket named `bucket` using `ctx`.
+pub fn S3Client.delete_bucket_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView
+): void fails S3Error {
+    let empty_q: QueryParam[0] = [];
+    let hdrs = Headers.new();
+    let empty_b: u8[0] = [];
+    discard try execute_signed(
+        self,
+        ctx,
+        "delete_bucket",
+        .delete,
+        bucket,
+        null,
+        &empty_q[..],
+        &hdrs,
+        &empty_b[..]
+    );
+    return ok();
+}
+
+/// Checks if `bucket` exists and is accessible (`true` on 2xx, `false` on 404).
+pub fn S3Client.head_bucket<ref B: Text>(self: &Self, bucket: B): bool fails S3Error {
+    let ctx = default_ctx(self);
+    return self.head_bucket_ctx(&ctx, bucket.view());
+}
+
+/// Checks if `bucket` exists and is accessible using `ctx`.
+pub fn S3Client.head_bucket_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView
+): bool fails S3Error {
+    let empty_q: QueryParam[0] = [];
+    let hdrs = Headers.new();
+    let empty_b: u8[0] = [];
+    match execute_signed(
+        self,
+        ctx,
+        "head_bucket",
+        .head,
+        bucket,
+        null,
+        &empty_q[..],
+        &hdrs,
+        &empty_b[..]
+    ) {
+        ok(_) => {
+            return ok(true);
+        },
+        err(e) => {
+            if (e.kind == .not_found) {
+                return ok(false);
+            }
+            return err(move e);
+        },
+    }
+}
+
+// ---------- Object Operations ----------
+
+/// Uploads `data` to `(bucket, key)` with `content_type`.
+pub fn S3Client.put_object<ref B: Text, ref K: Text, ref CT: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    data: Slice<u8>,
+    content_type: CT
+): PutObjectOutput fails S3Error {
+    let opts = PutObjectOptions.new().with_content_type(content_type.view());
+    let ctx = default_ctx(self);
+    return self.put_object_ctx(&ctx, bucket.view(), key.view(), data, &opts);
+}
+
+/// Uploads `data` to `(bucket, key)` with `opts` (headers, preconditions, `x-amz-meta-*`).
+pub fn S3Client.put_object_with<ref B: Text, ref K: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    data: Slice<u8>,
+    opts: &PutObjectOptions
+): PutObjectOutput fails S3Error {
+    let ctx = default_ctx(self);
+    return self.put_object_ctx(&ctx, bucket.view(), key.view(), data, opts);
+}
+
+/// Uploads `data` to `(bucket, key)` with `opts` and caller-supplied cancellation `ctx`.
+pub fn S3Client.put_object_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    key: StringView,
+    data: Slice<u8>,
+    opts: &PutObjectOptions
+): PutObjectOutput fails S3Error {
+    let empty_q: QueryParam[0] = [];
+    var hdrs = Headers.new();
+    try apply_put_options(&mut hdrs, opts);
+    let resp = try execute_signed(
+        self,
+        ctx,
+        "put_object",
+        .put,
+        bucket,
+        key,
+        &empty_q[..],
+        &hdrs,
+        data
+    );
+    let etag = String.from(resp.headers.get("ETag") ?? "");
+    let vid: String? = if let v = resp.headers.get("x-amz-version-id") {
+        String.from(v)
+    } else {
+        null
+    };
+    return ok(PutObjectOutput { etag: move etag, version_id: move vid });
+}
+
+/// Downloads object `(bucket, key)`.
+pub fn S3Client.get_object<ref B: Text, ref K: Text>(
+    self: &Self,
+    bucket: B,
+    key: K
+): GetObjectOutput fails S3Error {
+    let opts = GetObjectOptions.new();
+    let ctx = default_ctx(self);
+    return self.get_object_ctx(&ctx, bucket.view(), key.view(), &opts);
+}
+
+/// Downloads object `(bucket, key)` with range/conditional `opts`.
+pub fn S3Client.get_object_with<ref B: Text, ref K: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    opts: &GetObjectOptions
+): GetObjectOutput fails S3Error {
+    let ctx = default_ctx(self);
+    return self.get_object_ctx(&ctx, bucket.view(), key.view(), opts);
+}
+
+/// Downloads object `(bucket, key)` with `opts` and caller-supplied `ctx`.
+pub fn S3Client.get_object_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    key: StringView,
+    opts: &GetObjectOptions
+): GetObjectOutput fails S3Error {
+    let empty_q: QueryParam[0] = [];
+    var hdrs = Headers.new();
+    if let r = &opts.range {
+        try set_header_s3(&mut hdrs, "Range", r.view());
+    }
+    if let im = &opts.if_match {
+        try set_header_s3(&mut hdrs, "If-Match", im.view());
+    }
+    if let inm = &opts.if_none_match {
+        try set_header_s3(&mut hdrs, "If-None-Match", inm.view());
+    }
+    let empty_b: u8[0] = [];
+    var resp = try execute_signed(
+        self,
+        ctx,
+        "get_object",
+        .get,
+        bucket,
+        key,
+        &empty_q[..],
+        &hdrs,
+        &empty_b[..]
+    );
+    let ct = String.from(resp.headers.get("Content-Type") ?? "application/octet-stream");
+    let etag = String.from(resp.headers.get("ETag") ?? "");
+    let cl = if let cl_s = resp.headers.get("Content-Length") {
+        parse_u64_header(cl_s)
+    } else {
+        resp.body.len() as u64
+    };
+    let cr: String? = if let cr_s = resp.headers.get("Content-Range") {
+        String.from(cr_s)
+    } else {
+        null
+    };
+    let lm: String? = if let lm_s = resp.headers.get("Last-Modified") {
+        String.from(lm_s)
+    } else {
+        null
+    };
+    let meta = extract_metadata(&resp.headers);
+    return ok(
+        GetObjectOutput {
+            body: move resp.body,
+            content_type: move ct,
+            etag: move etag,
+            content_length: cl,
+            content_range: move cr,
+            last_modified: move lm,
+            metadata: move meta,
+        }
+    );
+}
+
+/// Retrieves object metadata without downloading the body (`HEAD`).
+pub fn S3Client.head_object<ref B: Text, ref K: Text>(
+    self: &Self,
+    bucket: B,
+    key: K
+): HeadObjectOutput fails S3Error {
+    let ctx = default_ctx(self);
+    return self.head_object_ctx(&ctx, bucket.view(), key.view());
+}
+
+/// Retrieves object metadata (`HEAD`) using `ctx`.
+pub fn S3Client.head_object_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    key: StringView
+): HeadObjectOutput fails S3Error {
+    let empty_q: QueryParam[0] = [];
+    let hdrs = Headers.new();
+    let empty_b: u8[0] = [];
+    let resp = try execute_signed(
+        self,
+        ctx,
+        "head_object",
+        .head,
+        bucket,
+        key,
+        &empty_q[..],
+        &hdrs,
+        &empty_b[..]
+    );
+    let ct = String.from(resp.headers.get("Content-Type") ?? "application/octet-stream");
+    let etag = String.from(resp.headers.get("ETag") ?? "");
+    let cl = if let cl_s = resp.headers.get("Content-Length") {
+        parse_u64_header(cl_s)
+    } else {
+        0
+    };
+    let lm: String? = if let lm_s = resp.headers.get("Last-Modified") {
+        String.from(lm_s)
+    } else {
+        null
+    };
+    let meta = extract_metadata(&resp.headers);
+    return ok(
+        HeadObjectOutput {
+            content_type: move ct,
+            etag: move etag,
+            content_length: cl,
+            last_modified: move lm,
+            metadata: move meta,
+        }
+    );
+}
+
+/// Deletes a single object `(bucket, key)`.
+pub fn S3Client.delete_object<ref B: Text, ref K: Text>(
+    self: &Self,
+    bucket: B,
+    key: K
+): void fails S3Error {
+    let ctx = default_ctx(self);
+    return self.delete_object_ctx(&ctx, bucket.view(), key.view());
+}
+
+/// Deletes a single object `(bucket, key)` using `ctx`.
+pub fn S3Client.delete_object_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    key: StringView
+): void fails S3Error {
+    let empty_q: QueryParam[0] = [];
+    let hdrs = Headers.new();
+    let empty_b: u8[0] = [];
+    discard try execute_signed(
+        self,
+        ctx,
+        "delete_object",
+        .delete,
+        bucket,
+        key,
+        &empty_q[..],
+        &hdrs,
+        &empty_b[..]
+    );
+    return ok();
+}
+
+/// Batch-deletes up to 1000 object keys in `bucket` (`POST /?delete`).
+pub fn S3Client.delete_objects<ref B: Text>(
+    self: &Self,
+    bucket: B,
+    keys: Slice<StringView>
+): DeleteObjectsOutput fails S3Error {
+    var entries = ArrayList<DeleteObjectEntry>.with_capacity(keys.len());
+    var i: usize = 0;
+    while (i < keys.len()) {
+        entries.push(DeleteObjectEntry.of(keys[i]));
+        i += 1;
+    }
+    let ctx = default_ctx(self);
+    return self.delete_objects_ctx(&ctx, bucket.view(), entries.as_slice(), false);
+}
+
+/// Batch-deletes versioned/unversioned `entries` in `bucket`.
+pub fn S3Client.delete_objects_with<ref B: Text>(
+    self: &Self,
+    bucket: B,
+    entries: Slice<DeleteObjectEntry>,
+    quiet: bool
+): DeleteObjectsOutput fails S3Error {
+    let ctx = default_ctx(self);
+    return self.delete_objects_ctx(&ctx, bucket.view(), entries, quiet);
+}
+
+/// Batch-deletes `entries` in `bucket` using caller-supplied `ctx`.
+pub fn S3Client.delete_objects_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    entries: Slice<DeleteObjectEntry>,
+    quiet: bool
+): DeleteObjectsOutput fails S3Error {
+    try check_ctx(ctx);
+    if (entries.len() == 0) {
+        return ok(
+            DeleteObjectsOutput {
+                deleted: ArrayList<DeletedObject>.new(),
+                errors: ArrayList<DeleteObjectError>.new(),
+            }
+        );
+    }
+    if (entries.len() > 1000) {
+        return err(
+            S3Error.with_detail(.invalid_input, "S3 delete_objects accepts at most 1000 keys")
+        );
+    }
+    var ei: usize = 0;
+    while (ei < entries.len()) {
+        if (entries[ei].key.is_empty()) {
+            return err(
+                S3Error.with_detail(.invalid_input, "S3 delete_objects entry key must not be empty")
+            );
+        }
+        ei += 1;
+    }
+    let xml = try encode_delete_objects(entries, quiet);
+    let digest = md5(xml.as_bytes());
+    let content_md5 = base64::encode(&digest[..]);
+
+    var q: QueryParam[1] = [QueryParam { key: String.from("delete"), value: String.new() }];
+    var hdrs = Headers.new();
+    try set_header_s3(&mut hdrs, "Content-Type", "application/xml");
+    try set_header_s3(&mut hdrs, "Content-MD5", content_md5.view());
+
+    let resp = try execute_signed(
+        self,
+        ctx,
+        "delete_objects",
+        .post,
+        bucket,
+        null,
+        &q[..],
+        &hdrs,
+        xml.as_bytes()
+    );
+    return parse_delete_objects(resp.body.as_slice());
+}
+
+/// Server-side copies `(src_bucket, src_key)` to `(dst_bucket, dst_key)`.
+pub fn S3Client.copy_object<ref SB: Text, ref SK: Text, ref DB: Text, ref DK: Text>(
+    self: &Self,
+    src_bucket: SB,
+    src_key: SK,
+    dst_bucket: DB,
+    dst_key: DK
+): CopyObjectOutput fails S3Error {
+    let ctx = default_ctx(self);
+    return self.copy_object_ctx(
+        &ctx,
+        src_bucket.view(),
+        src_key.view(),
+        dst_bucket.view(),
+        dst_key.view()
+    );
+}
+
+/// Server-side copies `(src_bucket, src_key)` to `(dst_bucket, dst_key)` using `ctx`.
+pub fn S3Client.copy_object_ctx(
+    self: &Self,
+    ctx: &Context,
+    src_bucket: StringView,
+    src_key: StringView,
+    dst_bucket: StringView,
+    dst_key: StringView
+): CopyObjectOutput fails S3Error {
+    try config::validate_bucket_name(src_bucket);
+    let skb = src_key.bytes();
+    var start: usize = 0;
+    while (start < skb.len() && skb[start] == b'/') {
+        start += 1;
+    }
+    let clean_key = src_key.slice(start, skb.len());
+    if (clean_key.is_empty()) {
+        return err(S3Error.with_detail(.invalid_input, "source S3 key must not be empty"));
+    }
+    let enc_bucket = uri_encode(src_bucket, true);
+    let enc_key = uri_encode(clean_key, false);
+    var copy_source = String.with_capacity(enc_bucket.len() + enc_key.len() + 2);
+    copy_source.push_byte(b'/');
+    copy_source.push_str(enc_bucket.view());
+    copy_source.push_byte(b'/');
+    copy_source.push_str(enc_key.view());
+
+    let empty_q: QueryParam[0] = [];
+    var hdrs = Headers.new();
+    try set_header_s3(&mut hdrs, "x-amz-copy-source", copy_source.view());
+    let empty_b: u8[0] = [];
+    let resp = try execute_signed(
+        self,
+        ctx,
+        "copy_object",
+        .put,
+        dst_bucket,
+        dst_key,
+        &empty_q[..],
+        &hdrs,
+        &empty_b[..]
+    );
+    return parse_copy_object(resp.body.as_slice());
+}
+
+/// Lists objects in `bucket` using the S3 `ListObjectsV2` API.
+pub fn S3Client.list_objects_v2<ref B: Text>(
+    self: &Self,
+    bucket: B,
+    opts: &ListObjectsV2Options
+): ListObjectsV2Output fails S3Error {
+    let ctx = default_ctx(self);
+    return self.list_objects_v2_ctx(&ctx, bucket.view(), opts);
+}
+
+/// Lists objects in `bucket` using `ListObjectsV2` and caller-supplied `ctx`.
+pub fn S3Client.list_objects_v2_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    opts: &ListObjectsV2Options
+): ListObjectsV2Output fails S3Error {
+    var q = ArrayList<QueryParam>.new();
+    q.push(QueryParam { key: String.from("list-type"), value: String.from("2") });
+    if let p = &opts.prefix {
+        q.push(QueryParam { key: String.from("prefix"), value: String.from(p.view()) });
+    }
+    if let d = &opts.delimiter {
+        q.push(QueryParam { key: String.from("delimiter"), value: String.from(d.view()) });
+    }
+    if let ct = &opts.continuation_token {
+        q.push(
+            QueryParam {
+                key: String.from("continuation-token"),
+                value: String.from(ct.view()),
+            }
+        );
+    }
+    if let sa = &opts.start_after {
+        q.push(QueryParam { key: String.from("start-after"), value: String.from(sa.view()) });
+    }
+    if let mk = opts.max_keys {
+        var mk_s = String.new();
+        push_u64_dec(&mut mk_s, mk as u64);
+        q.push(QueryParam { key: String.from("max-keys"), value: move mk_s });
+    }
+    let hdrs = Headers.new();
+    let empty_b: u8[0] = [];
+    let resp = try execute_signed(
+        self,
+        ctx,
+        "list_objects_v2",
+        .get,
+        bucket,
+        null,
+        q.as_slice(),
+        &hdrs,
+        &empty_b[..]
+    );
+    return parse_list_objects_v2(resp.body.as_slice());
+}
+
+// ---------- Multipart Upload Operations ----------
+
+/// Initiates a multipart upload for `(bucket, key)` with `content_type`.
+pub fn S3Client.create_multipart_upload<ref B: Text, ref K: Text, ref CT: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    content_type: CT
+): CreateMultipartUploadOutput fails S3Error {
+    let opts = PutObjectOptions.new().with_content_type(content_type.view());
+    let ctx = default_ctx(self);
+    return self.create_multipart_upload_ctx(&ctx, bucket.view(), key.view(), &opts);
+}
+
+/// Initiates a multipart upload for `(bucket, key)` with `opts`.
+pub fn S3Client.create_multipart_upload_with<ref B: Text, ref K: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    opts: &PutObjectOptions
+): CreateMultipartUploadOutput fails S3Error {
+    let ctx = default_ctx(self);
+    return self.create_multipart_upload_ctx(&ctx, bucket.view(), key.view(), opts);
+}
+
+/// Initiates a multipart upload for `(bucket, key)` using `opts` and `ctx`.
+pub fn S3Client.create_multipart_upload_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    key: StringView,
+    opts: &PutObjectOptions
+): CreateMultipartUploadOutput fails S3Error {
+    var q: QueryParam[1] = [QueryParam { key: String.from("uploads"), value: String.new() }];
+    var hdrs = Headers.new();
+    try apply_put_options(&mut hdrs, opts);
+    let empty_b: u8[0] = [];
+    let resp = try execute_signed(
+        self,
+        ctx,
+        "create_multipart_upload",
+        .post,
+        bucket,
+        key,
+        &q[..],
+        &hdrs,
+        &empty_b[..]
+    );
+    return parse_create_multipart_upload(resp.body.as_slice());
+}
+
+/// Uploads a single part (`part_number` in `1..=10000`) for an active `upload_id`.
+pub fn S3Client.upload_part<ref B: Text, ref K: Text, ref U: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    upload_id: U,
+    part_number: u32,
+    data: Slice<u8>
+): UploadPartOutput fails S3Error {
+    let ctx = default_ctx(self);
+    return self.upload_part_ctx(&ctx, bucket.view(), key.view(), upload_id.view(), part_number, data);
+}
+
+/// Uploads a single part using `ctx`.
+pub fn S3Client.upload_part_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    key: StringView,
+    upload_id: StringView,
+    part_number: u32,
+    data: Slice<u8>
+): UploadPartOutput fails S3Error {
+    if (part_number == 0 || part_number > MAX_PART_NUMBER) {
+        return err(
+            S3Error.with_detail(.invalid_input, "multipart part_number must be in 1..=10000")
+        );
+    }
+    if (upload_id.is_empty()) {
+        return err(S3Error.with_detail(.invalid_input, "upload_id must not be empty"));
+    }
+    var pn_str = String.new();
+    push_u64_dec(&mut pn_str, part_number as u64);
+    var q: QueryParam[2] = [
+        QueryParam { key: String.from("partNumber"), value: move pn_str },
+        QueryParam { key: String.from("uploadId"), value: String.from(upload_id) },
+    ];
+    let hdrs = Headers.new();
+    let resp = try execute_signed(
+        self,
+        ctx,
+        "upload_part",
+        .put,
+        bucket,
+        key,
+        &q[..],
+        &hdrs,
+        data
+    );
+    let etag = String.from(resp.headers.get("ETag") ?? "");
+    return ok(UploadPartOutput { part_number: part_number, etag: move etag });
+}
+
+/// Completes a multipart upload by committing `parts`.
+pub fn S3Client.complete_multipart_upload<ref B: Text, ref K: Text, ref U: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    upload_id: U,
+    parts: Slice<CompletedPart>
+): CompleteMultipartUploadOutput fails S3Error {
+    let ctx = default_ctx(self);
+    return self.complete_multipart_upload_ctx(
+        &ctx,
+        bucket.view(),
+        key.view(),
+        upload_id.view(),
+        parts
+    );
+}
+
+/// Completes a multipart upload using `ctx`.
+pub fn S3Client.complete_multipart_upload_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    key: StringView,
+    upload_id: StringView,
+    parts: Slice<CompletedPart>
+): CompleteMultipartUploadOutput fails S3Error {
+    if (upload_id.is_empty()) {
+        return err(S3Error.with_detail(.invalid_input, "upload_id must not be empty"));
+    }
+    if (parts.len() == 0 || parts.len() > (MAX_PART_NUMBER as usize)) {
+        return err(
+            S3Error.with_detail(
+                .invalid_input,
+                "complete_multipart_upload requires 1..=10000 parts"
+            )
+        );
+    }
+    var pi: usize = 0;
+    while (pi < parts.len()) {
+        if (parts[pi].part_number == 0 || parts[pi].part_number > MAX_PART_NUMBER) {
+            return err(
+                S3Error.with_detail(
+                    .invalid_input,
+                    "complete_multipart_upload part_number must be in 1..=10000"
+                )
+            );
+        }
+        if (parts[pi].etag.view().trim().is_empty()) {
+            return err(
+                S3Error.with_detail(
+                    .invalid_input,
+                    "complete_multipart_upload part ETag must not be empty"
+                )
+            );
+        }
+        pi += 1;
+    }
+    let xml = try encode_complete_multipart_upload(parts);
+    var q: QueryParam[1] = [
+        QueryParam { key: String.from("uploadId"), value: String.from(upload_id) },
+    ];
+    var hdrs = Headers.new();
+    try set_header_s3(&mut hdrs, "Content-Type", "application/xml");
+    let resp = try execute_signed(
+        self,
+        ctx,
+        "complete_multipart_upload",
+        .post,
+        bucket,
+        key,
+        &q[..],
+        &hdrs,
+        xml.as_bytes()
+    );
+    return parse_complete_multipart_upload(resp.body.as_slice());
+}
+
+/// Aborts an in-progress multipart upload.
+pub fn S3Client.abort_multipart_upload<ref B: Text, ref K: Text, ref U: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    upload_id: U
+): void fails S3Error {
+    let ctx = default_ctx(self);
+    return self.abort_multipart_upload_ctx(&ctx, bucket.view(), key.view(), upload_id.view());
+}
+
+/// Aborts an in-progress multipart upload using `ctx`.
+pub fn S3Client.abort_multipart_upload_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    key: StringView,
+    upload_id: StringView
+): void fails S3Error {
+    if (upload_id.is_empty()) {
+        return err(S3Error.with_detail(.invalid_input, "upload_id must not be empty"));
+    }
+    var q: QueryParam[1] = [
+        QueryParam { key: String.from("uploadId"), value: String.from(upload_id) },
+    ];
+    let hdrs = Headers.new();
+    let empty_b: u8[0] = [];
+    discard try execute_signed(
+        self,
+        ctx,
+        "abort_multipart_upload",
+        .delete,
+        bucket,
+        key,
+        &q[..],
+        &hdrs,
+        &empty_b[..]
+    );
+    return ok();
+}
+
+/// Ergonomic multipart upload helper: splits `data` into `part_size`-byte chunks, uploads
+/// sequentially, completes the upload, and aborts automatically if any part fails.
+pub fn S3Client.put_multipart<ref B: Text, ref K: Text, ref CT: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    data: Slice<u8>,
+    content_type: CT,
+    part_size: usize
+): CompleteMultipartUploadOutput fails S3Error {
+    let opts = PutObjectOptions.new().with_content_type(content_type.view());
+    let ctx = default_ctx(self);
+    return self.put_multipart_ctx(&ctx, bucket.view(), key.view(), data, &opts, part_size);
+}
+
+/// Ergonomic multipart upload helper with `PutObjectOptions` and caller-supplied `ctx`.
+pub fn S3Client.put_multipart_ctx(
+    self: &Self,
+    ctx: &Context,
+    bucket: StringView,
+    key: StringView,
+    data: Slice<u8>,
+    opts: &PutObjectOptions,
+    part_size: usize
+): CompleteMultipartUploadOutput fails S3Error {
+    if (part_size == 0) {
+        return err(S3Error.with_detail(.invalid_input, "multipart part_size must be > 0"));
+    }
+    if (data.len() > 0) {
+        let total_parts = ((data.len() - 1) / part_size) + 1;
+        if (total_parts > (MAX_PART_NUMBER as usize)) {
+            return err(
+                S3Error.with_detail(
+                    .invalid_input,
+                    "data exceeds 10000 parts for the given part_size"
+                )
+            );
+        }
+    }
+    let init = try self.create_multipart_upload_ctx(ctx, bucket, key, opts);
+    let upload_id = init.upload_id.view();
+    var completed = ArrayList<CompletedPart>.new();
+
+    if (data.len() == 0) {
+        let empty_b: u8[0] = [];
+        match self.upload_part_ctx(ctx, bucket, key, upload_id, 1, &empty_b[..]) {
+            ok(up) => {
+                completed.push((move up).into_completed());
+            },
+            err(e) => {
+                discard self.abort_multipart_upload(bucket, key, upload_id);
+                return err(move e);
+            },
+        }
+    } else {
+        var offset: usize = 0;
+        var part_num: u32 = 1;
+        while (offset < data.len()) {
+            let rem = data.len() - offset;
+            let take = if (part_size < rem) { part_size } else { rem };
+            let end = offset + take;
+            match self.upload_part_ctx(ctx, bucket, key, upload_id, part_num, data[offset..end]) {
+                ok(up) => {
+                    completed.push((move up).into_completed());
+                },
+                err(e) => {
+                    discard self.abort_multipart_upload(bucket, key, upload_id);
+                    return err(move e);
+                },
+            }
+            offset = end;
+            part_num += 1;
+        }
+    }
+
+    match self.complete_multipart_upload_ctx(
+        ctx,
+        bucket,
+        key,
+        upload_id,
+        completed.as_slice()
+    ) {
+        ok(res) => {
+            return ok(move res);
+        },
+        err(e) => {
+            discard self.abort_multipart_upload(bucket, key, upload_id);
+            return err(move e);
+        },
+    }
+}
+
+// ---------- Presigned URLs ----------
+
+/// Generates a presigned `GET` URL valid for `expires_secs` (`1..=604800`).
+pub fn S3Client.presign_get<ref B: Text, ref K: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    expires_secs: u64
+): String fails S3Error {
+    let ts = SigV4Timestamp.now();
+    return self.presign_get_at(bucket.view(), key.view(), expires_secs, &ts);
+}
+
+/// Generates a presigned `GET` URL anchored at an explicit `SigV4Timestamp`.
+pub fn S3Client.presign_get_at(
+    self: &Self,
+    bucket: StringView,
+    key: StringView,
+    expires_secs: u64,
+    ts: &SigV4Timestamp
+): String fails S3Error {
+    let cfg = &self.inner.get().cfg;
+    let target = try resolve_target(cfg, bucket, key);
+    let empty_q: QueryParam[0] = [];
+    let tok_view: StringView? = if let t = &cfg.session_token { t.view() } else { null };
+    return presign_url_at(
+        target.scheme.view(),
+        target.host_header.view(),
+        "GET",
+        target.raw_path.view(),
+        &empty_q[..],
+        null,
+        cfg.access_key.view(),
+        cfg.secret_key.view(),
+        tok_view,
+        cfg.region.view(),
+        cfg.service_name.view(),
+        expires_secs,
+        ts
+    );
+}
+
+/// Generates a presigned `PUT` URL valid for `expires_secs` (`1..=604800`).
+pub fn S3Client.presign_put<ref B: Text, ref K: Text>(
+    self: &Self,
+    bucket: B,
+    key: K,
+    expires_secs: u64
+): String fails S3Error {
+    let ts = SigV4Timestamp.now();
+    return self.presign_put_at(bucket.view(), key.view(), expires_secs, &ts);
+}
+
+/// Generates a presigned `PUT` URL anchored at an explicit `SigV4Timestamp`.
+pub fn S3Client.presign_put_at(
+    self: &Self,
+    bucket: StringView,
+    key: StringView,
+    expires_secs: u64,
+    ts: &SigV4Timestamp
+): String fails S3Error {
+    let cfg = &self.inner.get().cfg;
+    let target = try resolve_target(cfg, bucket, key);
+    let empty_q: QueryParam[0] = [];
+    let tok_view: StringView? = if let t = &cfg.session_token { t.view() } else { null };
+    return presign_url_at(
+        target.scheme.view(),
+        target.host_header.view(),
+        "PUT",
+        target.raw_path.view(),
+        &empty_q[..],
+        null,
+        cfg.access_key.view(),
+        cfg.secret_key.view(),
+        tok_view,
+        cfg.region.view(),
+        cfg.service_name.view(),
+        expires_secs,
+        ts
+    );
+}

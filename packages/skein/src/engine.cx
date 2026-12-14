@@ -1,0 +1,1119 @@
+/// Compiled template engine: inheritance (`extends`/`block`/`super()`), `include` partials,
+/// auto-escaping, `RenderLimits` enforcement, and `load_dir`.
+module engine;
+
+import ast::BinaryOp;
+import ast::CompiledTemplate;
+import ast::Expr;
+import ast::ExprKind;
+import ast::Stmt;
+import ast::StmtKind;
+import ast::UnaryOp;
+import error::SkeinError;
+import error::SkeinErrorKind;
+import escape::AutoEscape;
+import escape::FilterFn;
+import escape::NamedFilter;
+import escape::apply_filter;
+import escape::escape_html;
+import escape::infer_auto_escape;
+import parser::parse_template;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::fs;
+import std::memory::core as mem_core;
+import std::path::PathLike;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import value::Context;
+import value::Value;
+
+/// Resource and recursion caps protecting template parsing and rendering against DoS/cycles.
+pub struct RenderLimits impl Copy {
+    /// Maximum template AST and expression nesting depth (default `64`).
+    pub max_depth: usize;
+    /// Maximum rendered output byte size (default `16 * 1024 * 1024`).
+    pub max_output_bytes: usize;
+    /// Maximum cumulative loop iterations per `render` call (default `100_000`).
+    pub max_loop_iterations: usize;
+    /// Maximum nested `{% include %}` depth (default `32`).
+    pub max_include_depth: usize;
+    /// Maximum `{% extends %}` inheritance chain depth (default `16`).
+    pub max_extends_depth: usize;
+}
+
+/// Returns default `RenderLimits`.
+pub fn RenderLimits.default(): Self {
+    return RenderLimits {
+        max_depth: 64,
+        max_output_bytes: 16 * 1024 * 1024,
+        max_loop_iterations: 100_000,
+        max_include_depth: 32,
+        max_extends_depth: 16,
+    };
+}
+
+/// Pre-compiled template engine managing templates, inheritance, partials, filters, and limits.
+pub struct Engine {
+    templates: Map<String, CompiledTemplate>;
+    filters: ArrayList<NamedFilter>;
+    /// Configured resource & recursion bounds.
+    pub limits: RenderLimits;
+}
+
+/// Creates a new `Engine` with `RenderLimits.default()`.
+pub fn Engine.new(): Self {
+    return Engine {
+        templates: Map<String, CompiledTemplate>.new(),
+        filters: ArrayList<NamedFilter>.new(),
+        limits: RenderLimits.default(),
+    };
+}
+
+/// Fluent builder configuring custom `RenderLimits`.
+pub fn Engine.with_limits(self: Self, limits: RenderLimits): Self {
+    var next = move self;
+    next.limits = limits;
+    return move next;
+}
+
+/// Registers a custom filter callback under `name`.
+pub fn Engine.add_filter<ref N: Text>(self: &mut Self, name: N, func: FilterFn) {
+    self.filters.push(NamedFilter { name: String.from(name.view()), func: func });
+}
+
+/// Compiles and registers template `name` from `source`, inferring `AutoEscape` from extension.
+pub fn Engine.add_template<ref N: Text, ref S: Text>(
+    self: &mut Self,
+    name: N,
+    source: S
+) fails SkeinError {
+    let mode = infer_auto_escape(name.view());
+    return self.add_template_with_escape(name.view(), source.view(), mode);
+}
+
+/// Compiles and registers template `name` with explicit `AutoEscape` policy.
+pub fn Engine.add_template_with_escape<ref N: Text, ref S: Text>(
+    self: &mut Self,
+    name: N,
+    source: S,
+    mode: AutoEscape
+) fails SkeinError {
+    let compiled = try parse_template(name.view(), source.view(), mode, self.limits.max_depth);
+    discard self.templates.insert(String.from(name.view()), move compiled);
+    return ok();
+}
+
+fn load_dir_rec(
+    eng: &mut Engine,
+    disk_dir: PathView,
+    rel_prefix: StringView,
+    depth: usize
+) fails SkeinError {
+    if (depth > eng.limits.max_include_depth) {
+        return err(
+            SkeinError.new(
+                .limit_exceeded,
+                "directory traversal depth exceeded max_include_depth in load_dir"
+            )
+        );
+    }
+    let entries = match fs::read_dir(disk_dir) {
+        ok(list) => move list,
+        err(e) => {
+            return err(SkeinError.new(.io_error, e.description()));
+        },
+    };
+    var i: usize = 0;
+    while (i < entries.len()) {
+        let ent = &entries[i];
+        let fname = ent.name.to_string_lossy();
+        var rel = if (rel_prefix.is_empty()) {
+            String.from(fname.view())
+        } else {
+            var tmp = String.from(rel_prefix);
+            tmp.push_byte(b'/');
+            tmp.push_str(fname.view());
+            move tmp
+        };
+        let child_path = disk_dir.join(&ent.name);
+
+        var is_dir = false;
+        var is_file = false;
+        match ent.kind {
+            .directory => { is_dir = true; },
+            .file => { is_file = true; },
+            .symlink => {
+                match fs::metadata(&child_path) {
+                    ok(md) => {
+                        if (md.is_dir()) { is_dir = true; }
+                        else if (md.is_file()) { is_file = true; }
+                    },
+                    err(_) => {},
+                }
+            },
+            _ => {},
+        }
+
+        if (is_dir) {
+            try load_dir_rec(eng, child_path.as_path_view(), rel.view(), depth + 1);
+        } else if (is_file) {
+            let content = match fs::read_to_string(&child_path) {
+                ok(txt) => move txt,
+                err(e) => {
+                    return err(SkeinError.at(.io_error, rel.view(), 0, 0, e.description()));
+                },
+            };
+            try eng.add_template(rel.view(), content.view());
+        }
+        i += 1;
+    }
+    return ok();
+}
+
+/// Recursively compiles and registers all template files under `dir`, using `/` relative keys.
+pub fn Engine.load_dir<ref P: PathLike>(self: &mut Self, dir: P) fails SkeinError {
+    return load_dir_rec(self, dir.as_path_view(), "", 0);
+}
+
+// ---------- Runtime Execution ----------
+
+struct ActiveBlock {
+    name: String;
+    chain_pos: usize;
+}
+
+struct ExecEnv {
+    scopes: ArrayList<Map<String, Value>>;
+    loop_iters: usize;
+    include_stack: ArrayList<String>;
+    block_chains: Map<String, ArrayList<String>>;
+    active_blocks: ArrayList<ActiveBlock>;
+}
+
+fn ExecEnv.lookup(self: &Self, name: StringView): Value? {
+    let key = String.from(name);
+    var si: usize = self.scopes.len();
+    while (si > 0) {
+        si -= 1;
+        if let v = self.scopes[si].get(&key) {
+            return v.clone();
+        }
+    }
+    return null;
+}
+
+fn ExecEnv.set_local(self: &mut Self, name: StringView, val: Value) {
+    if (!self.scopes.is_empty()) {
+        let top = self.scopes.len() - 1;
+        discard self.scopes[top].insert(String.from(name), move val);
+    }
+}
+
+fn ExecEnv.set_var(self: &mut Self, name: StringView, val: Value) {
+    let key = String.from(name);
+    var si: usize = self.scopes.len();
+    while (si > 1) {
+        si -= 1;
+        if (self.scopes[si].contains_key(&key)) {
+            discard self.scopes[si].insert(move key, move val);
+            return;
+        }
+    }
+    if (!self.scopes.is_empty()) {
+        let top = self.scopes.len() - 1;
+        discard self.scopes[top].insert(move key, move val);
+    }
+}
+
+fn ExecEnv.push_scope(self: &mut Self) {
+    self.scopes.push(Map<String, Value>.new());
+}
+
+fn ExecEnv.pop_scope(self: &mut Self) {
+    if (self.scopes.len() > 1) {
+        discard self.scopes.pop();
+    }
+}
+
+fn find_block_in_stmts(stmts: &ArrayList<Stmt>, block_name: StringView): (&ArrayList<Stmt>)? {
+    var i: usize = 0;
+    while (i < stmts.len()) {
+        let st = &stmts[i];
+        if (st.kind == .block_stmt) {
+            if (st.text.view() == block_name) {
+                return &st.body;
+            }
+            if let nested = find_block_in_stmts(&st.body, block_name) {
+                return nested;
+            }
+        } else if (st.kind == .if_stmt) {
+            var bi: usize = 0;
+            while (bi < st.branches.len()) {
+                if let nested = find_block_in_stmts(&st.branches[bi].body, block_name) {
+                    return nested;
+                }
+                bi += 1;
+            }
+        } else if (st.kind == .for_stmt) {
+            if let nested = find_block_in_stmts(&st.body, block_name) {
+                return nested;
+            }
+            if let nested_e = find_block_in_stmts(&st.else_body, block_name) {
+                return nested_e;
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn register_blocks_from_stmts(
+    stmts: &ArrayList<Stmt>,
+    owner_tpl: StringView,
+    chains: &mut Map<String, ArrayList<String>>
+) {
+    var i: usize = 0;
+    while (i < stmts.len()) {
+        let st = &stmts[i];
+        if (st.kind == .block_stmt) {
+            let bkey = String.from(st.text.view());
+            if let existing = chains.get_mut(&bkey) {
+                existing.push(String.from(owner_tpl));
+            } else {
+                var list = ArrayList<String>.new();
+                list.push(String.from(owner_tpl));
+                discard chains.insert(move bkey, move list);
+            }
+            register_blocks_from_stmts(&st.body, owner_tpl, chains);
+        } else if (st.kind == .if_stmt) {
+            var bi: usize = 0;
+            while (bi < st.branches.len()) {
+                register_blocks_from_stmts(&st.branches[bi].body, owner_tpl, chains);
+                bi += 1;
+            }
+        } else if (st.kind == .for_stmt) {
+            register_blocks_from_stmts(&st.body, owner_tpl, chains);
+            register_blocks_from_stmts(&st.else_body, owner_tpl, chains);
+        }
+        i += 1;
+    }
+}
+
+fn append_output(
+    out: &mut String,
+    s: StringView,
+    limits: &RenderLimits,
+    tpl_name: StringView,
+    line: usize,
+    col: usize
+) fails SkeinError {
+    if (s.byte_len() > limits.max_output_bytes || out.len() > limits.max_output_bytes - s.byte_len()) {
+        return err(
+            SkeinError.at(
+                .limit_exceeded,
+                tpl_name,
+                line,
+                col,
+                "rendered output exceeded RenderLimits.max_output_bytes"
+            )
+        );
+    }
+    out.push_str(s);
+    return ok();
+}
+
+fn eval_cmp_order(
+    lhs: &Value,
+    rhs: &Value,
+    op: BinaryOp,
+    tpl_name: StringView,
+    line: usize,
+    col: usize
+): bool fails SkeinError {
+    if (lhs.kind == .int_val && rhs.kind == .int_val) {
+        return ok(
+            match op {
+                .lt => lhs.int_val < rhs.int_val,
+                .le => lhs.int_val <= rhs.int_val,
+                .gt => lhs.int_val > rhs.int_val,
+                .ge => lhs.int_val >= rhs.int_val,
+                _ => false,
+            }
+        );
+    }
+    if (
+        (lhs.kind == .int_val || lhs.kind == .float_val)
+            && (rhs.kind == .int_val || rhs.kind == .float_val)
+    ) {
+        let lf = if (lhs.kind == .float_val) { lhs.float_val } else { lhs.int_val as f64 };
+        let rf = if (rhs.kind == .float_val) { rhs.float_val } else { rhs.int_val as f64 };
+        return ok(
+            match op {
+                .lt => lf < rf,
+                .le => lf <= rf,
+                .gt => lf > rf,
+                .ge => lf >= rf,
+                _ => false,
+            }
+        );
+    }
+    if (lhs.kind == .string && rhs.kind == .string) {
+        let a = lhs.str_val.view().bytes();
+        let b = rhs.str_val.view().bytes();
+        let min_len = if (a.len() < b.len()) { a.len() } else { b.len() };
+        var ord: i32 = 0;
+        var k: usize = 0;
+        while (k < min_len) {
+            if (a[k] < b[k]) {
+                ord = -1;
+                break;
+            }
+            if (a[k] > b[k]) {
+                ord = 1;
+                break;
+            }
+            k += 1;
+        }
+        if (ord == 0) {
+            ord = if (a.len() < b.len()) { -1 } else if (a.len() > b.len()) { 1 } else { 0 };
+        }
+        return ok(
+            match op {
+                .lt => ord < 0,
+                .le => ord <= 0,
+                .gt => ord > 0,
+                .ge => ord >= 0,
+                _ => false,
+            }
+        );
+    }
+    return err(SkeinError.at(.type_error, tpl_name, line, col, "incomparable operand types"));
+}
+
+fn eval_in_op(lhs: &Value, rhs: &Value): bool {
+    if (rhs.kind == .array) {
+        var i: usize = 0;
+        while (i < rhs.arr_val.len()) {
+            if (rhs.arr_val[i] == *lhs) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    if (rhs.kind == .object) {
+        let key = lhs.to_plain_string();
+        return rhs.obj_val.contains_key(&key);
+    }
+    if (rhs.kind == .string) {
+        let sub = lhs.to_plain_string();
+        return rhs.str_val.view().contains(sub.view());
+    }
+    return false;
+}
+
+fn checked_i64_add(a: i64, b: i64): i64? {
+    if (b > 0 && a > 9223372036854775807 - b) {
+        return null;
+    }
+    if (b < 0 && a < -9223372036854775808 - b) {
+        return null;
+    }
+    return a + b;
+}
+
+fn checked_i64_sub(a: i64, b: i64): i64? {
+    if (b < 0 && a > 9223372036854775807 + b) {
+        return null;
+    }
+    if (b > 0 && a < -9223372036854775808 + b) {
+        return null;
+    }
+    return a - b;
+}
+
+fn checked_i64_mul(a: i64, b: i64): i64? {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    let neg = (a < 0) != (b < 0);
+    let ua: u64 = if (a < 0) { ((0 - (a + 1)) as u64) + 1 } else { a as u64 };
+    let ub: u64 = if (b < 0) { ((0 - (b + 1)) as u64) + 1 } else { b as u64 };
+    let limit: u64 = if (neg) { 9223372036854775808 } else { 9223372036854775807 };
+    if (ua > limit / ub) {
+        return null;
+    }
+    let mag = ua * ub;
+    if (neg) {
+        if (mag == 9223372036854775808) {
+            return -9223372036854775808;
+        }
+        return -(mag as i64);
+    }
+    return mag as i64;
+}
+
+fn eval_expr(
+    eng: &Engine,
+    env: &mut ExecEnv,
+    expr: &Expr,
+    tpl_name: StringView,
+    depth: usize
+): Value fails SkeinError {
+    if (depth > eng.limits.max_depth) {
+        return err(
+            SkeinError.at(
+                .limit_exceeded,
+                tpl_name,
+                expr.line,
+                expr.col,
+                "maximum expression evaluation depth exceeded"
+            )
+        );
+    }
+
+    if (expr.kind == .literal) {
+        return ok(expr.lit_val.clone());
+    }
+
+    if (expr.kind == .ident) {
+        if let v = env.lookup(expr.name.view()) {
+            return ok(move v);
+        }
+        return ok(Value.null_val());
+    }
+
+    if (expr.kind == .array_lit) {
+        var arr = Value.array();
+        var i: usize = 0;
+        while (i < expr.children.len()) {
+            arr.push(try eval_expr(eng, env, &expr.children[i], tpl_name, depth + 1));
+            i += 1;
+        }
+        return ok(move arr);
+    }
+
+    if (expr.kind == .super_call) {
+        if (env.active_blocks.is_empty()) {
+            return err(SkeinError.at(.syntax_error, tpl_name, expr.line, expr.col, "super() called outside of a {% block %}"));
+        }
+        let top_idx = env.active_blocks.len() - 1;
+        let bname = String.from(env.active_blocks[top_idx].name.view());
+        let next_pos = env.active_blocks[top_idx].chain_pos + 1;
+        var parent_tpl_name = String.new();
+        if let chain = env.block_chains.get(&bname) {
+            if (next_pos >= chain.len()) {
+                return err(SkeinError.at(.syntax_error, tpl_name, expr.line, expr.col, "super() called in root block with no parent block"));
+            }
+            parent_tpl_name = String.from(chain[next_pos].view());
+        } else {
+            return err(SkeinError.at(.syntax_error, tpl_name, expr.line, expr.col, "super() block chain not found"));
+        }
+        if let parent_tpl = eng.templates.get(&parent_tpl_name) {
+            if let body_stmts = find_block_in_stmts(&parent_tpl.body, bname.view()) {
+                env.active_blocks[top_idx].chain_pos = next_pos;
+                var sub_out = String.new();
+                let res = exec_stmts(
+                    eng,
+                    env,
+                    body_stmts,
+                    parent_tpl.name.view(),
+                    parent_tpl.auto_escape,
+                    &mut sub_out,
+                    depth + 1
+                );
+                env.active_blocks[top_idx].chain_pos = next_pos - 1;
+                try move res;
+                return ok(Value.safe_html(sub_out.view()));
+            }
+        }
+        return err(SkeinError.at(.syntax_error, tpl_name, expr.line, expr.col, "parent block definition missing for super()"));
+    }
+
+    if (expr.kind == .field_access) {
+        let base = try eval_expr(eng, env, &expr.children[0], tpl_name, depth + 1);
+        if (base.kind == .object) {
+            if let field_v = base.get(expr.name.view()) {
+                return ok(field_v.clone());
+            }
+            return ok(Value.null_val());
+        }
+        if (expr.name.view() == "length") {
+            return ok(Value.from_i64(base.len() as i64));
+        }
+        return ok(Value.null_val());
+    }
+
+    if (expr.kind == .index_access) {
+        let base = try eval_expr(eng, env, &expr.children[0], tpl_name, depth + 1);
+        let idx_v = try eval_expr(eng, env, &expr.children[1], tpl_name, depth + 1);
+        if (base.kind == .array) {
+            if (idx_v.kind != .int_val || idx_v.int_val < 0) {
+                return ok(Value.null_val());
+            }
+            if let item = base.at(idx_v.int_val as usize) {
+                return ok(item.clone());
+            }
+            return ok(Value.null_val());
+        }
+        if (base.kind == .object) {
+            let k = idx_v.to_plain_string();
+            if let v = base.get(k.view()) {
+                return ok(v.clone());
+            }
+            return ok(Value.null_val());
+        }
+        return ok(Value.null_val());
+    }
+
+    if (expr.kind == .unary) {
+        let inner = try eval_expr(eng, env, &expr.children[0], tpl_name, depth + 1);
+        if (expr.unary_op == .not_op) {
+            return ok(Value.from_bool(!inner.is_truthy()));
+        }
+        if (inner.kind == .int_val) {
+            if (inner.int_val == -9223372036854775808) {
+                return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "integer unary negation overflow"));
+            }
+            return ok(Value.from_i64(-inner.int_val));
+        }
+        if (inner.kind == .float_val) {
+            return ok(Value.from_f64(-inner.float_val));
+        }
+        return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "unary '-' requires numeric operand"));
+    }
+
+    if (expr.kind == .filter_call) {
+        let input = try eval_expr(eng, env, &expr.children[0], tpl_name, depth + 1);
+        var args = ArrayList<Value>.with_capacity(expr.children.len() - 1);
+        var ai: usize = 1;
+        while (ai < expr.children.len()) {
+            args.push(try eval_expr(eng, env, &expr.children[ai], tpl_name, depth + 1));
+            ai += 1;
+        }
+        return apply_filter(
+            eng.filters.as_slice(),
+            expr.name.view(),
+            &input,
+            args.as_slice(),
+            eng.limits.max_output_bytes,
+            tpl_name,
+            expr.line,
+            expr.col
+        );
+    }
+
+    // `.binary`
+    let lhs = try eval_expr(eng, env, &expr.children[0], tpl_name, depth + 1);
+    if (expr.binary_op == .and_op) {
+        if (!lhs.is_truthy()) {
+            return ok(move lhs);
+        }
+        return eval_expr(eng, env, &expr.children[1], tpl_name, depth + 1);
+    }
+    if (expr.binary_op == .or_op) {
+        if (lhs.is_truthy()) {
+            return ok(move lhs);
+        }
+        return eval_expr(eng, env, &expr.children[1], tpl_name, depth + 1);
+    }
+
+    let rhs = try eval_expr(eng, env, &expr.children[1], tpl_name, depth + 1);
+    let op = expr.binary_op;
+
+    if (op == .eq) {
+        return ok(Value.from_bool(lhs == rhs));
+    }
+    if (op == .ne) {
+        return ok(Value.from_bool(lhs != rhs));
+    }
+    if (op == .in_op) {
+        return ok(Value.from_bool(eval_in_op(&lhs, &rhs)));
+    }
+    if (op == .not_in_op) {
+        return ok(Value.from_bool(!eval_in_op(&lhs, &rhs)));
+    }
+    if (op == .lt || op == .le || op == .gt || op == .ge) {
+        return ok(Value.from_bool(try eval_cmp_order(&lhs, &rhs, op, tpl_name, expr.line, expr.col)));
+    }
+
+    if (op == .add && (lhs.kind == .string || rhs.kind == .string)) {
+        var joined = lhs.to_plain_string();
+        let rs = rhs.to_plain_string();
+        if (
+            rs.len() > eng.limits.max_output_bytes
+                || joined.len() > eng.limits.max_output_bytes - rs.len()
+        ) {
+            return err(
+                SkeinError.at(
+                    .limit_exceeded,
+                    tpl_name,
+                    expr.line,
+                    expr.col,
+                    "string concatenation exceeded RenderLimits.max_output_bytes"
+                )
+            );
+        }
+        joined.push_str(rs.view());
+        return ok(Value.from_str(joined.view()));
+    }
+
+    if (lhs.kind == .int_val && rhs.kind == .int_val) {
+        if (op == .add) {
+            if let sum = checked_i64_add(lhs.int_val, rhs.int_val) {
+                return ok(Value.from_i64(sum));
+            }
+            return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "integer addition overflow"));
+        }
+        if (op == .sub) {
+            if let diff = checked_i64_sub(lhs.int_val, rhs.int_val) {
+                return ok(Value.from_i64(diff));
+            }
+            return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "integer subtraction overflow"));
+        }
+        if (op == .mul) {
+            if let prod = checked_i64_mul(lhs.int_val, rhs.int_val) {
+                return ok(Value.from_i64(prod));
+            }
+            return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "integer multiplication overflow"));
+        }
+        if (rhs.int_val == 0) {
+            return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "division or modulo by zero"));
+        }
+        if (op == .div) {
+            if (lhs.int_val == -9223372036854775808 && rhs.int_val == -1) {
+                return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "integer division overflow"));
+            }
+            return ok(Value.from_i64(lhs.int_val / rhs.int_val));
+        }
+        if (op == .rem) {
+            if (lhs.int_val == -9223372036854775808 && rhs.int_val == -1) {
+                return ok(Value.from_i64(0));
+            }
+            return ok(Value.from_i64(lhs.int_val % rhs.int_val));
+        }
+    }
+
+    if (
+        (lhs.kind == .int_val || lhs.kind == .float_val)
+            && (rhs.kind == .int_val || rhs.kind == .float_val)
+    ) {
+        let lf = if (lhs.kind == .float_val) { lhs.float_val } else { lhs.int_val as f64 };
+        let rf = if (rhs.kind == .float_val) { rhs.float_val } else { rhs.int_val as f64 };
+        if (op == .add) { return ok(Value.from_f64(lf + rf)); }
+        if (op == .sub) { return ok(Value.from_f64(lf - rf)); }
+        if (op == .mul) { return ok(Value.from_f64(lf * rf)); }
+        if (op == .div) {
+            if (rf == 0.0) {
+                return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "float division by zero"));
+            }
+            return ok(Value.from_f64(lf / rf));
+        }
+        if (op == .rem) {
+            return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "modulo operator '%' requires integer operands"));
+        }
+    }
+
+    return err(SkeinError.at(.type_error, tpl_name, expr.line, expr.col, "invalid operand types for arithmetic operator"));
+}
+
+fn make_loop_obj(index0: usize, total_len: usize): Value {
+    var loop_v = Value.object();
+    loop_v.set("index0", Value.from_i64(index0 as i64));
+    loop_v.set("index", Value.from_i64((index0 + 1) as i64));
+    loop_v.set("first", Value.from_bool(index0 == 0));
+    loop_v.set("last", Value.from_bool(index0 + 1 >= total_len));
+    loop_v.set("length", Value.from_i64(total_len as i64));
+    return move loop_v;
+}
+
+fn exec_stmts(
+    eng: &Engine,
+    env: &mut ExecEnv,
+    stmts: &ArrayList<Stmt>,
+    tpl_name: StringView,
+    auto_escape: AutoEscape,
+    out: &mut String,
+    depth: usize
+) fails SkeinError {
+    if (depth > eng.limits.max_depth) {
+        return err(
+            SkeinError.at(
+                .limit_exceeded,
+                tpl_name,
+                0,
+                0,
+                "maximum template render nesting depth exceeded"
+            )
+        );
+    }
+
+    var i: usize = 0;
+    while (i < stmts.len()) {
+        let st = &stmts[i];
+        if (st.kind == .text) {
+            try append_output(out, st.text.view(), &eng.limits, tpl_name, st.line, st.col);
+        } else if (st.kind == .output_expr) {
+            let val = try eval_expr(eng, env, &st.expr[0], tpl_name, depth + 1);
+            let raw = val.to_plain_string();
+            if (auto_escape == .html && !val.is_safe_html) {
+                let esc = escape_html(raw.view());
+                try append_output(out, esc.view(), &eng.limits, tpl_name, st.line, st.col);
+            } else {
+                try append_output(out, raw.view(), &eng.limits, tpl_name, st.line, st.col);
+            }
+        } else if (st.kind == .set_stmt) {
+            let val = try eval_expr(eng, env, &st.expr[0], tpl_name, depth + 1);
+            env.set_var(st.text.view(), move val);
+        } else if (st.kind == .if_stmt) {
+            var bi: usize = 0;
+            while (bi < st.branches.len()) {
+                let br = &st.branches[bi];
+                var take = true;
+                if (!br.cond.is_empty()) {
+                    let cv = try eval_expr(eng, env, &br.cond[0], tpl_name, depth + 1);
+                    take = cv.is_truthy();
+                }
+                if (take) {
+                    try exec_stmts(eng, env, &br.body, tpl_name, auto_escape, out, depth + 1);
+                    break;
+                }
+                bi += 1;
+            }
+        } else if (st.kind == .for_stmt) {
+            let iter_val = try eval_expr(eng, env, &st.expr[0], tpl_name, depth + 1);
+            if (iter_val.kind == .array) {
+                let total = iter_val.arr_val.len();
+                if (total == 0) {
+                    try exec_stmts(eng, env, &st.else_body, tpl_name, auto_escape, out, depth + 1);
+                } else {
+                    var li: usize = 0;
+                    while (li < total) {
+                        env.loop_iters += 1;
+                        if (env.loop_iters > eng.limits.max_loop_iterations) {
+                            return err(
+                                SkeinError.at(
+                                    .limit_exceeded,
+                                    tpl_name,
+                                    st.line,
+                                    st.col,
+                                    "loop exceeded RenderLimits.max_loop_iterations"
+                                )
+                            );
+                        }
+                        env.push_scope();
+                        if (st.aux_name.is_empty()) {
+                            env.set_local(st.text.view(), iter_val.arr_val[li].clone());
+                        } else {
+                            env.set_local(st.text.view(), Value.from_i64(li as i64));
+                            env.set_local(st.aux_name.view(), iter_val.arr_val[li].clone());
+                        }
+                        env.set_local("loop", make_loop_obj(li, total));
+                        let bres = exec_stmts(eng, env, &st.body, tpl_name, auto_escape, out, depth + 1);
+                        env.pop_scope();
+                        try move bres;
+                        li += 1;
+                    }
+                }
+            } else if (iter_val.kind == .object) {
+                let total = iter_val.obj_keys.len();
+                if (total == 0) {
+                    try exec_stmts(eng, env, &st.else_body, tpl_name, auto_escape, out, depth + 1);
+                } else {
+                    var li: usize = 0;
+                    while (li < total) {
+                        env.loop_iters += 1;
+                        if (env.loop_iters > eng.limits.max_loop_iterations) {
+                            return err(
+                                SkeinError.at(
+                                    .limit_exceeded,
+                                    tpl_name,
+                                    st.line,
+                                    st.col,
+                                    "loop exceeded RenderLimits.max_loop_iterations"
+                                )
+                            );
+                        }
+                        let kview = iter_val.obj_keys[li].view();
+                        env.push_scope();
+                        env.set_local(st.text.view(), Value.from_str(kview));
+                        if (!st.aux_name.is_empty()) {
+                            if let mv = iter_val.get(kview) {
+                                env.set_local(st.aux_name.view(), mv.clone());
+                            } else {
+                                env.set_local(st.aux_name.view(), Value.null_val());
+                            }
+                        }
+                        env.set_local("loop", make_loop_obj(li, total));
+                        let bres = exec_stmts(eng, env, &st.body, tpl_name, auto_escape, out, depth + 1);
+                        env.pop_scope();
+                        try move bres;
+                        li += 1;
+                    }
+                }
+            } else if (iter_val.kind == .null_value) {
+                try exec_stmts(eng, env, &st.else_body, tpl_name, auto_escape, out, depth + 1);
+            } else {
+                return err(
+                    SkeinError.at(
+                        .type_error,
+                        tpl_name,
+                        st.line,
+                        st.col,
+                        "{% for %} requires an array or object iterable"
+                    )
+                );
+            }
+        } else if (st.kind == .block_stmt) {
+            let bkey = String.from(st.text.view());
+            var owner_name = String.from(tpl_name);
+            if let chain = env.block_chains.get(&bkey) {
+                if (!chain.is_empty()) {
+                    owner_name = String.from(chain[0].view());
+                }
+            }
+            if let owner_tpl = eng.templates.get(&owner_name) {
+                if let body_stmts = find_block_in_stmts(&owner_tpl.body, st.text.view()) {
+                    env.active_blocks.push(ActiveBlock { name: move bkey, chain_pos: 0 });
+                    let bres = exec_stmts(
+                        eng,
+                        env,
+                        body_stmts,
+                        owner_tpl.name.view(),
+                        owner_tpl.auto_escape,
+                        out,
+                        depth + 1
+                    );
+                    discard env.active_blocks.pop();
+                    try move bres;
+                    i += 1;
+                    continue;
+                }
+            }
+            // Fallback: inline block body directly if not registered in chain.
+            env.active_blocks.push(ActiveBlock { name: move bkey, chain_pos: 0 });
+            let bres = exec_stmts(eng, env, &st.body, tpl_name, auto_escape, out, depth + 1);
+            discard env.active_blocks.pop();
+            try move bres;
+        } else if (st.kind == .include_stmt) {
+            let tval = try eval_expr(eng, env, &st.expr[0], tpl_name, depth + 1);
+            let target = tval.to_plain_string();
+            let tview = target.view();
+
+            if (env.include_stack.len() >= eng.limits.max_include_depth) {
+                return err(
+                    SkeinError.at(
+                        .limit_exceeded,
+                        tpl_name,
+                        st.line,
+                        st.col,
+                        "include nesting exceeded RenderLimits.max_include_depth"
+                    )
+                );
+            }
+            if (!eng.templates.contains_key(&target)) {
+                var msg = String.from("included template '");
+                msg.push_str(tview);
+                msg.push_str("' not found");
+                return err(SkeinError.at(.template_not_found, tpl_name, st.line, st.col, msg.view()));
+            }
+            let saved_chains = mem_core::replace(
+                &mut env.block_chains,
+                Map<String, ArrayList<String>>.new()
+            );
+            let saved_active = mem_core::replace(
+                &mut env.active_blocks,
+                ArrayList<ActiveBlock>.new()
+            );
+            let inc_res = render_entry_into(
+                eng,
+                tview,
+                env,
+                out,
+                depth + 1,
+                tpl_name,
+                st.line,
+                st.col
+            );
+            discard mem_core::replace(&mut env.block_chains, move saved_chains);
+            discard mem_core::replace(&mut env.active_blocks, move saved_active);
+            try move inc_res;
+        }
+        i += 1;
+    }
+    return ok();
+}
+
+fn pop_stack_to(stack: &mut ArrayList<String>, target_len: usize) {
+    while (stack.len() > target_len) {
+        discard stack.pop();
+    }
+}
+
+fn render_entry_into(
+    eng: &Engine,
+    entry_name: StringView,
+    env: &mut ExecEnv,
+    out: &mut String,
+    depth: usize,
+    caller_tpl: StringView,
+    call_line: usize,
+    call_col: usize
+) fails SkeinError {
+    var chain = ArrayList<String>.new();
+    var cur_name = String.from(entry_name);
+    let base_stack_len = env.include_stack.len();
+
+    while (true) {
+        var ci: usize = 0;
+        while (ci < chain.len()) {
+            if (chain[ci] == cur_name) {
+                pop_stack_to(&mut env.include_stack, base_stack_len);
+                var msg = String.from("circular template inheritance detected for '");
+                msg.push_str(cur_name.view());
+                msg.push_byte(b'\'');
+                return err(SkeinError.at(.cycle_detected, cur_name.view(), call_line, call_col, msg.view()));
+            }
+            ci += 1;
+        }
+        var si: usize = 0;
+        while (si < base_stack_len) {
+            if (env.include_stack[si] == cur_name) {
+                pop_stack_to(&mut env.include_stack, base_stack_len);
+                var msg = String.from("circular template include/extends detected for '");
+                msg.push_str(cur_name.view());
+                msg.push_byte(b'\'');
+                return err(SkeinError.at(.cycle_detected, caller_tpl, call_line, call_col, msg.view()));
+            }
+            si += 1;
+        }
+        if (chain.len() >= eng.limits.max_extends_depth) {
+            pop_stack_to(&mut env.include_stack, base_stack_len);
+            return err(
+                SkeinError.at(
+                    .limit_exceeded,
+                    cur_name.view(),
+                    call_line,
+                    call_col,
+                    "template inheritance depth exceeded RenderLimits.max_extends_depth"
+                )
+            );
+        }
+        if let tpl = eng.templates.get(&cur_name) {
+            chain.push(String.from(cur_name.view()));
+            env.include_stack.push(String.from(cur_name.view()));
+            if let parent = &tpl.extends_name {
+                cur_name = String.from(parent.view());
+            } else {
+                break;
+            }
+        } else {
+            pop_stack_to(&mut env.include_stack, base_stack_len);
+            var msg = String.from("base template '");
+            msg.push_str(cur_name.view());
+            msg.push_str("' not found");
+            return err(SkeinError.at(.template_not_found, caller_tpl, call_line, call_col, msg.view()));
+        }
+    }
+
+    var block_chains = Map<String, ArrayList<String>>.new();
+    var ci: usize = 0;
+    while (ci < chain.len()) {
+        if let t = eng.templates.get(&chain[ci]) {
+            register_blocks_from_stmts(&t.body, chain[ci].view(), &mut block_chains);
+        }
+        ci += 1;
+    }
+    env.block_chains = move block_chains;
+    env.active_blocks = ArrayList<ActiveBlock>.new();
+
+    if (chain.len() > 1) {
+        var rci = chain.len() - 1;
+        while (rci > 0) {
+            rci -= 1;
+            if let ctpl = eng.templates.get(&chain[rci]) {
+                var st_i: usize = 0;
+                while (st_i < ctpl.body.len()) {
+                    let st = &ctpl.body[st_i];
+                    if (st.kind == .set_stmt) {
+                        let v_res = eval_expr(eng, env, &st.expr[0], ctpl.name.view(), depth);
+                        match move v_res {
+                            ok(v) => env.set_var(st.text.view(), move v),
+                            err(e) => {
+                                pop_stack_to(&mut env.include_stack, base_stack_len);
+                                return err(move e);
+                            },
+                        }
+                    }
+                    st_i += 1;
+                }
+            }
+        }
+    }
+
+    let root_tpl_name = &chain[chain.len() - 1];
+    let exec_res = if let root_tpl = eng.templates.get(root_tpl_name) {
+        exec_stmts(
+            eng,
+            env,
+            &root_tpl.body,
+            root_tpl.name.view(),
+            root_tpl.auto_escape,
+            out,
+            depth
+        )
+    } else {
+        err(SkeinError.new(.template_not_found, "root layout missing"))
+    };
+    pop_stack_to(&mut env.include_stack, base_stack_len);
+    return exec_res;
+}
+
+/// Renders pre-compiled template `name` with `ctx`, resolving `extends` chains and `include` partials.
+pub fn Engine.render<ref N: Text>(
+    self: &Self,
+    name: N,
+    ctx: &Context
+): String fails SkeinError {
+    let entry_key = String.from(name.view());
+    if (!self.templates.contains_key(&entry_key)) {
+        var msg = String.from("template '");
+        msg.push_str(name.view());
+        msg.push_str("' not found");
+        return err(SkeinError.at(.template_not_found, name.view(), 0, 0, msg.view()));
+    }
+
+    var scopes = ArrayList<Map<String, Value>>.new();
+    let root_obj = ctx.to_object();
+    scopes.push(move root_obj.obj_val);
+    scopes.push(Map<String, Value>.new());
+
+    var env = ExecEnv {
+        scopes: move scopes,
+        loop_iters: 0,
+        include_stack: ArrayList<String>.new(),
+        block_chains: Map<String, ArrayList<String>>.new(),
+        active_blocks: ArrayList<ActiveBlock>.new(),
+    };
+
+    var out = String.new();
+    try render_entry_into(self, name.view(), &mut env, &mut out, 0, name.view(), 0, 0);
+    return ok(move out);
+}
+
+/// One-shot convenience helper: compiles and renders `source` with HTML auto-escaping enabled.
+pub fn render_html<ref S: Text>(source: S, ctx: &Context): String fails SkeinError {
+    var eng = Engine.new();
+    try eng.add_template_with_escape("__inline.html", source.view(), .html);
+    return eng.render("__inline.html", ctx);
+}
+
+/// One-shot convenience helper: compiles and renders `source` in plain-text mode (no HTML escaping).
+pub fn render_text<ref S: Text>(source: S, ctx: &Context): String fails SkeinError {
+    var eng = Engine.new();
+    try eng.add_template_with_escape("__inline.txt", source.view(), .text);
+    return eng.render("__inline.txt", ctx);
+}

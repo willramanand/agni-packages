@@ -1,0 +1,272 @@
+module main;
+
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::context::CancelSource;
+import std::diag::metric::Meter;
+import std::diag::trace::Tracer;
+import std::diag::value::Tag;
+import std::http::message::Response;
+import std::http::server::Exchange;
+import std::http::server::Server;
+import std::json::document as jdoc;
+import std::net::addr::SocketAddr;
+import std::net::tcp::TcpListener;
+import std::string::String;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+import std::thread;
+import std::time::duration::Duration;
+import tally;
+
+struct CapturedRequest {
+    path: String;
+    auth: String;
+    api_key: String;
+    content_type: String;
+    body: String;
+}
+
+struct MockOtlpState {
+    requests: ArrayList<CapturedRequest>;
+    fail_code: u16;
+}
+
+struct MockOtlp {
+    mu: Mutex<MockOtlpState>;
+    accept_count: Atomic<u64>;
+}
+
+/// SAFETY(sync): `requests` and `fail_code` are guarded by `mu`, and `accept_count` is atomic.
+MockOtlp impl unsafe Share;
+/// SAFETY(owner): `MockOtlp` owns its mutex-protected request log and atomic counter.
+MockOtlp impl unsafe Transfer;
+
+fn main() fails tally::TallyError {
+    // 1. Invalid configuration checks (empty, scheme, whitespace/control bytes, zero timeouts, bad header).
+    match tally::OtlpExporter.new(tally::OtlpConfig.new("")) {
+        ok(_) => { assert(false, "empty endpoint must fail"); },
+        err(e) => { assert(e.kind == .invalid_config, "expected invalid_config"); },
+    }
+    match tally::OtlpExporter.new(tally::OtlpConfig.new("ftp://127.0.0.1:4318")) {
+        ok(_) => { assert(false, "non-http scheme must fail"); },
+        err(e) => { assert(e.kind == .invalid_config, "expected invalid_config for scheme"); },
+    }
+    match tally::OtlpExporter.new(tally::OtlpConfig.new("http://127.0.0.1:4318/bad path")) {
+        ok(_) => { assert(false, "whitespace in endpoint must fail"); },
+        err(e) => { assert(e.kind == .invalid_config, "expected invalid_config for whitespace"); },
+    }
+    match tally::OtlpExporter.new(
+        tally::OtlpConfig.new("http://127.0.0.1:4318").with_traces_path("/v1/tra ces")
+    ) {
+        ok(_) => { assert(false, "whitespace in traces_path must fail"); },
+        err(e) => { assert(e.kind == .invalid_config, "expected invalid_config for path whitespace"); },
+    }
+    match tally::OtlpExporter.new(
+        tally::OtlpConfig.new("http://127.0.0.1:4318").with_timeout(Duration.from_secs(0))
+    ) {
+        ok(_) => { assert(false, "zero timeout must fail"); },
+        err(e) => { assert(e.kind == .invalid_config, "expected invalid_config for zero timeout"); },
+    }
+    match tally::OtlpExporter.new(
+        tally::OtlpConfig.new("http://127.0.0.1:4318").with_header("Bad\nHeader", "v")
+    ) {
+        ok(_) => { assert(false, "invalid header must fail"); },
+        err(e) => { assert(e.kind == .invalid_config, "expected invalid_config for header"); },
+    }
+
+    // 2. Start loopback HTTP server capturing OTLP /v1/traces and /v1/metrics requests.
+    let listener = match TcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0)) {
+        ok(l) => move l,
+        err(_) => { assert(false, "bind loopback failed"); return ok(); },
+    };
+    let bound_addr = match listener.local_addr() {
+        ok(a) => a,
+        err(_) => { assert(false, "local_addr failed"); return ok(); },
+    };
+    var base_url = String.from("http://");
+    base_url.push_str(bound_addr.to_string().view());
+
+    let state = AtomicShared.new(
+        MockOtlp {
+            mu: Mutex<MockOtlpState>.new(
+                MockOtlpState {
+                    requests: ArrayList<CapturedRequest>.new(),
+                    fail_code: 0,
+                }
+            ),
+            accept_count: Atomic<u64>.new(0),
+        }
+    );
+
+    let srv_state = state.clone();
+    let server = AtomicShared.new(
+        Server.new(
+            fn [move srv_state](ex: &mut Exchange): Response {
+                if (ex.req.method != .post) {
+                    return Response.text(405, "method not allowed");
+                }
+                let body_slice = match ex.read_body() {
+                    ok(b) => b,
+                    err(_) => { return Response.text(400, "bad body"); },
+                };
+                let body_str = String.from_utf8_lossy(body_slice);
+                let auth = String.from(ex.req.headers.get("Authorization") ?? "");
+                let api_key = String.from(ex.req.headers.get("x-api-key") ?? "");
+                let ct = String.from(ex.req.headers.get("Content-Type") ?? "");
+                let path = String.from(ex.req.uri.path.view());
+
+                let st_ref = srv_state.get();
+                var guard = st_ref.mu.lock();
+                let fail = guard.get().fail_code;
+                guard.get_mut().requests.push(
+                    CapturedRequest {
+                        path: move path,
+                        auth: move auth,
+                        api_key: move api_key,
+                        content_type: move ct,
+                        body: move body_str,
+                    }
+                );
+                st_ref.accept_count.fetch_add_wrapping_explicit(1, .relaxed);
+                if (fail != 0) {
+                    return Response.text(fail, "collector overloaded");
+                }
+                return Response.json_raw(200, "{\"partialSuccess\":{}}");
+            }
+        )
+    );
+
+    let cancel_src = CancelSource.new();
+    let srv_ctx = cancel_src.context();
+    let srv_handle = thread::spawn_void(
+        fn [move server, move listener, move srv_ctx]() {
+            discard Server.serve_with_drain(&server, &listener, &srv_ctx, Duration.from_secs(2));
+        }
+    );
+
+    // 3. Scope `tel` so its HTTP client keep-alive sockets drop before server shutdown.
+    {
+        var tel = try tally::Builder.new()
+            .service("billing-api", "0.9.1")
+            .prometheus()
+            .otlp(base_url.view())
+            .bearer_token("tok-12345")
+            .header("x-api-key", "k-999")
+            .max_batch_size(2)
+            .build();
+
+        let tracer = Tracer.new("billing-tracer", "0.9.1");
+        let meter = Meter.new("billing-meter", "0.9.1");
+        let counter = meter.counter("billing.invoices", "1", "Invoices emitted");
+
+        let empty_tags: Tag[0] = [];
+        counter.add(3, &empty_tags[..]);
+
+        // Emit 3 spans -> with max_batch_size=2 this pushes 2 HTTP trace batches + 1 metrics batch.
+        {
+            var s1 = tracer.start_span("op-1", null, .server);
+            s1.set_ok();
+            (move s1).end();
+            var s2 = tracer.start_span("op-2", null, .internal);
+            (move s2).end();
+            var s3 = tracer.start_span("op-3", null, .client);
+            s3.set_error("timeout");
+            (move s3).end();
+        }
+
+        let report = try tel.flush();
+        assert(report.spans_exported == 3, "expected 3 spans exported");
+        assert(report.metrics_exported == 1, "expected 1 metric series exported");
+        assert(report.batches_sent == 3, "expected 2 trace batches + 1 metric batch");
+
+        {
+            let st_ref = state.get();
+            let guard = st_ref.mu.lock();
+            let reqs = &guard.get().requests;
+            assert(reqs.len() == 3, "server captured 3 requests");
+            assert(reqs[0].path.view() == "/v1/traces", "batch 1 path");
+            assert(reqs[1].path.view() == "/v1/traces", "batch 2 path");
+            assert(reqs[2].path.view() == "/v1/metrics", "metrics path");
+            assert(reqs[0].auth.view() == "Bearer tok-12345", "Authorization header");
+            assert(reqs[0].api_key.view() == "k-999", "x-api-key header");
+            assert(reqs[0].content_type.view() == "application/json", "Content-Type");
+
+            let d0 = match jdoc::parse(reqs[0].body.view()) {
+                ok(d) => move d,
+                err(_) => { assert(false, "batch 1 JSON parse"); return ok(); },
+            };
+            assert(
+                d0.root().get("resourceSpans").at(0).get("scopeSpans").at(0).get("spans").len() == 2,
+                "first trace batch has 2 spans"
+            );
+            let d1 = match jdoc::parse(reqs[1].body.view()) {
+                ok(d) => move d,
+                err(_) => { assert(false, "batch 2 JSON parse"); return ok(); },
+            };
+            assert(
+                d1.root().get("resourceSpans").at(0).get("scopeSpans").at(0).get("spans").len() == 1,
+                "second trace batch has 1 span"
+            );
+            let dm = match jdoc::parse(reqs[2].body.view()) {
+                ok(d) => move d,
+                err(_) => { assert(false, "metrics JSON parse"); return ok(); },
+            };
+            assert(
+                (dm.root().get("resourceMetrics").at(0).get("scopeMetrics").at(0).get("metrics").at(0).get("name").as_str() ?? "") == "billing.invoices",
+                "metrics payload verified"
+            );
+        }
+
+        // 4. Error handling: server returns 503 -> OtlpExporter returns http_status(503) & requeues spans.
+        {
+            var guard = state.get().mu.lock();
+            guard.get_mut().fail_code = 503;
+        }
+        {
+            var s4 = tracer.start_span("op-retry", null, .server);
+            (move s4).end();
+        }
+        assert(tel.collector().pending_span_count() == 1, "1 pending span before failed flush");
+        match tel.flush() {
+            ok(_) => { assert(false, "503 must return TallyError"); },
+            err(e) => {
+                assert(e.kind == .http_status, "expected http_status error");
+                assert((e.status_code ?? 0) == 503, "expected status_code == 503");
+            },
+        }
+        assert(
+            tel.collector().pending_span_count() == 1,
+            "unsent span must be re-queued after HTTP failure"
+        );
+
+        // Clear failure and retry flush: re-queued span succeeds.
+        {
+            var guard = state.get().mu.lock();
+            guard.get_mut().fail_code = 0;
+        }
+        let retry_report = try tel.flush();
+        assert(retry_report.spans_exported == 1, "re-queued span flushed on retry");
+        assert(tel.collector().pending_span_count() == 0, "pending spans cleared");
+
+        // 5. Pre-cancelled Context fails immediately BEFORE draining spans.
+        {
+            var s5 = tracer.start_span("op-cancel", null, .internal);
+            (move s5).end();
+        }
+        let req_cancel = CancelSource.new();
+        req_cancel.cancel();
+        let cancelled_ctx = req_cancel.context();
+        match tel.flush_with_context(&cancelled_ctx) {
+            ok(_) => { assert(false, "cancelled context must fail"); },
+            err(e) => { assert(e.kind == .cancelled, "expected cancelled error"); },
+        }
+        assert(tel.collector().pending_span_count() == 1, "span preserved on pre-cancelled ctx");
+
+        tel.shutdown();
+    }
+
+    cancel_src.cancel();
+    (move srv_handle).join();
+    return ok();
+}

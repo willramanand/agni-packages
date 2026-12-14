@@ -1,0 +1,199 @@
+module main;
+
+import std::diag::metric::Meter;
+import std::diag::trace::trace_enabled;
+import std::diag::value::Tag;
+import std::http::message::Request;
+import std::string::String;
+import std::string::StringView;
+import tally;
+
+fn count_occurrences(haystack: StringView, needle: StringView): usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos <= haystack.byte_len()) {
+        let sub = haystack.slice(pos, haystack.byte_len());
+        if let idx = sub.find(needle) {
+            count += 1;
+            pos = pos + idx + needle.byte_len();
+        } else {
+            break;
+        }
+    }
+    return count;
+}
+
+fn main() {
+    let custom_buckets: f64[3] = [0.1, 0.5, 1.0];
+    let cfg = tally::CollectorConfig.default().with_histogram_buckets(&custom_buckets[..]);
+    let collector = tally::Collector.with_config(move cfg);
+    let prom = tally::PrometheusExporter.from_collector(collector.clone());
+
+    let meter = Meter.new("http.server", "1.0.0");
+    let reqs = meter.counter("http.server.requests", "1", "Total requests\nwith \"quotes\" and \\slash");
+    let bytes_f = meter.counter_f64("404.errors", "1", "Float counter");
+    let inflight = meter.gauge("http.inflight", "1", "Active connections");
+    let temp = meter.gauge_f64("cpu.temp", "C", "Temperature");
+    let latency = meter.histogram("http.duration", "s", "Request duration");
+
+    {
+        let _guard = prom.attach();
+        // PrometheusExporter.attach() must NOT enable tracing!
+        assert(!trace_enabled(), "PrometheusExporter.attach must keep tracing disabled");
+
+        // Canonical tag ordering: [method, route] == [route, method]
+        let t1: Tag[2] = [Tag.str("http.method", "GET"), Tag.str("route", "/a\"b\\c\nd")];
+        let t2: Tag[2] = [Tag.str("route", "/a\"b\\c\nd"), Tag.str("http.method", "GET")];
+        reqs.add(2, &t1[..]);
+        reqs.inc(&t2[..]);
+
+        // Duplicate sanitized label names (http.method + http_method -> deduplicated, last wins).
+        let dup_tags: Tag[2] = [Tag.str("http.method", "PUT"), Tag.str("http_method", "POST")];
+        reqs.add(1, &dup_tags[..]);
+
+        let empty: Tag[0] = [];
+        bytes_f.add(2.5, &empty[..]);
+
+        inflight.set(-3, &empty[..]);
+        temp.set(42.5, &empty[..]);
+
+        let htags: Tag[2] = [Tag.str("service", "api"), Tag.str("le", "should_be_ignored")];
+        latency.record(0.05, &htags[..]);
+        latency.record(0.25, &htags[..]);
+        latency.record(0.75, &htags[..]);
+        latency.record(2.0, &htags[..]);
+    }
+
+    // Guard dropped: subsequent metrics must NOT be captured by this collector.
+    let empty_after: Tag[0] = [];
+    reqs.add(99, &empty_after[..]);
+
+    let out = prom.render();
+    let v = out.view();
+
+    // Check HELP escaping and TYPE lines.
+    assert(
+        v.contains("# HELP http_server_requests Total requests\\nwith \"quotes\" and \\\\slash\n"),
+        "HELP line must escape backslash and newline"
+    );
+    assert(v.contains("# TYPE http_server_requests counter\n"), "counter TYPE");
+    assert(v.contains("# TYPE _404_errors counter\n"), "leading digit metric sanitized");
+    assert(v.contains("# TYPE http_inflight gauge\n"), "gauge TYPE");
+    assert(v.contains("# TYPE http_duration histogram\n"), "histogram TYPE");
+
+    // Check counter value & label escaping & canonical merge (2 + 1 = 3).
+    assert(
+        v.contains("http_server_requests{http_method=\"GET\",route=\"/a\\\"b\\\\c\\nd\"} 3\n"),
+        "canonical label merge and escaping"
+    );
+    // Check sanitized label deduplication (last wins -> POST, only one http_method label).
+    assert(
+        v.contains("http_server_requests{http_method=\"POST\"} 1\n"),
+        "deduplicated sanitized label name"
+    );
+
+    assert(v.contains("_404_errors 2.5\n"), "f64 counter");
+    assert(v.contains("http_inflight -3\n"), "negative i64 gauge");
+    assert(v.contains("cpu_temp 42.5\n"), "f64 gauge");
+
+    // Check cumulative histogram buckets and stripped 'le' label across _bucket, _sum, _count.
+    assert(v.contains("http_duration_bucket{service=\"api\",le=\"0.1\"} 1\n"), "le=0.1");
+    assert(v.contains("http_duration_bucket{service=\"api\",le=\"0.5\"} 2\n"), "le=0.5");
+    assert(v.contains("http_duration_bucket{service=\"api\",le=\"1.0\"} 3\n"), "le=1.0");
+    assert(v.contains("http_duration_bucket{service=\"api\",le=\"+Inf\"} 4\n"), "le=+Inf");
+    assert(v.contains("http_duration_sum{service=\"api\"} 3.05\n"), "sum strips le");
+    assert(v.contains("http_duration_count{service=\"api\"} 4\n"), "count strips le");
+
+    // Conflicting types with same sanitized metric name must NOT emit duplicate # TYPE headers.
+    {
+        let _g_conflict = prom.attach();
+        let c_dup = meter.counter("svc.status", "1", "Counter status");
+        let g_dup = meter.gauge("svc_status", "1", "Gauge status");
+        let empty_t: Tag[0] = [];
+        c_dup.inc(&empty_t[..]);
+        g_dup.set(5, &empty_t[..]);
+    }
+    let out_conflict = prom.render();
+    let vc = out_conflict.view();
+    assert(count_occurrences(vc, "# TYPE svc_status ") == 1, "unique # TYPE svc_status");
+    assert(vc.contains("# TYPE svc_status counter\n"), "counter keeps svc_status");
+    assert(vc.contains("# TYPE svc_status_gauge gauge\n"), "gauge disambiguated");
+    assert(vc.contains("svc_status_gauge 5\n"), "gauge sample uses disambiguated name");
+
+    // Check non-finite floats (NaN, +Inf, -Inf) via second gauge.
+    {
+        let _guard2 = prom.attach();
+        let inf_g = meter.gauge_f64("weird.val", "1", "Non-finite");
+        let t_nan: Tag[1] = [Tag.str("kind", "nan")];
+        let t_pinf: Tag[1] = [Tag.str("kind", "pinf")];
+        let t_ninf: Tag[1] = [Tag.str("kind", "ninf")];
+        let zero: f64 = 0.0;
+        let one: f64 = 1.0;
+        inf_g.set(zero / zero, &t_nan[..]);
+        inf_g.set(one / zero, &t_pinf[..]);
+        inf_g.set(-one / zero, &t_ninf[..]);
+    }
+    let out2 = prom.render();
+    let v2 = out2.view();
+    assert(v2.contains("weird_val{kind=\"nan\"} NaN\n"), "NaN format");
+    assert(v2.contains("weird_val{kind=\"pinf\"} +Inf\n"), "+Inf format");
+    assert(v2.contains("weird_val{kind=\"ninf\"} -Inf\n"), "-Inf format");
+
+    // Prometheus-only Builder.build() must also keep tracing disabled.
+    {
+        let prom_tel = match tally::Builder.new().prometheus_at("prom").build() {
+            ok(t) => move t,
+            err(_) => { assert(false, "prom builder failed"); return; },
+        };
+        assert(!trace_enabled(), "prometheus-only Builder must keep tracing disabled");
+        let srv_norm = prom_tel.prometheus_http_server();
+        let req_norm = match Request.new(.get, "/prom") {
+            ok(r) => move r,
+            err(_) => { assert(false, "norm req"); return; },
+        };
+        assert(srv_norm.dispatch(move req_norm).status.code == 200, "normalized leading /");
+        discard move prom_tel;
+    }
+
+    // Empty with_path("") normalizes to "/metrics".
+    let prom_empty_path = tally::PrometheusExporter.new().with_path("");
+    let srv_empty = prom_empty_path.http_server();
+    let req_empty = match Request.new(.get, "/metrics") {
+        ok(r) => move r,
+        err(_) => { assert(false, "empty path req"); return; },
+    };
+    assert(srv_empty.dispatch(move req_empty).status.code == 200, "empty path -> /metrics");
+
+    // Check HTTP server handler via Server.dispatch.
+    let srv = prom.http_server();
+    let ok_req = match Request.new(.get, "/metrics") {
+        ok(r) => move r,
+        err(_) => { assert(false, "request"); return; },
+    };
+    let ok_resp = srv.dispatch(move ok_req);
+    assert(ok_resp.status.code == 200, "GET /metrics -> 200");
+    let ct = ok_resp.headers.get("Content-Type") ?? "";
+    assert(ct == tally::PROMETHEUS_CONTENT_TYPE, "Prometheus content-type");
+    let body_str = String.from_utf8_lossy(ok_resp.body_bytes());
+    assert(body_str.view().contains("http_server_requests"), "HTTP body contains metric");
+
+    let head_req = match Request.new(.head, "/metrics") {
+        ok(r) => move r,
+        err(_) => { assert(false, "head req"); return; },
+    };
+    let head_resp = srv.dispatch(move head_req);
+    assert(head_resp.status.code == 200, "HEAD /metrics -> 200");
+    assert(head_resp.body_bytes().len() == 0, "HEAD body empty");
+
+    let nf_req = match Request.new(.get, "/health") {
+        ok(r) => move r,
+        err(_) => { assert(false, "404 req"); return; },
+    };
+    assert(srv.dispatch(move nf_req).status.code == 404, "GET /health -> 404");
+
+    let bad_m = match Request.new(.post, "/metrics") {
+        ok(r) => move r,
+        err(_) => { assert(false, "405 req"); return; },
+    };
+    assert(srv.dispatch(move bad_m).status.code == 405, "POST /metrics -> 405");
+}

@@ -1,0 +1,2232 @@
+/// Durable SQL job, schedule, and dead-letter queue store backed by `warp` and `std::sql`.
+module store;
+
+import std::collection::array_list::ArrayList;
+import std::diag::value::Tag;
+import std::memory::core as memory_core;
+import std::random::os as os_rng;
+import std::random::splitmix::SplitMix64;
+import std::sql::conn::Connection;
+import std::sql::conn::SqlExecutor;
+import std::sql::conn::Tx;
+import std::sql::dialect::Dialect;
+import std::sql::error::SqlCause;
+import std::sql::error::SqlError;
+import std::sql::pool::Pool;
+import std::sql::pool::PoolConfig;
+import std::sql::value::SqlParam;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import std::thread;
+import std::time::duration::Duration;
+import std::uuid::Uuid;
+import sql_sqlite;
+import warp;
+
+import cron::CronExpr;
+import diag::SpoolTelemetry;
+import error::SpoolError;
+import error::SpoolErrorKind;
+import types::DeadLetter;
+import types::EnqueueOptions;
+import types::EnqueueResult;
+import types::Job;
+import types::JobState;
+import types::NackOutcome;
+import types::QueueStats;
+import types::RetryPolicy;
+import types::Schedule;
+import types::now_unix_ms;
+
+// -----------------------------------------------------------------------------
+// Internal SQL row mappings (`meta::Record` for `warp::query_as` / `query_one`)
+// -----------------------------------------------------------------------------
+
+struct JobRow {
+    pub id: String;
+    pub queue: String;
+    pub name: String;
+    pub payload: String;
+    pub state: String;
+    pub priority: i32;
+    pub attempts: i32;
+    pub max_attempts: i32;
+    pub idempotency_key: String?;
+    pub run_at_ms: i64;
+    pub locked_until_ms: i64?;
+    pub worker_id: String?;
+    pub last_error: String?;
+    pub created_at_ms: i64;
+    pub updated_at_ms: i64;
+}
+
+struct DeadLetterRow {
+    pub id: String;
+    pub original_job_id: String;
+    pub queue: String;
+    pub name: String;
+    pub payload: String;
+    pub priority: i32;
+    pub attempts: i32;
+    pub max_attempts: i32;
+    pub idempotency_key: String?;
+    pub last_error: String?;
+    pub failed_at_ms: i64;
+    pub replayed_at_ms: i64?;
+}
+
+struct ScheduleRow {
+    pub name: String;
+    pub queue: String;
+    pub job_name: String;
+    pub cron_expr: String;
+    pub payload: String;
+    pub priority: i32;
+    pub max_attempts: i32;
+    pub enabled: i32;
+    pub next_run_ms: i64;
+    pub last_run_ms: i64?;
+    pub created_at_ms: i64;
+    pub updated_at_ms: i64;
+}
+
+struct IdRow {
+    pub id: String;
+}
+
+struct CountRow {
+    pub cnt: i64;
+}
+
+fn job_from_row(row: JobRow): Job fails SpoolError {
+    let st = if let parsed = JobState.from_str(row.state.view()) {
+        parsed
+    } else {
+        return err(SpoolError.with_detail(.invalid_argument, "unknown job state in database"));
+    };
+    return ok(Job {
+        id: move row.id,
+        queue: move row.queue,
+        name: move row.name,
+        payload: move row.payload,
+        state: st,
+        priority: row.priority,
+        attempts: row.attempts,
+        max_attempts: row.max_attempts,
+        idempotency_key: move row.idempotency_key,
+        run_at_ms: row.run_at_ms,
+        locked_until_ms: row.locked_until_ms,
+        worker_id: move row.worker_id,
+        last_error: move row.last_error,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    });
+}
+
+fn dead_letter_from_row(row: DeadLetterRow): DeadLetter {
+    return DeadLetter {
+        id: move row.id,
+        original_job_id: move row.original_job_id,
+        queue: move row.queue,
+        name: move row.name,
+        payload: move row.payload,
+        priority: row.priority,
+        attempts: row.attempts,
+        max_attempts: row.max_attempts,
+        idempotency_key: move row.idempotency_key,
+        last_error: move row.last_error,
+        failed_at_ms: row.failed_at_ms,
+        replayed_at_ms: row.replayed_at_ms,
+    };
+}
+
+fn schedule_from_row(row: ScheduleRow): Schedule {
+    return Schedule {
+        name: move row.name,
+        queue: move row.queue,
+        job_name: move row.job_name,
+        cron_expr: move row.cron_expr,
+        payload: move row.payload,
+        priority: row.priority,
+        max_attempts: row.max_attempts,
+        enabled: row.enabled != 0,
+        next_run_ms: row.next_run_ms,
+        last_run_ms: row.last_run_ms,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    };
+}
+
+// -----------------------------------------------------------------------------
+// Identifier validation & dialect-aware SQL / DDL builders
+// -----------------------------------------------------------------------------
+
+pub(pkg) fn is_valid_prefix(prefix: StringView): bool {
+    let b = prefix.bytes();
+    if (b.len() == 0 || b.len() > 48) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < b.len()) {
+        let c = b[i];
+        let is_alpha = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z');
+        let is_digit = c >= b'0' && c <= b'9';
+        if (!is_alpha && !is_digit && c != b'_') {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn make_ident(prefix: StringView, suffix: StringView): String {
+    var out = String.from(prefix);
+    out.push_str(suffix);
+    return move out;
+}
+
+fn make_mig_table(prefix: StringView): String {
+    var out = String.from("_");
+    out.push_str(prefix);
+    out.push_str("migrations");
+    return move out;
+}
+
+fn append_q(out: &mut String, dialect: Dialect, ident: StringView) {
+    let q = dialect.quote_ident(ident);
+    out.push_str(q.view());
+}
+
+fn append_stmt_sep(out: &mut String, dialect: Dialect) {
+    if (dialect == .mssql) {
+        out.push_str("\nGO\n");
+    } else {
+        out.push_str(";\n");
+    }
+}
+
+fn col_type_id(dialect: Dialect): StringView {
+    return match dialect {
+        .sqlite => "TEXT",
+        .postgres => "VARCHAR(64)",
+        .mssql => "NVARCHAR(64)",
+        .mysql => "VARCHAR(64)",
+    };
+}
+
+fn col_type_short(dialect: Dialect): StringView {
+    return match dialect {
+        .sqlite => "TEXT",
+        .postgres => "VARCHAR(128)",
+        .mssql => "NVARCHAR(128)",
+        .mysql => "VARCHAR(128)",
+    };
+}
+
+fn col_type_key(dialect: Dialect): StringView {
+    return match dialect {
+        .sqlite => "TEXT",
+        .postgres => "VARCHAR(255)",
+        .mssql => "NVARCHAR(255)",
+        .mysql => "VARCHAR(255)",
+    };
+}
+
+fn col_type_text(dialect: Dialect): StringView {
+    return match dialect {
+        .sqlite => "TEXT",
+        .postgres => "TEXT",
+        .mssql => "NVARCHAR(MAX)",
+        .mysql => "LONGTEXT",
+    };
+}
+
+fn col_type_int(dialect: Dialect): StringView {
+    return match dialect {
+        .sqlite => "INTEGER",
+        .postgres => "INTEGER",
+        .mssql => "INT",
+        .mysql => "INT",
+    };
+}
+
+fn col_type_bigint(dialect: Dialect): StringView {
+    return match dialect {
+        .sqlite => "INTEGER",
+        .postgres => "BIGINT",
+        .mssql => "BIGINT",
+        .mysql => "BIGINT",
+    };
+}
+
+fn append_create_table_head(out: &mut String, dialect: Dialect, table: StringView) {
+    if (dialect == .mssql) {
+        let qtbl = dialect.quote_ident(table);
+        out.push_str("IF OBJECT_ID(N'");
+        out.push_str(qtbl.view());
+        out.push_str("', N'U') IS NULL CREATE TABLE ");
+        out.push_str(qtbl.view());
+    } else {
+        out.push_str("CREATE TABLE IF NOT EXISTS ");
+        append_q(out, dialect, table);
+    }
+}
+
+fn append_create_index(
+    out: &mut String,
+    dialect: Dialect,
+    unique: bool,
+    idx_name: StringView,
+    table: StringView,
+    cols_and_where: StringView
+) {
+    if (dialect == .mssql) {
+        out.push_str("IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'");
+        out.push_str(idx_name);
+        out.push_str("' AND object_id = OBJECT_ID(N'");
+        let qtbl = dialect.quote_ident(table);
+        out.push_str(qtbl.view());
+        out.push_str("')) CREATE ");
+        if (unique) {
+            out.push_str("UNIQUE ");
+        }
+        out.push_str("INDEX ");
+        append_q(out, dialect, idx_name);
+        out.push_str(" ON ");
+        out.push_str(qtbl.view());
+        out.push_str(" ");
+        out.push_str(cols_and_where);
+    } else if (dialect == .mysql) {
+        out.push_str("CREATE ");
+        if (unique) {
+            out.push_str("UNIQUE ");
+        }
+        out.push_str("INDEX ");
+        append_q(out, dialect, idx_name);
+        out.push_str(" ON ");
+        append_q(out, dialect, table);
+        out.push_str(" ");
+        out.push_str(cols_and_where);
+    } else {
+        out.push_str("CREATE ");
+        if (unique) {
+            out.push_str("UNIQUE ");
+        }
+        out.push_str("INDEX IF NOT EXISTS ");
+        append_q(out, dialect, idx_name);
+        out.push_str(" ON ");
+        append_q(out, dialect, table);
+        out.push_str(" ");
+        out.push_str(cols_and_where);
+    }
+}
+
+/// Builds the dialect-appropriate DDL script creating `spool_jobs`, `spool_schedules`,
+/// `spool_dead_letters`, and supporting indexes for `prefix`.
+pub fn build_schema_sql(dialect: Dialect, prefix: StringView): String {
+    let jobs_tbl = make_ident(prefix, "jobs");
+    let sched_tbl = make_ident(prefix, "schedules");
+    let dlq_tbl = make_ident(prefix, "dead_letters");
+    let tid = col_type_id(dialect);
+    let ts = col_type_short(dialect);
+    let tk = col_type_key(dialect);
+    let tt = col_type_text(dialect);
+    let ti = col_type_int(dialect);
+    let tb = col_type_bigint(dialect);
+
+    var sql = String.new();
+
+    // 1. spool_jobs
+    append_create_table_head(&mut sql, dialect, jobs_tbl.view());
+    sql.push_str(" (");
+    append_q(&mut sql, dialect, "id"); sql.push(' '); sql.push_str(tid); sql.push_str(" PRIMARY KEY, ");
+    append_q(&mut sql, dialect, "queue"); sql.push(' '); sql.push_str(ts); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "name"); sql.push(' '); sql.push_str(ts); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "payload"); sql.push(' '); sql.push_str(tt); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "state"); sql.push(' '); sql.push_str(ts); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "priority"); sql.push(' '); sql.push_str(ti); sql.push_str(" NOT NULL DEFAULT 0, ");
+    append_q(&mut sql, dialect, "attempts"); sql.push(' '); sql.push_str(ti); sql.push_str(" NOT NULL DEFAULT 0, ");
+    append_q(&mut sql, dialect, "max_attempts"); sql.push(' '); sql.push_str(ti); sql.push_str(" NOT NULL DEFAULT 3, ");
+    append_q(&mut sql, dialect, "idempotency_key"); sql.push(' '); sql.push_str(tk); sql.push_str(" NULL, ");
+    append_q(&mut sql, dialect, "run_at_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "locked_until_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NULL, ");
+    append_q(&mut sql, dialect, "worker_id"); sql.push(' '); sql.push_str(ts); sql.push_str(" NULL, ");
+    append_q(&mut sql, dialect, "last_error"); sql.push(' '); sql.push_str(tt); sql.push_str(" NULL, ");
+    append_q(&mut sql, dialect, "created_at_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "updated_at_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NOT NULL)");
+    append_stmt_sep(&mut sql, dialect);
+
+    // 2. spool_schedules
+    append_create_table_head(&mut sql, dialect, sched_tbl.view());
+    sql.push_str(" (");
+    append_q(&mut sql, dialect, "name"); sql.push(' '); sql.push_str(ts); sql.push_str(" PRIMARY KEY, ");
+    append_q(&mut sql, dialect, "queue"); sql.push(' '); sql.push_str(ts); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "job_name"); sql.push(' '); sql.push_str(ts); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "cron_expr"); sql.push(' '); sql.push_str(ts); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "payload"); sql.push(' '); sql.push_str(tt); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "priority"); sql.push(' '); sql.push_str(ti); sql.push_str(" NOT NULL DEFAULT 0, ");
+    append_q(&mut sql, dialect, "max_attempts"); sql.push(' '); sql.push_str(ti); sql.push_str(" NOT NULL DEFAULT 3, ");
+    append_q(&mut sql, dialect, "enabled"); sql.push(' '); sql.push_str(ti); sql.push_str(" NOT NULL DEFAULT 1, ");
+    append_q(&mut sql, dialect, "next_run_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "last_run_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NULL, ");
+    append_q(&mut sql, dialect, "created_at_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "updated_at_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NOT NULL)");
+    append_stmt_sep(&mut sql, dialect);
+
+    // 3. spool_dead_letters
+    append_create_table_head(&mut sql, dialect, dlq_tbl.view());
+    sql.push_str(" (");
+    append_q(&mut sql, dialect, "id"); sql.push(' '); sql.push_str(tid); sql.push_str(" PRIMARY KEY, ");
+    append_q(&mut sql, dialect, "original_job_id"); sql.push(' '); sql.push_str(tid); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "queue"); sql.push(' '); sql.push_str(ts); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "name"); sql.push(' '); sql.push_str(ts); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "payload"); sql.push(' '); sql.push_str(tt); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "priority"); sql.push(' '); sql.push_str(ti); sql.push_str(" NOT NULL DEFAULT 0, ");
+    append_q(&mut sql, dialect, "attempts"); sql.push(' '); sql.push_str(ti); sql.push_str(" NOT NULL DEFAULT 0, ");
+    append_q(&mut sql, dialect, "max_attempts"); sql.push(' '); sql.push_str(ti); sql.push_str(" NOT NULL DEFAULT 3, ");
+    append_q(&mut sql, dialect, "idempotency_key"); sql.push(' '); sql.push_str(tk); sql.push_str(" NULL, ");
+    append_q(&mut sql, dialect, "last_error"); sql.push(' '); sql.push_str(tt); sql.push_str(" NULL, ");
+    append_q(&mut sql, dialect, "failed_at_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NOT NULL, ");
+    append_q(&mut sql, dialect, "replayed_at_ms"); sql.push(' '); sql.push_str(tb); sql.push_str(" NULL)");
+    append_stmt_sep(&mut sql, dialect);
+
+    // 4. Indexes
+    let idx_claim = make_ident(prefix, "jobs_claim_idx");
+    var claim_cols = String.from("(");
+    append_q(&mut claim_cols, dialect, "queue"); claim_cols.push_str(", ");
+    append_q(&mut claim_cols, dialect, "state"); claim_cols.push_str(", ");
+    append_q(&mut claim_cols, dialect, "run_at_ms"); claim_cols.push_str(", ");
+    append_q(&mut claim_cols, dialect, "priority"); claim_cols.push_str(", ");
+    append_q(&mut claim_cols, dialect, "created_at_ms"); claim_cols.push(')');
+    append_create_index(&mut sql, dialect, false, idx_claim.view(), jobs_tbl.view(), claim_cols.view());
+    append_stmt_sep(&mut sql, dialect);
+
+    let idx_lease = make_ident(prefix, "jobs_lease_idx");
+    var lease_cols = String.from("(");
+    append_q(&mut lease_cols, dialect, "state"); lease_cols.push_str(", ");
+    append_q(&mut lease_cols, dialect, "locked_until_ms"); lease_cols.push(')');
+    append_create_index(&mut sql, dialect, false, idx_lease.view(), jobs_tbl.view(), lease_cols.view());
+    append_stmt_sep(&mut sql, dialect);
+
+    let idx_idemp = make_ident(prefix, "jobs_idemp_uq");
+    var idemp_cols = String.from("(");
+    append_q(&mut idemp_cols, dialect, "queue"); idemp_cols.push_str(", ");
+    append_q(&mut idemp_cols, dialect, "idempotency_key"); idemp_cols.push(')');
+    if (dialect != .mysql) {
+        idemp_cols.push_str(" WHERE ");
+        append_q(&mut idemp_cols, dialect, "idempotency_key");
+        idemp_cols.push_str(" IS NOT NULL");
+    }
+    append_create_index(&mut sql, dialect, true, idx_idemp.view(), jobs_tbl.view(), idemp_cols.view());
+    append_stmt_sep(&mut sql, dialect);
+
+    let idx_sched = make_ident(prefix, "schedules_due_idx");
+    var sched_cols = String.from("(");
+    append_q(&mut sched_cols, dialect, "enabled"); sched_cols.push_str(", ");
+    append_q(&mut sched_cols, dialect, "next_run_ms"); sched_cols.push(')');
+    append_create_index(&mut sql, dialect, false, idx_sched.view(), sched_tbl.view(), sched_cols.view());
+    append_stmt_sep(&mut sql, dialect);
+
+    let idx_dlq = make_ident(prefix, "dlq_queue_idx");
+    var dlq_cols = String.from("(");
+    append_q(&mut dlq_cols, dialect, "queue"); dlq_cols.push_str(", ");
+    append_q(&mut dlq_cols, dialect, "replayed_at_ms"); dlq_cols.push_str(", ");
+    append_q(&mut dlq_cols, dialect, "failed_at_ms"); dlq_cols.push(')');
+    append_create_index(&mut sql, dialect, false, idx_dlq.view(), dlq_tbl.view(), dlq_cols.view());
+    if (dialect != .mssql) {
+        sql.push_str(";\n");
+    }
+
+    return move sql;
+}
+
+/// Builds the dialect-appropriate atomic candidate-selection SQL for claiming the next ready job.
+pub fn build_claim_select_sql(dialect: Dialect, jobs_table: StringView): String {
+    var sql = String.from("SELECT ");
+    if (dialect == .mssql) {
+        sql.push_str("TOP 1 ");
+    }
+    append_q(&mut sql, dialect, "id");
+    sql.push_str(" FROM ");
+    append_q(&mut sql, dialect, jobs_table);
+    if (dialect == .mssql) {
+        sql.push_str(" WITH (UPDLOCK, READPAST, ROWLOCK)");
+    }
+    sql.push_str(" WHERE ");
+    append_q(&mut sql, dialect, "queue");
+    sql.push_str(" = ? AND ");
+    append_q(&mut sql, dialect, "state");
+    sql.push_str(" = 'pending' AND ");
+    append_q(&mut sql, dialect, "run_at_ms");
+    sql.push_str(" <= ? ORDER BY ");
+    append_q(&mut sql, dialect, "priority");
+    sql.push_str(" DESC, ");
+    append_q(&mut sql, dialect, "run_at_ms");
+    sql.push_str(" ASC, ");
+    append_q(&mut sql, dialect, "created_at_ms");
+    sql.push_str(" ASC, ");
+    append_q(&mut sql, dialect, "id");
+    sql.push_str(" ASC");
+    match dialect {
+        .sqlite => { sql.push_str(" LIMIT 1"); },
+        .postgres => { sql.push_str(" LIMIT 1 FOR UPDATE SKIP LOCKED"); },
+        .mysql => { sql.push_str(" LIMIT 1 FOR UPDATE SKIP LOCKED"); },
+        .mssql => {},
+    }
+    return move sql;
+}
+
+fn build_limit_select_suffix(dialect: Dialect, limit: usize): String {
+    var out = String.new();
+    if (dialect == .mssql) {
+        return move out;
+    }
+    out.push_str(" LIMIT ");
+    append_usize(&mut out, limit);
+    return move out;
+}
+
+fn append_usize(out: &mut String, v: usize) {
+    if (v == 0) {
+        out.push('0');
+        return;
+    }
+    var n = v;
+    var buf: u8[24] = [0; 24];
+    var len: usize = 0;
+    while (n > 0) {
+        buf[len] = b'0' + ((n % 10) as u8);
+        n /= 10;
+        len += 1;
+    }
+    while (len > 0) {
+        len -= 1;
+        if let ch = char.from_u32(buf[len] as u32) {
+            out.push(ch);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// SqlSpoolStore
+// -----------------------------------------------------------------------------
+
+/// Thread-safe, dialect-aware durable SQL store for jobs, schedules, and dead letters.
+/// Clones share the underlying `std::sql::pool::Pool` and `SpoolTelemetry`.
+pub struct SqlSpoolStore {
+    pool: Pool;
+    sql_dialect: Dialect;
+    prefix: String;
+    jobs_table: String;
+    schedules_table: String;
+    dlq_table: String;
+    migrations_table: String;
+    telemetry: SpoolTelemetry;
+}
+
+fn detect_dialect(pool: &Pool): Dialect fails SpoolError {
+    var conn = match pool.acquire() {
+        ok(c) => move c,
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    };
+    return ok(conn.dialect());
+}
+
+/// Opens a file-backed SQLite `SqlSpoolStore` (WAL enabled) and runs schema migrations.
+/// @fails SpoolError if opening or migrating fails.
+pub fn SqlSpoolStore.open_sqlite<ref P: Text>(path: P): SqlSpoolStore fails SpoolError {
+    return SqlSpoolStore.open_sqlite_with(path.view(), "spool_", SpoolTelemetry.new());
+}
+
+/// Opens a file-backed SQLite `SqlSpoolStore` with custom table prefix and telemetry, and runs migrations.
+pub fn SqlSpoolStore.open_sqlite_with<ref P: Text, ref T: Text>(
+    path: P,
+    table_prefix: T,
+    telemetry: SpoolTelemetry
+): SqlSpoolStore fails SpoolError {
+    var cfg = PoolConfig.default();
+    cfg.max_size = 8;
+    cfg.sqlite_wal = true;
+    cfg.sqlite_busy_timeout = Duration.from_millis(5000);
+    let pool = match sql_sqlite::open_pool(path.view(), cfg) {
+        ok(p) => move p,
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    };
+    return SqlSpoolStore.from_pool_with(move pool, table_prefix.view(), move telemetry);
+}
+
+/// Opens an in-memory shared SQLite `SqlSpoolStore` and runs schema migrations.
+pub fn SqlSpoolStore.open_memory(): SqlSpoolStore fails SpoolError {
+    return SqlSpoolStore.open_memory_with("spool_", SpoolTelemetry.new());
+}
+
+/// Opens an in-memory shared SQLite `SqlSpoolStore` with custom table prefix and telemetry.
+pub fn SqlSpoolStore.open_memory_with<ref T: Text>(
+    table_prefix: T,
+    telemetry: SpoolTelemetry
+): SqlSpoolStore fails SpoolError {
+    var cfg = PoolConfig.default();
+    cfg.sqlite_busy_timeout = Duration.from_millis(5000);
+    let pool = match sql_sqlite::open_memory_pool(cfg) {
+        ok(p) => move p,
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    };
+    return SqlSpoolStore.from_pool_with(move pool, table_prefix.view(), move telemetry);
+}
+
+/// Wraps any `std::sql::pool::Pool` (SQLite, Postgres, MSSQL, MySQL) and runs schema migrations.
+pub fn SqlSpoolStore.from_pool(pool: Pool): SqlSpoolStore fails SpoolError {
+    return SqlSpoolStore.from_pool_with(move pool, "spool_", SpoolTelemetry.new());
+}
+
+/// Wraps any `std::sql::pool::Pool` with custom table prefix and telemetry, and runs migrations.
+pub fn SqlSpoolStore.from_pool_with<ref T: Text>(
+    pool: Pool,
+    table_prefix: T,
+    telemetry: SpoolTelemetry
+): SqlSpoolStore fails SpoolError {
+    let pfx = table_prefix.view();
+    if (!is_valid_prefix(pfx)) {
+        return err(SpoolError.with_detail(.invalid_argument, "invalid table prefix (alphanumeric/underscore only)"));
+    }
+    let dialect = try detect_dialect(&pool);
+    let store = SqlSpoolStore {
+        pool: move pool,
+        sql_dialect: dialect,
+        prefix: String.from(pfx),
+        jobs_table: make_ident(pfx, "jobs"),
+        schedules_table: make_ident(pfx, "schedules"),
+        dlq_table: make_ident(pfx, "dead_letters"),
+        migrations_table: make_mig_table(pfx),
+        telemetry: move telemetry,
+    };
+    try store.migrate();
+    return ok(move store);
+}
+
+/// Clones the store handle (shares the underlying SQL connection pool).
+pub fn SqlSpoolStore.clone(self: &Self): SqlSpoolStore {
+    return SqlSpoolStore {
+        pool: self.pool.clone(),
+        sql_dialect: self.sql_dialect,
+        prefix: String.from(self.prefix.view()),
+        jobs_table: String.from(self.jobs_table.view()),
+        schedules_table: String.from(self.schedules_table.view()),
+        dlq_table: String.from(self.dlq_table.view()),
+        migrations_table: String.from(self.migrations_table.view()),
+        telemetry: self.telemetry.clone(),
+    };
+}
+
+/// Returns the detected backend SQL dialect.
+pub fn SqlSpoolStore.dialect(self: &Self): Dialect {
+    return self.sql_dialect;
+}
+
+/// Closes the underlying connection pool.
+pub fn SqlSpoolStore.close(self: &Self) {
+    self.pool.close();
+}
+
+/// Runs versioned schema migrations via `warp::Migrator`.
+pub fn SqlSpoolStore.migrate(self: &Self) fails SpoolError {
+    var conn = match self.pool.acquire() {
+        ok(c) => move c,
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    };
+    let ddl = build_schema_sql(self.sql_dialect, self.prefix.view());
+    var mgr = warp::Migrator.with_table(self.migrations_table.view());
+    match mgr.add(warp::Migration.new(1, "spool_init_schema", ddl.view())) {
+        ok() => {},
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    }
+    match mgr.migrate_up(conn.conn()) {
+        ok(_) => { return ok(); },
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    }
+}
+
+fn is_retryable_sql(e: &SqlError): bool {
+    return e.cause == .busy || e.cause == .locked || e.cause == .deadlock || e.cause == .serialization_failure;
+}
+
+fn backoff_busy(attempt: usize) {
+    var sm = SplitMix64.new(os_rng::seed_u64());
+    let jitter_ms = (sm.next_u64() % 5) + 1;
+    let base_ms: u64 = if (attempt < 4) { (attempt as u64) * 3 } else { 15 };
+    thread::sleep(Duration.from_millis(base_ms + jitter_ms));
+}
+
+fn SqlSpoolStore.run_tx<R, F: Fn(&mut Tx): Result<R, SpoolError>>(
+    self: &Self,
+    f: F
+): R fails SpoolError {
+    var attempt: usize = 0;
+    let max_tries: usize = 16;
+    while (true) {
+        attempt += 1;
+        var conn = match self.pool.acquire() {
+            ok(c) => move c,
+            err(e) => { return err(SpoolError.from_sql(move e)); },
+        };
+
+        var out: R? = null;
+        var dom_err: SpoolError? = null;
+        let tx_res = warp::with_tx(
+            conn.conn(),
+            fn(tx: &mut Tx): Result<bool, SqlError> {
+                match f(tx) {
+                    ok(val) => {
+                        out = move val;
+                        return ok(true);
+                    },
+                    err(se) => {
+                        var se_mut = move se;
+                        if (se_mut.kind == .sql) {
+                            if let sqle = memory_core::replace(&mut se_mut.sql_error, null) {
+                                return err(move sqle);
+                            }
+                        }
+                        dom_err = move se_mut;
+                        return err(SqlError.with_detail(.invalid_argument, 0, "spool domain abort"));
+                    },
+                }
+            }
+        );
+
+        match move tx_res {
+            ok(_) => {
+                if let val = move out {
+                    return ok(move val);
+                }
+                return err(SpoolError.with_detail(.sql, "missing transaction result"));
+            },
+            err(sqle) => {
+                if let de = move dom_err {
+                    return err(move de);
+                }
+                if (is_retryable_sql(&sqle) && attempt < max_tries) {
+                    discard move conn;
+                    backoff_busy(attempt);
+                    continue;
+                }
+                return err(SpoolError.from_sql(move sqle));
+            },
+        }
+    }
+    return err(SpoolError.with_detail(.sql, "transaction retry loop exhausted"));
+}
+
+fn tx_select_job_by_id(
+    tx: &mut Tx,
+    dialect: Dialect,
+    jobs_table: StringView,
+    id: StringView
+): Job? fails SpoolError {
+    var sql = String.from("SELECT ");
+    append_q(&mut sql, dialect, "id"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "queue"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "name"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "payload"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "state"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "priority"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "attempts"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "max_attempts"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "idempotency_key"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "run_at_ms"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "locked_until_ms"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "worker_id"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "last_error"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "created_at_ms"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "updated_at_ms");
+    sql.push_str(" FROM ");
+    append_q(&mut sql, dialect, jobs_table);
+    sql.push_str(" WHERE ");
+    append_q(&mut sql, dialect, "id");
+    sql.push_str(" = ?");
+
+    let params: SqlParam[1] = [SqlParam.of_text(id)];
+    let row_opt = match warp::query_opt<JobRow, Tx>(tx, sql.view(), &params[..]) {
+        ok(r) => move r,
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    };
+    if let r = move row_opt {
+        return ok(try job_from_row(move r));
+    }
+    return ok(null);
+}
+
+fn tx_select_job_by_idemp(
+    tx: &mut Tx,
+    dialect: Dialect,
+    jobs_table: StringView,
+    queue: StringView,
+    idemp_key: StringView
+): Job? fails SpoolError {
+    var sql = String.from("SELECT ");
+    append_q(&mut sql, dialect, "id"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "queue"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "name"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "payload"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "state"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "priority"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "attempts"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "max_attempts"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "idempotency_key"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "run_at_ms"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "locked_until_ms"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "worker_id"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "last_error"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "created_at_ms"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "updated_at_ms");
+    sql.push_str(" FROM ");
+    append_q(&mut sql, dialect, jobs_table);
+    sql.push_str(" WHERE ");
+    append_q(&mut sql, dialect, "queue");
+    sql.push_str(" = ? AND ");
+    append_q(&mut sql, dialect, "idempotency_key");
+    sql.push_str(" = ?");
+
+    let params: SqlParam[2] = [SqlParam.of_text(queue), SqlParam.of_text(idemp_key)];
+    let row_opt = match warp::query_opt<JobRow, Tx>(tx, sql.view(), &params[..]) {
+        ok(r) => move r,
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    };
+    if let r = move row_opt {
+        return ok(try job_from_row(move r));
+    }
+    return ok(null);
+}
+
+fn new_id_string(): String {
+    match Uuid.v7() {
+        ok(u) => { return u.to_string(); },
+        err(_) => {
+            var sm = SplitMix64.new(os_rng::seed_u64());
+            return Uuid.v4_with(&mut sm).to_string();
+        },
+    }
+}
+
+fn opt_sv_param(opt: StringView?): SqlParam {
+    if let s = opt {
+        return SqlParam.of_text(s);
+    }
+    return SqlParam.null_param();
+}
+
+fn tx_insert_job(
+    tx: &mut Tx,
+    dialect: Dialect,
+    jobs_table: StringView,
+    queue: StringView,
+    name: StringView,
+    payload: StringView,
+    priority: i32,
+    max_attempts: i32,
+    idemp_opt: StringView?,
+    run_at_ms: i64,
+    now_ms: i64
+): EnqueueResult fails SpoolError {
+    if let k = idemp_opt {
+        if let existing = try tx_select_job_by_idemp(tx, dialect, jobs_table, queue, k) {
+            return ok(EnqueueResult { job: move existing, deduplicated: true });
+        }
+    }
+
+    let id = new_id_string();
+    var sql = String.from("INSERT ");
+    if (idemp_opt != null && dialect == .mysql) {
+        sql.push_str("IGNORE ");
+    }
+    sql.push_str("INTO ");
+    append_q(&mut sql, dialect, jobs_table);
+    sql.push_str(" (");
+    append_q(&mut sql, dialect, "id"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "queue"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "name"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "payload"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "state"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "priority"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "attempts"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "max_attempts"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "idempotency_key"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "run_at_ms"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "locked_until_ms"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "worker_id"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "last_error"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "created_at_ms"); sql.push_str(", ");
+    append_q(&mut sql, dialect, "updated_at_ms");
+    sql.push_str(") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    if (idemp_opt != null && (dialect == .sqlite || dialect == .postgres)) {
+        sql.push_str(" ON CONFLICT (");
+        append_q(&mut sql, dialect, "queue"); sql.push_str(", ");
+        append_q(&mut sql, dialect, "idempotency_key");
+        sql.push_str(") WHERE ");
+        append_q(&mut sql, dialect, "idempotency_key");
+        sql.push_str(" IS NOT NULL DO NOTHING");
+    }
+
+    let params: SqlParam[15] = [
+        SqlParam.of_text(id.view()),
+        SqlParam.of_text(queue),
+        SqlParam.of_text(name),
+        SqlParam.of_text(payload),
+        SqlParam.of_text("pending"),
+        SqlParam.of_i32(priority),
+        SqlParam.of_i32(0),
+        SqlParam.of_i32(max_attempts),
+        opt_sv_param(idemp_opt),
+        SqlParam.of_i64(run_at_ms),
+        SqlParam.null_param(),
+        SqlParam.null_param(),
+        SqlParam.null_param(),
+        SqlParam.of_i64(now_ms),
+        SqlParam.of_i64(now_ms),
+    ];
+
+    let inserted = match warp::exec(tx, sql.view(), &params[..]) {
+        ok(n) => n,
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    };
+    if (inserted == 0) {
+        if let k = idemp_opt {
+            if let existing = try tx_select_job_by_idemp(tx, dialect, jobs_table, queue, k) {
+                return ok(EnqueueResult { job: move existing, deduplicated: true });
+            }
+        }
+        return err(SpoolError.with_detail(.sql, "insert produced 0 rows"));
+    }
+
+    var ik_copy: String? = null;
+    if let k = idemp_opt {
+        ik_copy = String.from(k);
+    }
+    return ok(EnqueueResult {
+        job: Job {
+            id: move id,
+            queue: String.from(queue),
+            name: String.from(name),
+            payload: String.from(payload),
+            state: .pending,
+            priority: priority,
+            attempts: 0,
+            max_attempts: max_attempts,
+            idempotency_key: move ik_copy,
+            run_at_ms: run_at_ms,
+            locked_until_ms: null,
+            worker_id: null,
+            last_error: null,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        },
+        deduplicated: false,
+    });
+}
+
+/// Enqueues a job with default options (`queue = "default"`, `priority = 0`, `max_attempts = 3`).
+pub fn SqlSpoolStore.enqueue<ref N: Text, ref P: Text>(
+    self: &Self,
+    name: N,
+    payload: P
+): Job fails SpoolError {
+    let res = try self.enqueue_with(name.view(), payload.view(), EnqueueOptions.default());
+    return ok(move res.job);
+}
+
+/// Enqueues a job with explicit `EnqueueOptions`, returning `EnqueueResult` (including `deduplicated`).
+pub fn SqlSpoolStore.enqueue_with<ref N: Text, ref P: Text>(
+    self: &Self,
+    name: N,
+    payload: P,
+    opts: EnqueueOptions
+): EnqueueResult fails SpoolError {
+    let name_sv = name.view();
+    let payload_sv = payload.view();
+    let queue_sv: StringView = if let q = &opts.queue { q.view() } else { "default" };
+    if (name_sv.is_empty() || queue_sv.is_empty()) {
+        return err(SpoolError.with_detail(.invalid_argument, "job name and queue must not be empty"));
+    }
+    if (opts.max_attempts < 1) {
+        return err(SpoolError.with_detail(.invalid_argument, "max_attempts must be >= 1"));
+    }
+    if let k = &opts.idempotency_key {
+        if (k.is_empty()) {
+            return err(SpoolError.with_detail(.invalid_argument, "idempotency_key must not be empty"));
+        }
+    }
+
+    let now_ms = now_unix_ms();
+    var run_at_ms = now_ms;
+    if let explicit = opts.run_at_ms {
+        run_at_ms = explicit;
+    } else if let delay = opts.delay {
+        run_at_ms = now_ms + (delay.as_millis() as i64);
+    }
+
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    var ik_sv: StringView? = null;
+    if let k = &opts.idempotency_key {
+        ik_sv = k.view();
+    }
+    let prio = opts.priority;
+    let max_att = opts.max_attempts;
+
+    let tx_res = self.run_tx(
+        fn(tx: &mut Tx): Result<EnqueueResult, SpoolError> {
+            return tx_insert_job(tx, d, jt, queue_sv, name_sv, payload_sv, prio, max_att, ik_sv, run_at_ms, now_ms);
+        }
+    );
+    var res_opt: EnqueueResult? = null;
+    match move tx_res {
+        ok(r) => { res_opt = move r; },
+        err(se) => {
+            var is_uq = false;
+            if let sqle = &se.sql_error {
+                is_uq = sqle.cause == .unique_violation;
+            }
+            if (is_uq) {
+                if let k = ik_sv {
+                    let existing = try self.run_tx(
+                        fn(tx: &mut Tx): Result<Job?, SpoolError> {
+                            return tx_select_job_by_idemp(tx, d, jt, queue_sv, k);
+                        }
+                    );
+                    if let found = move existing {
+                        res_opt = EnqueueResult { job: move found, deduplicated: true };
+                    }
+                }
+            }
+            if (res_opt == null) {
+                return err(move se);
+            }
+        },
+    }
+    if let res = move res_opt {
+        if (!res.deduplicated) {
+            let empty_tags: Tag[0] = [];
+            self.telemetry.enqueued_total.inc(&empty_tags[..]);
+        }
+        return ok(move res);
+    }
+    return err(SpoolError.with_detail(.sql, "missing enqueue result"));
+}
+
+/// Atomically claims the next eligible job from `queue` for `worker_id` with `lease_duration`.
+/// Respects priority descending, `run_at_ms` ascending, FIFO `created_at_ms` ascending.
+pub fn SqlSpoolStore.claim<ref Q: Text, ref W: Text>(
+    self: &Self,
+    queue: Q,
+    worker_id: W,
+    lease_duration: Duration
+): Job? fails SpoolError {
+    return self.claim_at(queue.view(), worker_id.view(), lease_duration, now_unix_ms());
+}
+
+/// Atomically claims the next eligible job using an explicit `now_ms` timestamp (useful for deterministic tests).
+pub fn SqlSpoolStore.claim_at<ref Q: Text, ref W: Text>(
+    self: &Self,
+    queue: Q,
+    worker_id: W,
+    lease_duration: Duration,
+    now_ms: i64
+): Job? fails SpoolError {
+    let q_sv = queue.view();
+    let w_sv = worker_id.view();
+    if (q_sv.is_empty() || w_sv.is_empty()) {
+        return err(SpoolError.with_detail(.invalid_argument, "queue and worker_id must not be empty"));
+    }
+    let lease_ms = lease_duration.as_millis() as i64;
+    if (lease_ms <= 0) {
+        return err(SpoolError.with_detail(.invalid_argument, "lease_duration must be > 0"));
+    }
+    let locked_until = now_ms + lease_ms;
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    let select_sql = build_claim_select_sql(d, jt);
+
+    let claimed = try self.run_tx(
+        fn(tx: &mut Tx): Result<Job?, SpoolError> {
+            let sel_params: SqlParam[2] = [SqlParam.of_text(q_sv), SqlParam.of_i64(now_ms)];
+            let id_opt = match warp::query_opt<IdRow, Tx>(tx, select_sql.view(), &sel_params[..]) {
+                ok(r) => move r,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            let target_id = if let row = move id_opt {
+                move row.id
+            } else {
+                return ok(null);
+            };
+
+            var upd_sql = String.from("UPDATE ");
+            append_q(&mut upd_sql, d, jt);
+            upd_sql.push_str(" SET ");
+            append_q(&mut upd_sql, d, "state"); upd_sql.push_str(" = 'running', ");
+            append_q(&mut upd_sql, d, "worker_id"); upd_sql.push_str(" = ?, ");
+            append_q(&mut upd_sql, d, "locked_until_ms"); upd_sql.push_str(" = ?, ");
+            append_q(&mut upd_sql, d, "attempts"); upd_sql.push_str(" = ");
+            append_q(&mut upd_sql, d, "attempts"); upd_sql.push_str(" + 1, ");
+            append_q(&mut upd_sql, d, "updated_at_ms"); upd_sql.push_str(" = ? WHERE ");
+            append_q(&mut upd_sql, d, "id"); upd_sql.push_str(" = ? AND ");
+            append_q(&mut upd_sql, d, "state"); upd_sql.push_str(" = 'pending'");
+
+            let upd_params: SqlParam[4] = [
+                SqlParam.of_text(w_sv),
+                SqlParam.of_i64(locked_until),
+                SqlParam.of_i64(now_ms),
+                SqlParam.of_text(target_id.view()),
+            ];
+            let affected = match warp::exec(tx, upd_sql.view(), &upd_params[..]) {
+                ok(n) => n,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            if (affected == 0) {
+                return ok(null);
+            }
+            return tx_select_job_by_id(tx, d, jt, target_id.view());
+        }
+    );
+
+    if (claimed != null) {
+        let empty_tags: Tag[0] = [];
+        self.telemetry.claimed_total.inc(&empty_tags[..]);
+    }
+    return ok(move claimed);
+}
+
+/// Extends the lease of a running job owned by `worker_id`.
+/// Returns `true` if extended, `false` if the lease was already lost/completed.
+pub fn SqlSpoolStore.heartbeat<ref J: Text, ref W: Text>(
+    self: &Self,
+    job_id: J,
+    worker_id: W,
+    lease_duration: Duration
+): bool fails SpoolError {
+    return self.heartbeat_at(job_id.view(), worker_id.view(), lease_duration, now_unix_ms());
+}
+
+/// Extends the lease using an explicit `now_ms` timestamp.
+pub fn SqlSpoolStore.heartbeat_at<ref J: Text, ref W: Text>(
+    self: &Self,
+    job_id: J,
+    worker_id: W,
+    lease_duration: Duration,
+    now_ms: i64
+): bool fails SpoolError {
+    let j_sv = job_id.view();
+    let w_sv = worker_id.view();
+    let lease_ms = lease_duration.as_millis() as i64;
+    if (lease_ms <= 0) {
+        return err(SpoolError.with_detail(.invalid_argument, "lease_duration must be > 0"));
+    }
+    let locked_until = now_ms + lease_ms;
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<bool, SpoolError> {
+            var sql = String.from("UPDATE ");
+            append_q(&mut sql, d, jt);
+            sql.push_str(" SET ");
+            append_q(&mut sql, d, "locked_until_ms"); sql.push_str(" = ?, ");
+            append_q(&mut sql, d, "updated_at_ms"); sql.push_str(" = ? WHERE ");
+            append_q(&mut sql, d, "id"); sql.push_str(" = ? AND ");
+            append_q(&mut sql, d, "state"); sql.push_str(" = 'running' AND ");
+            append_q(&mut sql, d, "worker_id"); sql.push_str(" = ?");
+            let params: SqlParam[4] = [
+                SqlParam.of_i64(locked_until),
+                SqlParam.of_i64(now_ms),
+                SqlParam.of_text(j_sv),
+                SqlParam.of_text(w_sv),
+            ];
+            let affected = match warp::exec(tx, sql.view(), &params[..]) {
+                ok(n) => n,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            return ok(affected == 1);
+        }
+    );
+}
+
+/// Marks a running job owned by `worker_id` as `completed`.
+/// Returns `true` if acknowledged, `false` if lease was lost.
+pub fn SqlSpoolStore.ack<ref J: Text, ref W: Text>(
+    self: &Self,
+    job_id: J,
+    worker_id: W
+): bool fails SpoolError {
+    let j_sv = job_id.view();
+    let w_sv = worker_id.view();
+    let now_ms = now_unix_ms();
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<bool, SpoolError> {
+            var sql = String.from("UPDATE ");
+            append_q(&mut sql, d, jt);
+            sql.push_str(" SET ");
+            append_q(&mut sql, d, "state"); sql.push_str(" = 'completed', ");
+            append_q(&mut sql, d, "locked_until_ms"); sql.push_str(" = NULL, ");
+            append_q(&mut sql, d, "updated_at_ms"); sql.push_str(" = ? WHERE ");
+            append_q(&mut sql, d, "id"); sql.push_str(" = ? AND ");
+            append_q(&mut sql, d, "state"); sql.push_str(" = 'running' AND ");
+            append_q(&mut sql, d, "worker_id"); sql.push_str(" = ?");
+            let params: SqlParam[3] = [
+                SqlParam.of_i64(now_ms),
+                SqlParam.of_text(j_sv),
+                SqlParam.of_text(w_sv),
+            ];
+            let affected = match warp::exec(tx, sql.view(), &params[..]) {
+                ok(n) => n,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            return ok(affected == 1);
+        }
+    );
+}
+
+fn tx_move_job_to_dlq(
+    tx: &mut Tx,
+    dialect: Dialect,
+    jobs_table: StringView,
+    dlq_table: StringView,
+    job: &Job,
+    error_msg: StringView,
+    now_ms: i64,
+    expected_worker_id: StringView?,
+    require_expired_before_ms: i64?
+): String? fails SpoolError {
+    var upd = String.from("UPDATE ");
+    append_q(&mut upd, dialect, jobs_table);
+    upd.push_str(" SET ");
+    append_q(&mut upd, dialect, "state"); upd.push_str(" = 'dead', ");
+    append_q(&mut upd, dialect, "locked_until_ms"); upd.push_str(" = NULL, ");
+    append_q(&mut upd, dialect, "worker_id"); upd.push_str(" = NULL, ");
+    append_q(&mut upd, dialect, "last_error"); upd.push_str(" = ?, ");
+    append_q(&mut upd, dialect, "updated_at_ms"); upd.push_str(" = ? WHERE ");
+    append_q(&mut upd, dialect, "id"); upd.push_str(" = ? AND ");
+    append_q(&mut upd, dialect, "state"); upd.push_str(" = 'running'");
+
+    var upd_params = ArrayList<SqlParam>.with_capacity(5);
+    upd_params.push(SqlParam.of_text(error_msg));
+    upd_params.push(SqlParam.of_i64(now_ms));
+    upd_params.push(SqlParam.of_text(job.id.view()));
+    if let wid = expected_worker_id {
+        upd.push_str(" AND ");
+        append_q(&mut upd, dialect, "worker_id");
+        upd.push_str(" = ?");
+        upd_params.push(SqlParam.of_text(wid));
+    }
+    if let exp = require_expired_before_ms {
+        upd.push_str(" AND ");
+        append_q(&mut upd, dialect, "locked_until_ms");
+        upd.push_str(" IS NOT NULL AND ");
+        append_q(&mut upd, dialect, "locked_until_ms");
+        upd.push_str(" <= ?");
+        upd_params.push(SqlParam.of_i64(exp));
+    }
+
+    let affected = match warp::exec(tx, upd.view(), upd_params.as_slice()) {
+        ok(n) => n,
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    };
+    if (affected == 0) {
+        return ok(null);
+    }
+
+    let dlq_id = new_id_string();
+    var ins = String.from("INSERT INTO ");
+    append_q(&mut ins, dialect, dlq_table);
+    ins.push_str(" (");
+    append_q(&mut ins, dialect, "id"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "original_job_id"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "queue"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "name"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "payload"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "priority"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "attempts"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "max_attempts"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "idempotency_key"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "last_error"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "failed_at_ms"); ins.push_str(", ");
+    append_q(&mut ins, dialect, "replayed_at_ms");
+    ins.push_str(") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+
+    var dlq_ik_sv: StringView? = null;
+    if let k = &job.idempotency_key {
+        dlq_ik_sv = k.view();
+    }
+    let ins_params: SqlParam[12] = [
+        SqlParam.of_text(dlq_id.view()),
+        SqlParam.of_text(job.id.view()),
+        SqlParam.of_text(job.queue.view()),
+        SqlParam.of_text(job.name.view()),
+        SqlParam.of_text(job.payload.view()),
+        SqlParam.of_i32(job.priority),
+        SqlParam.of_i32(job.attempts),
+        SqlParam.of_i32(job.max_attempts),
+        opt_sv_param(dlq_ik_sv),
+        SqlParam.of_text(error_msg),
+        SqlParam.of_i64(now_ms),
+        SqlParam.null_param(),
+    ];
+    match warp::exec(tx, ins.view(), &ins_params[..]) {
+        ok(_) => {},
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    }
+    return ok(move dlq_id);
+}
+
+/// Fails a running attempt: schedules retry with exponential backoff + jitter if `attempts < max_attempts`,
+/// or moves the job to the dead-letter queue (`spool_dead_letters`) once `attempts >= max_attempts`.
+pub fn SqlSpoolStore.nack<ref J: Text, ref W: Text, ref E: Text>(
+    self: &Self,
+    job_id: J,
+    worker_id: W,
+    error_msg: E,
+    policy: RetryPolicy
+): NackOutcome fails SpoolError {
+    return self.nack_at(job_id.view(), worker_id.view(), error_msg.view(), policy, now_unix_ms());
+}
+
+/// Fails a running attempt using an explicit `now_ms` timestamp.
+pub fn SqlSpoolStore.nack_at<ref J: Text, ref W: Text, ref E: Text>(
+    self: &Self,
+    job_id: J,
+    worker_id: W,
+    error_msg: E,
+    policy: RetryPolicy,
+    now_ms: i64
+): NackOutcome fails SpoolError {
+    let j_sv = job_id.view();
+    let w_sv = worker_id.view();
+    let e_sv = error_msg.view();
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    let dt = self.dlq_table.view();
+
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<NackOutcome, SpoolError> {
+            let job_opt = try tx_select_job_by_id(tx, d, jt, j_sv);
+            let job = if let found = move job_opt {
+                move found
+            } else {
+                return ok(NackOutcome.lease_lost);
+            };
+            if (job.state != .running) {
+                return ok(NackOutcome.lease_lost);
+            }
+            let owns = if let wid = &job.worker_id { wid.view() == w_sv } else { false };
+            if (!owns) {
+                return ok(NackOutcome.lease_lost);
+            }
+
+            if (job.attempts < job.max_attempts) {
+                let delay_ms = policy.next_delay_ms(job.attempts);
+                let next_run_ms = now_ms + delay_ms;
+
+                var upd = String.from("UPDATE ");
+                append_q(&mut upd, d, jt);
+                upd.push_str(" SET ");
+                append_q(&mut upd, d, "state"); upd.push_str(" = 'pending', ");
+                append_q(&mut upd, d, "run_at_ms"); upd.push_str(" = ?, ");
+                append_q(&mut upd, d, "locked_until_ms"); upd.push_str(" = NULL, ");
+                append_q(&mut upd, d, "worker_id"); upd.push_str(" = NULL, ");
+                append_q(&mut upd, d, "last_error"); upd.push_str(" = ?, ");
+                append_q(&mut upd, d, "updated_at_ms"); upd.push_str(" = ? WHERE ");
+                append_q(&mut upd, d, "id"); upd.push_str(" = ? AND ");
+                append_q(&mut upd, d, "state"); upd.push_str(" = 'running' AND ");
+                append_q(&mut upd, d, "worker_id"); upd.push_str(" = ?");
+                let params: SqlParam[5] = [
+                    SqlParam.of_i64(next_run_ms),
+                    SqlParam.of_text(e_sv),
+                    SqlParam.of_i64(now_ms),
+                    SqlParam.of_text(j_sv),
+                    SqlParam.of_text(w_sv),
+                ];
+                let affected = match warp::exec(tx, upd.view(), &params[..]) {
+                    ok(n) => n,
+                    err(e) => { return err(SpoolError.from_sql(move e)); },
+                };
+                if (affected == 0) {
+                    return ok(NackOutcome.lease_lost);
+                }
+                return ok(NackOutcome.retried { next_run_ms: next_run_ms, delay_ms: delay_ms });
+            }
+
+            let dlq_opt = try tx_move_job_to_dlq(tx, d, jt, dt, &job, e_sv, now_ms, w_sv, null);
+            if let dlq_id = move dlq_opt {
+                return ok(NackOutcome.dead_lettered { dead_letter_id: move dlq_id });
+            }
+            return ok(NackOutcome.lease_lost);
+        }
+    );
+}
+
+/// Immediately moves a running job owned by `worker_id` to the dead-letter queue regardless of remaining attempts.
+pub fn SqlSpoolStore.fail_permanently<ref J: Text, ref W: Text, ref E: Text>(
+    self: &Self,
+    job_id: J,
+    worker_id: W,
+    error_msg: E
+): String fails SpoolError {
+    let j_sv = job_id.view();
+    let w_sv = worker_id.view();
+    let e_sv = error_msg.view();
+    let now_ms = now_unix_ms();
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    let dt = self.dlq_table.view();
+
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<String, SpoolError> {
+            let job_opt = try tx_select_job_by_id(tx, d, jt, j_sv);
+            let job = if let found = move job_opt {
+                move found
+            } else {
+                return err(SpoolError.with_detail(.lease_lost, "job not found"));
+            };
+            let owns = if let wid = &job.worker_id { wid.view() == w_sv } else { false };
+            if (job.state != .running || !owns) {
+                return err(SpoolError.with_detail(.lease_lost, "worker does not hold active lease"));
+            }
+            let dlq_opt = try tx_move_job_to_dlq(tx, d, jt, dt, &job, e_sv, now_ms, w_sv, null);
+            if let dlq_id = move dlq_opt {
+                return ok(move dlq_id);
+            }
+            return err(SpoolError.with_detail(.lease_lost, "worker lost active lease"));
+        }
+    );
+}
+
+/// Recovers jobs whose `locked_until_ms <= now_ms`: re-queues retryable jobs as `pending`
+/// and moves jobs that exhausted `max_attempts` to `spool_dead_letters`.
+pub fn SqlSpoolStore.recover_stale_leases(self: &Self, queue_filter: StringView?): u64 fails SpoolError {
+    return self.recover_stale_leases_at(queue_filter, now_unix_ms());
+}
+
+/// Recovers stale leases relative to an explicit `now_ms` timestamp.
+pub fn SqlSpoolStore.recover_stale_leases_at(
+    self: &Self,
+    queue_filter: StringView?,
+    now_ms: i64
+): u64 fails SpoolError {
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    let dt = self.dlq_table.view();
+
+    let recovered = try self.run_tx(
+        fn(tx: &mut Tx): Result<u64, SpoolError> {
+            var sel = String.from("SELECT ");
+            append_q(&mut sel, d, "id"); sel.push_str(", ");
+            append_q(&mut sel, d, "queue"); sel.push_str(", ");
+            append_q(&mut sel, d, "name"); sel.push_str(", ");
+            append_q(&mut sel, d, "payload"); sel.push_str(", ");
+            append_q(&mut sel, d, "state"); sel.push_str(", ");
+            append_q(&mut sel, d, "priority"); sel.push_str(", ");
+            append_q(&mut sel, d, "attempts"); sel.push_str(", ");
+            append_q(&mut sel, d, "max_attempts"); sel.push_str(", ");
+            append_q(&mut sel, d, "idempotency_key"); sel.push_str(", ");
+            append_q(&mut sel, d, "run_at_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "locked_until_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "worker_id"); sel.push_str(", ");
+            append_q(&mut sel, d, "last_error"); sel.push_str(", ");
+            append_q(&mut sel, d, "created_at_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "updated_at_ms");
+            sel.push_str(" FROM ");
+            append_q(&mut sel, d, jt);
+            sel.push_str(" WHERE ");
+            append_q(&mut sel, d, "state"); sel.push_str(" = 'running' AND ");
+            append_q(&mut sel, d, "locked_until_ms"); sel.push_str(" IS NOT NULL AND ");
+            append_q(&mut sel, d, "locked_until_ms"); sel.push_str(" <= ?");
+
+            var params = ArrayList<SqlParam>.new();
+            params.push(SqlParam.of_i64(now_ms));
+            if let q = queue_filter {
+                sel.push_str(" AND ");
+                append_q(&mut sel, d, "queue");
+                sel.push_str(" = ?");
+                params.push(SqlParam.of_text(q));
+            }
+
+            var rows = match warp::query_as<JobRow, Tx>(tx, sel.view(), params.as_slice()) {
+                ok(r) => move r,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+
+            var count: u64 = 0;
+            while (!rows.is_empty()) {
+                let job = try job_from_row(rows.remove(0));
+                if (job.attempts < job.max_attempts) {
+                    var upd = String.from("UPDATE ");
+                    append_q(&mut upd, d, jt);
+                    upd.push_str(" SET ");
+                    append_q(&mut upd, d, "state"); upd.push_str(" = 'pending', ");
+                    append_q(&mut upd, d, "locked_until_ms"); upd.push_str(" = NULL, ");
+                    append_q(&mut upd, d, "worker_id"); upd.push_str(" = NULL, ");
+                    append_q(&mut upd, d, "last_error"); upd.push_str(" = ?, ");
+                    append_q(&mut upd, d, "updated_at_ms"); upd.push_str(" = ? WHERE ");
+                    append_q(&mut upd, d, "id"); upd.push_str(" = ? AND ");
+                    append_q(&mut upd, d, "state"); upd.push_str(" = 'running' AND ");
+                    append_q(&mut upd, d, "locked_until_ms"); upd.push_str(" IS NOT NULL AND ");
+                    append_q(&mut upd, d, "locked_until_ms"); upd.push_str(" <= ?");
+                    let uparams: SqlParam[4] = [
+                        SqlParam.of_text("lease expired"),
+                        SqlParam.of_i64(now_ms),
+                        SqlParam.of_text(job.id.view()),
+                        SqlParam.of_i64(now_ms),
+                    ];
+                    let n = match warp::exec(tx, upd.view(), &uparams[..]) {
+                        ok(c) => c,
+                        err(e) => { return err(SpoolError.from_sql(move e)); },
+                    };
+                    if (n == 1) {
+                        count += 1;
+                    }
+                } else {
+                    let dlq_opt = try tx_move_job_to_dlq(
+                        tx,
+                        d,
+                        jt,
+                        dt,
+                        &job,
+                        "lease expired (max attempts reached)",
+                        now_ms,
+                        null,
+                        now_ms
+                    );
+                    if (dlq_opt != null) {
+                        count += 1;
+                    }
+                }
+            }
+            return ok(count);
+        }
+    );
+
+    if (recovered > 0) {
+        let empty_tags: Tag[0] = [];
+        self.telemetry.stale_recovered_total.add(recovered, &empty_tags[..]);
+    }
+    return ok(recovered);
+}
+
+/// Fetches a job by ID, or `null` if not found.
+pub fn SqlSpoolStore.get_job<ref J: Text>(self: &Self, job_id: J): Job? fails SpoolError {
+    let j_sv = job_id.view();
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<Job?, SpoolError> {
+            return tx_select_job_by_id(tx, d, jt, j_sv);
+        }
+    );
+}
+
+/// Cancels a `pending` job (no-op returning `false` if already running, completed, dead, or missing).
+pub fn SqlSpoolStore.cancel_job<ref J: Text>(self: &Self, job_id: J): bool fails SpoolError {
+    let j_sv = job_id.view();
+    let now_ms = now_unix_ms();
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<bool, SpoolError> {
+            var upd = String.from("UPDATE ");
+            append_q(&mut upd, d, jt);
+            upd.push_str(" SET ");
+            append_q(&mut upd, d, "state"); upd.push_str(" = 'cancelled', ");
+            append_q(&mut upd, d, "idempotency_key"); upd.push_str(" = NULL, ");
+            append_q(&mut upd, d, "updated_at_ms"); upd.push_str(" = ? WHERE ");
+            append_q(&mut upd, d, "id"); upd.push_str(" = ? AND ");
+            append_q(&mut upd, d, "state"); upd.push_str(" = 'pending'");
+            let params: SqlParam[2] = [SqlParam.of_i64(now_ms), SqlParam.of_text(j_sv)];
+            let n = match warp::exec(tx, upd.view(), &params[..]) {
+                ok(c) => c,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            return ok(n == 1);
+        }
+    );
+}
+
+/// Lists dead-letter entries (optionally filtered by `queue` and `include_replayed`).
+pub fn SqlSpoolStore.list_dead_letters(
+    self: &Self,
+    queue_filter: StringView?,
+    include_replayed: bool,
+    limit: usize
+): ArrayList<DeadLetter> fails SpoolError {
+    let d = self.sql_dialect;
+    let dt = self.dlq_table.view();
+    let eff_limit: usize = if (limit == 0) { 100 } else { limit };
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<ArrayList<DeadLetter>, SpoolError> {
+            var sql = String.from("SELECT ");
+            if (d == .mssql) {
+                sql.push_str("TOP ");
+                append_usize(&mut sql, eff_limit);
+                sql.push(' ');
+            }
+            append_q(&mut sql, d, "id"); sql.push_str(", ");
+            append_q(&mut sql, d, "original_job_id"); sql.push_str(", ");
+            append_q(&mut sql, d, "queue"); sql.push_str(", ");
+            append_q(&mut sql, d, "name"); sql.push_str(", ");
+            append_q(&mut sql, d, "payload"); sql.push_str(", ");
+            append_q(&mut sql, d, "priority"); sql.push_str(", ");
+            append_q(&mut sql, d, "attempts"); sql.push_str(", ");
+            append_q(&mut sql, d, "max_attempts"); sql.push_str(", ");
+            append_q(&mut sql, d, "idempotency_key"); sql.push_str(", ");
+            append_q(&mut sql, d, "last_error"); sql.push_str(", ");
+            append_q(&mut sql, d, "failed_at_ms"); sql.push_str(", ");
+            append_q(&mut sql, d, "replayed_at_ms");
+            sql.push_str(" FROM ");
+            append_q(&mut sql, d, dt);
+            sql.push_str(" WHERE 1 = 1");
+
+            var params = ArrayList<SqlParam>.new();
+            if let q = queue_filter {
+                sql.push_str(" AND ");
+                append_q(&mut sql, d, "queue");
+                sql.push_str(" = ?");
+                params.push(SqlParam.of_text(q));
+            }
+            if (!include_replayed) {
+                sql.push_str(" AND ");
+                append_q(&mut sql, d, "replayed_at_ms");
+                sql.push_str(" IS NULL");
+            }
+            sql.push_str(" ORDER BY ");
+            append_q(&mut sql, d, "failed_at_ms");
+            sql.push_str(" DESC");
+            let lim_suffix = build_limit_select_suffix(d, eff_limit);
+            sql.push_str(lim_suffix.view());
+
+            var rows = match warp::query_as<DeadLetterRow, Tx>(tx, sql.view(), params.as_slice()) {
+                ok(r) => move r,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            var out = ArrayList<DeadLetter>.with_capacity(rows.len());
+            while (!rows.is_empty()) {
+                out.push(dead_letter_from_row(rows.remove(0)));
+            }
+            return ok(move out);
+        }
+    );
+}
+
+/// Replays a dead-letter entry back into `spool_jobs` as a fresh `pending` job (`attempts = 0`).
+/// Fails with `not_found` if missing, or `invalid_argument` if already replayed.
+pub fn SqlSpoolStore.replay_dead_letter<ref D: Text>(self: &Self, dead_letter_id: D): Job fails SpoolError {
+    let dlq_id_sv = dead_letter_id.view();
+    let now_ms = now_unix_ms();
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    let dt = self.dlq_table.view();
+
+    let replayed = try self.run_tx(
+        fn(tx: &mut Tx): Result<Job, SpoolError> {
+            // Atomically claim the dead-letter row first so concurrent replays cannot double-enqueue.
+            var mark = String.from("UPDATE ");
+            append_q(&mut mark, d, dt);
+            mark.push_str(" SET ");
+            append_q(&mut mark, d, "replayed_at_ms"); mark.push_str(" = ? WHERE ");
+            append_q(&mut mark, d, "id"); mark.push_str(" = ? AND ");
+            append_q(&mut mark, d, "replayed_at_ms"); mark.push_str(" IS NULL");
+            let mark_params: SqlParam[2] = [SqlParam.of_i64(now_ms), SqlParam.of_text(dlq_id_sv)];
+            let claimed_dlq = match warp::exec(tx, mark.view(), &mark_params[..]) {
+                ok(n) => n,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+
+            var sel = String.from("SELECT ");
+            append_q(&mut sel, d, "id"); sel.push_str(", ");
+            append_q(&mut sel, d, "original_job_id"); sel.push_str(", ");
+            append_q(&mut sel, d, "queue"); sel.push_str(", ");
+            append_q(&mut sel, d, "name"); sel.push_str(", ");
+            append_q(&mut sel, d, "payload"); sel.push_str(", ");
+            append_q(&mut sel, d, "priority"); sel.push_str(", ");
+            append_q(&mut sel, d, "attempts"); sel.push_str(", ");
+            append_q(&mut sel, d, "max_attempts"); sel.push_str(", ");
+            append_q(&mut sel, d, "idempotency_key"); sel.push_str(", ");
+            append_q(&mut sel, d, "last_error"); sel.push_str(", ");
+            append_q(&mut sel, d, "failed_at_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "replayed_at_ms");
+            sel.push_str(" FROM ");
+            append_q(&mut sel, d, dt);
+            sel.push_str(" WHERE ");
+            append_q(&mut sel, d, "id");
+            sel.push_str(" = ?");
+            let sel_params: SqlParam[1] = [SqlParam.of_text(dlq_id_sv)];
+            let dl_opt = match warp::query_opt<DeadLetterRow, Tx>(tx, sel.view(), &sel_params[..]) {
+                ok(r) => move r,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            let dl = if let found = move dl_opt {
+                move found
+            } else {
+                return err(SpoolError.with_detail(.not_found, "dead-letter record not found"));
+            };
+            if (claimed_dlq == 0) {
+                return err(SpoolError.with_detail(.invalid_argument, "dead-letter record already replayed"));
+            }
+
+            // Free any idempotency key held by the retired job row before inserting the replayed job.
+            var clr = String.from("UPDATE ");
+            append_q(&mut clr, d, jt);
+            clr.push_str(" SET ");
+            append_q(&mut clr, d, "idempotency_key"); clr.push_str(" = NULL, ");
+            append_q(&mut clr, d, "updated_at_ms"); clr.push_str(" = ? WHERE ");
+            append_q(&mut clr, d, "id"); clr.push_str(" = ?");
+            let clr_params: SqlParam[2] = [SqlParam.of_i64(now_ms), SqlParam.of_text(dl.original_job_id.view())];
+            match warp::exec(tx, clr.view(), &clr_params[..]) {
+                ok(_) => {},
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            }
+
+            var dl_ik_sv: StringView? = null;
+            if let k = &dl.idempotency_key {
+                dl_ik_sv = k.view();
+            }
+            let ins = try tx_insert_job(
+                tx,
+                d,
+                jt,
+                dl.queue.view(),
+                dl.name.view(),
+                dl.payload.view(),
+                dl.priority,
+                dl.max_attempts,
+                dl_ik_sv,
+                now_ms,
+                now_ms
+            );
+
+            return ok(move ins.job);
+        }
+    );
+
+    let empty_tags: Tag[0] = [];
+    self.telemetry.replayed_total.inc(&empty_tags[..]);
+    return ok(move replayed);
+}
+
+// -----------------------------------------------------------------------------
+// Schedules (cron)
+// -----------------------------------------------------------------------------
+
+/// Creates or updates a recurring cron schedule. Validates `cron_expr` immediately.
+pub fn SqlSpoolStore.upsert_schedule<ref N: Text, ref Q: Text, ref J: Text, ref C: Text, ref P: Text>(
+    self: &Self,
+    name: N,
+    queue: Q,
+    job_name: J,
+    cron_expr: C,
+    payload: P,
+    priority: i32,
+    max_attempts: i32,
+    enabled: bool
+): Schedule fails SpoolError {
+    return self.upsert_schedule_at(
+        name.view(),
+        queue.view(),
+        job_name.view(),
+        cron_expr.view(),
+        payload.view(),
+        priority,
+        max_attempts,
+        enabled,
+        now_unix_ms()
+    );
+}
+
+/// Creates or updates a recurring cron schedule using an explicit `now_ms` baseline.
+pub fn SqlSpoolStore.upsert_schedule_at<ref N: Text, ref Q: Text, ref J: Text, ref C: Text, ref P: Text>(
+    self: &Self,
+    name: N,
+    queue: Q,
+    job_name: J,
+    cron_expr: C,
+    payload: P,
+    priority: i32,
+    max_attempts: i32,
+    enabled: bool,
+    now_ms: i64
+): Schedule fails SpoolError {
+    let n_sv = name.view();
+    let q_sv = queue.view();
+    let j_sv = job_name.view();
+    let c_sv = cron_expr.view();
+    let p_sv = payload.view();
+    if (n_sv.is_empty() || q_sv.is_empty() || j_sv.is_empty()) {
+        return err(SpoolError.with_detail(.invalid_argument, "schedule name, queue, and job_name must not be empty"));
+    }
+    if (max_attempts < 1) {
+        return err(SpoolError.with_detail(.invalid_argument, "max_attempts must be >= 1"));
+    }
+
+    let parsed = try CronExpr.parse(c_sv);
+    let next_run_ms = if let nxt = parsed.next_after_unix_ms(now_ms) {
+        nxt
+    } else {
+        return err(SpoolError.with_detail(.invalid_cron, "cron expression never fires within search horizon"));
+    };
+
+    let d = self.sql_dialect;
+    let st = self.schedules_table.view();
+    let en_int: i32 = if (enabled) { 1 } else { 0 };
+
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<Schedule, SpoolError> {
+            var upd = String.from("UPDATE ");
+            append_q(&mut upd, d, st);
+            upd.push_str(" SET ");
+            append_q(&mut upd, d, "queue"); upd.push_str(" = ?, ");
+            append_q(&mut upd, d, "job_name"); upd.push_str(" = ?, ");
+            append_q(&mut upd, d, "cron_expr"); upd.push_str(" = ?, ");
+            append_q(&mut upd, d, "payload"); upd.push_str(" = ?, ");
+            append_q(&mut upd, d, "priority"); upd.push_str(" = ?, ");
+            append_q(&mut upd, d, "max_attempts"); upd.push_str(" = ?, ");
+            append_q(&mut upd, d, "enabled"); upd.push_str(" = ?, ");
+            append_q(&mut upd, d, "next_run_ms"); upd.push_str(" = ?, ");
+            append_q(&mut upd, d, "updated_at_ms"); upd.push_str(" = ? WHERE ");
+            append_q(&mut upd, d, "name"); upd.push_str(" = ?");
+            let uparams: SqlParam[10] = [
+                SqlParam.of_text(q_sv),
+                SqlParam.of_text(j_sv),
+                SqlParam.of_text(parsed.as_str()),
+                SqlParam.of_text(p_sv),
+                SqlParam.of_i32(priority),
+                SqlParam.of_i32(max_attempts),
+                SqlParam.of_i32(en_int),
+                SqlParam.of_i64(next_run_ms),
+                SqlParam.of_i64(now_ms),
+                SqlParam.of_text(n_sv),
+            ];
+            let affected = match warp::exec(tx, upd.view(), &uparams[..]) {
+                ok(c) => c,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+
+            if (affected == 0) {
+                var ins = String.from("INSERT INTO ");
+                append_q(&mut ins, d, st);
+                ins.push_str(" (");
+                append_q(&mut ins, d, "name"); ins.push_str(", ");
+                append_q(&mut ins, d, "queue"); ins.push_str(", ");
+                append_q(&mut ins, d, "job_name"); ins.push_str(", ");
+                append_q(&mut ins, d, "cron_expr"); ins.push_str(", ");
+                append_q(&mut ins, d, "payload"); ins.push_str(", ");
+                append_q(&mut ins, d, "priority"); ins.push_str(", ");
+                append_q(&mut ins, d, "max_attempts"); ins.push_str(", ");
+                append_q(&mut ins, d, "enabled"); ins.push_str(", ");
+                append_q(&mut ins, d, "next_run_ms"); ins.push_str(", ");
+                append_q(&mut ins, d, "last_run_ms"); ins.push_str(", ");
+                append_q(&mut ins, d, "created_at_ms"); ins.push_str(", ");
+                append_q(&mut ins, d, "updated_at_ms");
+                ins.push_str(") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                let iparams: SqlParam[12] = [
+                    SqlParam.of_text(n_sv),
+                    SqlParam.of_text(q_sv),
+                    SqlParam.of_text(j_sv),
+                    SqlParam.of_text(parsed.as_str()),
+                    SqlParam.of_text(p_sv),
+                    SqlParam.of_i32(priority),
+                    SqlParam.of_i32(max_attempts),
+                    SqlParam.of_i32(en_int),
+                    SqlParam.of_i64(next_run_ms),
+                    SqlParam.null_param(),
+                    SqlParam.of_i64(now_ms),
+                    SqlParam.of_i64(now_ms),
+                ];
+                match warp::exec(tx, ins.view(), &iparams[..]) {
+                    ok(_) => {},
+                    err(e) => { return err(SpoolError.from_sql(move e)); },
+                }
+            }
+
+            var sel = String.from("SELECT ");
+            append_q(&mut sel, d, "name"); sel.push_str(", ");
+            append_q(&mut sel, d, "queue"); sel.push_str(", ");
+            append_q(&mut sel, d, "job_name"); sel.push_str(", ");
+            append_q(&mut sel, d, "cron_expr"); sel.push_str(", ");
+            append_q(&mut sel, d, "payload"); sel.push_str(", ");
+            append_q(&mut sel, d, "priority"); sel.push_str(", ");
+            append_q(&mut sel, d, "max_attempts"); sel.push_str(", ");
+            append_q(&mut sel, d, "enabled"); sel.push_str(", ");
+            append_q(&mut sel, d, "next_run_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "last_run_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "created_at_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "updated_at_ms");
+            sel.push_str(" FROM ");
+            append_q(&mut sel, d, st);
+            sel.push_str(" WHERE ");
+            append_q(&mut sel, d, "name"); sel.push_str(" = ?");
+            let sparams: SqlParam[1] = [SqlParam.of_text(n_sv)];
+            let row_opt = match warp::query_opt<ScheduleRow, Tx>(tx, sel.view(), &sparams[..]) {
+                ok(r) => move r,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            if let r = move row_opt {
+                return ok(schedule_from_row(move r));
+            }
+            return err(SpoolError.with_detail(.not_found, "schedule disappeared after upsert"));
+        }
+    );
+}
+
+fn format_schedule_idemp_key(name: StringView, fire_ms: i64): String {
+    var out = String.from("sched:");
+    out.push_str(name);
+    out.push(':');
+    var v = fire_ms;
+    if (v < 0) {
+        out.push('-');
+        v = -v;
+    }
+    if (v == 0) {
+        out.push('0');
+        return move out;
+    }
+    var buf: u8[24] = [0; 24];
+    var len: usize = 0;
+    while (v > 0) {
+        buf[len] = b'0' + ((v % 10) as u8);
+        v /= 10;
+        len += 1;
+    }
+    while (len > 0) {
+        len -= 1;
+        if let ch = char.from_u32(buf[len] as u32) {
+            out.push(ch);
+        }
+    }
+    return move out;
+}
+
+/// Evaluates all enabled schedules whose `next_run_ms <= now_ms`, enqueues jobs idempotently,
+/// and advances `next_run_ms` past `now_ms`.
+pub fn SqlSpoolStore.trigger_due_schedules(self: &Self): u64 fails SpoolError {
+    return self.trigger_due_schedules_at(now_unix_ms());
+}
+
+/// Evaluates due schedules relative to an explicit `now_ms` timestamp.
+pub fn SqlSpoolStore.trigger_due_schedules_at(self: &Self, now_ms: i64): u64 fails SpoolError {
+    let d = self.sql_dialect;
+    let st = self.schedules_table.view();
+    let jt = self.jobs_table.view();
+
+    let triggered = try self.run_tx(
+        fn(tx: &mut Tx): Result<u64, SpoolError> {
+            var sel = String.from("SELECT ");
+            append_q(&mut sel, d, "name"); sel.push_str(", ");
+            append_q(&mut sel, d, "queue"); sel.push_str(", ");
+            append_q(&mut sel, d, "job_name"); sel.push_str(", ");
+            append_q(&mut sel, d, "cron_expr"); sel.push_str(", ");
+            append_q(&mut sel, d, "payload"); sel.push_str(", ");
+            append_q(&mut sel, d, "priority"); sel.push_str(", ");
+            append_q(&mut sel, d, "max_attempts"); sel.push_str(", ");
+            append_q(&mut sel, d, "enabled"); sel.push_str(", ");
+            append_q(&mut sel, d, "next_run_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "last_run_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "created_at_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "updated_at_ms");
+            sel.push_str(" FROM ");
+            append_q(&mut sel, d, st);
+            sel.push_str(" WHERE ");
+            append_q(&mut sel, d, "enabled"); sel.push_str(" = 1 AND ");
+            append_q(&mut sel, d, "next_run_ms"); sel.push_str(" <= ? ORDER BY ");
+            append_q(&mut sel, d, "next_run_ms"); sel.push_str(" ASC");
+
+            let sparams: SqlParam[1] = [SqlParam.of_i64(now_ms)];
+            var rows = match warp::query_as<ScheduleRow, Tx>(tx, sel.view(), &sparams[..]) {
+                ok(r) => move r,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+
+            var count: u64 = 0;
+            while (!rows.is_empty()) {
+                let s = schedule_from_row(rows.remove(0));
+                let parsed = try CronExpr.parse(s.cron_expr.view());
+                let next_ms = if let nxt = parsed.next_after_unix_ms(now_ms) {
+                    nxt
+                } else {
+                    s.next_run_ms + 60000
+                };
+
+                // CAS-advance the schedule first so concurrent triggers never double-enqueue.
+                var upd = String.from("UPDATE ");
+                append_q(&mut upd, d, st);
+                upd.push_str(" SET ");
+                append_q(&mut upd, d, "last_run_ms"); upd.push_str(" = ?, ");
+                append_q(&mut upd, d, "next_run_ms"); upd.push_str(" = ?, ");
+                append_q(&mut upd, d, "updated_at_ms"); upd.push_str(" = ? WHERE ");
+                append_q(&mut upd, d, "name"); upd.push_str(" = ? AND ");
+                append_q(&mut upd, d, "enabled"); upd.push_str(" = 1 AND ");
+                append_q(&mut upd, d, "next_run_ms"); upd.push_str(" = ?");
+                let uparams: SqlParam[5] = [
+                    SqlParam.of_i64(now_ms),
+                    SqlParam.of_i64(next_ms),
+                    SqlParam.of_i64(now_ms),
+                    SqlParam.of_text(s.name.view()),
+                    SqlParam.of_i64(s.next_run_ms),
+                ];
+                let advanced = match warp::exec(tx, upd.view(), &uparams[..]) {
+                    ok(n) => n,
+                    err(e) => { return err(SpoolError.from_sql(move e)); },
+                };
+                if (advanced == 1) {
+                    let ik = format_schedule_idemp_key(s.name.view(), s.next_run_ms);
+                    let ik_sv: StringView? = ik.view();
+                    let enq = try tx_insert_job(
+                        tx,
+                        d,
+                        jt,
+                        s.queue.view(),
+                        s.job_name.view(),
+                        s.payload.view(),
+                        s.priority,
+                        s.max_attempts,
+                        ik_sv,
+                        now_ms,
+                        now_ms
+                    );
+                    if (!enq.deduplicated) {
+                        count += 1;
+                    }
+                }
+            }
+            return ok(count);
+        }
+    );
+
+    if (triggered > 0) {
+        let empty_tags: Tag[0] = [];
+        self.telemetry.schedules_triggered_total.add(triggered, &empty_tags[..]);
+        self.telemetry.enqueued_total.add(triggered, &empty_tags[..]);
+    }
+    return ok(triggered);
+}
+
+/// Enables or disables a schedule by name (`true` if found and updated).
+pub fn SqlSpoolStore.set_schedule_enabled<ref N: Text>(self: &Self, name: N, enabled: bool): bool fails SpoolError {
+    let n_sv = name.view();
+    let now_ms = now_unix_ms();
+    let d = self.sql_dialect;
+    let st = self.schedules_table.view();
+    let en_int: i32 = if (enabled) { 1 } else { 0 };
+
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<bool, SpoolError> {
+            var upd = String.from("UPDATE ");
+            append_q(&mut upd, d, st);
+            upd.push_str(" SET ");
+            append_q(&mut upd, d, "enabled"); upd.push_str(" = ?, ");
+            append_q(&mut upd, d, "updated_at_ms"); upd.push_str(" = ? WHERE ");
+            append_q(&mut upd, d, "name"); upd.push_str(" = ?");
+            let params: SqlParam[3] = [
+                SqlParam.of_i32(en_int),
+                SqlParam.of_i64(now_ms),
+                SqlParam.of_text(n_sv),
+            ];
+            let n = match warp::exec(tx, upd.view(), &params[..]) {
+                ok(c) => c,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            return ok(n == 1);
+        }
+    );
+}
+
+/// Deletes a schedule by name (`true` if deleted).
+pub fn SqlSpoolStore.delete_schedule<ref N: Text>(self: &Self, name: N): bool fails SpoolError {
+    let n_sv = name.view();
+    let d = self.sql_dialect;
+    let st = self.schedules_table.view();
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<bool, SpoolError> {
+            var del = String.from("DELETE FROM ");
+            append_q(&mut del, d, st);
+            del.push_str(" WHERE ");
+            append_q(&mut del, d, "name"); del.push_str(" = ?");
+            let params: SqlParam[1] = [SqlParam.of_text(n_sv)];
+            let n = match warp::exec(tx, del.view(), &params[..]) {
+                ok(c) => c,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            return ok(n == 1);
+        }
+    );
+}
+
+/// Lists all registered schedules ordered by `name`.
+pub fn SqlSpoolStore.list_schedules(self: &Self): ArrayList<Schedule> fails SpoolError {
+    let d = self.sql_dialect;
+    let st = self.schedules_table.view();
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<ArrayList<Schedule>, SpoolError> {
+            var sel = String.from("SELECT ");
+            append_q(&mut sel, d, "name"); sel.push_str(", ");
+            append_q(&mut sel, d, "queue"); sel.push_str(", ");
+            append_q(&mut sel, d, "job_name"); sel.push_str(", ");
+            append_q(&mut sel, d, "cron_expr"); sel.push_str(", ");
+            append_q(&mut sel, d, "payload"); sel.push_str(", ");
+            append_q(&mut sel, d, "priority"); sel.push_str(", ");
+            append_q(&mut sel, d, "max_attempts"); sel.push_str(", ");
+            append_q(&mut sel, d, "enabled"); sel.push_str(", ");
+            append_q(&mut sel, d, "next_run_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "last_run_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "created_at_ms"); sel.push_str(", ");
+            append_q(&mut sel, d, "updated_at_ms");
+            sel.push_str(" FROM ");
+            append_q(&mut sel, d, st);
+            sel.push_str(" ORDER BY ");
+            append_q(&mut sel, d, "name");
+            sel.push_str(" ASC");
+            let empty: SqlParam[0] = [];
+            var rows = match warp::query_as<ScheduleRow, Tx>(tx, sel.view(), &empty[..]) {
+                ok(r) => move r,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            var out = ArrayList<Schedule>.with_capacity(rows.len());
+            while (!rows.is_empty()) {
+                out.push(schedule_from_row(rows.remove(0)));
+            }
+            return ok(move out);
+        }
+    );
+}
+
+fn tx_count_jobs_state(
+    tx: &mut Tx,
+    d: Dialect,
+    jt: StringView,
+    state: StringView,
+    queue_filter: StringView?
+): u64 fails SpoolError {
+    var sql = String.from("SELECT COUNT(*) AS ");
+    append_q(&mut sql, d, "cnt");
+    sql.push_str(" FROM ");
+    append_q(&mut sql, d, jt);
+    sql.push_str(" WHERE ");
+    append_q(&mut sql, d, "state");
+    sql.push_str(" = ?");
+    var params = ArrayList<SqlParam>.new();
+    params.push(SqlParam.of_text(state));
+    if let q = queue_filter {
+        sql.push_str(" AND ");
+        append_q(&mut sql, d, "queue");
+        sql.push_str(" = ?");
+        params.push(SqlParam.of_text(q));
+    }
+    let row_opt = match warp::query_opt<CountRow, Tx>(tx, sql.view(), params.as_slice()) {
+        ok(r) => move r,
+        err(e) => { return err(SpoolError.from_sql(move e)); },
+    };
+    if let r = row_opt {
+        return ok(if (r.cnt < 0) { 0 as u64 } else { r.cnt as u64 });
+    }
+    return ok(0);
+}
+
+/// Returns queue statistics (optionally filtered by `queue`).
+pub fn SqlSpoolStore.stats(self: &Self, queue_filter: StringView?): QueueStats fails SpoolError {
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    let dt = self.dlq_table.view();
+    let st = self.schedules_table.view();
+
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<QueueStats, SpoolError> {
+            let pending = try tx_count_jobs_state(tx, d, jt, "pending", queue_filter);
+            let running = try tx_count_jobs_state(tx, d, jt, "running", queue_filter);
+            let completed = try tx_count_jobs_state(tx, d, jt, "completed", queue_filter);
+            let dead = try tx_count_jobs_state(tx, d, jt, "dead", queue_filter);
+            let cancelled = try tx_count_jobs_state(tx, d, jt, "cancelled", queue_filter);
+
+            var dlq_sql = String.from("SELECT COUNT(*) AS ");
+            append_q(&mut dlq_sql, d, "cnt");
+            dlq_sql.push_str(" FROM ");
+            append_q(&mut dlq_sql, d, dt);
+            dlq_sql.push_str(" WHERE ");
+            append_q(&mut dlq_sql, d, "replayed_at_ms");
+            dlq_sql.push_str(" IS NULL");
+            var dlq_params = ArrayList<SqlParam>.new();
+            if let q = queue_filter {
+                dlq_sql.push_str(" AND ");
+                append_q(&mut dlq_sql, d, "queue");
+                dlq_sql.push_str(" = ?");
+                dlq_params.push(SqlParam.of_text(q));
+            }
+            let dlq_row = match warp::query_opt<CountRow, Tx>(tx, dlq_sql.view(), dlq_params.as_slice()) {
+                ok(r) => move r,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            var dlq_cnt: u64 = 0;
+            if let r = dlq_row {
+                if (r.cnt > 0) {
+                    dlq_cnt = r.cnt as u64;
+                }
+            }
+
+            var sch_sql = String.from("SELECT COUNT(*) AS ");
+            append_q(&mut sch_sql, d, "cnt");
+            sch_sql.push_str(" FROM ");
+            append_q(&mut sch_sql, d, st);
+            sch_sql.push_str(" WHERE ");
+            append_q(&mut sch_sql, d, "enabled");
+            sch_sql.push_str(" = 1");
+            var sch_params = ArrayList<SqlParam>.new();
+            if let q = queue_filter {
+                sch_sql.push_str(" AND ");
+                append_q(&mut sch_sql, d, "queue");
+                sch_sql.push_str(" = ?");
+                sch_params.push(SqlParam.of_text(q));
+            }
+            let sch_row = match warp::query_opt<CountRow, Tx>(tx, sch_sql.view(), sch_params.as_slice()) {
+                ok(r) => move r,
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            };
+            var sch_cnt: u64 = 0;
+            if let r = sch_row {
+                if (r.cnt > 0) {
+                    sch_cnt = r.cnt as u64;
+                }
+            }
+
+            return ok(QueueStats {
+                pending: pending,
+                running: running,
+                completed: completed,
+                dead: dead,
+                cancelled: cancelled,
+                dead_letters_unreplayed: dlq_cnt,
+                active_schedules: sch_cnt,
+            });
+        }
+    );
+}
+
+/// Deletes `completed` and `cancelled` jobs whose `updated_at_ms <= older_than_ms`.
+pub fn SqlSpoolStore.purge_finished(self: &Self, older_than_ms: i64): u64 fails SpoolError {
+    let d = self.sql_dialect;
+    let jt = self.jobs_table.view();
+    return self.run_tx(
+        fn(tx: &mut Tx): Result<u64, SpoolError> {
+            var sql = String.from("DELETE FROM ");
+            append_q(&mut sql, d, jt);
+            sql.push_str(" WHERE ");
+            append_q(&mut sql, d, "state");
+            sql.push_str(" IN ('completed', 'cancelled') AND ");
+            append_q(&mut sql, d, "updated_at_ms");
+            sql.push_str(" <= ?");
+            let params: SqlParam[1] = [SqlParam.of_i64(older_than_ms)];
+            match warp::exec(tx, sql.view(), &params[..]) {
+                ok(n) => { return ok(n); },
+                err(e) => { return err(SpoolError.from_sql(move e)); },
+            }
+        }
+    );
+}

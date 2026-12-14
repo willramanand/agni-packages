@@ -1,0 +1,1222 @@
+/// Terminal UI cell grid (`Buffer`), minimal ANSI diff renderer, and widgets (`Panel`, `Table`,
+/// `ProgressBar`, `Spinner`, `SelectList`) with `NO_COLOR` fallback over `std::term`.
+module tui;
+
+import std::collection::array_list::ArrayList;
+import std::io::buffered::ByteWriter;
+import std::io::error::IoError;
+import std::io::stream::Write;
+import std::io::stream::write_all;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+import std::string::view::Text;
+import std::term::ansi;
+import std::term::style::Color;
+import std::term::style::Style;
+import std::term::tty;
+
+/// Returns `true` if ANSI styling should be enabled on stdout (respects `NO_COLOR`, `FORCE_COLOR`, `TERM`, TTY).
+pub fn should_color(): bool {
+    return tty::should_color(.stdout);
+}
+
+/// Evaluates color policy from explicit `NO_COLOR`, `FORCE_COLOR`, `TERM`, and `is_tty` inputs.
+pub fn should_color_with(
+    no_color: StringView?,
+    force_color: StringView?,
+    term_env: StringView?,
+    is_tty: bool
+): bool {
+    return tty::should_color_with(no_color, force_color, term_env, is_tty);
+}
+
+fn push_u64_dec(out: &mut String, value: u64) {
+    if (value == 0) {
+        out.push_byte(b'0');
+        return;
+    }
+    var tmp: u8[24] = [0; 24];
+    var n: usize = 0;
+    var v = value;
+    while (v > 0) {
+        tmp[n] = ((v % 10) as u8) + b'0';
+        v = v / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push_byte(tmp[n]);
+    }
+}
+
+fn scalar_count(s: StringView): usize {
+    let raw = s.bytes();
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len()) {
+        if ((raw[i] & 0xC0) != 0x80) {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+/// Rectangular cell region inside a `Buffer`.
+pub struct Rect impl Eq, Copy, Plain {
+    /// Zero-based left column.
+    pub x: u16;
+    /// Zero-based top row.
+    pub y: u16;
+    /// Width in columns.
+    pub width: u16;
+    /// Height in rows.
+    pub height: u16;
+}
+
+/// Equality check for `Rect`.
+pub fn Rect.Eq.eq(self: &Self, other: &Self): bool {
+    return self.x == other.x
+        && self.y == other.y
+        && self.width == other.width
+        && self.height == other.height;
+}
+
+/// Constructs a `Rect`.
+pub fn Rect.new(x: u16, y: u16, width: u16, height: u16): Self {
+    return Rect { x: x, y: y, width: width, height: height };
+}
+
+/// Right edge column (`x + width`, saturating).
+pub fn Rect.right(self: &Self): u16 {
+    let sum = (self.x as u32) + (self.width as u32);
+    return if (sum > 65535) { 65535 as u16 } else { sum as u16 };
+}
+
+/// Bottom edge row (`y + height`, saturating).
+pub fn Rect.bottom(self: &Self): u16 {
+    let sum = (self.y as u32) + (self.height as u32);
+    return if (sum > 65535) { 65535 as u16 } else { sum as u16 };
+}
+
+/// Returns an inset `Rect` shrunk by `margin` on every side (clamped saturatingly).
+pub fn Rect.inner(self: &Self, margin: u16): Self {
+    let twice = (margin as u32) * 2;
+    let w: u16 = if ((self.width as u32) <= twice) { 0 as u16 } else { ((self.width as u32) - twice) as u16 };
+    let h: u16 = if ((self.height as u32) <= twice) { 0 as u16 } else { ((self.height as u32) - twice) as u16 };
+    let x_sum = (self.x as u32) + (margin as u32);
+    let y_sum = (self.y as u32) + (margin as u32);
+    let nx: u16 = if (x_sum > 65535) { 65535 as u16 } else { x_sum as u16 };
+    let ny: u16 = if (y_sum > 65535) { 65535 as u16 } else { y_sum as u16 };
+    return Rect { x: nx, y: ny, width: w, height: h };
+}
+
+/// Single character cell and terminal `Style` in a `Buffer`.
+pub struct Cell impl Eq, Copy {
+    /// Unicode scalar character at this cell.
+    pub ch: char;
+    /// Terminal foreground/background/SGR attributes.
+    pub style: Style;
+}
+
+/// Equality check for `Cell`.
+pub fn Cell.Eq.eq(self: &Self, other: &Self): bool {
+    return self.ch == other.ch && self.style == other.style;
+}
+
+/// Constructs an empty space `Cell` with default style.
+pub fn Cell.blank(): Self {
+    return Cell { ch: ' ', style: Style.new() };
+}
+
+/// Two-dimensional terminal character grid with bounds clipping and minimal ANSI diff rendering.
+pub struct Buffer {
+    /// Grid width in columns.
+    pub width: u16;
+    /// Grid height in rows.
+    pub height: u16;
+    /// Row-major cells (`height * width`).
+    pub cells: ArrayList<Cell>;
+}
+
+/// Allocates a `Buffer` of `width` x `height` filled with blank spaces.
+pub fn Buffer.new(width: u16, height: u16): Self {
+    let total = (width as usize) * (height as usize);
+    var cells = ArrayList<Cell>.with_capacity(total);
+    var i: usize = 0;
+    while (i < total) {
+        cells.push(Cell.blank());
+        i += 1;
+    }
+    return Buffer { width: width, height: height, cells: move cells };
+}
+
+/// Clones this `Buffer`.
+pub fn Buffer.clone(self: &Self): Self {
+    var out = ArrayList<Cell>.with_capacity(self.cells.len());
+    var i: usize = 0;
+    while (i < self.cells.len()) {
+        out.push(self.cells[i]);
+        i += 1;
+    }
+    return Buffer { width: self.width, height: self.height, cells: move out };
+}
+
+/// Resets all cells in `self` to blank spaces.
+pub fn Buffer.clear(self: &mut Self) {
+    var i: usize = 0;
+    while (i < self.cells.len()) {
+        self.cells[i] = Cell.blank();
+        i += 1;
+    }
+}
+
+/// Returns the `Cell` at `(x, y)`, or `null` if out of bounds.
+pub fn Buffer.get(self: &Self, x: u16, y: u16): Cell? {
+    if (x >= self.width || y >= self.height) {
+        return null;
+    }
+    return self.cells[(y as usize) * (self.width as usize) + (x as usize)];
+}
+
+/// Writes `ch` with `style` at `(x, y)` (safe no-op if out of bounds).
+pub fn Buffer.set(self: &mut Self, x: u16, y: u16, ch: char, style: Style) {
+    if (x >= self.width || y >= self.height) {
+        return;
+    }
+    let idx = (y as usize) * (self.width as usize) + (x as usize);
+    self.cells[idx] = Cell { ch: ch, style: style };
+}
+
+/// Writes UTF-8 scalars from `text` starting at `(x, y)`, clipped at `max_x` (and buffer `width`).
+pub fn Buffer.set_str_clipped<ref T: Text>(
+    self: &mut Self,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    text: T,
+    style: Style
+) {
+    if (y >= self.height || x >= self.width || x >= max_x) {
+        return;
+    }
+    let limit = if (max_x < self.width) { max_x } else { self.width };
+    let bytes = text.view().bytes();
+    var bi: usize = 0;
+    var cx = x;
+    while (bi < bytes.len() && cx < limit) {
+        if let dec = utf8::decode_next(bytes, bi) {
+            if (dec.scalar == '\n' || dec.scalar == '\r') {
+                break;
+            }
+            self.set(cx, y, dec.scalar, style);
+            cx += 1;
+            bi += dec.length;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Writes UTF-8 scalars from `text` starting at `(x, y)`, clipped at buffer width.
+pub fn Buffer.set_str<ref T: Text>(
+    self: &mut Self,
+    x: u16,
+    y: u16,
+    text: T,
+    style: Style
+) {
+    self.set_str_clipped(x, y, self.width, text.view(), style);
+}
+
+/// Fills `rect` (clipped to buffer bounds) with `ch` and `style`.
+pub fn Buffer.fill(self: &mut Self, rect: Rect, ch: char, style: Style) {
+    let x0 = if (rect.x < self.width) { rect.x } else { self.width };
+    let y0 = if (rect.y < self.height) { rect.y } else { self.height };
+    let r = rect.right();
+    let b = rect.bottom();
+    let x1 = if (r < self.width) { r } else { self.width };
+    let y1 = if (b < self.height) { b } else { self.height };
+    var y = y0;
+    while (y < y1) {
+        var x = x0;
+        while (x < x1) {
+            self.set(x, y, ch, style);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn write_char_utf8<ref W: Write>(w: &mut W, ch: char) fails IoError {
+    var buf: u8[4] = [0; 4];
+    let n = utf8::encode(ch, &mut buf[..]);
+    return write_all(w, buf[0..n]);
+}
+
+/// Renders the entire grid as plain lines separated by `'\n'` (no ANSI escape sequences).
+pub fn Buffer.to_plain_string(self: &Self): String {
+    var sink = ByteWriter.new();
+    var y: u16 = 0;
+    while (y < self.height) {
+        if (y > 0) {
+            var nl: u8[1] = [b'\n'];
+            discard write_all(&mut sink, nl[..]);
+        }
+        var x: u16 = 0;
+        while (x < self.width) {
+            let cell = self.cells[(y as usize) * (self.width as usize) + (x as usize)];
+            discard write_char_utf8(&mut sink, cell.ch);
+            x += 1;
+        }
+        y += 1;
+    }
+    return match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => move s,
+        err(_) => String.new(),
+    };
+}
+
+/// Renders only cells that changed between `prev` and `self` using minimal cursor moves and SGR codes.
+pub fn Buffer.render_diff_to<ref W: Write>(
+    self: &Self,
+    prev: &Buffer,
+    out: &mut W,
+    colored: bool
+) fails IoError {
+    let same_dims = prev.width == self.width && prev.height == self.height;
+    var active_style = Style.new();
+    var cursor_x: i32 = -1;
+    var cursor_y: i32 = -1;
+
+    var y: u16 = 0;
+    while (y < self.height) {
+        var x: u16 = 0;
+        while (x < self.width) {
+            let idx = (y as usize) * (self.width as usize) + (x as usize);
+            let cell = self.cells[idx];
+            var changed = !same_dims;
+            if (!changed) {
+                changed = cell != prev.cells[idx];
+            }
+            if (changed) {
+                if (cursor_x != (x as i32) || cursor_y != (y as i32)) {
+                    try ansi::write_cursor_to(out, x + 1, y + 1);
+                }
+                if (colored) {
+                    if (cell.style != active_style) {
+                        if (!active_style.is_empty()) {
+                            try ansi::write_reset(out);
+                        }
+                        if (!cell.style.is_empty()) {
+                            try cell.style.write_prefix(out);
+                        }
+                        active_style = cell.style;
+                    }
+                }
+                try write_char_utf8(out, cell.ch);
+                cursor_x = (x as i32) + 1;
+                cursor_y = y as i32;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+
+    if (colored && !active_style.is_empty()) {
+        try ansi::write_reset(out);
+    }
+    return ok();
+}
+
+/// Renders minimal ANSI diff between `prev` and `self` into an owned `String`.
+pub fn Buffer.diff_to_string(self: &Self, prev: &Buffer, colored: bool): String {
+    var sink = ByteWriter.new();
+    discard self.render_diff_to(prev, &mut sink, colored);
+    return match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => move s,
+        err(_) => String.new(),
+    };
+}
+
+/// Box border character styles for `Panel` and `Table`.
+pub enum BorderStyle: u8 impl Eq, Copy {
+    none = 0,
+    single = 1,
+    double = 2,
+    rounded = 3,
+    ascii = 4,
+}
+
+/// Equality check for `BorderStyle`.
+pub fn BorderStyle.Eq.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Horizontal text alignment within `Table` columns.
+pub enum Alignment: u8 impl Eq, Copy {
+    left = 0,
+    center = 1,
+    right = 2,
+}
+
+/// Equality check for `Alignment`.
+pub fn Alignment.Eq.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+struct BorderChars {
+    tl: char;
+    tr: char;
+    bl: char;
+    br: char;
+    h: char;
+    v: char;
+    t_top: char;
+    t_bot: char;
+    t_left: char;
+    t_right: char;
+    cross: char;
+}
+
+fn border_chars(bs: BorderStyle): BorderChars {
+    return match bs {
+        .none => BorderChars {
+            tl: ' ', tr: ' ', bl: ' ', br: ' ', h: ' ', v: ' ',
+            t_top: ' ', t_bot: ' ', t_left: ' ', t_right: ' ', cross: ' ',
+        },
+        .single => BorderChars {
+            tl: '┌', tr: '┐', bl: '└', br: '┘', h: '─', v: '│',
+            t_top: '┬', t_bot: '┴', t_left: '├', t_right: '┤', cross: '┼',
+        },
+        .double => BorderChars {
+            tl: '╔', tr: '╗', bl: '╚', br: '╝', h: '═', v: '║',
+            t_top: '╦', t_bot: '╩', t_left: '╠', t_right: '╣', cross: '╬',
+        },
+        .rounded => BorderChars {
+            tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│',
+            t_top: '┬', t_bot: '┴', t_left: '├', t_right: '┤', cross: '┼',
+        },
+        .ascii => BorderChars {
+            tl: '+', tr: '+', bl: '+', br: '+', h: '-', v: '|',
+            t_top: '+', t_bot: '+', t_left: '+', t_right: '+', cross: '+',
+        },
+    };
+}
+
+/// Bordered box widget with optional title and inner padding.
+pub struct Panel {
+    /// Optional title drawn into the top border.
+    pub title: String;
+    /// Border drawing style (`single`, `double`, `rounded`, `ascii`, `none`).
+    pub border: BorderStyle;
+    /// Style applied to border glyphs.
+    pub border_style: Style;
+    /// Style applied to the title text.
+    pub title_style: Style;
+}
+
+/// Creates a `Panel` with `single` border and no title.
+pub fn Panel.new(): Self {
+    return Panel {
+        title: String.new(),
+        border: .single,
+        border_style: Style.new(),
+        title_style: Style.new().bold(),
+    };
+}
+
+/// Sets the panel title.
+pub fn Panel.with_title<ref T: Text>(self: Self, title: T): Self {
+    var next = move self;
+    next.title = String.from(title.view());
+    return move next;
+}
+
+/// Sets the border style.
+pub fn Panel.with_border(self: Self, border: BorderStyle): Self {
+    var next = move self;
+    next.border = border;
+    return move next;
+}
+
+/// Sets border SGR style.
+pub fn Panel.with_border_style(self: Self, style: Style): Self {
+    var next = move self;
+    next.border_style = style;
+    return move next;
+}
+
+/// Sets title SGR style.
+pub fn Panel.with_title_style(self: Self, style: Style): Self {
+    var next = move self;
+    next.title_style = style;
+    return move next;
+}
+
+/// Returns the inner content `Rect` inside this panel's border.
+pub fn Panel.inner_rect(self: &Self, area: Rect): Rect {
+    if (self.border == .none) {
+        return area;
+    }
+    return area.inner(1);
+}
+
+/// Renders the panel border and title into `buf` bounded by `area`.
+pub fn Panel.render(self: &Self, buf: &mut Buffer, area: Rect) {
+    if (area.width == 0 || area.height == 0 || self.border == .none) {
+        return;
+    }
+    let ch = border_chars(self.border);
+    let x0 = area.x;
+    let y0 = area.y;
+    let x1_u32 = (area.x as u32) + (area.width as u32) - 1;
+    let y1_u32 = (area.y as u32) + (area.height as u32) - 1;
+    let x1: u16 = if (x1_u32 > 65535) { 65535 as u16 } else { x1_u32 as u16 };
+    let y1: u16 = if (y1_u32 > 65535) { 65535 as u16 } else { y1_u32 as u16 };
+
+    buf.set(x0, y0, ch.tl, self.border_style);
+    if (area.width > 1 && x1_u32 <= 65535) {
+        buf.set(x1, y0, ch.tr, self.border_style);
+    }
+    if (area.height > 1 && y1_u32 <= 65535) {
+        buf.set(x0, y1, ch.bl, self.border_style);
+        if (area.width > 1 && x1_u32 <= 65535) {
+            buf.set(x1, y1, ch.br, self.border_style);
+        }
+    }
+
+    var x = (x0 as u32) + 1;
+    while (x < x1_u32 && x <= 65535) {
+        buf.set(x as u16, y0, ch.h, self.border_style);
+        if (area.height > 1 && y1_u32 <= 65535) {
+            buf.set(x as u16, y1, ch.h, self.border_style);
+        }
+        x += 1;
+    }
+
+    var y = (y0 as u32) + 1;
+    while (y < y1_u32 && y <= 65535) {
+        buf.set(x0, y as u16, ch.v, self.border_style);
+        if (area.width > 1 && x1_u32 <= 65535) {
+            buf.set(x1, y as u16, ch.v, self.border_style);
+        }
+        y += 1;
+    }
+
+    if (!self.title.is_empty() && area.width > 4 && x1_u32 > 0) {
+        let max_title_u32: u32 = if (x1_u32 - 1 > 65535) { 65535 } else { x1_u32 - 1 };
+        let start_u32 = (x0 as u32) + 1;
+        if (start_u32 + 1 <= 65535) {
+            buf.set(start_u32 as u16, y0, ' ', self.title_style);
+            buf.set_str_clipped(
+                (start_u32 + 1) as u16,
+                y0,
+                max_title_u32 as u16,
+                self.title.view(),
+                self.title_style
+            );
+            let tlen = scalar_count(self.title.view());
+            let after = (x0 as usize) + 2 + tlen;
+            if (after < (x1_u32 as usize) && after <= 65535) {
+                buf.set(after as u16, y0, ' ', self.title_style);
+            }
+        }
+    }
+}
+
+/// Structured table widget with column alignment, optional borders, and row selection.
+pub struct Table {
+    /// Column header titles.
+    pub headers: ArrayList<String>;
+    /// Table data rows.
+    pub rows: ArrayList<ArrayList<String>>;
+    /// Optional per-column alignments (defaults to `.left`).
+    pub alignments: ArrayList<Alignment>;
+    /// Border style (`single`, `double`, `rounded`, `ascii`, `none`).
+    pub border: BorderStyle;
+    /// Style for header cells.
+    pub header_style: Style;
+    /// Style for normal data cells.
+    pub row_style: Style;
+    /// Optional selected row index.
+    pub selected_row: usize?;
+    /// Style for the selected row.
+    pub selected_style: Style;
+}
+
+/// Creates an empty `Table` with headers.
+pub fn Table.new(headers: Slice<StringView>): Self {
+    var h = ArrayList<String>.with_capacity(headers.len());
+    var i: usize = 0;
+    while (i < headers.len()) {
+        h.push(String.from(headers[i]));
+        i += 1;
+    }
+    return Table {
+        headers: move h,
+        rows: ArrayList<ArrayList<String>>.new(),
+        alignments: ArrayList<Alignment>.new(),
+        border: .single,
+        header_style: Style.new().bold(),
+        row_style: Style.new(),
+        selected_row: null,
+        selected_style: Style.new().reverse(),
+    };
+}
+
+/// Appends a row of cell strings.
+pub fn Table.add_row(self: &mut Self, cells: Slice<StringView>) {
+    var r = ArrayList<String>.with_capacity(cells.len());
+    var i: usize = 0;
+    while (i < cells.len()) {
+        r.push(String.from(cells[i]));
+        i += 1;
+    }
+    self.rows.push(move r);
+}
+
+/// Sets per-column alignments.
+pub fn Table.with_alignments(self: Self, aligns: Slice<Alignment>): Self {
+    var next = move self;
+    next.alignments.clear();
+    var i: usize = 0;
+    while (i < aligns.len()) {
+        next.alignments.push(aligns[i]);
+        i += 1;
+    }
+    return move next;
+}
+
+/// Sets border style.
+pub fn Table.with_border(self: Self, border: BorderStyle): Self {
+    var next = move self;
+    next.border = border;
+    return move next;
+}
+
+/// Selects row `idx` (or `null` to clear).
+pub fn Table.with_selected_row(self: Self, idx: usize?): Self {
+    var next = move self;
+    next.selected_row = idx;
+    return move next;
+}
+
+fn draw_aligned_cell(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    col_w: u16,
+    limit_x: u16,
+    text: StringView,
+    align: Alignment,
+    style: Style
+) {
+    if (col_w == 0 || x >= limit_x) {
+        return;
+    }
+    let avail = if ((x as usize) + (col_w as usize) <= (limit_x as usize)) {
+        col_w
+    } else {
+        (limit_x - x)
+    };
+    if (avail == 0) {
+        return;
+    }
+    let tlen = scalar_count(text);
+    var start_x = x;
+    if (tlen < (avail as usize)) {
+        let slack = (avail as usize) - tlen;
+        if (align == .right) {
+            start_x = ((x as usize) + slack) as u16;
+        } else if (align == .center) {
+            start_x = ((x as usize) + (slack / 2)) as u16;
+        }
+    }
+    buf.set_str_clipped(start_x, y, x + avail, text, style);
+}
+
+/// Renders this `Table` into `buf` within `area`, clipping cleanly if dimensions are constrained.
+pub fn Table.render(self: &Self, buf: &mut Buffer, area: Rect) {
+    if (area.width == 0 || area.height == 0) {
+        return;
+    }
+    var ncols = self.headers.len();
+    var ri: usize = 0;
+    while (ri < self.rows.len()) {
+        if (self.rows[ri].len() > ncols) {
+            ncols = self.rows[ri].len();
+        }
+        ri += 1;
+    }
+    if (ncols == 0) {
+        return;
+    }
+
+    var widths = ArrayList<u16>.with_capacity(ncols);
+    var ci: usize = 0;
+    while (ci < ncols) {
+        var w: usize = 1;
+        if (ci < self.headers.len()) {
+            let hl = scalar_count(self.headers[ci].view());
+            if (hl > w) { w = hl; }
+        }
+        ri = 0;
+        while (ri < self.rows.len()) {
+            if (ci < self.rows[ri].len()) {
+                let cl = scalar_count(self.rows[ri][ci].view());
+                if (cl > w) { w = cl; }
+            }
+            ri += 1;
+        }
+        widths.push(if (w > 65535) { 65535 as u16 } else { w as u16 });
+        ci += 1;
+    }
+
+    let bordered = self.border != .none;
+    let bc = border_chars(self.border);
+
+    // Shrink widest columns proportionally if total exceeds area.width.
+    let overhead: usize = if (bordered) {
+        ncols * 3 + 1
+    } else if (ncols > 1) {
+        ncols - 1
+    } else {
+        0
+    };
+    let avail_for_cols: usize = if ((area.width as usize) > overhead) {
+        (area.width as usize) - overhead
+    } else {
+        0
+    };
+    var sum_w: usize = 0;
+    ci = 0;
+    while (ci < ncols) {
+        sum_w += widths[ci] as usize;
+        ci += 1;
+    }
+    while (sum_w > avail_for_cols && sum_w > 0) {
+        var max_i: usize = 0;
+        ci = 1;
+        while (ci < ncols) {
+            if (widths[ci] > widths[max_i]) {
+                max_i = ci;
+            }
+            ci += 1;
+        }
+        if (widths[max_i] <= 1) {
+            break;
+        }
+        widths[max_i] -= 1;
+        sum_w -= 1;
+    }
+
+    let max_x = area.right();
+    let max_y = area.bottom();
+    var cy = area.y;
+
+    // Top border
+    if (bordered && cy < max_y) {
+        var cx = area.x;
+        buf.set(cx, cy, bc.tl, self.row_style);
+        cx += 1;
+        ci = 0;
+        while (ci < ncols && cx < max_x) {
+            let span = (widths[ci] as usize) + 2;
+            var k: usize = 0;
+            while (k < span && cx < max_x) {
+                buf.set(cx, cy, bc.h, self.row_style);
+                cx += 1;
+                k += 1;
+            }
+            if (cx < max_x) {
+                buf.set(cx, cy, if (ci + 1 < ncols) { bc.t_top } else { bc.tr }, self.row_style);
+                cx += 1;
+            }
+            ci += 1;
+        }
+        cy += 1;
+    }
+
+    // Header row
+    if (!self.headers.is_empty() && cy < max_y) {
+        var cx = area.x;
+        if (bordered) {
+            buf.set(cx, cy, bc.v, self.row_style);
+            cx += 1;
+        }
+        ci = 0;
+        while (ci < ncols && cx < max_x) {
+            if (bordered) {
+                buf.set(cx, cy, ' ', self.header_style);
+                cx += 1;
+            }
+            let txt = if (ci < self.headers.len()) { self.headers[ci].view() } else { "" };
+            let align = if (ci < self.alignments.len()) { self.alignments[ci] } else { Alignment.left };
+            draw_aligned_cell(buf, cx, cy, widths[ci], max_x, txt, align, self.header_style);
+            let next_cx_h = (cx as usize) + (widths[ci] as usize);
+            if (next_cx_h >= (max_x as usize) || next_cx_h > 65535) {
+                break;
+            }
+            cx = next_cx_h as u16;
+            if (bordered && cx < max_x) {
+                buf.set(cx, cy, ' ', self.header_style);
+                cx += 1;
+                if (cx < max_x) {
+                    buf.set(cx, cy, bc.v, self.row_style);
+                    cx += 1;
+                }
+            } else if (!bordered && ci + 1 < ncols && cx < max_x) {
+                buf.set(cx, cy, ' ', self.row_style);
+                cx += 1;
+            }
+            ci += 1;
+        }
+        cy += 1;
+
+        // Header separator
+        if (bordered && cy < max_y) {
+            cx = area.x;
+            buf.set(cx, cy, bc.t_left, self.row_style);
+            cx += 1;
+            ci = 0;
+            while (ci < ncols && cx < max_x) {
+                let span = (widths[ci] as usize) + 2;
+                var k: usize = 0;
+                while (k < span && cx < max_x) {
+                    buf.set(cx, cy, bc.h, self.row_style);
+                    cx += 1;
+                    k += 1;
+                }
+                if (cx < max_x) {
+                    buf.set(cx, cy, if (ci + 1 < ncols) { bc.cross } else { bc.t_right }, self.row_style);
+                    cx += 1;
+                }
+                ci += 1;
+            }
+            cy += 1;
+        }
+    }
+
+    // Data rows
+    ri = 0;
+    let body_end_y = if (bordered && max_y > area.y) { max_y - 1 } else { max_y };
+    while (ri < self.rows.len() && cy < body_end_y) {
+        var r_style = self.row_style;
+        if let sel = self.selected_row {
+            if (sel == ri) {
+                r_style = self.selected_style;
+            }
+        }
+        var cx = area.x;
+        if (bordered) {
+            buf.set(cx, cy, bc.v, self.row_style);
+            cx += 1;
+        }
+        ci = 0;
+        while (ci < ncols && cx < max_x) {
+            if (bordered) {
+                buf.set(cx, cy, ' ', r_style);
+                cx += 1;
+            }
+            let txt = if (ci < self.rows[ri].len()) { self.rows[ri][ci].view() } else { "" };
+            let align = if (ci < self.alignments.len()) { self.alignments[ci] } else { Alignment.left };
+            draw_aligned_cell(buf, cx, cy, widths[ci], max_x, txt, align, r_style);
+            let next_cx_r = (cx as usize) + (widths[ci] as usize);
+            if (next_cx_r >= (max_x as usize) || next_cx_r > 65535) {
+                break;
+            }
+            cx = next_cx_r as u16;
+            if (bordered && cx < max_x) {
+                buf.set(cx, cy, ' ', r_style);
+                cx += 1;
+                if (cx < max_x) {
+                    buf.set(cx, cy, bc.v, self.row_style);
+                    cx += 1;
+                }
+            } else if (!bordered && ci + 1 < ncols && cx < max_x) {
+                buf.set(cx, cy, ' ', self.row_style);
+                cx += 1;
+            }
+            ci += 1;
+        }
+        cy += 1;
+        ri += 1;
+    }
+
+    // Bottom border
+    if (bordered && cy < max_y) {
+        var cx = area.x;
+        buf.set(cx, cy, bc.bl, self.row_style);
+        cx += 1;
+        ci = 0;
+        while (ci < ncols && cx < max_x) {
+            let span = (widths[ci] as usize) + 2;
+            var k: usize = 0;
+            while (k < span && cx < max_x) {
+                buf.set(cx, cy, bc.h, self.row_style);
+                cx += 1;
+                k += 1;
+            }
+            if (cx < max_x) {
+                buf.set(cx, cy, if (ci + 1 < ncols) { bc.t_bot } else { bc.br }, self.row_style);
+                cx += 1;
+            }
+            ci += 1;
+        }
+    }
+}
+
+/// Progress bar widget (`[████░░░] 50%`) renderable to a `Buffer` or a single-line `String`.
+pub struct ProgressBar {
+    /// Total work units.
+    pub total: u64;
+    /// Completed work units (clamped to `total` during rendering).
+    pub current: u64;
+    /// Optional prefix label.
+    pub label: String;
+    /// Filled bar glyph (default `'█'`).
+    pub fill_char: char;
+    /// Remaining bar glyph (default `'░'`).
+    pub empty_char: char;
+    /// Style for filled portion.
+    pub fill_style: Style;
+    /// Style for empty portion.
+    pub empty_style: Style;
+    /// Append percentage suffix (default `true`).
+    pub show_percent: bool;
+}
+
+/// Creates a `ProgressBar` with total `total`.
+pub fn ProgressBar.new(total: u64): Self {
+    return ProgressBar {
+        total: total,
+        current: 0,
+        label: String.new(),
+        fill_char: '█',
+        empty_char: '░',
+        fill_style: Style.new().fg(Color.green),
+        empty_style: Style.new().dim(),
+        show_percent: true,
+    };
+}
+
+/// Sets prefix label.
+pub fn ProgressBar.with_label<ref L: Text>(self: Self, label: L): Self {
+    var next = move self;
+    next.label = String.from(label.view());
+    return move next;
+}
+
+/// Sets custom fill and empty characters (for example `'#'` and `'-'` for ASCII).
+pub fn ProgressBar.with_chars(self: Self, fill_ch: char, empty_ch: char): Self {
+    var next = move self;
+    next.fill_char = fill_ch;
+    next.empty_char = empty_ch;
+    return move next;
+}
+
+/// Updates current progress value.
+pub fn ProgressBar.set_progress(self: &mut Self, current: u64) {
+    self.current = if (current > self.total) { self.total } else { current };
+}
+
+/// Advances current progress by `delta` (clamped to `total`).
+pub fn ProgressBar.advance(self: &mut Self, delta: u64) {
+    let rem = if (self.total > self.current) { self.total - self.current } else { 0 };
+    self.current += if (delta < rem) { delta } else { rem };
+}
+
+/// Returns completion percentage `0..=100` without `u64` multiplication overflow.
+pub fn ProgressBar.percent(self: &Self): u64 {
+    if (self.total == 0) {
+        return 100;
+    }
+    let clamped = if (self.current > self.total) { self.total } else { self.current };
+    if (clamped == self.total) {
+        return 100;
+    }
+    if (clamped <= 184467440737095516) {
+        return (clamped * 100) / self.total;
+    }
+    let scaled_t = self.total / 100;
+    if (scaled_t == 0) {
+        return 100;
+    }
+    let p = clamped / scaled_t;
+    return if (p > 100) { 100 } else { p };
+}
+
+/// Renders the progress bar into `buf` along the top row of `area`.
+pub fn ProgressBar.render(self: &Self, buf: &mut Buffer, area: Rect) {
+    if (area.width == 0 || area.height == 0) {
+        return;
+    }
+    let max_x = area.right();
+    var cx = area.x;
+    let y = area.y;
+
+    if (!self.label.is_empty()) {
+        buf.set_str_clipped(cx, y, max_x, self.label.view(), Style.new().bold());
+        let l_cols = scalar_count(self.label.view());
+        let adv = (cx as usize) + l_cols + 1;
+        if (adv >= (max_x as usize)) {
+            return;
+        }
+        cx = adv as u16;
+    }
+
+    var pct_str = String.new();
+    if (self.show_percent) {
+        pct_str.push_byte(b' ');
+        push_u64_dec(&mut pct_str, self.percent());
+        pct_str.push_byte(b'%');
+    }
+    let suffix_cols = pct_str.len();
+    let rem_cols = (max_x as usize) - (cx as usize);
+    if (rem_cols < suffix_cols + 3) {
+        buf.set_str_clipped(cx, y, max_x, pct_str.view(), Style.new());
+        return;
+    }
+    let bar_inner = rem_cols - suffix_cols - 2;
+    let filled = ((bar_inner as u64) * self.percent()) / 100;
+
+    buf.set(cx, y, '[', Style.new());
+    cx += 1;
+    var i: usize = 0;
+    while (i < bar_inner && cx < max_x) {
+        if ((i as u64) < filled) {
+            buf.set(cx, y, self.fill_char, self.fill_style);
+        } else {
+            buf.set(cx, y, self.empty_char, self.empty_style);
+        }
+        cx += 1;
+        i += 1;
+    }
+    if (cx < max_x) {
+        buf.set(cx, y, ']', Style.new());
+        cx += 1;
+    }
+    if (!pct_str.is_empty() && cx < max_x) {
+        buf.set_str_clipped(cx, y, max_x, pct_str.view(), Style.new());
+    }
+}
+
+/// Renders a standalone single-line progress bar string of `width` columns
+/// (with inline SGR colors when `colored == true`, without cursor-positioning codes).
+pub fn ProgressBar.render_line(self: &Self, width: u16, colored: bool): String {
+    var b = Buffer.new(width, 1);
+    self.render(&mut b, Rect.new(0, 0, width, 1));
+    if (!colored) {
+        return b.to_plain_string();
+    }
+    var sink = ByteWriter.new();
+    var active_style = Style.new();
+    var x: u16 = 0;
+    while (x < b.width) {
+        let cell = b.cells[x as usize];
+        if (cell.style != active_style) {
+            if (!active_style.is_empty()) {
+                discard ansi::write_reset(&mut sink);
+            }
+            if (!cell.style.is_empty()) {
+                discard cell.style.write_prefix(&mut sink);
+            }
+            active_style = cell.style;
+        }
+        discard write_char_utf8(&mut sink, cell.ch);
+        x += 1;
+    }
+    if (!active_style.is_empty()) {
+        discard ansi::write_reset(&mut sink);
+    }
+    return match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => move s,
+        err(_) => String.new(),
+    };
+}
+
+/// Animated spinner widget (`⠋⠙⠹...` or ASCII `|/-\\`).
+pub struct Spinner {
+    /// Animation frames.
+    pub frames: ArrayList<String>;
+    /// Current frame index.
+    pub index: usize;
+    /// Optional status message.
+    pub label: String;
+    /// Style for the spinner glyph.
+    pub style: Style;
+}
+
+/// Creates a `Spinner` with Unicode Braille frames and `label`.
+pub fn Spinner.new<ref L: Text>(label: L): Self {
+    var f = ArrayList<String>.with_capacity(10);
+    f.push(String.from("⠋"));
+    f.push(String.from("⠙"));
+    f.push(String.from("⠹"));
+    f.push(String.from("⠸"));
+    f.push(String.from("⠼"));
+    f.push(String.from("⠴"));
+    f.push(String.from("⠦"));
+    f.push(String.from("⠧"));
+    f.push(String.from("⠇"));
+    f.push(String.from("⠏"));
+    return Spinner {
+        frames: move f,
+        index: 0,
+        label: String.from(label.view()),
+        style: Style.new().fg(Color.cyan).bold(),
+    };
+}
+
+/// Creates an ASCII-only `Spinner` (`|`, `/`, `-`, `\`).
+pub fn Spinner.ascii<ref L: Text>(label: L): Self {
+    var f = ArrayList<String>.with_capacity(4);
+    f.push(String.from("|"));
+    f.push(String.from("/"));
+    f.push(String.from("-"));
+    f.push(String.from("\\"));
+    return Spinner {
+        frames: move f,
+        index: 0,
+        label: String.from(label.view()),
+        style: Style.new().fg(Color.cyan).bold(),
+    };
+}
+
+/// Advances the spinner by one frame.
+pub fn Spinner.tick(self: &mut Self) {
+    if (!self.frames.is_empty()) {
+        self.index = (self.index + 1) % self.frames.len();
+    }
+}
+
+/// Returns the current spinner frame text.
+pub fn Spinner.current_frame(self: &Self): StringView {
+    if (self.frames.is_empty()) {
+        return "";
+    }
+    return self.frames[self.index % self.frames.len()].view();
+}
+
+/// Renders the spinner and label into `buf` along the top row of `area`.
+pub fn Spinner.render(self: &Self, buf: &mut Buffer, area: Rect) {
+    if (area.width == 0 || area.height == 0) {
+        return;
+    }
+    let frame = self.current_frame();
+    let max_x = area.right();
+    buf.set_str_clipped(area.x, area.y, max_x, frame, self.style);
+    if (!self.label.is_empty()) {
+        let fcols = scalar_count(frame);
+        let lx = (area.x as usize) + fcols + 1;
+        if (lx < (max_x as usize)) {
+            buf.set_str_clipped(lx as u16, area.y, max_x, self.label.view(), Style.new());
+        }
+    }
+}
+
+/// Interactive selectable list widget with viewport scrolling and cursor highlight.
+pub struct SelectList {
+    /// List item labels.
+    pub items: ArrayList<String>;
+    /// Currently highlighted item index.
+    pub selected: usize;
+    /// Top visible item index for scrolling.
+    pub scroll_offset: usize;
+    /// Prefix marker drawn next to the selected item (default `"> "`).
+    pub cursor: String;
+    /// Style for unselected items.
+    pub normal_style: Style;
+    /// Style for the selected item.
+    pub selected_style: Style;
+}
+
+/// Creates a `SelectList` populated with `items` (cursor initially at index 0).
+pub fn SelectList.new(items: Slice<StringView>): Self {
+    var owned = ArrayList<String>.with_capacity(items.len());
+    var i: usize = 0;
+    while (i < items.len()) {
+        owned.push(String.from(items[i]));
+        i += 1;
+    }
+    return SelectList {
+        items: move owned,
+        selected: 0,
+        scroll_offset: 0,
+        cursor: String.from("> "),
+        normal_style: Style.new(),
+        selected_style: Style.new().bold().fg(Color.cyan),
+    };
+}
+
+/// Moves selection down by one item (clamped to last item).
+pub fn SelectList.select_next(self: &mut Self) {
+    if (!self.items.is_empty() && self.selected + 1 < self.items.len()) {
+        self.selected += 1;
+    }
+}
+
+/// Moves selection up by one item (clamped to index 0).
+pub fn SelectList.select_prev(self: &mut Self) {
+    if (self.selected > 0) {
+        self.selected -= 1;
+    }
+}
+
+/// Moves selection to `idx` (clamped to valid range).
+pub fn SelectList.select_index(self: &mut Self, idx: usize) {
+    if (self.items.is_empty()) {
+        self.selected = 0;
+        return;
+    }
+    self.selected = if (idx >= self.items.len()) { self.items.len() - 1 } else { idx };
+}
+
+/// Returns the currently selected item string, or `null` if empty.
+pub fn SelectList.selected_item(self: &Self): StringView? {
+    if (self.items.is_empty()) {
+        return null;
+    }
+    let idx = if (self.selected >= self.items.len()) { self.items.len() - 1 } else { self.selected };
+    return self.items[idx].view();
+}
+
+/// Renders the list into `buf` within `area`, scrolling to keep `selected` visible.
+pub fn SelectList.render(self: &mut Self, buf: &mut Buffer, area: Rect) {
+    if (area.width == 0 || area.height == 0 || self.items.is_empty()) {
+        return;
+    }
+    if (self.selected >= self.items.len()) {
+        self.selected = self.items.len() - 1;
+    }
+    let vh = area.height as usize;
+    if (self.selected < self.scroll_offset) {
+        self.scroll_offset = self.selected;
+    } else if (self.selected >= self.scroll_offset + vh) {
+        self.scroll_offset = self.selected - vh + 1;
+    }
+
+    let c_cols = scalar_count(self.cursor.view());
+    let max_x = area.right();
+    var row: u16 = 0;
+    while (row < area.height) {
+        let item_idx = self.scroll_offset + (row as usize);
+        if (item_idx >= self.items.len()) {
+            break;
+        }
+        let y = area.y + row;
+        let is_sel = item_idx == self.selected;
+        let st = if (is_sel) { self.selected_style } else { self.normal_style };
+        if (is_sel) {
+            buf.set_str_clipped(area.x, y, max_x, self.cursor.view(), st);
+        }
+        let text_x = (area.x as usize) + c_cols;
+        if (text_x < (max_x as usize)) {
+            buf.set_str_clipped(text_x as u16, y, max_x, self.items[item_idx].view(), st);
+        }
+        row += 1;
+    }
+}

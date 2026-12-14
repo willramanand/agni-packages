@@ -1,0 +1,1143 @@
+/// RESP2 and RESP3 wire codec (streaming buffered decoder, command encoder, and safety limits).
+module resp;
+
+import std::collection::array_list::ArrayList;
+import std::ops::Eq;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+import std::string::float;
+import std::string::utf8;
+import std::string::view::Text;
+
+import error::RedisError;
+import error::RedisErrorKind;
+
+const READ_BUF_CAP: usize = 8192;
+const I64_MAX_U64: u64 = 9223372036854775807;
+const I64_MIN_ABS_U64: u64 = 9223372036854775808;
+
+/// Safety limits enforced by the RESP decoder before allocating buffers or collections.
+pub struct RespLimits impl Eq, Copy, Plain {
+    /// Maximum aggregate nesting depth (default `64`).
+    pub max_depth: usize;
+    /// Maximum single bulk string / error / verbatim payload bytes (default 64 MiB).
+    pub max_bulk_bytes: usize;
+    /// Maximum element count in a single array, map, set, or push frame (default `1_048_576`).
+    pub max_collection_len: usize;
+}
+
+/// Default `RespLimits` (`max_depth = 64`, `max_bulk_bytes = 64 MiB`, `max_collection_len = 1_048_576`).
+pub fn RespLimits.default(): RespLimits {
+    return RespLimits {
+        max_depth: 64,
+        max_bulk_bytes: 67108864,
+        max_collection_len: 1048576,
+    };
+}
+
+/// Key-value pair inside a RESP3 `%` map frame.
+pub struct RespPair impl Eq {
+    /// Map entry key.
+    pub key: RespValue;
+    /// Map entry value.
+    pub value: RespValue;
+}
+
+/// Clones a `RespPair`.
+pub fn RespPair.clone(self: &Self): RespPair {
+    return RespPair {
+        key: self.key.clone(),
+        value: self.value.clone(),
+    };
+}
+
+/// Equality check for `RespPair`.
+pub fn RespPair.eq(self: &Self, other: &Self): bool {
+    return self.key == other.key && self.value == other.value;
+}
+
+/// Unified RESP2 / RESP3 wire value representation.
+pub enum RespValue impl Eq {
+    /// RESP2/RESP3 `+` simple string.
+    simple_string { pub text: String },
+    /// RESP2 `-` simple error or RESP3 `!` blob error.
+    error { pub code: String, pub message: String },
+    /// RESP2/RESP3 `:` signed 64-bit integer.
+    integer { pub value: i64 },
+    /// Binary-safe RESP2/RESP3 `$` bulk string.
+    bulk_string { pub bytes: ArrayList<u8> },
+    /// Null (`$-1`, `*-1`, or RESP3 `_`).
+    null_val,
+    /// RESP2/RESP3 `*` array.
+    array { pub items: ArrayList<RespValue> },
+    /// RESP3 `#t` / `#f` boolean.
+    boolean { pub value: bool },
+    /// RESP3 `,` IEEE-754 double.
+    double { pub value: f64 },
+    /// RESP3 `(` arbitrary-precision big number digits.
+    big_number { pub digits: String },
+    /// RESP3 `=` verbatim string (`format` is 3 bytes e.g. `"txt"`).
+    verbatim { pub format: String, pub data: ArrayList<u8> },
+    /// RESP3 `%` ordered map entries.
+    map { pub entries: ArrayList<RespPair> },
+    /// RESP3 `~` set elements.
+    set { pub items: ArrayList<RespValue> },
+    /// RESP3 `>` out-of-band push frame (e.g. Pub/Sub).
+    push { pub items: ArrayList<RespValue> },
+}
+
+fn clone_bytes(src: &ArrayList<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>.with_capacity(src.len());
+    out.extend_from_slice(src.as_slice());
+    return move out;
+}
+
+fn clone_list(src: &ArrayList<RespValue>): ArrayList<RespValue> {
+    var out = ArrayList<RespValue>.with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i].clone());
+        i += 1;
+    }
+    return move out;
+}
+
+fn clone_pairs(src: &ArrayList<RespPair>): ArrayList<RespPair> {
+    var out = ArrayList<RespPair>.with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i].clone());
+        i += 1;
+    }
+    return move out;
+}
+
+/// Deep-clones a `RespValue`.
+pub fn RespValue.clone(self: &Self): RespValue {
+    return match self {
+        .simple_string { text } => RespValue.simple_string { text: String.from(text.view()) },
+        .error { code, message } => RespValue.error {
+            code: String.from(code.view()),
+            message: String.from(message.view()),
+        },
+        .integer { value } => RespValue.integer { value: *value },
+        .bulk_string { bytes } => RespValue.bulk_string { bytes: clone_bytes(bytes) },
+        .null_val => RespValue.null_val,
+        .array { items } => RespValue.array { items: clone_list(items) },
+        .boolean { value } => RespValue.boolean { value: *value },
+        .double { value } => RespValue.double { value: *value },
+        .big_number { digits } => RespValue.big_number { digits: String.from(digits.view()) },
+        .verbatim { format, data } => RespValue.verbatim {
+            format: String.from(format.view()),
+            data: clone_bytes(data),
+        },
+        .map { entries } => RespValue.map { entries: clone_pairs(entries) },
+        .set { items } => RespValue.set { items: clone_list(items) },
+        .push { items } => RespValue.push { items: clone_list(items) },
+    };
+}
+
+fn list_eq(a: &ArrayList<RespValue>, b: &ArrayList<RespValue>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn pairs_eq(a: &ArrayList<RespPair>, b: &ArrayList<RespPair>): bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len()) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Structural equality check for `RespValue` (treats NaN == NaN).
+pub fn RespValue.eq(self: &Self, other: &Self): bool {
+    return match self {
+        .simple_string { text: a } => match other {
+            .simple_string { text: b } => *a == *b,
+            _ => false,
+        },
+        .error { code: ac, message: am } => match other {
+            .error { code: bc, message: bm } => *ac == *bc && *am == *bm,
+            _ => false,
+        },
+        .integer { value: a } => match other {
+            .integer { value: b } => *a == *b,
+            _ => false,
+        },
+        .bulk_string { bytes: a } => match other {
+            .bulk_string { bytes: b } => slice::eq<u8>(a.as_slice(), b.as_slice()),
+            _ => false,
+        },
+        .null_val => match other {
+            .null_val => true,
+            _ => false,
+        },
+        .array { items: a } => match other {
+            .array { items: b } => list_eq(a, b),
+            _ => false,
+        },
+        .boolean { value: a } => match other {
+            .boolean { value: b } => *a == *b,
+            _ => false,
+        },
+        .double { value: a } => match other {
+            .double { value: b } => (*a != *a && *b != *b) || (*a == *b),
+            _ => false,
+        },
+        .big_number { digits: a } => match other {
+            .big_number { digits: b } => *a == *b,
+            _ => false,
+        },
+        .verbatim { format: af, data: ad } => match other {
+            .verbatim { format: bf, data: bd } => *af == *bf && slice::eq<u8>(ad.as_slice(), bd.as_slice()),
+            _ => false,
+        },
+        .map { entries: a } => match other {
+            .map { entries: b } => pairs_eq(a, b),
+            _ => false,
+        },
+        .set { items: a } => match other {
+            .set { items: b } => list_eq(a, b),
+            _ => false,
+        },
+        .push { items: a } => match other {
+            .push { items: b } => list_eq(a, b),
+            _ => false,
+        },
+    };
+}
+
+/// Constructs a `RespValue.bulk_string` from UTF-8 text.
+pub fn RespValue.from_text<ref S: Text>(s: S): RespValue {
+    var buf = ArrayList<u8>.new();
+    buf.extend_from_slice(s.view().bytes());
+    return RespValue.bulk_string { bytes: move buf };
+}
+
+/// Constructs a `RespValue.bulk_string` from raw bytes.
+pub fn RespValue.from_bytes(bytes: Slice<u8>): RespValue {
+    var buf = ArrayList<u8>.with_capacity(bytes.len());
+    buf.extend_from_slice(bytes);
+    return RespValue.bulk_string { bytes: move buf };
+}
+
+/// Returns `true` if `self` is `.null_val`.
+pub fn RespValue.is_null(self: &Self): bool {
+    return match self {
+        .null_val => true,
+        _ => false,
+    };
+}
+
+/// Extracts UTF-8 text view for `.simple_string`, `.bulk_string`, `.verbatim`, or `.big_number`.
+pub fn RespValue.as_str(self: &Self): StringView? {
+    return match self {
+        .simple_string { text } => text.view(),
+        .big_number { digits } => digits.view(),
+        .bulk_string { bytes } => match utf8::view(bytes.as_slice()) {
+            ok(sv) => sv,
+            err(_) => null,
+        },
+        .verbatim { format: _, data } => match utf8::view(data.as_slice()) {
+            ok(sv) => sv,
+            err(_) => null,
+        },
+        _ => null,
+    };
+}
+
+/// Converts scalar string/integer/double/boolean reply to owned `String` (null for `.null_val`).
+pub fn RespValue.to_opt_string(self: &Self): String? fails RedisError {
+    if (self.is_null()) {
+        return ok(null);
+    }
+    if let sv = self.as_str() {
+        return ok(String.from(sv));
+    }
+    return match self {
+        .integer { value } => {
+            var s = String.new();
+            append_i64_str(&mut s, *value);
+            return ok(move s);
+        },
+        _ => err(RedisError.with_detail(.type_mismatch, "expected string or null RESP value")),
+    };
+}
+
+/// Extracts raw bytes for `.bulk_string`, `.simple_string`, or `.verbatim`.
+pub fn RespValue.as_bytes(self: &Self): Slice<u8>? {
+    return match self {
+        .bulk_string { bytes } => bytes.as_slice(),
+        .simple_string { text } => text.view().bytes(),
+        .verbatim { format: _, data } => data.as_slice(),
+        _ => null,
+    };
+}
+
+/// Extracts an `i64` from `.integer` or parses decimal `.bulk_string`/`.simple_string`/`.big_number`.
+pub fn RespValue.as_i64(self: &Self): i64? {
+    return match self {
+        .integer { value } => *value,
+        .simple_string { text } => parse_i64_strict(text.view().bytes()),
+        .big_number { digits } => parse_i64_strict(digits.view().bytes()),
+        .bulk_string { bytes } => parse_i64_strict(bytes.as_slice()),
+        _ => null,
+    };
+}
+
+/// Extracts an `f64` from `.double`, `.integer`, or decimal string.
+pub fn RespValue.as_f64(self: &Self): f64? {
+    return match self {
+        .double { value } => *value,
+        .integer { value } => *value as f64,
+        .simple_string { text } => parse_resp_double(text.view()),
+        .bulk_string { bytes } => match utf8::view(bytes.as_slice()) {
+            ok(sv) => parse_resp_double(sv),
+            err(_) => null,
+        },
+        _ => null,
+    };
+}
+
+/// Extracts a `bool` from `.boolean` or `0`/`1` integer.
+pub fn RespValue.as_bool(self: &Self): bool? {
+    return match self {
+        .boolean { value } => *value,
+        .integer { value } => *value != 0,
+        _ => null,
+    };
+}
+
+/// Borrows the element slice of `.array`, `.set`, or `.push`.
+pub fn RespValue.as_array(self: &Self): Slice<RespValue>? {
+    return match self {
+        .array { items } => items.as_slice(),
+        .set { items } => items.as_slice(),
+        .push { items } => items.as_slice(),
+        _ => null,
+    };
+}
+
+/// Looks up a string key in a `.map` (or even-length flat key/value `.array`).
+pub fn RespValue.map_get(self: &Self, key: StringView): &RespValue? {
+    match self {
+        .map { entries } => {
+            var i: usize = 0;
+            while (i < entries.len()) {
+                if let ks = entries[i].key.as_str() {
+                    if (ks == key) {
+                        return &entries[i].value;
+                    }
+                }
+                i += 1;
+            }
+            return null;
+        },
+        .array { items } => {
+            var i: usize = 0;
+            while (i + 1 < items.len()) {
+                if let ks = items[i].as_str() {
+                    if (ks == key) {
+                        return &items[i + 1];
+                    }
+                }
+                i += 2;
+            }
+            return null;
+        },
+        _ => { return null; },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Numeric formatting & parsing helpers
+// -----------------------------------------------------------------------------
+
+fn append_usize_bytes(out: &mut ArrayList<u8>, var v: usize) {
+    if (v == 0) {
+        out.push(b'0');
+        return;
+    }
+    var buf: u8[24] = [0; 24];
+    var len: usize = 0;
+    while (v > 0) {
+        buf[len] = b'0' + ((v % 10) as u8);
+        v /= 10;
+        len += 1;
+    }
+    while (len > 0) {
+        len -= 1;
+        out.push(buf[len]);
+    }
+}
+
+fn append_i64_bytes(out: &mut ArrayList<u8>, v: i64) {
+    if (v == 0) {
+        out.push(b'0');
+        return;
+    }
+    var mag: u64 = 0;
+    if (v < 0) {
+        out.push(b'-');
+        let i64_min: i64 = -9223372036854775808;
+        let i64_max: i64 = 9223372036854775807;
+        if (v == i64_min) {
+            mag = (i64_max as u64) + 1;
+        } else {
+            mag = (-v) as u64;
+        }
+    } else {
+        mag = v as u64;
+    }
+    var buf: u8[24] = [0; 24];
+    var len: usize = 0;
+    while (mag > 0) {
+        buf[len] = b'0' + ((mag % 10) as u8);
+        mag /= 10;
+        len += 1;
+    }
+    while (len > 0) {
+        len -= 1;
+        out.push(buf[len]);
+    }
+}
+
+fn append_i64_str(out: &mut String, v: i64) {
+    var bytes = ArrayList<u8>.new();
+    append_i64_bytes(&mut bytes, v);
+    match utf8::view(bytes.as_slice()) {
+        ok(sv) => { out.push_str(sv); },
+        err(_) => {},
+    }
+}
+
+/// Parses signed `i64` strictly from ASCII digits (optional leading `-` or `+`, no whitespace).
+pub fn parse_i64_strict(b: Slice<u8>): i64? {
+    if (b.len() == 0) {
+        return null;
+    }
+    var neg = false;
+    var i: usize = 0;
+    if (b[0] == b'-') {
+        neg = true;
+        i = 1;
+    } else if (b[0] == b'+') {
+        i = 1;
+    }
+    if (i >= b.len()) {
+        return null;
+    }
+    let limit: u64 = if (neg) { I64_MIN_ABS_U64 } else { I64_MAX_U64 };
+    var acc: u64 = 0;
+    while (i < b.len()) {
+        let c = b[i];
+        if (c < b'0' || c > b'9') {
+            return null;
+        }
+        let digit = (c - b'0') as u64;
+        if (acc > (limit - digit) / 10) {
+            return null;
+        }
+        acc = acc * 10 + digit;
+        i += 1;
+    }
+    if (neg) {
+        if (acc == I64_MIN_ABS_U64) {
+            return -9223372036854775808;
+        }
+        return -(acc as i64);
+    }
+    return acc as i64;
+}
+
+fn parse_resp_double(sv: StringView): f64? {
+    if (sv == "inf" || sv == "+inf") {
+        return 1.0 / 0.0;
+    }
+    if (sv == "-inf") {
+        return -1.0 / 0.0;
+    }
+    if (sv == "nan" || sv == "-nan") {
+        return 0.0 / 0.0;
+    }
+    match float::parse_f64(sv) {
+        ok(v) => { return v; },
+        err(_) => { return null; },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Encoder
+// -----------------------------------------------------------------------------
+
+/// Appends the RESP array header `*<arg_count>\r\n` into `out`.
+pub fn encode_cmd_head(arg_count: usize, out: &mut ArrayList<u8>) {
+    out.push(b'*');
+    append_usize_bytes(out, arg_count);
+    out.extend_from_slice("\r\n".bytes());
+}
+
+/// Appends one RESP bulk argument `$<len>\r\n<bytes>\r\n` into `out`.
+pub fn encode_cmd_arg(arg: Slice<u8>, out: &mut ArrayList<u8>) {
+    out.push(b'$');
+    append_usize_bytes(out, arg.len());
+    out.extend_from_slice("\r\n".bytes());
+    out.extend_from_slice(arg);
+    out.extend_from_slice("\r\n".bytes());
+}
+
+/// Encodes a Redis command argument slice (`Slice<Slice<u8>>`) as a RESP array into `out`.
+pub fn encode_command(args: Slice<Slice<u8>>, out: &mut ArrayList<u8>) {
+    encode_cmd_head(args.len(), out);
+    var i: usize = 0;
+    while (i < args.len()) {
+        encode_cmd_arg(args[i], out);
+        i += 1;
+    }
+}
+
+/// Encodes a Redis command from `Slice<StringView>` as a RESP array into `out`.
+pub fn encode_str_command(args: Slice<StringView>, out: &mut ArrayList<u8>) {
+    out.push(b'*');
+    append_usize_bytes(out, args.len());
+    out.extend_from_slice("\r\n".bytes());
+    var i: usize = 0;
+    while (i < args.len()) {
+        let b = args[i].bytes();
+        out.push(b'$');
+        append_usize_bytes(out, b.len());
+        out.extend_from_slice("\r\n".bytes());
+        out.extend_from_slice(b);
+        out.extend_from_slice("\r\n".bytes());
+        i += 1;
+    }
+}
+
+fn has_crlf(bytes: Slice<u8>): bool {
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        if (bytes[i] == b'\r' || bytes[i] == b'\n') {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Encodes any `RespValue` to RESP2/RESP3 wire bytes (useful for servers/mocks/tests).
+pub fn encode_value(val: &RespValue, out: &mut ArrayList<u8>) {
+    match val {
+        .simple_string { text } => {
+            out.push(b'+');
+            out.extend_from_slice(text.view().bytes());
+            out.extend_from_slice("\r\n".bytes());
+        },
+        .error { code, message } => {
+            if (has_crlf(code.view().bytes()) || has_crlf(message.view().bytes())) {
+                let c_len = code.view().bytes().len();
+                let m_len = message.view().bytes().len();
+                let sep_len: usize = if (c_len > 0 && m_len > 0) { 1 } else { 0 };
+                out.push(b'!');
+                append_usize_bytes(out, c_len + sep_len + m_len);
+                out.extend_from_slice("\r\n".bytes());
+                out.extend_from_slice(code.view().bytes());
+                if (sep_len == 1) {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(message.view().bytes());
+                out.extend_from_slice("\r\n".bytes());
+            } else {
+                out.push(b'-');
+                if (!code.is_empty()) {
+                    out.extend_from_slice(code.view().bytes());
+                    if (!message.is_empty()) {
+                        out.push(b' ');
+                    }
+                }
+                out.extend_from_slice(message.view().bytes());
+                out.extend_from_slice("\r\n".bytes());
+            }
+        },
+        .integer { value } => {
+            out.push(b':');
+            append_i64_bytes(out, *value);
+            out.extend_from_slice("\r\n".bytes());
+        },
+        .bulk_string { bytes } => {
+            out.push(b'$');
+            append_usize_bytes(out, bytes.len());
+            out.extend_from_slice("\r\n".bytes());
+            out.extend_from_slice(bytes.as_slice());
+            out.extend_from_slice("\r\n".bytes());
+        },
+        .null_val => {
+            out.extend_from_slice("$-1\r\n".bytes());
+        },
+        .array { items } => {
+            out.push(b'*');
+            append_usize_bytes(out, items.len());
+            out.extend_from_slice("\r\n".bytes());
+            var i: usize = 0;
+            while (i < items.len()) {
+                encode_value(&items[i], out);
+                i += 1;
+            }
+        },
+        .boolean { value } => {
+            if (*value) {
+                out.extend_from_slice("#t\r\n".bytes());
+            } else {
+                out.extend_from_slice("#f\r\n".bytes());
+            }
+        },
+        .double { value } => {
+            out.push(b',');
+            if (*value != *value) {
+                out.extend_from_slice("nan".bytes());
+            } else if (*value == (1.0 / 0.0)) {
+                out.extend_from_slice("inf".bytes());
+            } else if (*value == (-1.0 / 0.0)) {
+                out.extend_from_slice("-inf".bytes());
+            } else {
+                var buf: u8[64] = [0; 64];
+                let n = float::format_f64(*value, &mut buf[..]);
+                out.extend_from_slice(buf[0..n]);
+            }
+            out.extend_from_slice("\r\n".bytes());
+        },
+        .big_number { digits } => {
+            out.push(b'(');
+            out.extend_from_slice(digits.view().bytes());
+            out.extend_from_slice("\r\n".bytes());
+        },
+        .verbatim { format, data } => {
+            out.push(b'=');
+            let total = format.view().bytes().len() + 1 + data.len();
+            append_usize_bytes(out, total);
+            out.extend_from_slice("\r\n".bytes());
+            out.extend_from_slice(format.view().bytes());
+            out.push(b':');
+            out.extend_from_slice(data.as_slice());
+            out.extend_from_slice("\r\n".bytes());
+        },
+        .map { entries } => {
+            out.push(b'%');
+            append_usize_bytes(out, entries.len());
+            out.extend_from_slice("\r\n".bytes());
+            var i: usize = 0;
+            while (i < entries.len()) {
+                encode_value(&entries[i].key, out);
+                encode_value(&entries[i].value, out);
+                i += 1;
+            }
+        },
+        .set { items } => {
+            out.push(b'~');
+            append_usize_bytes(out, items.len());
+            out.extend_from_slice("\r\n".bytes());
+            var i: usize = 0;
+            while (i < items.len()) {
+                encode_value(&items[i], out);
+                i += 1;
+            }
+        },
+        .push { items } => {
+            out.push(b'>');
+            append_usize_bytes(out, items.len());
+            out.extend_from_slice("\r\n".bytes());
+            var i: usize = 0;
+            while (i < items.len()) {
+                encode_value(&items[i], out);
+                i += 1;
+            }
+        },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Streaming Buffered Decoder
+// -----------------------------------------------------------------------------
+
+/// Byte-stream source consumed by `RespReader`.
+pub interface ByteSource {
+    /// Reads at least 1 byte (or `0` at clean EOF) into `dst`.
+    fn read_chunk(self: &mut Self, dst: SliceMut<u8>): usize fails RedisError;
+}
+
+/// In-memory `ByteSource` for testing (supports configurable max chunk size for partial-read tests).
+pub struct SliceByteSource impl ByteSource {
+    data: ArrayList<u8>;
+    pos: usize;
+    max_chunk: usize;
+}
+
+/// Creates a `SliceByteSource` reading up to `max_chunk` bytes per call (`0` = unlimited).
+pub fn SliceByteSource.new(bytes: Slice<u8>, max_chunk: usize): SliceByteSource {
+    var copy = ArrayList<u8>.with_capacity(bytes.len());
+    copy.extend_from_slice(bytes);
+    return SliceByteSource { data: move copy, pos: 0, max_chunk: max_chunk };
+}
+
+/// Reads the next chunk from the in-memory slice.
+pub fn SliceByteSource.read_chunk(self: &mut Self, dst: SliceMut<u8>): usize fails RedisError {
+    let rem = self.data.len() - self.pos;
+    if (rem == 0 || dst.len() == 0) {
+        return ok(0);
+    }
+    var n = if (rem < dst.len()) { rem } else { dst.len() };
+    if (self.max_chunk > 0 && n > self.max_chunk) {
+        n = self.max_chunk;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        dst[i] = self.data[self.pos + i];
+        i += 1;
+    }
+    self.pos += n;
+    return ok(n);
+}
+
+/// Returns how many bytes have been consumed from `SliceByteSource`.
+pub fn SliceByteSource.bytes_consumed(self: &Self): usize {
+    return self.pos;
+}
+
+/// Buffered RESP2 / RESP3 frame reader enforcing `RespLimits`.
+pub struct RespReader {
+    buf: ArrayList<u8>;
+    pos: usize;
+    limits: RespLimits;
+    in_frame: bool;
+}
+
+/// Creates a `RespReader` with `limits`.
+pub fn RespReader.new(limits: RespLimits): RespReader {
+    return RespReader {
+        buf: ArrayList<u8>.with_capacity(READ_BUF_CAP),
+        pos: 0,
+        limits: limits,
+        in_frame: false,
+    };
+}
+
+/// Clears any buffered bytes (e.g. after stream reset).
+pub fn RespReader.clear(self: &mut Self) {
+    self.buf.clear();
+    self.pos = 0;
+    self.in_frame = false;
+}
+
+/// Returns `true` if `read_value` stopped after consuming part of an incomplete frame.
+pub fn RespReader.is_mid_frame(self: &Self): bool {
+    return self.in_frame;
+}
+
+/// Returns number of unconsumed bytes currently buffered.
+pub fn RespReader.buffered_len(self: &Self): usize {
+    return self.buf.len() - self.pos;
+}
+
+fn RespReader.compact_if_needed(self: &mut Self) {
+    if (self.pos == 0) {
+        return;
+    }
+    let rem = self.buf.len() - self.pos;
+    if (rem == 0) {
+        self.buf.clear();
+        self.pos = 0;
+        return;
+    }
+    if (self.pos >= 4096) {
+        var i: usize = 0;
+        while (i < rem) {
+            self.buf[i] = self.buf[self.pos + i];
+            i += 1;
+        }
+        self.buf.truncate(rem);
+        self.pos = 0;
+    }
+}
+
+fn RespReader.fill_more<ref S: ByteSource>(self: &mut Self, src: &mut S): bool fails RedisError {
+    self.compact_if_needed();
+    var tmp: u8[4096] = [0; 4096];
+    let n = try src.read_chunk(&mut tmp[..]);
+    if (n == 0) {
+        return ok(false);
+    }
+    self.buf.extend_from_slice(tmp[0..n]);
+    return ok(true);
+}
+
+fn RespReader.read_byte<ref S: ByteSource>(self: &mut Self, src: &mut S): u8 fails RedisError {
+    while (self.pos >= self.buf.len()) {
+        if (!(try self.fill_more(src))) {
+            return err(RedisError.with_detail(.io, "unexpected EOF reading RESP frame"));
+        }
+    }
+    let b = self.buf[self.pos];
+    self.pos += 1;
+    self.in_frame = true;
+    return ok(b);
+}
+
+fn RespReader.read_line_bytes<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S,
+    max_len: usize
+): ArrayList<u8> fails RedisError {
+    var line = ArrayList<u8>.new();
+    while (true) {
+        // Scan currently buffered slice for '\n'.
+        var i = self.pos;
+        let end = self.buf.len();
+        var found_nl = false;
+        while (i < end) {
+            if (self.buf[i] == b'\n') {
+                found_nl = true;
+                break;
+            }
+            i += 1;
+        }
+        let take_end = if (found_nl) { i } else { end };
+        let chunk_len = take_end - self.pos;
+        if (line.len() + chunk_len > max_len + 1) {
+            return err(RedisError.with_detail(.limit_exceeded, "RESP line exceeded maximum length"));
+        }
+        if (chunk_len > 0) {
+            line.extend_from_slice(self.buf.as_slice()[self.pos..take_end]);
+        }
+        if (found_nl) {
+            self.pos = i + 1;
+            if (line.len() == 0 || line[line.len() - 1] != b'\r') {
+                return err(RedisError.with_detail(.protocol, "RESP line missing CRLF terminator"));
+            }
+            line.truncate(line.len() - 1);
+            return ok(move line);
+        }
+        self.pos = end;
+        if (!(try self.fill_more(src))) {
+            return err(RedisError.with_detail(.io, "unexpected EOF inside RESP line"));
+        }
+    }
+}
+
+fn RespReader.read_exact_bytes<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S,
+    len: usize
+): ArrayList<u8> fails RedisError {
+    let init_cap: usize = if (len > 65536) { 65536 as usize } else { len };
+    var out = ArrayList<u8>.with_capacity(init_cap);
+    var rem = len;
+    while (rem > 0) {
+        let avail = self.buf.len() - self.pos;
+        if (avail > 0) {
+            let take = if (avail < rem) { avail } else { rem };
+            out.extend_from_slice(self.buf.as_slice()[self.pos..self.pos + take]);
+            self.pos += take;
+            rem -= take;
+        } else if (!(try self.fill_more(src))) {
+            return err(RedisError.with_detail(.io, "unexpected EOF inside RESP bulk payload"));
+        }
+    }
+    // Consume mandatory trailing CRLF.
+    let cr = try self.read_byte(src);
+    let lf = try self.read_byte(src);
+    if (cr != b'\r' || lf != b'\n') {
+        return err(RedisError.with_detail(.protocol, "RESP bulk payload missing CRLF terminator"));
+    }
+    return ok(move out);
+}
+
+fn split_server_error_bytes(bytes: Slice<u8>): (String, String) fails RedisError {
+    let text = match utf8::view(bytes) {
+        ok(sv) => sv,
+        err(_) => { return err(RedisError.with_detail(.protocol, "non-UTF-8 RESP error message")); },
+    };
+    var space_idx: usize? = null;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        if (bytes[i] == b' ') {
+            space_idx = i;
+            break;
+        }
+        i += 1;
+    }
+    if let idx = space_idx {
+        return ok((String.from(text.slice(0, idx)), String.from(text.slice(idx + 1, bytes.len()))));
+    }
+    return ok((String.from(text), String.new()));
+}
+
+fn validate_big_number(bytes: Slice<u8>): bool {
+    if (bytes.len() == 0) {
+        return false;
+    }
+    var i: usize = 0;
+    if (bytes[0] == b'-' || bytes[0] == b'+') {
+        i = 1;
+    }
+    if (i >= bytes.len()) {
+        return false;
+    }
+    while (i < bytes.len()) {
+        if (bytes[i] < b'0' || bytes[i] > b'9') {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn RespReader.read_value_depth<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S,
+    depth: usize
+): RespValue fails RedisError {
+    var attr_count: usize = 0;
+    while (true) {
+        let prefix = try self.read_byte(src);
+        if (prefix == b'+') {
+            let line = try self.read_line_bytes(src, self.limits.max_bulk_bytes);
+            let sv = match utf8::view(line.as_slice()) {
+                ok(v) => v,
+                err(_) => { return err(RedisError.with_detail(.protocol, "non-UTF-8 RESP simple string")); },
+            };
+            return ok(RespValue.simple_string { text: String.from(sv) });
+        }
+        if (prefix == b'-') {
+            let line = try self.read_line_bytes(src, self.limits.max_bulk_bytes);
+            let (code, msg) = try split_server_error_bytes(line.as_slice());
+            return ok(RespValue.error { code: move code, message: move msg });
+        }
+        if (prefix == b':') {
+            let line = try self.read_line_bytes(src, 64);
+            if let v = parse_i64_strict(line.as_slice()) {
+                return ok(RespValue.integer { value: v });
+            }
+            return err(RedisError.with_detail(.protocol, "invalid RESP integer"));
+        }
+        if (prefix == b'$') {
+            let line = try self.read_line_bytes(src, 64);
+            let n = if let v = parse_i64_strict(line.as_slice()) {
+                v
+            } else {
+                return err(RedisError.with_detail(.protocol, "invalid RESP bulk length"));
+            };
+            if (n == -1) {
+                return ok(RespValue.null_val);
+            }
+            if (n < -1) {
+                return err(RedisError.with_detail(.protocol, "negative RESP bulk length"));
+            }
+            let len = n as usize;
+            if (len > self.limits.max_bulk_bytes) {
+                return err(RedisError.with_detail(.limit_exceeded, "RESP bulk string exceeds max_bulk_bytes"));
+            }
+            let bytes = try self.read_exact_bytes(src, len);
+            return ok(RespValue.bulk_string { bytes: move bytes });
+        }
+        if (prefix == b'_') {
+            let line = try self.read_line_bytes(src, 8);
+            if (!line.is_empty()) {
+                return err(RedisError.with_detail(.protocol, "malformed RESP3 null frame"));
+            }
+            return ok(RespValue.null_val);
+        }
+        if (prefix == b'#') {
+            let line = try self.read_line_bytes(src, 8);
+            if (line.len() != 1) {
+                return err(RedisError.with_detail(.protocol, "malformed RESP3 boolean frame"));
+            }
+            if (line[0] == b't') {
+                return ok(RespValue.boolean { value: true });
+            }
+            if (line[0] == b'f') {
+                return ok(RespValue.boolean { value: false });
+            }
+            return err(RedisError.with_detail(.protocol, "invalid RESP3 boolean literal"));
+        }
+        if (prefix == b',') {
+            let line = try self.read_line_bytes(src, 128);
+            let sv = match utf8::view(line.as_slice()) {
+                ok(v) => v,
+                err(_) => { return err(RedisError.with_detail(.protocol, "non-UTF-8 RESP3 double")); },
+            };
+            if let d = parse_resp_double(sv) {
+                return ok(RespValue.double { value: d });
+            }
+            return err(RedisError.with_detail(.protocol, "invalid RESP3 double literal"));
+        }
+        if (prefix == b'(') {
+            let line = try self.read_line_bytes(src, self.limits.max_bulk_bytes);
+            if (!validate_big_number(line.as_slice())) {
+                return err(RedisError.with_detail(.protocol, "invalid RESP3 big number"));
+            }
+            let sv = match utf8::view(line.as_slice()) {
+                ok(v) => v,
+                err(_) => { return err(RedisError.with_detail(.protocol, "non-UTF-8 RESP3 big number")); },
+            };
+            return ok(RespValue.big_number { digits: String.from(sv) });
+        }
+        if (prefix == b'!') {
+            let line = try self.read_line_bytes(src, 64);
+            let n = if let v = parse_i64_strict(line.as_slice()) {
+                v
+            } else {
+                return err(RedisError.with_detail(.protocol, "invalid RESP3 blob error length"));
+            };
+            if (n < 0) {
+                return err(RedisError.with_detail(.protocol, "negative RESP3 blob error length"));
+            }
+            let len = n as usize;
+            if (len > self.limits.max_bulk_bytes) {
+                return err(RedisError.with_detail(.limit_exceeded, "RESP3 blob error exceeds max_bulk_bytes"));
+            }
+            let bytes = try self.read_exact_bytes(src, len);
+            let (code, msg) = try split_server_error_bytes(bytes.as_slice());
+            return ok(RespValue.error { code: move code, message: move msg });
+        }
+        if (prefix == b'=') {
+            let line = try self.read_line_bytes(src, 64);
+            let n = if let v = parse_i64_strict(line.as_slice()) {
+                v
+            } else {
+                return err(RedisError.with_detail(.protocol, "invalid RESP3 verbatim length"));
+            };
+            if (n < 4) {
+                return err(RedisError.with_detail(.protocol, "RESP3 verbatim length must be >= 4"));
+            }
+            let len = n as usize;
+            if (len > self.limits.max_bulk_bytes) {
+                return err(RedisError.with_detail(.limit_exceeded, "RESP3 verbatim exceeds max_bulk_bytes"));
+            }
+            let raw = try self.read_exact_bytes(src, len);
+            if (raw[3] != b':') {
+                return err(RedisError.with_detail(.protocol, "RESP3 verbatim missing ':' format separator"));
+            }
+            let fmt_sv = match utf8::view(raw.as_slice()[0..3]) {
+                ok(v) => v,
+                err(_) => { return err(RedisError.with_detail(.protocol, "non-UTF-8 RESP3 verbatim format")); },
+            };
+            var data = ArrayList<u8>.with_capacity(len - 4);
+            data.extend_from_slice(raw.as_slice()[4..len]);
+            return ok(RespValue.verbatim { format: String.from(fmt_sv), data: move data });
+        }
+        if (prefix == b'*' || prefix == b'~' || prefix == b'>') {
+            if (depth >= self.limits.max_depth) {
+                return err(RedisError.with_detail(.limit_exceeded, "RESP nesting exceeded max_depth"));
+            }
+            let line = try self.read_line_bytes(src, 64);
+            let n = if let v = parse_i64_strict(line.as_slice()) {
+                v
+            } else {
+                return err(RedisError.with_detail(.protocol, "invalid RESP collection length"));
+            };
+            if (prefix == b'*' && n == -1) {
+                return ok(RespValue.null_val);
+            }
+            if (n < 0) {
+                return err(RedisError.with_detail(.protocol, "negative RESP collection length"));
+            }
+            let count = n as usize;
+            if (count > self.limits.max_collection_len) {
+                return err(RedisError.with_detail(.limit_exceeded, "RESP collection exceeded max_collection_len"));
+            }
+            var items = ArrayList<RespValue>.with_capacity(if (count > 256) { 256 } else { count });
+            var i: usize = 0;
+            while (i < count) {
+                items.push(try self.read_value_depth(src, depth + 1));
+                i += 1;
+            }
+            if (prefix == b'*') {
+                return ok(RespValue.array { items: move items });
+            }
+            if (prefix == b'~') {
+                return ok(RespValue.set { items: move items });
+            }
+            return ok(RespValue.push { items: move items });
+        }
+        if (prefix == b'%' || prefix == b'|') {
+            if (depth >= self.limits.max_depth) {
+                return err(RedisError.with_detail(.limit_exceeded, "RESP map nesting exceeded max_depth"));
+            }
+            let line = try self.read_line_bytes(src, 64);
+            let n = if let v = parse_i64_strict(line.as_slice()) {
+                v
+            } else {
+                return err(RedisError.with_detail(.protocol, "invalid RESP3 map length"));
+            };
+            if (n < 0) {
+                return err(RedisError.with_detail(.protocol, "negative RESP3 map length"));
+            }
+            let count = n as usize;
+            if (count > self.limits.max_collection_len) {
+                return err(RedisError.with_detail(.limit_exceeded, "RESP3 map exceeded max_collection_len"));
+            }
+            if (prefix == b'|') {
+                if (attr_count >= self.limits.max_depth) {
+                    return err(RedisError.with_detail(.limit_exceeded, "consecutive RESP3 attributes exceeded max_depth"));
+                }
+                attr_count += 1;
+                // Skip out-of-band RESP3 attributes and continue reading the actual reply frame.
+                var i: usize = 0;
+                while (i < count) {
+                    discard try self.read_value_depth(src, depth + 1);
+                    discard try self.read_value_depth(src, depth + 1);
+                    i += 1;
+                }
+                continue;
+            }
+            var entries = ArrayList<RespPair>.with_capacity(if (count > 256) { 256 } else { count });
+            var i: usize = 0;
+            while (i < count) {
+                let k = try self.read_value_depth(src, depth + 1);
+                let v = try self.read_value_depth(src, depth + 1);
+                entries.push(RespPair { key: move k, value: move v });
+                i += 1;
+            }
+            return ok(RespValue.map { entries: move entries });
+        }
+
+        return err(RedisError.with_detail(.protocol, "unknown RESP frame type prefix"));
+    }
+}
+
+/// Decodes one complete RESP2/RESP3 frame from `src`.
+pub fn RespReader.read_value<ref S: ByteSource>(self: &mut Self, src: &mut S): RespValue fails RedisError {
+    self.in_frame = false;
+    match self.read_value_depth(src, 0) {
+        ok(v) => {
+            self.in_frame = false;
+            return ok(move v);
+        },
+        err(e) => {
+            return err(move e);
+        },
+    }
+}
+
+/// Decodes one RESP2/RESP3 frame directly from `bytes` using `limits`.
+pub fn decode_from_slice(bytes: Slice<u8>, limits: RespLimits): RespValue fails RedisError {
+    var src = SliceByteSource.new(bytes, 0);
+    var reader = RespReader.new(limits);
+    return reader.read_value(&mut src);
+}

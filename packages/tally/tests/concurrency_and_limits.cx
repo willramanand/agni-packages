@@ -1,0 +1,104 @@
+module main;
+
+import std::collection::array_list::ArrayList;
+import std::diag::metric::Meter;
+import std::diag::trace::Tracer;
+import std::diag::value::Tag;
+import std::thread;
+import tally;
+
+fn main() {
+    // 1. Cardinality & span buffer bounds.
+    let cfg = tally::CollectorConfig.default()
+        .with_max_series_per_metric(2)
+        .with_max_pending_spans(3);
+    let bounded_col = tally::Collector.with_config(move cfg);
+    {
+        let _g = bounded_col.attach();
+        let m = Meter.new("limits", "1.0");
+        let c = m.counter("req.count", "1", "Bounded counter");
+        let cf = m.counter_f64("req.bytes", "By", "Float counter");
+        let hf = m.histogram("req.dur", "s", "Duration");
+        let zero: f64 = 0.0;
+        let nan_val: f64 = zero / zero;
+        let bad_t: Tag[1] = [Tag.str("id", "invalid")];
+        // Invalid measurements (NaN histogram, negative/NaN counter_f64) must NOT consume series cap.
+        cf.add(-1.0, &bad_t[..]);
+        cf.add(nan_val, &bad_t[..]);
+        hf.record(nan_val, &bad_t[..]);
+
+        let t1: Tag[1] = [Tag.str("id", "1")];
+        let t2: Tag[1] = [Tag.str("id", "2")];
+        let t3: Tag[1] = [Tag.str("id", "3")];
+        c.inc(&t1[..]);
+        c.inc(&t2[..]);
+        c.inc(&t3[..]); // Dropped due to max_series_per_metric = 2
+
+        let valid_t: Tag[1] = [Tag.str("id", "ok")];
+        hf.record(0.1, &valid_t[..]);
+
+        let tr = Tracer.new("limits-tr", "1.0");
+        var i: usize = 0;
+        while (i < 5) {
+            var sp = tr.start_span("work", null, .internal);
+            (move sp).end();
+            i += 1;
+        }
+    }
+    assert(bounded_col.dropped_series_count() == 1, "1 series dropped at cap");
+    assert(bounded_col.metric_family_count() == 2, "invalid counter_f64 did not create family");
+    assert(bounded_col.pending_span_count() == 3, "at most 3 spans retained");
+    assert(bounded_col.dropped_span_count() == 2, "2 oldest spans evicted");
+
+    // 2. Multi-threaded stress test: concurrent recording + Prometheus rendering + span draining.
+    let col = tally::Collector.new();
+    let _guard = col.attach();
+    let shared_meter = Meter.new("stress", "1.0");
+    let shared_tracer = Tracer.new("stress", "1.0");
+
+    var handles = ArrayList<thread::VoidJoinHandle>.new();
+    var w: usize = 0;
+    while (w < 4) {
+        let cm = shared_meter.clone();
+        let ct = shared_tracer.clone();
+        let h = thread::spawn_void(
+            fn [move cm, move ct]() {
+                let ctr = cm.counter("worker.ops", "1", "Operations");
+                let hist = cm.histogram("worker.lat", "ms", "Latency");
+                let tags: Tag[1] = [Tag.str("pool", "main")];
+                var j: usize = 0;
+                while (j < 250) {
+                    ctr.inc(&tags[..]);
+                    hist.record(0.25, &tags[..]);
+                    var sp = ct.start_span("job", null, .internal);
+                    (move sp).end();
+                    j += 1;
+                }
+            }
+        );
+        handles.push(move h);
+        w += 1;
+    }
+
+    // Concurrently snapshot & render Prometheus while workers are writing.
+    var drained_total: usize = 0;
+    var r: usize = 0;
+    while (r < 20) {
+        let rendered = tally::render_prometheus(&col);
+        discard move rendered;
+        drained_total += col.drain_spans().len();
+        r += 1;
+    }
+
+    while let h = handles.pop() {
+        (move h).join();
+    }
+    drained_total += col.drain_spans().len();
+    assert(drained_total == 1000, "all 1000 spans captured across 4 threads");
+
+    let snap = col.snapshot_metrics();
+    assert(snap.families.len() == 2, "2 metric families");
+    let prom_out = tally::render_prometheus_snapshot(&snap);
+    assert(prom_out.view().contains("worker_ops{pool=\"main\"} 1000\n"), "exact counter total 1000");
+    assert(prom_out.view().contains("worker_lat_count{pool=\"main\"} 1000\n"), "exact histogram count 1000");
+}

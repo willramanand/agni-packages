@@ -1,0 +1,1774 @@
+/// YAML 1.2 Core Schema recursive-descent parser (multi-document, block/flow, anchors/aliases/merges, strict limits).
+module parser;
+
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+import std::string::view::Text;
+
+import error::Limits;
+import error::YamlError;
+import error::YamlErrorKind;
+import scalar;
+import value::Value;
+import value::YamlEntry;
+
+struct MergeItem {
+    is_seq: bool;
+    val: Value;
+    line: usize;
+    col: usize;
+}
+
+ref struct Parser {
+    src: Slice<u8>;
+    pos: usize;
+    line: usize;
+    col: usize;
+    limits: Limits;
+    node_count: usize;
+    alias_expansions: usize;
+    anchors: Map<String, Value>;
+    building_anchors: ArrayList<String>;
+}
+
+fn Parser.new(src: Slice<u8>, limits: Limits): Parser from src {
+    return Parser {
+        src: src,
+        pos: 0,
+        line: 1,
+        col: 1,
+        limits: limits,
+        node_count: 0,
+        alias_expansions: 0,
+        anchors: Map<String, Value>.new(),
+        building_anchors: ArrayList<String>.new(),
+    };
+}
+
+fn Parser.at_end(self: &Self): bool {
+    return self.pos >= self.src.len();
+}
+
+fn Parser.peek(self: &Self): u8 {
+    return if (self.pos < self.src.len()) { self.src[self.pos] } else { 0 };
+}
+
+fn Parser.peek_at(self: &Self, off: usize): u8 {
+    let idx = self.pos + off;
+    return if (idx < self.src.len()) { self.src[idx] } else { 0 };
+}
+
+fn Parser.at_eol(self: &Self): bool {
+    if (self.at_end()) {
+        return true;
+    }
+    let b = self.peek();
+    return b == b'\n' || b == b'\r';
+}
+
+fn Parser.advance_byte(self: &mut Self) {
+    if (self.pos >= self.src.len()) {
+        return;
+    }
+    let b = self.src[self.pos];
+    self.pos += 1;
+    if (b == b'\n') {
+        self.line += 1;
+        self.col = 1;
+    } else if (b == b'\r') {
+        // Treat CRLF as single newline when advancing past '\r\n'.
+        if (self.pos < self.src.len() && self.src[self.pos] == b'\n') {
+            self.pos += 1;
+        }
+        self.line += 1;
+        self.col = 1;
+    } else if ((b & 0xC0) != 0x80) {
+        self.col += 1;
+    }
+}
+
+fn Parser.skip_newline(self: &mut Self) {
+    if (self.pos < self.src.len() && self.src[self.pos] == b'\r') {
+        self.pos += 1;
+        if (self.pos < self.src.len() && self.src[self.pos] == b'\n') {
+            self.pos += 1;
+        }
+        self.line += 1;
+        self.col = 1;
+    } else if (self.pos < self.src.len() && self.src[self.pos] == b'\n') {
+        self.pos += 1;
+        self.line += 1;
+        self.col = 1;
+    }
+}
+
+fn Parser.skip_hspace(self: &mut Self) {
+    while (!self.at_end()) {
+        let b = self.peek();
+        if (b == b' ' || b == b'\t') {
+            self.advance_byte();
+        } else {
+            break;
+        }
+    }
+}
+
+fn Parser.skip_comment_and_eol(self: &mut Self) {
+    self.skip_hspace();
+    if (!self.at_end() && self.peek() == b'#') {
+        while (!self.at_eol()) {
+            self.advance_byte();
+        }
+    }
+    if (!self.at_end()) {
+        self.skip_newline();
+    }
+}
+
+fn Parser.expect_eol_or_comment(self: &mut Self) fails YamlError {
+    self.skip_hspace();
+    if (self.at_end()) {
+        return ok();
+    }
+    let b = self.peek();
+    if (b == b'#') {
+        while (!self.at_eol()) {
+            self.advance_byte();
+        }
+        self.skip_newline();
+        return ok();
+    }
+    if (b == b'\n' || b == b'\r') {
+        self.skip_newline();
+        return ok();
+    }
+    return err(YamlError.at(.syntax_error, self.line, self.col, "unexpected trailing content on YAML line"));
+}
+
+fn is_ws_or_eol_byte(b: u8): bool {
+    return b == 0 || b == b' ' || b == b'\t' || b == b'\n' || b == b'\r';
+}
+
+fn Parser.is_doc_marker(self: &Self, m0: u8, m1: u8, m2: u8): bool {
+    if (self.col != 1) {
+        return false;
+    }
+    if (self.pos + 3 > self.src.len()) {
+        return false;
+    }
+    if (self.peek_at(0) != m0 || self.peek_at(1) != m1 || self.peek_at(2) != m2) {
+        return false;
+    }
+    let after = if (self.pos + 3 < self.src.len()) { self.src[self.pos + 3] } else { 0 };
+    return is_ws_or_eol_byte(after);
+}
+
+fn Parser.is_doc_start(self: &Self): bool {
+    return self.is_doc_marker(b'-', b'-', b'-');
+}
+
+fn Parser.is_doc_end(self: &Self): bool {
+    return self.is_doc_marker(b'.', b'.', b'.');
+}
+
+/// Skips blank lines and comment-only lines, stopping at column 1 of the next content line (or EOF).
+fn Parser.skip_blank_and_comment_lines(self: &mut Self) fails YamlError {
+    while (!self.at_end()) {
+        let save_pos = self.pos;
+        let save_line = self.line;
+        let save_col = self.col;
+
+        while (!self.at_end() && (self.peek() == b' ' || self.peek() == b'\t')) {
+            self.advance_byte();
+        }
+        if (self.at_end()) {
+            return ok();
+        }
+        let b = self.peek();
+        if (b == b'\n' || b == b'\r') {
+            self.skip_newline();
+            continue;
+        }
+        if (b == b'#') {
+            while (!self.at_eol()) {
+                self.advance_byte();
+            }
+            self.skip_newline();
+            continue;
+        }
+        // Rewind to start of this content line.
+        self.pos = save_pos;
+        self.line = save_line;
+        self.col = save_col;
+        return ok();
+    }
+    return ok();
+}
+
+/// Inspects indentation of the current line (must be at `col == 1` or after `skip_blank_and_comment_lines`).
+/// Fails if tab characters are used for block indentation before content.
+fn Parser.measure_line_indent(self: &Self): usize fails YamlError {
+    var i = self.pos;
+    var spaces: usize = 0;
+    while (i < self.src.len()) {
+        let b = self.src[i];
+        if (b == b' ') {
+            spaces += 1;
+            i += 1;
+        } else if (b == b'\t') {
+            return err(YamlError.at(.syntax_error, self.line, self.col + spaces, "tabs cannot be used for YAML block indentation"));
+        } else {
+            break;
+        }
+    }
+    return ok(spaces);
+}
+
+fn Parser.consume_spaces(self: &mut Self, count: usize) {
+    var i: usize = 0;
+    while (i < count && !self.at_end() && self.peek() == b' ') {
+        self.advance_byte();
+        i += 1;
+    }
+}
+
+fn Parser.count_node(self: &mut Self, depth: u32, line: usize, col: usize) fails YamlError {
+    if (depth > self.limits.max_depth) {
+        return err(YamlError.at(.too_deep, line, col, "YAML nesting depth exceeded Limits.max_depth"));
+    }
+    if (self.node_count >= self.limits.max_nodes) {
+        return err(YamlError.at(.too_many_nodes, line, col, "YAML node count exceeded Limits.max_nodes"));
+    }
+    self.node_count += 1;
+    return ok();
+}
+
+fn Parser.check_str_len(self: &Self, len: usize, line: usize, col: usize) fails YamlError {
+    if (len > self.limits.max_string_bytes) {
+        return err(YamlError.at(.string_too_long, line, col, "YAML string exceeded Limits.max_string_bytes"));
+    }
+    return ok();
+}
+
+fn is_flow_indicator(b: u8): bool {
+    return b == b'[' || b == b']' || b == b'{' || b == b'}' || b == b',';
+}
+
+fn Parser.parse_anchor_or_alias_name(self: &mut Self, is_alias: bool): String fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    self.advance_byte(); // consume '&' or '*'
+    let start = self.pos;
+    while (!self.at_end()) {
+        let b = self.peek();
+        if (is_ws_or_eol_byte(b) || is_flow_indicator(b)) {
+            break;
+        }
+        self.advance_byte();
+    }
+    if (self.pos == start) {
+        if (is_alias) {
+            return err(YamlError.at(.unknown_alias, start_line, start_col, "empty YAML alias name"));
+        }
+        return err(YamlError.at(.invalid_anchor, start_line, start_col, "empty YAML anchor name"));
+    }
+    let slice = self.src[start..self.pos];
+    try self.check_str_len(slice.len(), start_line, start_col);
+    let sv = match utf8::view(slice) {
+        ok(v) => v,
+        err(_) => { return err(YamlError.at(.invalid_utf8, start_line, start_col, "invalid UTF-8 in anchor name")); },
+    };
+    return ok(String.from(sv));
+}
+
+fn Parser.push_building_anchor(self: &mut Self, name: StringView, line: usize, col: usize) fails YamlError {
+    var i: usize = 0;
+    while (i < self.building_anchors.len()) {
+        if (self.building_anchors[i].view() == name) {
+            return err(YamlError.at(.cyclic_alias, line, col, "anchor cycle while constructing YAML node"));
+        }
+        i += 1;
+    }
+    self.building_anchors.push(String.from(name));
+    return ok();
+}
+
+fn Parser.finish_building_anchor(self: &mut Self, name: StringView, val: &Value) {
+    var i: usize = self.building_anchors.len();
+    while (i > 0) {
+        i -= 1;
+        if (self.building_anchors[i].view() == name) {
+            discard self.building_anchors.remove(i);
+            break;
+        }
+    }
+    discard self.anchors.insert(String.from(name), val.clone());
+}
+
+fn Parser.resolve_alias(self: &mut Self, name: StringView, depth: u32, line: usize, col: usize): Value fails YamlError {
+    var i: usize = 0;
+    while (i < self.building_anchors.len()) {
+        if (self.building_anchors[i].view() == name) {
+            return err(YamlError.at(.cyclic_alias, line, col, "cyclic YAML alias reference"));
+        }
+        i += 1;
+    }
+    let key = String.from(name);
+    let target = if let v = self.anchors.get(&key) {
+        v
+    } else {
+        return err(YamlError.at(.unknown_alias, line, col, "undefined YAML alias reference"));
+    };
+    let (sub_nodes, sub_depth) = target.measure_tree();
+    if (sub_depth > self.limits.max_depth || depth > self.limits.max_depth - sub_depth) {
+        return err(YamlError.at(.too_deep, line, col, "alias expansion exceeded Limits.max_depth"));
+    }
+    if (sub_nodes > self.limits.max_alias_expansions - self.alias_expansions) {
+        return err(YamlError.at(.alias_bomb, line, col, "YAML alias expansion exceeded Limits.max_alias_expansions"));
+    }
+    if (sub_nodes > self.limits.max_nodes - self.node_count) {
+        return err(YamlError.at(.too_many_nodes, line, col, "YAML node count exceeded Limits.max_nodes"));
+    }
+    self.alias_expansions += sub_nodes;
+    self.node_count += sub_nodes;
+    return ok(target.clone());
+}
+
+fn trim_trailing_hspace_len(bytes: Slice<u8>): usize {
+    var end = bytes.len();
+    while (end > 0 && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t')) {
+        end -= 1;
+    }
+    return end;
+}
+
+fn Parser.parse_hex_escape(self: &mut Self, digits: usize, line: usize, col: usize): u32 fails YamlError {
+    var acc: u32 = 0;
+    var i: usize = 0;
+    while (i < digits) {
+        if (self.at_end()) {
+            return err(YamlError.at(.unexpected_eof, line, col, "truncated Unicode escape"));
+        }
+        let d = if let h = scalar::hex_digit(self.peek()) {
+            h
+        } else {
+            return err(YamlError.at(.invalid_escape, self.line, self.col, "invalid hex digit in YAML escape"));
+        };
+        acc = (acc << 4) | d;
+        self.advance_byte();
+        i += 1;
+    }
+    return ok(acc);
+}
+
+fn Parser.parse_double_quoted_str(self: &mut Self): String fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    self.advance_byte(); // consume '"'
+    var out = String.new();
+
+    while (true) {
+        if (self.at_end()) {
+            return err(YamlError.at(.unexpected_eof, start_line, start_col, "unterminated double-quoted YAML string"));
+        }
+        let b = self.peek();
+        if (b == b'"') {
+            self.advance_byte();
+            try self.check_str_len(out.view().bytes().len(), start_line, start_col);
+            return ok(move out);
+        }
+        if (b == b'\\') {
+            let esc_line = self.line;
+            let esc_col = self.col;
+            self.advance_byte();
+            if (self.at_end()) {
+                return err(YamlError.at(.unexpected_eof, esc_line, esc_col, "incomplete escape at EOF"));
+            }
+            let e = self.peek();
+            if (e == b'\n' || e == b'\r') {
+                // Escaped line break: line continuation ignoring trailing/leading spaces.
+                self.skip_newline();
+                self.skip_hspace();
+                continue;
+            }
+            self.advance_byte();
+            if (e == b'0') { out.push('\0'); }
+            else if (e == b'a') { try scalar::push_codepoint(&mut out, 0x07, esc_line, esc_col); }
+            else if (e == b'b') { try scalar::push_codepoint(&mut out, 0x08, esc_line, esc_col); }
+            else if (e == b't') { out.push('\t'); }
+            else if (e == b'n') { out.push('\n'); }
+            else if (e == b'v') { try scalar::push_codepoint(&mut out, 0x0B, esc_line, esc_col); }
+            else if (e == b'f') { try scalar::push_codepoint(&mut out, 0x0C, esc_line, esc_col); }
+            else if (e == b'r') { out.push('\r'); }
+            else if (e == b'e') { try scalar::push_codepoint(&mut out, 0x1B, esc_line, esc_col); }
+            else if (e == b' ') { out.push(' '); }
+            else if (e == b'"') { out.push('"'); }
+            else if (e == b'/') { out.push('/'); }
+            else if (e == b'\\') { out.push('\\'); }
+            else if (e == b'N') { try scalar::push_codepoint(&mut out, 0x85, esc_line, esc_col); }
+            else if (e == b'_') { try scalar::push_codepoint(&mut out, 0xA0, esc_line, esc_col); }
+            else if (e == b'L') { try scalar::push_codepoint(&mut out, 0x2028, esc_line, esc_col); }
+            else if (e == b'P') { try scalar::push_codepoint(&mut out, 0x2029, esc_line, esc_col); }
+            else if (e == b'x') {
+                let cp = try self.parse_hex_escape(2, esc_line, esc_col);
+                try scalar::push_codepoint(&mut out, cp, esc_line, esc_col);
+            } else if (e == b'u') {
+                let cp = try self.parse_hex_escape(4, esc_line, esc_col);
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (self.peek() != b'\\' || self.peek_at(1) != b'u') {
+                        return err(YamlError.at(.invalid_unicode, esc_line, esc_col, "unpaired UTF-16 high surrogate escape"));
+                    }
+                    self.advance_byte();
+                    self.advance_byte();
+                    let lo = try self.parse_hex_escape(4, esc_line, esc_col);
+                    if (lo < 0xDC00 || lo > 0xDFFF) {
+                        return err(YamlError.at(.invalid_unicode, esc_line, esc_col, "invalid UTF-16 low surrogate escape"));
+                    }
+                    let combined = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    try scalar::push_codepoint(&mut out, combined, esc_line, esc_col);
+                } else {
+                    try scalar::push_codepoint(&mut out, cp, esc_line, esc_col);
+                }
+            } else if (e == b'U') {
+                let cp = try self.parse_hex_escape(8, esc_line, esc_col);
+                try scalar::push_codepoint(&mut out, cp, esc_line, esc_col);
+            } else {
+                return err(YamlError.at(.invalid_escape, esc_line, esc_col, "unknown double-quoted YAML escape"));
+            }
+            continue;
+        }
+        if (b == b'\n' || b == b'\r') {
+            // Trim trailing horizontal spaces before line break, count empty lines, fold.
+            var raw_bytes = ArrayList<u8>.new();
+            raw_bytes.extend_from_slice(out.view().bytes());
+            let trimmed_len = trim_trailing_hspace_len(raw_bytes.as_slice());
+            var next_out = String.with_capacity(trimmed_len + 4);
+            let clean_sv = match utf8::view(raw_bytes.as_slice()[0..trimmed_len]) {
+                ok(v) => v,
+                err(_) => "",
+            };
+            next_out.push_str(clean_sv);
+            out = move next_out;
+
+            var nl_count: usize = 0;
+            while (!self.at_end()) {
+                if (self.peek() == b'\n' || self.peek() == b'\r') {
+                    self.skip_newline();
+                    nl_count += 1;
+                    self.skip_hspace();
+                } else {
+                    break;
+                }
+            }
+            if (nl_count <= 1) {
+                out.push(' ');
+            } else {
+                var k: usize = 1;
+                while (k < nl_count) {
+                    out.push('\n');
+                    k += 1;
+                }
+            }
+            continue;
+        }
+
+        // Copy UTF-8 character or raw ASCII byte safely.
+        let ch_start = self.pos;
+        if (b < 0x80) {
+            out.push_byte(b);
+            self.advance_byte();
+        } else {
+            self.advance_byte();
+            while (!self.at_end() && (self.peek() & 0xC0) == 0x80) {
+                self.advance_byte();
+            }
+            let ch_sv = match utf8::view(self.src[ch_start..self.pos]) {
+                ok(v) => v,
+                err(_) => { return err(YamlError.at(.invalid_utf8, start_line, start_col, "invalid UTF-8 sequence")); },
+            };
+            out.push_str(ch_sv);
+        }
+        try self.check_str_len(out.view().bytes().len(), start_line, start_col);
+    }
+}
+
+fn Parser.parse_single_quoted_str(self: &mut Self): String fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    self.advance_byte(); // consume '\''
+    var out = String.new();
+
+    while (true) {
+        if (self.at_end()) {
+            return err(YamlError.at(.unexpected_eof, start_line, start_col, "unterminated single-quoted YAML string"));
+        }
+        let b = self.peek();
+        if (b == b'\'') {
+            if (self.peek_at(1) == b'\'') {
+                out.push('\'');
+                self.advance_byte();
+                self.advance_byte();
+                try self.check_str_len(out.view().bytes().len(), start_line, start_col);
+                continue;
+            }
+            self.advance_byte();
+            try self.check_str_len(out.view().bytes().len(), start_line, start_col);
+            return ok(move out);
+        }
+        if (b == b'\n' || b == b'\r') {
+            var raw_bytes = ArrayList<u8>.new();
+            raw_bytes.extend_from_slice(out.view().bytes());
+            let trimmed_len = trim_trailing_hspace_len(raw_bytes.as_slice());
+            var next_out = String.with_capacity(trimmed_len + 4);
+            let clean_sv = match utf8::view(raw_bytes.as_slice()[0..trimmed_len]) {
+                ok(v) => v,
+                err(_) => "",
+            };
+            next_out.push_str(clean_sv);
+            out = move next_out;
+
+            var nl_count: usize = 0;
+            while (!self.at_end()) {
+                if (self.peek() == b'\n' || self.peek() == b'\r') {
+                    self.skip_newline();
+                    nl_count += 1;
+                    self.skip_hspace();
+                } else {
+                    break;
+                }
+            }
+            if (nl_count <= 1) {
+                out.push(' ');
+            } else {
+                var k: usize = 1;
+                while (k < nl_count) {
+                    out.push('\n');
+                    k += 1;
+                }
+            }
+            continue;
+        }
+        let ch_start = self.pos;
+        if (b < 0x80) {
+            out.push_byte(b);
+            self.advance_byte();
+        } else {
+            self.advance_byte();
+            while (!self.at_end() && (self.peek() & 0xC0) == 0x80) {
+                self.advance_byte();
+            }
+            let ch_sv = match utf8::view(self.src[ch_start..self.pos]) {
+                ok(v) => v,
+                err(_) => { return err(YamlError.at(.invalid_utf8, start_line, start_col, "invalid UTF-8 sequence")); },
+            };
+            out.push_str(ch_sv);
+        }
+        try self.check_str_len(out.view().bytes().len(), start_line, start_col);
+    }
+}
+
+enum BlockChomp: u8 {
+    clip,
+    strip,
+    keep,
+}
+
+struct BlockLine {
+    text: String;
+    is_blank: bool;
+    extra_indent: bool;
+}
+
+fn Parser.parse_block_scalar(self: &mut Self, parent_indent: i64): String fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    let folded = self.peek() == b'>';
+    self.advance_byte(); // consume '|' or '>'
+
+    var chomp: BlockChomp = .clip;
+    var explicit_indent: usize = 0;
+    var seen_chomp = false;
+    var seen_digit = false;
+
+    while (!self.at_eol()) {
+        let b = self.peek();
+        if (b == b'-' && !seen_chomp) {
+            chomp = .strip;
+            seen_chomp = true;
+            self.advance_byte();
+        } else if (b == b'+' && !seen_chomp) {
+            chomp = .keep;
+            seen_chomp = true;
+            self.advance_byte();
+        } else if (b >= b'1' && b <= b'9' && !seen_digit) {
+            explicit_indent = (b - b'0') as usize;
+            seen_digit = true;
+            self.advance_byte();
+        } else {
+            break;
+        }
+    }
+    try self.expect_eol_or_comment();
+
+    var content_indent: usize? = null;
+    if (explicit_indent > 0) {
+        content_indent = if (parent_indent < 0) {
+            explicit_indent
+        } else {
+            (parent_indent as usize) + explicit_indent
+        };
+    }
+
+    var lines = ArrayList<BlockLine>.new();
+    var max_leading_blank_spaces: usize = 0;
+
+    while (!self.at_end()) {
+        if (self.is_doc_start() || self.is_doc_end()) {
+            break;
+        }
+        let line_pos = self.pos;
+        let line_l = self.line;
+        let line_c = self.col;
+
+        var spaces: usize = 0;
+        while (!self.at_end() && self.peek() == b' ') {
+            spaces += 1;
+            self.advance_byte();
+        }
+
+        if (self.at_eol()) {
+            // Blank line inside or terminating the block scalar.
+            let has_nl = !self.at_end();
+            if let ci = content_indent {
+                if (has_nl || spaces > 0) {
+                    let extra_sp = if (spaces > ci) { spaces - ci } else { 0 };
+                    var s = String.new();
+                    var k: usize = 0;
+                    while (k < extra_sp) {
+                        s.push(' ');
+                        k += 1;
+                    }
+                    lines.push(BlockLine { text: move s, is_blank: true, extra_indent: false });
+                }
+            } else {
+                if (spaces > max_leading_blank_spaces) {
+                    max_leading_blank_spaces = spaces;
+                }
+                if (has_nl) {
+                    lines.push(BlockLine { text: String.new(), is_blank: true, extra_indent: false });
+                }
+            }
+            if (has_nl) {
+                self.skip_newline();
+                continue;
+            }
+            break;
+        }
+
+        // First non-empty line determines auto indentation when not explicit.
+        if (content_indent == null) {
+            if (parent_indent >= 0 && (spaces as i64) <= parent_indent) {
+                self.pos = line_pos;
+                self.line = line_l;
+                self.col = line_c;
+                break;
+            }
+            if (spaces < max_leading_blank_spaces) {
+                return err(YamlError.at(.syntax_error, line_l, line_c, "leading blank lines in block scalar are more indented than content"));
+            }
+            if (spaces == 0 && self.peek() == b'\t') {
+                return err(YamlError.at(.syntax_error, line_l, line_c, "tab cannot start YAML block scalar indentation"));
+            }
+            content_indent = spaces;
+        }
+
+        let ci = if let v = content_indent { v } else { 0 };
+        if (spaces < ci) {
+            // Dedented back out of the block scalar.
+            self.pos = line_pos;
+            self.line = line_l;
+            self.col = line_c;
+            break;
+        }
+
+        // Rewind to `line_pos + ci` so extra spaces > ci are preserved as line content.
+        self.pos = line_pos;
+        self.line = line_l;
+        self.col = line_c;
+        self.consume_spaces(ci);
+
+        let content_start = self.pos;
+        while (!self.at_eol()) {
+            self.advance_byte();
+        }
+        let line_sv = match utf8::view(self.src[content_start..self.pos]) {
+            ok(v) => v,
+            err(_) => "",
+        };
+        let extra = (spaces > ci) || (self.peek_at(0) == b'\t' && spaces == ci);
+        let first_tab_extra = (spaces == ci && content_start < self.src.len() && self.src[content_start] == b'\t');
+        lines.push(BlockLine {
+            text: String.from(line_sv),
+            is_blank: false,
+            extra_indent: extra || first_tab_extra,
+        });
+        if (!self.at_end()) {
+            self.skip_newline();
+        }
+    }
+
+    // Determine index of last non-blank line.
+    var last_non_blank: usize? = null;
+    var i: usize = 0;
+    while (i < lines.len()) {
+        if (!lines[i].is_blank) {
+            last_non_blank = i;
+        }
+        i += 1;
+    }
+
+    var out = String.new();
+    if let end_nb = last_non_blank {
+        if (!folded) {
+            var j: usize = 0;
+            while (j <= end_nb) {
+                if (j > 0) {
+                    out.push('\n');
+                }
+                out.push_str(lines[j].text.view());
+                j += 1;
+            }
+        } else {
+            var last_nb_extra = false;
+            var j: usize = 0;
+            while (j <= end_nb) {
+                let cur = &lines[j];
+                if (j == 0) {
+                    out.push_str(cur.text.view());
+                } else {
+                    let prev = &lines[j - 1];
+                    if (cur.is_blank) {
+                        if (!prev.is_blank && prev.extra_indent) {
+                            out.push('\n');
+                        }
+                        out.push('\n');
+                    } else if (cur.extra_indent) {
+                        if (!prev.is_blank || !last_nb_extra) {
+                            out.push('\n');
+                        }
+                        out.push_str(cur.text.view());
+                    } else if (prev.is_blank) {
+                        out.push_str(cur.text.view());
+                    } else if (prev.extra_indent) {
+                        out.push('\n');
+                        out.push_str(cur.text.view());
+                    } else {
+                        out.push(' ');
+                        out.push_str(cur.text.view());
+                    }
+                }
+                if (!cur.is_blank) {
+                    last_nb_extra = cur.extra_indent;
+                }
+                j += 1;
+            }
+        }
+        match chomp {
+            .strip => {},
+            .clip => { out.push('\n'); },
+            .keep => {
+                out.push('\n');
+                var t = end_nb + 1;
+                while (t < lines.len()) {
+                    out.push_str(lines[t].text.view());
+                    out.push('\n');
+                    t += 1;
+                }
+            },
+        }
+    } else {
+        // All lines were blank.
+        match chomp {
+            .keep => {
+                var t: usize = 0;
+                while (t < lines.len()) {
+                    out.push('\n');
+                    t += 1;
+                }
+            },
+            _ => {},
+        }
+    }
+    try self.check_str_len(out.view().bytes().len(), start_line, start_col);
+    return ok(move out);
+}
+
+fn Parser.skip_flow_trivia(self: &mut Self) {
+    while (!self.at_end()) {
+        let b = self.peek();
+        if (b == b' ' || b == b'\t') {
+            self.advance_byte();
+        } else if (b == b'\n' || b == b'\r') {
+            self.skip_newline();
+        } else if (b == b'#') {
+            while (!self.at_eol()) {
+                self.advance_byte();
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn Parser.read_flow_plain_scalar(self: &mut Self, stop_on_colon_space: bool): StringView fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    let start = self.pos;
+    var last_non_ws = start;
+    while (!self.at_end()) {
+        let b = self.peek();
+        if (b == b',' || b == b']' || b == b'}' || b == b'[' || b == b'{' || b == b'\n' || b == b'\r') {
+            break;
+        }
+        if (b == b'#') {
+            let prev = if (self.pos > start) { self.src[self.pos - 1] } else { b' ' };
+            if (prev == b' ' || prev == b'\t') {
+                break;
+            }
+        }
+        if (stop_on_colon_space && b == b':') {
+            let nxt = self.peek_at(1);
+            if (is_ws_or_eol_byte(nxt) || nxt == b',' || nxt == b'}' || nxt == b']') {
+                break;
+            }
+        }
+        self.advance_byte();
+        if (b != b' ' && b != b'\t') {
+            last_non_ws = self.pos;
+        }
+    }
+    let slice = self.src[start..last_non_ws];
+    try self.check_str_len(slice.len(), start_line, start_col);
+    return match utf8::view(slice) {
+        ok(v) => ok(v),
+        err(_) => err(YamlError.at(.invalid_utf8, start_line, start_col, "invalid UTF-8 in flow scalar")),
+    };
+}
+
+fn Parser.read_flow_key(self: &mut Self): String fails YamlError {
+    self.skip_flow_trivia();
+    let b = self.peek();
+    if (b == b'"') {
+        return self.parse_double_quoted_str();
+    }
+    if (b == b'\'') {
+        return self.parse_single_quoted_str();
+    }
+    let sv = try self.read_flow_plain_scalar(true);
+    return ok(String.from(sv));
+}
+
+fn Parser.parse_flow_value(self: &mut Self, depth: u32): Value fails YamlError {
+    self.skip_flow_trivia();
+    let start_line = self.line;
+    let start_col = self.col;
+    if (self.at_end()) {
+        return err(YamlError.at(.unexpected_eof, start_line, start_col, "unexpected EOF inside YAML flow expression"));
+    }
+    if (depth > self.limits.max_depth) {
+        return err(YamlError.at(.too_deep, start_line, start_col, "YAML nesting exceeded Limits.max_depth"));
+    }
+
+    let b = self.peek();
+    if (b == b'&') {
+        let aname = try self.parse_anchor_or_alias_name(false);
+        try self.push_building_anchor(aname.view(), start_line, start_col);
+        let val = try self.parse_flow_value(depth);
+        self.finish_building_anchor(aname.view(), &val);
+        return ok(move val);
+    }
+    if (b == b'*') {
+        let aname = try self.parse_anchor_or_alias_name(true);
+        return self.resolve_alias(aname.view(), depth, start_line, start_col);
+    }
+    if (b == b'[') {
+        return self.parse_flow_sequence(depth);
+    }
+    if (b == b'{') {
+        return self.parse_flow_mapping(depth);
+    }
+    try self.count_node(depth, start_line, start_col);
+    if (b == b'"') {
+        return ok(Value.string { value: try self.parse_double_quoted_str() });
+    }
+    if (b == b'\'') {
+        return ok(Value.string { value: try self.parse_single_quoted_str() });
+    }
+    let sv = try self.read_flow_plain_scalar(false);
+    return scalar::resolve_plain_scalar(sv, start_line, start_col);
+}
+
+fn Parser.parse_flow_sequence(self: &mut Self, depth: u32): Value fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    try self.count_node(depth, start_line, start_col);
+    self.advance_byte(); // '['
+    var items = ArrayList<Value>.new();
+
+    while (true) {
+        self.skip_flow_trivia();
+        if (self.at_end()) {
+            return err(YamlError.at(.unexpected_eof, start_line, start_col, "unclosed '[' flow sequence"));
+        }
+        if (self.peek() == b']') {
+            self.advance_byte();
+            return ok(Value.sequence { items: move items });
+        }
+        if (self.peek() == b',') {
+            return err(YamlError.at(.syntax_error, self.line, self.col, "unexpected ',' in YAML flow sequence"));
+        }
+        items.push(try self.parse_flow_value(depth + 1));
+        self.skip_flow_trivia();
+        if (self.peek() == b',') {
+            self.advance_byte();
+            continue;
+        }
+        if (self.peek() == b']') {
+            self.advance_byte();
+            return ok(Value.sequence { items: move items });
+        }
+        return err(YamlError.at(.syntax_error, self.line, self.col, "expected ',' or ']' in YAML flow sequence"));
+    }
+}
+
+fn mapping_has_key(entries: &ArrayList<YamlEntry>, k: StringView): bool {
+    var i: usize = 0;
+    while (i < entries.len()) {
+        if (entries[i].key.view() == k) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn apply_merge_list(entries: &mut ArrayList<YamlEntry>, merges: &ArrayList<MergeItem>) fails YamlError {
+    var mi: usize = 0;
+    while (mi < merges.len()) {
+        let item = &merges[mi];
+        match &item.val {
+            .mapping { entries: src_entries } => {
+                var ei: usize = 0;
+                while (ei < src_entries.len()) {
+                    let kv = src_entries[ei].key.view();
+                    if (!mapping_has_key(entries, kv)) {
+                        entries.push(YamlEntry {
+                            key: String.from(kv),
+                            value: src_entries[ei].value.clone(),
+                        });
+                    }
+                    ei += 1;
+                }
+            },
+            .sequence { items: seq } => {
+                var si: usize = 0;
+                while (si < seq.len()) {
+                    match &seq[si] {
+                        .mapping { entries: src_entries } => {
+                            var ei: usize = 0;
+                            while (ei < src_entries.len()) {
+                                let kv = src_entries[ei].key.view();
+                                if (!mapping_has_key(entries, kv)) {
+                                    entries.push(YamlEntry {
+                                        key: String.from(kv),
+                                        value: src_entries[ei].value.clone(),
+                                    });
+                                }
+                                ei += 1;
+                            }
+                        },
+                        _ => {
+                            return err(YamlError.at(.invalid_merge, item.line, item.col, "YAML merge sequence elements must be mappings"));
+                        },
+                    }
+                    si += 1;
+                }
+            },
+            _ => {
+                return err(YamlError.at(.invalid_merge, item.line, item.col, "YAML merge key `<<` requires mapping or sequence of mappings"));
+            },
+        }
+        mi += 1;
+    }
+    return ok();
+}
+
+fn Parser.parse_flow_mapping(self: &mut Self, depth: u32): Value fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    try self.count_node(depth, start_line, start_col);
+    self.advance_byte(); // '{'
+    var entries = ArrayList<YamlEntry>.new();
+    var merges = ArrayList<MergeItem>.new();
+
+    while (true) {
+        self.skip_flow_trivia();
+        if (self.at_end()) {
+            return err(YamlError.at(.unexpected_eof, start_line, start_col, "unclosed '{' flow mapping"));
+        }
+        if (self.peek() == b'}') {
+            self.advance_byte();
+            try apply_merge_list(&mut entries, &merges);
+            return ok(Value.mapping { entries: move entries });
+        }
+
+        let k_line = self.line;
+        let k_col = self.col;
+        let was_quoted = self.peek() == b'"' || self.peek() == b'\'';
+        let key = try self.read_flow_key();
+        self.skip_flow_trivia();
+
+        var val = Value.null_val;
+        if (self.peek() == b':') {
+            self.advance_byte();
+            self.skip_flow_trivia();
+            let nb = self.peek();
+            if (nb != b',' && nb != b'}') {
+                val = try self.parse_flow_value(depth + 1);
+            } else {
+                try self.count_node(depth + 1, self.line, self.col);
+            }
+        } else if (!was_quoted) {
+            return err(YamlError.at(.syntax_error, self.line, self.col, "expected ':' in YAML flow mapping"));
+        } else {
+            try self.count_node(depth + 1, self.line, self.col);
+        }
+
+        if (!was_quoted && key.view() == "<<") {
+            merges.push(MergeItem { is_seq: false, val: move val, line: k_line, col: k_col });
+        } else {
+            if (mapping_has_key(&entries, key.view())) {
+                return err(YamlError.at(.syntax_error, k_line, k_col, "duplicate key in YAML flow mapping"));
+            }
+            entries.push(YamlEntry { key: move key, value: move val });
+        }
+
+        self.skip_flow_trivia();
+        if (self.peek() == b',') {
+            self.advance_byte();
+            continue;
+        }
+        if (self.peek() == b'}') {
+            self.advance_byte();
+            try apply_merge_list(&mut entries, &merges);
+            return ok(Value.mapping { entries: move entries });
+        }
+        return err(YamlError.at(.syntax_error, self.line, self.col, "expected ',' or '}' in YAML flow mapping"));
+    }
+}
+
+/// Checks non-destructively whether current position on line begins a block mapping entry (`key: ...`).
+fn Parser.line_starts_mapping_entry(self: &Self): bool {
+    var i = self.pos;
+    if (i >= self.src.len()) {
+        return false;
+    }
+    let first = self.src[i];
+    if (first == b'-' && (i + 1 >= self.src.len() || is_ws_or_eol_byte(self.src[i + 1]))) {
+        return false;
+    }
+    if (first == b'[' || first == b'{' || first == b'|' || first == b'>' || first == b'*' || first == b'&' || first == b'#') {
+        return false;
+    }
+    if (first == b'"' || first == b'\'') {
+        let q = first;
+        i += 1;
+        while (i < self.src.len()) {
+            let b = self.src[i];
+            if (b == b'\n' || b == b'\r') {
+                return false;
+            }
+            if (q == b'"' && b == b'\\') {
+                i += 2;
+                continue;
+            }
+            if (q == b'\'' && b == b'\'' && i + 1 < self.src.len() && self.src[i + 1] == b'\'') {
+                i += 2;
+                continue;
+            }
+            if (b == q) {
+                i += 1;
+                while (i < self.src.len() && (self.src[i] == b' ' || self.src[i] == b'\t')) {
+                    i += 1;
+                }
+                if (i < self.src.len() && self.src[i] == b':') {
+                    let after = if (i + 1 < self.src.len()) { self.src[i + 1] } else { 0 };
+                    return is_ws_or_eol_byte(after);
+                }
+                return false;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    // Plain key check on current line
+    while (i < self.src.len()) {
+        let b = self.src[i];
+        if (b == b'\n' || b == b'\r') {
+            return false;
+        }
+        if (b == b'#' && i > self.pos && (self.src[i - 1] == b' ' || self.src[i - 1] == b'\t')) {
+            return false;
+        }
+        if (b == b':') {
+            let after = if (i + 1 < self.src.len()) { self.src[i + 1] } else { 0 };
+            if (is_ws_or_eol_byte(after)) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn Parser.read_block_mapping_key(self: &mut Self): (String, bool) fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    let b = self.peek();
+    if (b == b'"') {
+        let k = try self.parse_double_quoted_str();
+        self.skip_hspace();
+        if (self.peek() != b':') {
+            return err(YamlError.at(.syntax_error, self.line, self.col, "expected ':' after quoted YAML key"));
+        }
+        self.advance_byte();
+        return ok((move k, true));
+    }
+    if (b == b'\'') {
+        let k = try self.parse_single_quoted_str();
+        self.skip_hspace();
+        if (self.peek() != b':') {
+            return err(YamlError.at(.syntax_error, self.line, self.col, "expected ':' after quoted YAML key"));
+        }
+        self.advance_byte();
+        return ok((move k, true));
+    }
+
+    let start = self.pos;
+    var last_non_ws = start;
+    while (!self.at_eol()) {
+        let c = self.peek();
+        if (c == b':' && is_ws_or_eol_byte(self.peek_at(1))) {
+            let slice = self.src[start..last_non_ws];
+            try self.check_str_len(slice.len(), start_line, start_col);
+            let sv = match utf8::view(slice) {
+                ok(v) => v,
+                err(_) => { return err(YamlError.at(.invalid_utf8, start_line, start_col, "invalid UTF-8 in mapping key")); },
+            };
+            let k_str = String.from(sv);
+            self.advance_byte(); // consume ':'
+            return ok((move k_str, false));
+        }
+        self.advance_byte();
+        if (c != b' ' && c != b'\t') {
+            last_non_ws = self.pos;
+        }
+    }
+    return err(YamlError.at(.syntax_error, start_line, start_col, "expected ':' in YAML block mapping entry"));
+}
+
+fn Parser.read_block_plain_scalar(self: &mut Self, min_indent: i64): Value fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    var lines = ArrayList<String>.new();
+
+    // First line starts at current cursor.
+    let s0 = self.pos;
+    var last_nw0 = s0;
+    var saw_comment = false;
+    while (!self.at_eol()) {
+        let b = self.peek();
+        if (b == b':' && is_ws_or_eol_byte(self.peek_at(1))) {
+            return err(YamlError.at(.syntax_error, self.line, self.col, "unexpected ':' mapping indicator inside unquoted plain scalar"));
+        }
+        if (b == b'#' && self.pos > s0 && (self.src[self.pos - 1] == b' ' || self.src[self.pos - 1] == b'\t')) {
+            saw_comment = true;
+            while (!self.at_eol()) {
+                self.advance_byte();
+            }
+            break;
+        }
+        self.advance_byte();
+        if (b != b' ' && b != b'\t') {
+            last_nw0 = self.pos;
+        }
+    }
+    let sv0 = match utf8::view(self.src[s0..last_nw0]) {
+        ok(v) => v,
+        err(_) => { return err(YamlError.at(.invalid_utf8, start_line, start_col, "invalid UTF-8 in scalar")); },
+    };
+    lines.push(String.from(sv0));
+    if (!self.at_end()) {
+        self.skip_newline();
+    }
+
+    // Continuation lines of unquoted multiline plain scalar (strictly indented > min_indent, no ':'/'- ' indicator, no prior comment).
+    while (!saw_comment && min_indent >= 0 && !self.at_end()) {
+        let save_p = self.pos;
+        let save_l = self.line;
+        let save_c = self.col;
+
+        // Check if blank line followed by continuation
+        var blank_lines: usize = 0;
+        var cont = false;
+        while (!self.at_end()) {
+            if (self.is_doc_start() || self.is_doc_end()) {
+                break;
+            }
+            let ind = try self.measure_line_indent();
+            self.consume_spaces(ind);
+            if (self.at_eol()) {
+                if (self.at_end()) {
+                    break;
+                }
+                blank_lines += 1;
+                self.skip_newline();
+                continue;
+            }
+            if (self.peek() == b'#') {
+                break;
+            }
+            if ((ind as i64) > min_indent
+                && !self.line_starts_mapping_entry()
+                && !(self.peek() == b'-' && is_ws_or_eol_byte(self.peek_at(1)))) {
+                cont = true;
+            }
+            break;
+        }
+
+        if (!cont) {
+            self.pos = save_p;
+            self.line = save_l;
+            self.col = save_c;
+            break;
+        }
+
+        var b_i: usize = 0;
+        while (b_i < blank_lines) {
+            lines.push(String.new());
+            b_i += 1;
+        }
+        let s_cont = self.pos;
+        var last_nw = s_cont;
+        while (!self.at_eol()) {
+            let b = self.peek();
+            if (b == b':' && is_ws_or_eol_byte(self.peek_at(1))) {
+                return err(YamlError.at(.syntax_error, self.line, self.col, "unexpected ':' mapping indicator inside multiline plain scalar"));
+            }
+            if (b == b'#' && self.pos > s_cont && (self.src[self.pos - 1] == b' ' || self.src[self.pos - 1] == b'\t')) {
+                saw_comment = true;
+                while (!self.at_eol()) {
+                    self.advance_byte();
+                }
+                break;
+            }
+            self.advance_byte();
+            if (b != b' ' && b != b'\t') {
+                last_nw = self.pos;
+            }
+        }
+        let sv_c = match utf8::view(self.src[s_cont..last_nw]) {
+            ok(v) => v,
+            err(_) => { return err(YamlError.at(.invalid_utf8, self.line, self.col, "invalid UTF-8 in multiline scalar")); },
+        };
+        lines.push(String.from(sv_c));
+        if (!self.at_end()) {
+            self.skip_newline();
+        }
+    }
+
+    if (lines.len() == 1) {
+        try self.check_str_len(lines[0].view().bytes().len(), start_line, start_col);
+        return scalar::resolve_plain_scalar(lines[0].view(), start_line, start_col);
+    }
+
+    var combined = String.new();
+    var i: usize = 0;
+    while (i < lines.len()) {
+        if (i == 0) {
+            combined.push_str(lines[0].view());
+        } else if (lines[i].is_empty()) {
+            combined.push('\n');
+        } else if (lines[i - 1].is_empty()) {
+            combined.push_str(lines[i].view());
+        } else {
+            combined.push(' ');
+            combined.push_str(lines[i].view());
+        }
+        i += 1;
+    }
+    try self.check_str_len(combined.view().bytes().len(), start_line, start_col);
+    return scalar::resolve_plain_scalar(combined.view(), start_line, start_col);
+}
+
+/// Parses an inline value on the current line (or indented child block on subsequent lines).
+/// `parent_indent` is `-1` at document root, or the indent column of the owning key/dash.
+fn Parser.parse_value_after_indicator(
+    self: &mut Self,
+    parent_indent: i64,
+    depth: u32,
+    allow_same_indent_seq: bool,
+    allow_compact: bool
+): Value fails YamlError {
+    self.skip_hspace();
+    let cur_line = self.line;
+    let cur_col = self.col;
+
+    if (!self.at_end() && self.peek() == b'&') {
+        let aname = try self.parse_anchor_or_alias_name(false);
+        try self.push_building_anchor(aname.view(), cur_line, cur_col);
+        let v = try self.parse_value_after_indicator(parent_indent, depth, allow_same_indent_seq, allow_compact);
+        self.finish_building_anchor(aname.view(), &v);
+        return ok(move v);
+    }
+    if (!self.at_end() && self.peek() == b'*') {
+        let aname = try self.parse_anchor_or_alias_name(true);
+        try self.expect_eol_or_comment();
+        return self.resolve_alias(aname.view(), depth, cur_line, cur_col);
+    }
+
+    if (!self.at_eol() && self.peek() != b'#') {
+        let b = self.peek();
+        if (b == b'|' || b == b'>') {
+            try self.count_node(depth, cur_line, cur_col);
+            return ok(Value.string { value: try self.parse_block_scalar(parent_indent) });
+        }
+        if (b == b'[' || b == b'{') {
+            let fv = try self.parse_flow_value(depth);
+            try self.expect_eol_or_comment();
+            return ok(move fv);
+        }
+        if (b == b'"') {
+            try self.count_node(depth, cur_line, cur_col);
+            let s = try self.parse_double_quoted_str();
+            try self.expect_eol_or_comment();
+            return ok(Value.string { value: move s });
+        }
+        if (b == b'\'') {
+            try self.count_node(depth, cur_line, cur_col);
+            let s = try self.parse_single_quoted_str();
+            try self.expect_eol_or_comment();
+            return ok(Value.string { value: move s });
+        }
+        if (b == b'-' && is_ws_or_eol_byte(self.peek_at(1))) {
+            if (!allow_compact) {
+                return err(YamlError.at(.syntax_error, cur_line, cur_col, "YAML block sequence '-' must start on a new line under a mapping key"));
+            }
+            let seq_ind = self.col - 1;
+            return self.parse_block_sequence(seq_ind, depth);
+        }
+        if (allow_compact && self.line_starts_mapping_entry()) {
+            let map_ind = self.col - 1;
+            return self.parse_block_mapping(map_ind, depth);
+        }
+        try self.count_node(depth, cur_line, cur_col);
+        return self.read_block_plain_scalar(parent_indent);
+    }
+
+    // Current line had nothing after indicator; advance past comment/newline and inspect child lines.
+    self.skip_comment_and_eol();
+    try self.skip_blank_and_comment_lines();
+    if (self.at_end() || self.is_doc_start() || self.is_doc_end()) {
+        try self.count_node(depth, cur_line, cur_col);
+        return ok(Value.null_val);
+    }
+
+    let next_ind = try self.measure_line_indent();
+    let is_seq_start = (self.pos + next_ind < self.src.len())
+        && self.src[self.pos + next_ind] == b'-'
+        && is_ws_or_eol_byte(if (self.pos + next_ind + 1 < self.src.len()) { self.src[self.pos + next_ind + 1] } else { 0 });
+
+    if (parent_indent >= 0) {
+        let p_ind = parent_indent as usize;
+        if (next_ind < p_ind) {
+            try self.count_node(depth, cur_line, cur_col);
+            return ok(Value.null_val);
+        }
+        if (next_ind == p_ind && !(allow_same_indent_seq && is_seq_start)) {
+            try self.count_node(depth, cur_line, cur_col);
+            return ok(Value.null_val);
+        }
+    }
+
+    // Parse indented child block starting at `next_ind`.
+    self.consume_spaces(next_ind);
+    let child_l = self.line;
+    let child_c = self.col;
+
+    if (self.peek() == b'&') {
+        let aname = try self.parse_anchor_or_alias_name(false);
+        try self.push_building_anchor(aname.view(), child_l, child_c);
+        // Check what follows anchor on child line or below.
+        let v = try self.parse_anchored_block_at(next_ind, depth, child_l, child_c, true);
+        self.finish_building_anchor(aname.view(), &v);
+        return ok(move v);
+    }
+    if (self.peek() == b'*') {
+        let aname = try self.parse_anchor_or_alias_name(true);
+        try self.expect_eol_or_comment();
+        return self.resolve_alias(aname.view(), depth, child_l, child_c);
+    }
+    if (is_seq_start) {
+        return self.parse_block_sequence(next_ind, depth);
+    }
+    if (self.line_starts_mapping_entry()) {
+        return self.parse_block_mapping(next_ind, depth);
+    }
+    if (self.peek() == b'[' || self.peek() == b'{') {
+        let fv = try self.parse_flow_value(depth);
+        try self.expect_eol_or_comment();
+        return ok(move fv);
+    }
+    if (self.peek() == b'|' || self.peek() == b'>') {
+        try self.count_node(depth, child_l, child_c);
+        return ok(Value.string { value: try self.parse_block_scalar(parent_indent) });
+    }
+    if (self.peek() == b'"') {
+        try self.count_node(depth, child_l, child_c);
+        let s = try self.parse_double_quoted_str();
+        try self.expect_eol_or_comment();
+        return ok(Value.string { value: move s });
+    }
+    if (self.peek() == b'\'') {
+        try self.count_node(depth, child_l, child_c);
+        let s = try self.parse_single_quoted_str();
+        try self.expect_eol_or_comment();
+        return ok(Value.string { value: move s });
+    }
+    try self.count_node(depth, child_l, child_c);
+    return self.read_block_plain_scalar(parent_indent);
+}
+
+fn Parser.parse_anchored_block_at(
+    self: &mut Self,
+    block_ind: usize,
+    depth: u32,
+    anchor_line: usize,
+    anchor_col: usize,
+    allow_compact: bool
+): Value fails YamlError {
+    self.skip_hspace();
+    if (!self.at_eol() && self.peek() != b'#') {
+        return self.parse_value_after_indicator(block_ind as i64, depth, true, allow_compact);
+    }
+    self.skip_comment_and_eol();
+    try self.skip_blank_and_comment_lines();
+    if (self.at_end() || self.is_doc_start() || self.is_doc_end()) {
+        try self.count_node(depth, anchor_line, anchor_col);
+        return ok(Value.null_val);
+    }
+    let next_ind = try self.measure_line_indent();
+    if (next_ind < block_ind) {
+        try self.count_node(depth, anchor_line, anchor_col);
+        return ok(Value.null_val);
+    }
+    self.consume_spaces(next_ind);
+    if (self.peek() == b'-' && is_ws_or_eol_byte(self.peek_at(1))) {
+        return self.parse_block_sequence(next_ind, depth);
+    }
+    if (self.line_starts_mapping_entry()) {
+        return self.parse_block_mapping(next_ind, depth);
+    }
+    return self.parse_value_after_indicator((block_ind as i64) - 1, depth, true, allow_compact);
+}
+
+fn Parser.parse_block_sequence(self: &mut Self, seq_indent: usize, depth: u32): Value fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    try self.count_node(depth, start_line, start_col);
+    var items = ArrayList<Value>.new();
+    var first = true;
+
+    while (true) {
+        if (!first) {
+            try self.skip_blank_and_comment_lines();
+            if (self.at_end() || self.is_doc_start() || self.is_doc_end()) {
+                break;
+            }
+            let ind = try self.measure_line_indent();
+            if (ind != seq_indent) {
+                if (ind > seq_indent) {
+                    return err(YamlError.at(.syntax_error, self.line, self.col + ind, "unexpected over-indented line in YAML sequence"));
+                }
+                break;
+            }
+            if (!(self.peek_at(ind) == b'-' && is_ws_or_eol_byte(self.peek_at(ind + 1)))) {
+                break;
+            }
+            self.consume_spaces(ind);
+        }
+        first = false;
+        self.advance_byte(); // consume '-'
+        let item = try self.parse_value_after_indicator(seq_indent as i64, depth + 1, false, true);
+        items.push(move item);
+    }
+    return ok(Value.sequence { items: move items });
+}
+
+fn Parser.parse_block_mapping(self: &mut Self, map_indent: usize, depth: u32): Value fails YamlError {
+    let start_line = self.line;
+    let start_col = self.col;
+    try self.count_node(depth, start_line, start_col);
+    var entries = ArrayList<YamlEntry>.new();
+    var merges = ArrayList<MergeItem>.new();
+    var first = true;
+
+    while (true) {
+        if (!first) {
+            try self.skip_blank_and_comment_lines();
+            if (self.at_end() || self.is_doc_start() || self.is_doc_end()) {
+                break;
+            }
+            let ind = try self.measure_line_indent();
+            if (ind != map_indent) {
+                if (ind > map_indent) {
+                    return err(YamlError.at(.syntax_error, self.line, self.col + ind, "unexpected over-indented line in YAML mapping"));
+                }
+                break;
+            }
+            self.consume_spaces(ind);
+            if (!self.line_starts_mapping_entry()) {
+                return err(YamlError.at(.syntax_error, self.line, self.col, "expected YAML mapping key (`key:`)"));
+            }
+        }
+        first = false;
+
+        let k_line = self.line;
+        let k_col = self.col;
+        let (key, was_quoted) = try self.read_block_mapping_key();
+        let val = try self.parse_value_after_indicator(map_indent as i64, depth + 1, true, false);
+
+        if (!was_quoted && key.view() == "<<") {
+            merges.push(MergeItem { is_seq: false, val: move val, line: k_line, col: k_col });
+        } else {
+            if (mapping_has_key(&entries, key.view())) {
+                return err(YamlError.at(.syntax_error, k_line, k_col, "duplicate key in YAML block mapping"));
+            }
+            entries.push(YamlEntry { key: move key, value: move val });
+        }
+    }
+
+    try apply_merge_list(&mut entries, &merges);
+    return ok(Value.mapping { entries: move entries });
+}
+
+fn Parser.skip_directives(self: &mut Self) fails YamlError {
+    while (true) {
+        try self.skip_blank_and_comment_lines();
+        if (self.at_end() || self.col != 1 || self.peek() != b'%') {
+            break;
+        }
+        while (!self.at_eol()) {
+            self.advance_byte();
+        }
+        if (!self.at_end()) {
+            self.skip_newline();
+        }
+    }
+    return ok();
+}
+
+fn Parser.parse_single_document(self: &mut Self): Value fails YamlError {
+    self.anchors.clear();
+    self.building_anchors.clear();
+
+    if (self.col > 1) {
+        // Inline root value immediately following `--- ` on the same line (e.g. `--- hello`, `--- [1,2]`, `--- |`, `--- &a {k:1}`).
+        return self.parse_value_after_indicator(-1, 0, true, false);
+    }
+
+    try self.skip_blank_and_comment_lines();
+    if (self.at_end() || self.is_doc_start() || self.is_doc_end()) {
+        try self.count_node(0, self.line, self.col);
+        return ok(Value.null_val);
+    }
+
+    let root_ind = try self.measure_line_indent();
+    self.consume_spaces(root_ind);
+    let l = self.line;
+    let c = self.col;
+
+    if (self.peek() == b'&') {
+        let aname = try self.parse_anchor_or_alias_name(false);
+        try self.push_building_anchor(aname.view(), l, c);
+        let val = try self.parse_anchored_block_at(root_ind, 0, l, c, true);
+        self.finish_building_anchor(aname.view(), &val);
+        return ok(move val);
+    }
+    if (self.peek() == b'-' && is_ws_or_eol_byte(self.peek_at(1))) {
+        return self.parse_block_sequence(root_ind, 0);
+    }
+    if (self.line_starts_mapping_entry()) {
+        return self.parse_block_mapping(root_ind, 0);
+    }
+    return self.parse_value_after_indicator(-1, 0, true, false);
+}
+
+/// Parses a single YAML 1.2 document from UTF-8 text `src` using default `Limits`.
+pub fn parse(src: StringView): Value fails YamlError {
+    return parse_with_limits(src, Limits.default());
+}
+
+/// Parses a single YAML 1.2 document from raw UTF-8 `bytes` using default `Limits`.
+pub fn parse_bytes(bytes: Slice<u8>): Value fails YamlError {
+    let lim = Limits.default();
+    try lim.validate();
+    if (bytes.len() > lim.max_bytes) {
+        return err(YamlError.from_kind(.input_too_large));
+    }
+    let sv = match utf8::view(bytes) {
+        ok(v) => v,
+        err(_) => { return err(YamlError.from_kind(.invalid_utf8)); },
+    };
+    return parse_with_limits(sv, lim);
+}
+
+/// Parses a single YAML 1.2 document from `src` enforcing `limits`.
+pub fn parse_with_limits(src: StringView, limits: Limits): Value fails YamlError {
+    try limits.validate();
+    let bytes = src.bytes();
+    if (bytes.len() > limits.max_bytes) {
+        return err(YamlError.from_kind(.input_too_large));
+    }
+    match utf8::view(bytes) {
+        ok(_) => {},
+        err(_) => { return err(YamlError.from_kind(.invalid_utf8)); },
+    }
+
+    var p = Parser.new(bytes, limits);
+    try p.skip_directives();
+    try p.skip_blank_and_comment_lines();
+    if (p.at_end()) {
+        return ok(Value.null_val);
+    }
+
+    var empty_doc = false;
+    if (p.is_doc_start()) {
+        p.advance_byte();
+        p.advance_byte();
+        p.advance_byte();
+        p.skip_hspace();
+        if (p.at_eol() || p.peek() == b'#') {
+            p.skip_comment_and_eol();
+            try p.skip_blank_and_comment_lines();
+            if (p.at_end() || p.is_doc_end() || p.is_doc_start()) {
+                empty_doc = true;
+            }
+        }
+    }
+
+    let doc = if (empty_doc) {
+        Value.null_val
+    } else {
+        try p.parse_single_document()
+    };
+    try p.skip_blank_and_comment_lines();
+    if (p.is_doc_end()) {
+        p.advance_byte();
+        p.advance_byte();
+        p.advance_byte();
+        try p.expect_eol_or_comment();
+        try p.skip_blank_and_comment_lines();
+    }
+    if (!p.at_end()) {
+        return err(YamlError.at(.syntax_error, p.line, p.col, "unexpected trailing content or second document; use parse_all for multi-document YAML"));
+    }
+    return ok(move doc);
+}
+
+/// Parses all documents in a YAML 1.2 stream (`---` / `...`) using default `Limits`.
+pub fn parse_all(src: StringView): ArrayList<Value> fails YamlError {
+    return parse_all_with_limits(src, Limits.default());
+}
+
+/// Parses all documents in a YAML 1.2 stream enforcing `limits`.
+pub fn parse_all_with_limits(src: StringView, limits: Limits): ArrayList<Value> fails YamlError {
+    try limits.validate();
+    let bytes = src.bytes();
+    if (bytes.len() > limits.max_bytes) {
+        return err(YamlError.from_kind(.input_too_large));
+    }
+    match utf8::view(bytes) {
+        ok(_) => {},
+        err(_) => { return err(YamlError.from_kind(.invalid_utf8)); },
+    }
+
+    var p = Parser.new(bytes, limits);
+    var docs = ArrayList<Value>.new();
+
+    while (true) {
+        try p.skip_directives();
+        try p.skip_blank_and_comment_lines();
+        if (p.at_end()) {
+            break;
+        }
+        if (p.is_doc_end()) {
+            p.advance_byte();
+            p.advance_byte();
+            p.advance_byte();
+            try p.expect_eol_or_comment();
+            continue;
+        }
+        var had_doc_start = false;
+        var empty_doc = false;
+        if (p.is_doc_start()) {
+            had_doc_start = true;
+            p.advance_byte();
+            p.advance_byte();
+            p.advance_byte();
+            p.skip_hspace();
+            if (p.at_eol() || p.peek() == b'#') {
+                p.skip_comment_and_eol();
+                try p.skip_blank_and_comment_lines();
+                if (p.at_end() || p.is_doc_end() || p.is_doc_start()) {
+                    empty_doc = true;
+                }
+            }
+        } else if (p.at_end() || p.is_doc_end() || p.is_doc_start()) {
+            empty_doc = true;
+        }
+        if (empty_doc) {
+            if (had_doc_start) {
+                let pl = p.line;
+                let pc = p.col;
+                try p.count_node(0, pl, pc);
+                docs.push(Value.null_val);
+            }
+            if (p.is_doc_end()) {
+                p.advance_byte();
+                p.advance_byte();
+                p.advance_byte();
+                try p.expect_eol_or_comment();
+            }
+            continue;
+        }
+
+        let doc = try p.parse_single_document();
+        docs.push(move doc);
+
+        try p.skip_blank_and_comment_lines();
+        if (p.is_doc_end()) {
+            p.advance_byte();
+            p.advance_byte();
+            p.advance_byte();
+            try p.expect_eol_or_comment();
+        } else if (!p.at_end() && !p.is_doc_start()) {
+            return err(YamlError.at(.syntax_error, p.line, p.col, "expected document end (`...`) or start (`---`) between YAML documents"));
+        }
+    }
+    return ok(move docs);
+}

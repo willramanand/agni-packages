@@ -1,0 +1,229 @@
+module main;
+
+import spool;
+import std::string::String;
+import std::time::duration::Duration;
+
+fn test_basic_lifecycle(st: &spool::SqlSpoolStore) fails spool::SpoolError {
+    let job = try st.enqueue("email.send", "{\"to\":\"ada@example.com\"}");
+    assert(job.state == .pending, "initial state must be pending");
+    assert(job.attempts == 0, "initial attempts must be 0");
+    assert(job.max_attempts == 3, "default max_attempts must be 3");
+
+    let stats1 = try st.stats("default");
+    assert(stats1.pending == 1, "expected 1 pending");
+
+    let claimed_opt = try st.claim("default", "w-1", Duration.from_secs(30));
+    let claimed = if let c = move claimed_opt {
+        move c
+    } else {
+        assert(false, "expected job to be claimed");
+        return ok();
+    };
+    assert(claimed.id == job.id, "claimed id mismatch");
+    assert(claimed.state == .running, "claimed state must be running");
+    assert(claimed.attempts == 1, "first claim must set attempts = 1");
+
+    // Queue has no more ready jobs while lease is active.
+    assert(try st.claim("default", "w-2", Duration.from_secs(30)) == null, "active job must not be double-claimed");
+
+    assert(try st.ack(claimed.id.view(), "w-1"), "ack by owner must succeed");
+    assert(!(try st.ack(claimed.id.view(), "w-1")), "double ack must return false");
+
+    let fetched = try st.get_job(job.id.view());
+    if let f = move fetched {
+        assert(f.state == .completed, "acked job must be completed");
+        assert(f.locked_until_ms == null, "completed job must clear locked_until_ms");
+    } else {
+        assert(false, "expected job to still exist");
+    }
+
+    let stats2 = try st.stats("default");
+    assert(stats2.pending == 0 && stats2.running == 0 && stats2.completed == 1, "stats after ack mismatch");
+    return ok();
+}
+
+fn test_retry_backoff_dlq_and_replay(st: &spool::SqlSpoolStore) fails spool::SpoolError {
+    // Pure RetryPolicy math checks
+    let policy = spool::RetryPolicy {
+        base_delay: Duration.from_millis(100),
+        max_delay: Duration.from_millis(350),
+        multiplier: 2.0,
+        jitter_ratio: 0.25,
+    };
+    assert(policy.base_delay_ms(1) == 100, "attempt 1 base delay");
+    assert(policy.base_delay_ms(2) == 200, "attempt 2 base delay");
+    assert(policy.base_delay_ms(3) == 350, "attempt 3 clamped to max_delay");
+    let low_j = policy.compute_delay_ms_with_unit(2, 0.0);
+    let high_j = policy.compute_delay_ms_with_unit(2, 0.999999);
+    assert(low_j == 150, "min jitter for 200ms +/-25% should be 150");
+    assert(high_j >= 249 && high_j <= 250, "max jitter for 200ms +/-25% should be ~250");
+
+    // NaN safety and multiplier <= 1.0 short-circuit
+    let nan_val = 0.0 / 0.0;
+    let nan_policy = spool::RetryPolicy {
+        base_delay: Duration.from_millis(120),
+        max_delay: Duration.from_millis(200),
+        multiplier: nan_val,
+        jitter_ratio: nan_val,
+    };
+    assert(nan_policy.base_delay_ms(50) == 120, "NaN multiplier must clamp to 1.0");
+    assert(nan_policy.compute_delay_ms_with_unit(50, nan_val) == 120, "NaN jitter must fall back to base delay");
+    assert(nan_policy.next_delay_ms(10) == 120, "next_delay_ms with NaN jitter returns base delay");
+
+    let t0: i64 = 1700000000000;
+    let fixed = spool::RetryPolicy.fixed(Duration.from_millis(500));
+    let opts = spool::EnqueueOptions.default()
+        .with_queue("retries")
+        .with_max_attempts(3)
+        .with_run_at_ms(t0)
+        .with_idempotency_key("retry-key-1");
+    let enq = try st.enqueue_with("billing.charge", "order-99", move opts);
+    assert(!enq.deduplicated, "first enqueue must not be deduplicated");
+    let job_id = String.from(enq.job.id.view());
+
+    let c1 = try st.claim_at("retries", "w-a", Duration.from_secs(10), t0);
+    assert(c1 != null, "attempt 1 claim");
+    let n1 = try st.nack_at(job_id.view(), "w-a", "timeout 1", fixed, t0 + 10);
+    match move n1 {
+        .retried { next_run_ms, delay_ms } => {
+            assert(delay_ms == 500, "fixed delay mismatch");
+            assert(next_run_ms == t0 + 510, "next_run_ms mismatch");
+        },
+        _ => { assert(false, "expected retried outcome on attempt 1"); },
+    }
+
+    // Must not claim before backoff expires.
+    assert(try st.claim_at("retries", "w-a", Duration.from_secs(10), t0 + 400) == null, "backoff must block early claim");
+
+    // Attempt 2
+    let c2 = try st.claim_at("retries", "w-a", Duration.from_secs(10), t0 + 510);
+    if let j2 = move c2 {
+        assert(j2.attempts == 2, "expected attempts == 2");
+    } else {
+        assert(false, "attempt 2 claim");
+    }
+    let n2 = try st.nack_at(job_id.view(), "w-a", "timeout 2", fixed, t0 + 520);
+    match move n2 {
+        .retried { next_run_ms: _, delay_ms: _ } => {},
+        _ => { assert(false, "expected retried outcome on attempt 2"); },
+    }
+
+    // Attempt 3 -> exhausts max_attempts (3) -> DLQ
+    let c3 = try st.claim_at("retries", "w-a", Duration.from_secs(10), t0 + 1020);
+    if let j3 = move c3 {
+        assert(j3.attempts == 3, "expected attempts == 3");
+    } else {
+        assert(false, "attempt 3 claim");
+    }
+    let n3 = try st.nack_at(job_id.view(), "w-a", "fatal 3", fixed, t0 + 1030);
+    var dlq_id = String.new();
+    match move n3 {
+        .dead_lettered { dead_letter_id } => {
+            dlq_id = move dead_letter_id;
+        },
+        _ => { assert(false, "expected dead_lettered outcome on attempt 3"); },
+    }
+
+    if let dead_job = try st.get_job(job_id.view()) {
+        assert(dead_job.state == .dead, "exhausted job must be dead");
+        if let le = &dead_job.last_error {
+            assert(le.view() == "fatal 3", "last_error mismatch");
+        } else {
+            assert(false, "expected last_error");
+        }
+    } else {
+        assert(false, "dead job missing");
+    }
+
+    let dlq_list = try st.list_dead_letters("retries", false, 10);
+    assert(dlq_list.len() == 1, "expected 1 unreplayed dead letter");
+    assert(dlq_list[0].id == dlq_id, "dlq id mismatch");
+    assert(dlq_list[0].original_job_id == job_id, "original_job_id mismatch");
+
+    // Replay from DLQ -> fresh pending job with attempts = 0 and transferred idempotency key.
+    let replayed = try st.replay_dead_letter(dlq_id.view());
+    assert(replayed.id != job_id, "replayed job must get fresh id");
+    assert(replayed.state == .pending && replayed.attempts == 0, "replayed job must be pending with attempts=0");
+    assert(replayed.payload == "order-99", "replayed payload preserved");
+
+    // Unreplayed DLQ list should now be empty; include_replayed should show replayed_at_ms set.
+    assert((try st.list_dead_letters("retries", false, 10)).len() == 0, "unreplayed list should be empty");
+    let all_dlq = try st.list_dead_letters("retries", true, 10);
+    assert(all_dlq.len() == 1 && all_dlq[0].replayed_at_ms != null, "replayed_at_ms must be set");
+
+    // Double replay must fail cleanly.
+    match st.replay_dead_letter(dlq_id.view()) {
+        ok(_) => { assert(false, "double replay must fail"); },
+        err(e) => { assert(e.kind == .invalid_argument, "expected invalid_argument on double replay"); },
+    }
+
+    // Missing DLQ replay must fail with not_found.
+    match st.replay_dead_letter("nonexistent-dlq-id") {
+        ok(_) => { assert(false, "missing replay must fail"); },
+        err(e) => { assert(e.kind == .not_found, "expected not_found on missing replay"); },
+    }
+    return ok();
+}
+
+fn test_idempotency_and_cancel(st: &spool::SqlSpoolStore) fails spool::SpoolError {
+    let opts1 = spool::EnqueueOptions.default()
+        .with_queue("dedup")
+        .with_idempotency_key("order-123");
+    let r1 = try st.enqueue_with("invoice.create", "p1", move opts1);
+    assert(!r1.deduplicated, "first enqueue not deduplicated");
+
+    let opts2 = spool::EnqueueOptions.default()
+        .with_queue("dedup")
+        .with_idempotency_key("order-123");
+    let r2 = try st.enqueue_with("invoice.create", "p2", move opts2);
+    assert(r2.deduplicated, "second enqueue with same queue+key must deduplicate");
+    assert(r2.job.id == r1.job.id, "deduplicated job must return original id");
+    assert(r2.job.payload == "p1", "deduplicated job must preserve original payload");
+
+    // Same key in a different queue is distinct.
+    let opts3 = spool::EnqueueOptions.default()
+        .with_queue("dedup-other")
+        .with_idempotency_key("order-123");
+    let r3 = try st.enqueue_with("invoice.create", "p3", move opts3);
+    assert(!r3.deduplicated && r3.job.id != r1.job.id, "different queue must not collide");
+
+    // Cancelling frees idempotency key and transitions pending -> cancelled.
+    assert(try st.cancel_job(r1.job.id.view()), "cancel pending job should succeed");
+    assert(!(try st.cancel_job(r1.job.id.view())), "second cancel should return false");
+
+    let opts4 = spool::EnqueueOptions.default()
+        .with_queue("dedup")
+        .with_idempotency_key("order-123");
+    let r4 = try st.enqueue_with("invoice.create", "p4", move opts4);
+    assert(!r4.deduplicated && r4.job.id != r1.job.id, "cancelled job key can be reused");
+
+    // fail_permanently immediately dead-letters even when max_attempts > 1.
+    let c = try st.claim("dedup", "w-perm", Duration.from_secs(10));
+    if let job = move c {
+        let dlq_id = try st.fail_permanently(job.id.view(), "w-perm", "bad payload");
+        assert(!dlq_id.is_empty(), "fail_permanently returns dlq id");
+        if let dead = try st.get_job(job.id.view()) {
+            assert(dead.state == .dead, "fail_permanently marks job dead");
+        } else {
+            assert(false, "job missing after fail_permanently");
+        }
+    } else {
+        assert(false, "expected job to claim");
+    }
+
+    // purge_finished cleans up completed/cancelled rows.
+    let future_ms = spool::now_unix_ms() + 60000;
+    let purged = try st.purge_finished(future_ms);
+    assert(purged >= 2, "expected completed and cancelled jobs to be purged");
+    return ok();
+}
+
+fn main() fails spool::SpoolError {
+    let st = try spool::SqlSpoolStore.open_memory();
+    try test_basic_lifecycle(&st);
+    try test_retry_backoff_dlq_and_replay(&st);
+    try test_idempotency_and_cancel(&st);
+    st.close();
+    return ok();
+}

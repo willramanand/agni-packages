@@ -1,0 +1,1348 @@
+/// Outer template lexer, whitespace trimmer, expression parser, and statement parser for `skein`.
+module parser;
+
+import ast::BinaryOp;
+import ast::CompiledTemplate;
+import ast::Expr;
+import ast::ExprKind;
+import ast::IfBranch;
+import ast::Stmt;
+import ast::StmtKind;
+import ast::UnaryOp;
+import error::SkeinError;
+import error::SkeinErrorKind;
+import escape::AutoEscape;
+import std::collection::array_list::ArrayList;
+import std::string::String;
+import std::string::StringView;
+import std::string::float;
+import value::Value;
+
+enum OuterTokKind: u8 {
+    text = 0,
+    expr = 1,
+    tag = 2,
+    comment = 3,
+}
+
+struct OuterTok {
+    kind: OuterTokKind;
+    text: String;
+    trim_left: bool;
+    trim_right: bool;
+    line: usize;
+    col: usize;
+}
+
+fn is_ascii_ws(b: u8): bool {
+    return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+}
+
+fn trim_end_ws(s: &String): String {
+    let bytes = s.as_bytes();
+    var end = bytes.len();
+    while (end > 0 && is_ascii_ws(bytes[end - 1])) {
+        end -= 1;
+    }
+    return String.from(s.view().slice(0, end));
+}
+
+fn trim_start_ws(s: &String): String {
+    let bytes = s.as_bytes();
+    var start: usize = 0;
+    while (start < bytes.len() && is_ascii_ws(bytes[start])) {
+        start += 1;
+    }
+    return String.from(s.view().slice(start, bytes.len()));
+}
+
+fn trim_view(s: StringView): StringView {
+    return s.trim();
+}
+
+ref struct Cursor {
+    bytes: Slice<u8>;
+    pos: usize;
+    line: usize;
+    col: usize;
+}
+
+fn Cursor.new(src: StringView): Self {
+    return Cursor { bytes: src.bytes(), pos: 0, line: 1, col: 1 };
+}
+
+fn Cursor.advance(self: &mut Self, n: usize) {
+    var k: usize = 0;
+    while (k < n && self.pos < self.bytes.len()) {
+        let b = self.bytes[self.pos];
+        self.pos += 1;
+        if (b == b'\n') {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        k += 1;
+    }
+}
+
+fn find_closing_delim(
+    c: &mut Cursor,
+    c0: u8,
+    c1: u8,
+    quote_aware: bool,
+    tpl_name: StringView,
+    open_line: usize,
+    open_col: usize
+): (String, bool) fails SkeinError {
+    var raw = ArrayList<u8>.new();
+    var in_quote: u8 = 0;
+    var escaped = false;
+    while (c.pos < c.bytes.len()) {
+        let b = c.bytes[c.pos];
+        if (quote_aware && in_quote != 0) {
+            raw.push(b);
+            c.advance(1);
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == in_quote) {
+                in_quote = 0;
+            }
+            continue;
+        }
+        if (quote_aware && (b == b'"' || b == b'\'')) {
+            in_quote = b;
+            raw.push(b);
+            c.advance(1);
+            continue;
+        }
+        if (b == c0 && c.pos + 1 < c.bytes.len() && c.bytes[c.pos + 1] == c1) {
+            var trim_right = false;
+            if (!raw.is_empty() && raw[raw.len() - 1] == b'-') {
+                trim_right = true;
+                discard raw.pop();
+            }
+            c.advance(2);
+            let txt = match String.from_utf8(move raw) {
+                ok(s) => move s,
+                err(_) => {
+                    return err(SkeinError.at(.syntax_error, tpl_name, open_line, open_col, "invalid UTF-8 inside template tag"));
+                },
+            };
+            return ok((move txt, trim_right));
+        }
+        raw.push(b);
+        c.advance(1);
+    }
+    return err(SkeinError.at(.syntax_error, tpl_name, open_line, open_col, "unclosed template delimiter"));
+}
+
+fn tag_keyword(src: StringView): StringView {
+    let trimmed = src.trim();
+    let bytes = trimmed.bytes();
+    var end: usize = 0;
+    while (end < bytes.len() && !is_ascii_ws(bytes[end]) && bytes[end] != b'(') {
+        end += 1;
+    }
+    return trimmed.slice(0, end);
+}
+
+fn match_raw_endraw(bytes: Slice<u8>, start: usize): (usize, bool, bool)? {
+    // Expect `{%` (or `{%-`), optional whitespace, `endraw`, optional whitespace, `-%}` or `%}`.
+    if (start + 1 >= bytes.len() || bytes[start] != b'{' || bytes[start + 1] != b'%') {
+        return null;
+    }
+    var p = start + 2;
+    var etl = false;
+    if (p < bytes.len() && bytes[p] == b'-') {
+        etl = true;
+        p += 1;
+    }
+    while (p < bytes.len() && is_ascii_ws(bytes[p])) {
+        p += 1;
+    }
+    let kw = b"endraw";
+    if (p + kw.len() > bytes.len()) {
+        return null;
+    }
+    var ki: usize = 0;
+    while (ki < kw.len()) {
+        if (bytes[p + ki] != kw[ki]) {
+            return null;
+        }
+        ki += 1;
+    }
+    p += kw.len();
+    while (p < bytes.len() && is_ascii_ws(bytes[p])) {
+        p += 1;
+    }
+    var etr = false;
+    if (p < bytes.len() && bytes[p] == b'-') {
+        etr = true;
+        p += 1;
+    }
+    if (p + 1 < bytes.len() && bytes[p] == b'%' && bytes[p + 1] == b'}') {
+        return (p + 2, etl, etr);
+    }
+    return null;
+}
+
+fn lex_outer(tpl_name: StringView, src: StringView): ArrayList<OuterTok> fails SkeinError {
+    var tokens = ArrayList<OuterTok>.new();
+    var cur = Cursor.new(src);
+    var lit_bytes = ArrayList<u8>.new();
+    var lit_line: usize = 1;
+    var lit_col: usize = 1;
+
+    while (cur.pos < cur.bytes.len()) {
+        let b = cur.bytes[cur.pos];
+        if (b == b'{' && cur.pos + 1 < cur.bytes.len()) {
+            let nxt = cur.bytes[cur.pos + 1];
+            if (nxt == b'{' || nxt == b'%' || nxt == b'#') {
+                if (!lit_bytes.is_empty()) {
+                    let s = match String.from_utf8(move lit_bytes) {
+                        ok(st) => move st,
+                        err(_) => {
+                            return err(SkeinError.at(.syntax_error, tpl_name, lit_line, lit_col, "invalid UTF-8 in template text"));
+                        },
+                    };
+                    tokens.push(
+                        OuterTok {
+                            kind: .text,
+                            text: move s,
+                            trim_left: false,
+                            trim_right: false,
+                            line: lit_line,
+                            col: lit_col,
+                        }
+                    );
+                    lit_bytes = ArrayList<u8>.new();
+                }
+
+                let open_line = cur.line;
+                let open_col = cur.col;
+                cur.advance(2);
+                var trim_left = false;
+                if (cur.pos < cur.bytes.len() && cur.bytes[cur.pos] == b'-') {
+                    trim_left = true;
+                    cur.advance(1);
+                }
+
+                if (nxt == b'{') {
+                    let pair = try find_closing_delim(&mut cur, b'}', b'}', true, tpl_name, open_line, open_col);
+                    let (body, trim_right) = move pair;
+                    tokens.push(
+                        OuterTok {
+                            kind: .expr,
+                            text: move body,
+                            trim_left: trim_left,
+                            trim_right: trim_right,
+                            line: open_line,
+                            col: open_col,
+                        }
+                    );
+                } else if (nxt == b'#') {
+                    let pair = try find_closing_delim(&mut cur, b'#', b'}', false, tpl_name, open_line, open_col);
+                    let (_body, trim_right) = move pair;
+                    tokens.push(
+                        OuterTok {
+                            kind: .comment,
+                            text: String.new(),
+                            trim_left: trim_left,
+                            trim_right: trim_right,
+                            line: open_line,
+                            col: open_col,
+                        }
+                    );
+                } else {
+                    let pair = try find_closing_delim(&mut cur, b'%', b'}', true, tpl_name, open_line, open_col);
+                    let (body, trim_right) = move pair;
+                    if (tag_keyword(body.view()) == "raw") {
+                        // Scan raw text until matching `{% endraw %}` / `{%- endraw -%}`.
+                        let raw_line = cur.line;
+                        let raw_col = cur.col;
+                        var raw_acc = ArrayList<u8>.new();
+                        var found_end = false;
+                        var end_trim_left = false;
+                        var end_trim_right = false;
+
+                        while (cur.pos < cur.bytes.len()) {
+                            if let end_info = match_raw_endraw(cur.bytes, cur.pos) {
+                                let (end_pos, etl, etr) = end_info;
+                                let adv = end_pos - cur.pos;
+                                cur.advance(adv);
+                                found_end = true;
+                                end_trim_left = etl;
+                                end_trim_right = etr;
+                                break;
+                            }
+                            raw_acc.push(cur.bytes[cur.pos]);
+                            cur.advance(1);
+                        }
+                        if (!found_end) {
+                            return err(SkeinError.at(.syntax_error, tpl_name, open_line, open_col, "unclosed {% raw %} block"));
+                        }
+                        var raw_str = match String.from_utf8(move raw_acc) {
+                            ok(rs) => move rs,
+                            err(_) => {
+                                return err(SkeinError.at(.syntax_error, tpl_name, raw_line, raw_col, "invalid UTF-8 in raw block"));
+                            },
+                        };
+                        if (trim_right) {
+                            raw_str = trim_start_ws(&raw_str);
+                        }
+                        if (end_trim_left) {
+                            raw_str = trim_end_ws(&raw_str);
+                        }
+                        tokens.push(
+                            OuterTok {
+                                kind: .text,
+                                text: move raw_str,
+                                trim_left: trim_left,
+                                trim_right: end_trim_right,
+                                line: raw_line,
+                                col: raw_col,
+                            }
+                        );
+                    } else {
+                        tokens.push(
+                            OuterTok {
+                                kind: .tag,
+                                text: move body,
+                                trim_left: trim_left,
+                                trim_right: trim_right,
+                                line: open_line,
+                                col: open_col,
+                            }
+                        );
+                    }
+                }
+
+                lit_line = cur.line;
+                lit_col = cur.col;
+                continue;
+            }
+        }
+        if (lit_bytes.is_empty()) {
+            lit_line = cur.line;
+            lit_col = cur.col;
+        }
+        lit_bytes.push(b);
+        cur.advance(1);
+    }
+
+    if (!lit_bytes.is_empty()) {
+        let s = match String.from_utf8(move lit_bytes) {
+            ok(st) => move st,
+            err(_) => {
+                return err(SkeinError.at(.syntax_error, tpl_name, lit_line, lit_col, "invalid UTF-8 in template text"));
+            },
+        };
+        tokens.push(
+            OuterTok {
+                kind: .text,
+                text: move s,
+                trim_left: false,
+                trim_right: false,
+                line: lit_line,
+                col: lit_col,
+            }
+        );
+    }
+
+    // Apply whitespace trimming across adjacent text tokens (`{{-`, `-}}`, `{%-`, `-%}`, `{#-`, `-#}`).
+    var ti: usize = 0;
+    while (ti < tokens.len()) {
+        if (tokens[ti].trim_left && ti > 0 && tokens[ti - 1].kind == .text) {
+            tokens[ti - 1].text = trim_end_ws(&tokens[ti - 1].text);
+        }
+        if (tokens[ti].trim_right && ti + 1 < tokens.len() && tokens[ti + 1].kind == .text) {
+            tokens[ti + 1].text = trim_start_ws(&tokens[ti + 1].text);
+        }
+        ti += 1;
+    }
+
+    // Strip comment tokens and empty text fragments after trimming.
+    var filtered = ArrayList<OuterTok>.with_capacity(tokens.len());
+    ti = 0;
+    while (ti < tokens.len()) {
+        let k = tokens[ti].kind;
+        if (k == .comment) {
+            ti += 1;
+            continue;
+        }
+        if (k == .text && tokens[ti].text.is_empty()) {
+            ti += 1;
+            continue;
+        }
+        filtered.push(
+            OuterTok {
+                kind: k,
+                text: String.from(tokens[ti].text.view()),
+                trim_left: false,
+                trim_right: false,
+                line: tokens[ti].line,
+                col: tokens[ti].col,
+            }
+        );
+        ti += 1;
+    }
+    return ok(move filtered);
+}
+
+// ---------- Expression Lexer & Recursive-Descent Parser ----------
+
+enum ETokKind: u8 {
+    ident = 0,
+    int_lit = 1,
+    float_lit = 2,
+    str_lit = 3,
+    dot = 4,
+    comma = 5,
+    lparen = 6,
+    rparen = 7,
+    lbracket = 8,
+    rbracket = 9,
+    pipe = 10,
+    plus = 11,
+    minus = 12,
+    star = 13,
+    slash = 14,
+    percent = 15,
+    eq_eq = 16,
+    ne = 17,
+    lt = 18,
+    le = 19,
+    gt = 20,
+    ge = 21,
+    bang = 22,
+    and_and = 23,
+    or_or = 24,
+    assign = 25,
+    eof = 26,
+}
+
+struct ETok {
+    kind: ETokKind;
+    text: String;
+    int_val: i64;
+    float_val: f64;
+}
+
+fn is_ident_start(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_';
+}
+
+fn is_ident_cont(b: u8): bool {
+    return is_ident_start(b) || (b >= b'0' && b <= b'9');
+}
+
+fn lex_expr(
+    src: StringView,
+    tpl_name: StringView,
+    line: usize,
+    col: usize
+): ArrayList<ETok> fails SkeinError {
+    var out = ArrayList<ETok>.new();
+    let bytes = src.bytes();
+    var i: usize = 0;
+
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (is_ascii_ws(b)) {
+            i += 1;
+            continue;
+        }
+        if (b == b'"' || b == b'\'') {
+            let quote = b;
+            i += 1;
+            var sbuf = ArrayList<u8>.new();
+            var closed = false;
+            while (i < bytes.len()) {
+                let c = bytes[i];
+                if (c == quote) {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if (c == b'\\') {
+                    i += 1;
+                    if (i >= bytes.len()) {
+                        return err(SkeinError.at(.syntax_error, tpl_name, line, col, "unterminated escape in string literal"));
+                    }
+                    let esc = bytes[i];
+                    i += 1;
+                    if (esc == b'n') { sbuf.push(b'\n'); }
+                    else if (esc == b'r') { sbuf.push(b'\r'); }
+                    else if (esc == b't') { sbuf.push(b'\t'); }
+                    else if (esc == b'\\') { sbuf.push(b'\\'); }
+                    else if (esc == b'"') { sbuf.push(b'"'); }
+                    else if (esc == b'\'') { sbuf.push(b'\''); }
+                    else { sbuf.push(esc); }
+                } else {
+                    sbuf.push(c);
+                    i += 1;
+                }
+            }
+            if (!closed) {
+                return err(SkeinError.at(.syntax_error, tpl_name, line, col, "unclosed string literal"));
+            }
+            let st = match String.from_utf8(move sbuf) {
+                ok(v) => move v,
+                err(_) => {
+                    return err(SkeinError.at(.syntax_error, tpl_name, line, col, "invalid UTF-8 in string literal"));
+                },
+            };
+            out.push(ETok { kind: .str_lit, text: move st, int_val: 0, float_val: 0.0 });
+            continue;
+        }
+        if (b >= b'0' && b <= b'9') {
+            let start = i;
+            var is_float = false;
+            while (i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9') {
+                i += 1;
+            }
+            if (
+                i + 1 < bytes.len()
+                    && bytes[i] == b'.'
+                    && bytes[i + 1] >= b'0'
+                    && bytes[i + 1] <= b'9'
+            ) {
+                is_float = true;
+                i += 1;
+                while (i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9') {
+                    i += 1;
+                }
+            }
+            let num_sv = src.slice(start, i);
+            if (is_float) {
+                let fv = match float::parse_f64(num_sv) {
+                    ok(f) => f,
+                    err(_) => {
+                        return err(SkeinError.at(.syntax_error, tpl_name, line, col, "invalid float literal"));
+                    },
+                };
+                out.push(ETok { kind: .float_lit, text: String.from(num_sv), int_val: 0, float_val: fv });
+            } else {
+                var acc: u64 = 0;
+                let nb = num_sv.bytes();
+                var ni: usize = 0;
+                while (ni < nb.len()) {
+                    let d = (nb[ni] - b'0') as u64;
+                    if (acc > (9223372036854775807 - d) / 10) {
+                        return err(SkeinError.at(.syntax_error, tpl_name, line, col, "integer literal overflow"));
+                    }
+                    acc = acc * 10 + d;
+                    ni += 1;
+                }
+                out.push(ETok { kind: .int_lit, text: String.from(num_sv), int_val: acc as i64, float_val: 0.0 });
+            }
+            continue;
+        }
+        if (is_ident_start(b)) {
+            let start = i;
+            i += 1;
+            while (i < bytes.len() && is_ident_cont(bytes[i])) {
+                i += 1;
+            }
+            out.push(ETok { kind: .ident, text: String.from(src.slice(start, i)), int_val: 0, float_val: 0.0 });
+            continue;
+        }
+
+        if (b == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'=') {
+            out.push(ETok { kind: .eq_eq, text: String.new(), int_val: 0, float_val: 0.0 });
+            i += 2;
+            continue;
+        }
+        if (b == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'=') {
+            out.push(ETok { kind: .ne, text: String.new(), int_val: 0, float_val: 0.0 });
+            i += 2;
+            continue;
+        }
+        if (b == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'=') {
+            out.push(ETok { kind: .le, text: String.new(), int_val: 0, float_val: 0.0 });
+            i += 2;
+            continue;
+        }
+        if (b == b'>' && i + 1 < bytes.len() && bytes[i + 1] == b'=') {
+            out.push(ETok { kind: .ge, text: String.new(), int_val: 0, float_val: 0.0 });
+            i += 2;
+            continue;
+        }
+        if (b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&') {
+            out.push(ETok { kind: .and_and, text: String.new(), int_val: 0, float_val: 0.0 });
+            i += 2;
+            continue;
+        }
+        if (b == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|') {
+            out.push(ETok { kind: .or_or, text: String.new(), int_val: 0, float_val: 0.0 });
+            i += 2;
+            continue;
+        }
+
+        var kind: ETokKind? = null;
+        if (b == b'.') { kind = .dot; }
+        else if (b == b',') { kind = .comma; }
+        else if (b == b'(') { kind = .lparen; }
+        else if (b == b')') { kind = .rparen; }
+        else if (b == b'[') { kind = .lbracket; }
+        else if (b == b']') { kind = .rbracket; }
+        else if (b == b'|') { kind = .pipe; }
+        else if (b == b'+') { kind = .plus; }
+        else if (b == b'-') { kind = .minus; }
+        else if (b == b'*') { kind = .star; }
+        else if (b == b'/') { kind = .slash; }
+        else if (b == b'%') { kind = .percent; }
+        else if (b == b'<') { kind = .lt; }
+        else if (b == b'>') { kind = .gt; }
+        else if (b == b'!') { kind = .bang; }
+        else if (b == b'=') { kind = .assign; }
+
+        if let k = kind {
+            out.push(ETok { kind: k, text: String.new(), int_val: 0, float_val: 0.0 });
+            i += 1;
+            continue;
+        }
+
+        return err(SkeinError.at(.syntax_error, tpl_name, line, col, "unexpected character in expression"));
+    }
+
+    out.push(ETok { kind: .eof, text: String.new(), int_val: 0, float_val: 0.0 });
+    return ok(move out);
+}
+
+struct EParser {
+    toks: ArrayList<ETok>;
+    pos: usize;
+    tpl_name: String;
+    line: usize;
+    col: usize;
+    max_depth: usize;
+}
+
+fn EParser.peek(self: &Self): &ETok {
+    return &self.toks[self.pos];
+}
+
+fn EParser.is_kw(self: &Self, kw: StringView): bool {
+    let t = &self.toks[self.pos];
+    return t.kind == .ident && t.text.view() == kw;
+}
+
+fn EParser.advance(self: &mut Self) {
+    if (self.pos + 1 < self.toks.len()) {
+        self.pos += 1;
+    }
+}
+
+fn EParser.err_syntax(self: &Self, msg: StringView): SkeinError {
+    return SkeinError.at(.syntax_error, self.tpl_name.view(), self.line, self.col, msg);
+}
+
+fn EParser.err_limit(self: &Self, msg: StringView): SkeinError {
+    return SkeinError.at(.limit_exceeded, self.tpl_name.view(), self.line, self.col, msg);
+}
+
+fn make_binary(op: BinaryOp, left: Expr, right: Expr, line: usize, col: usize): Expr {
+    var e = Expr.new(.binary, line, col);
+    e.binary_op = op;
+    e.children.push(move left);
+    e.children.push(move right);
+    return move e;
+}
+
+fn make_unary(op: UnaryOp, inner: Expr, line: usize, col: usize): Expr {
+    var e = Expr.new(.unary, line, col);
+    e.unary_op = op;
+    e.children.push(move inner);
+    return move e;
+}
+
+fn parse_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    if (depth > p.max_depth) {
+        return err(p.err_limit("maximum expression nesting depth exceeded"));
+    }
+    return parse_or_expr(p, depth);
+}
+
+fn parse_or_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    var cur = try parse_and_expr(p, depth);
+    while (p.peek().kind == .or_or || p.is_kw("or")) {
+        p.advance();
+        let rhs = try parse_and_expr(p, depth);
+        let next = make_binary(.or_op, move cur, move rhs, p.line, p.col);
+        cur = move next;
+    }
+    return ok(move cur);
+}
+
+fn parse_and_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    var cur = try parse_cmp_expr(p, depth);
+    while (p.peek().kind == .and_and || p.is_kw("and")) {
+        p.advance();
+        let rhs = try parse_cmp_expr(p, depth);
+        let next = make_binary(.and_op, move cur, move rhs, p.line, p.col);
+        cur = move next;
+    }
+    return ok(move cur);
+}
+
+fn parse_cmp_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    var cur = try parse_add_expr(p, depth);
+    while (true) {
+        let k = p.peek().kind;
+        var op: BinaryOp? = null;
+        if (k == .eq_eq) { op = .eq; p.advance(); }
+        else if (k == .ne) { op = .ne; p.advance(); }
+        else if (k == .lt) { op = .lt; p.advance(); }
+        else if (k == .le) { op = .le; p.advance(); }
+        else if (k == .gt) { op = .gt; p.advance(); }
+        else if (k == .ge) { op = .ge; p.advance(); }
+        else if (p.is_kw("in")) { op = .in_op; p.advance(); }
+        else if (p.is_kw("not") && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].kind == .ident && p.toks[p.pos + 1].text.view() == "in") {
+            p.advance();
+            p.advance();
+            op = .not_in_op;
+        }
+
+        if let bop = op {
+            let rhs = try parse_add_expr(p, depth);
+            let next = make_binary(bop, move cur, move rhs, p.line, p.col);
+            cur = move next;
+        } else {
+            break;
+        }
+    }
+    return ok(move cur);
+}
+
+fn parse_add_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    var cur = try parse_mul_expr(p, depth);
+    while (true) {
+        let k = p.peek().kind;
+        if (k == .plus) {
+            p.advance();
+            let rhs = try parse_mul_expr(p, depth);
+            let next = make_binary(.add, move cur, move rhs, p.line, p.col);
+            cur = move next;
+        } else if (k == .minus) {
+            p.advance();
+            let rhs = try parse_mul_expr(p, depth);
+            let next = make_binary(.sub, move cur, move rhs, p.line, p.col);
+            cur = move next;
+        } else {
+            break;
+        }
+    }
+    return ok(move cur);
+}
+
+fn parse_mul_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    var cur = try parse_filter_expr(p, depth);
+    while (true) {
+        let k = p.peek().kind;
+        if (k == .star) {
+            p.advance();
+            let rhs = try parse_filter_expr(p, depth);
+            let next = make_binary(.mul, move cur, move rhs, p.line, p.col);
+            cur = move next;
+        } else if (k == .slash) {
+            p.advance();
+            let rhs = try parse_filter_expr(p, depth);
+            let next = make_binary(.div, move cur, move rhs, p.line, p.col);
+            cur = move next;
+        } else if (k == .percent) {
+            p.advance();
+            let rhs = try parse_filter_expr(p, depth);
+            let next = make_binary(.rem, move cur, move rhs, p.line, p.col);
+            cur = move next;
+        } else {
+            break;
+        }
+    }
+    return ok(move cur);
+}
+
+fn parse_filter_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    var cur = try parse_unary_expr(p, depth);
+    while (p.peek().kind == .pipe) {
+        p.advance();
+        if (p.peek().kind != .ident) {
+            return err(p.err_syntax("expected filter name after '|'"));
+        }
+        let fname = String.from(p.peek().text.view());
+        p.advance();
+        var f_expr = Expr.new(.filter_call, p.line, p.col);
+        f_expr.name = move fname;
+        f_expr.children.push(move cur);
+        if (p.peek().kind == .lparen) {
+            p.advance();
+            if (p.peek().kind != .rparen) {
+                while (true) {
+                    let arg = try parse_expr(p, depth + 1);
+                    f_expr.children.push(move arg);
+                    if (p.peek().kind == .comma) {
+                        p.advance();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (p.peek().kind != .rparen) {
+                return err(p.err_syntax("expected ')' after filter arguments"));
+            }
+            p.advance();
+        }
+        cur = move f_expr;
+    }
+    return ok(move cur);
+}
+
+fn parse_unary_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    if (depth > p.max_depth) {
+        return err(p.err_limit("maximum expression nesting depth exceeded"));
+    }
+    if (p.peek().kind == .minus) {
+        p.advance();
+        let inner = try parse_unary_expr(p, depth + 1);
+        return ok(make_unary(.negate, move inner, p.line, p.col));
+    }
+    if (p.peek().kind == .bang || p.is_kw("not")) {
+        p.advance();
+        let inner = try parse_unary_expr(p, depth + 1);
+        return ok(make_unary(.not_op, move inner, p.line, p.col));
+    }
+    return parse_postfix_expr(p, depth);
+}
+
+fn parse_postfix_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    var cur = try parse_primary_expr(p, depth);
+    while (true) {
+        if (p.peek().kind == .dot) {
+            p.advance();
+            if (p.peek().kind != .ident) {
+                return err(p.err_syntax("expected field identifier after '.'"));
+            }
+            var fe = Expr.new(.field_access, p.line, p.col);
+            fe.name = String.from(p.peek().text.view());
+            p.advance();
+            fe.children.push(move cur);
+            cur = move fe;
+        } else if (p.peek().kind == .lbracket) {
+            p.advance();
+            let idx_e = try parse_expr(p, depth + 1);
+            if (p.peek().kind != .rbracket) {
+                return err(p.err_syntax("expected ']' after index expression"));
+            }
+            p.advance();
+            var ie = Expr.new(.index_access, p.line, p.col);
+            ie.children.push(move cur);
+            ie.children.push(move idx_e);
+            cur = move ie;
+        } else {
+            break;
+        }
+    }
+    return ok(move cur);
+}
+
+fn parse_primary_expr(p: &mut EParser, depth: usize): Expr fails SkeinError {
+    if (depth > p.max_depth) {
+        return err(p.err_limit("maximum expression nesting depth exceeded"));
+    }
+    let k = p.peek().kind;
+    if (k == .int_lit) {
+        var e = Expr.new(.literal, p.line, p.col);
+        e.lit_val = Value.from_i64(p.peek().int_val);
+        p.advance();
+        return ok(move e);
+    }
+    if (k == .float_lit) {
+        var e = Expr.new(.literal, p.line, p.col);
+        e.lit_val = Value.from_f64(p.peek().float_val);
+        p.advance();
+        return ok(move e);
+    }
+    if (k == .str_lit) {
+        var e = Expr.new(.literal, p.line, p.col);
+        e.lit_val = Value.from_str(p.peek().text.view());
+        p.advance();
+        return ok(move e);
+    }
+    if (k == .lparen) {
+        p.advance();
+        let inner = try parse_expr(p, depth + 1);
+        if (p.peek().kind != .rparen) {
+            return err(p.err_syntax("expected ')' closing grouped expression"));
+        }
+        p.advance();
+        return ok(move inner);
+    }
+    if (k == .lbracket) {
+        p.advance();
+        var arr = Expr.new(.array_lit, p.line, p.col);
+        if (p.peek().kind != .rbracket) {
+            while (true) {
+                let item = try parse_expr(p, depth + 1);
+                arr.children.push(move item);
+                if (p.peek().kind == .comma) {
+                    p.advance();
+                    if (p.peek().kind == .rbracket) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        if (p.peek().kind != .rbracket) {
+            return err(p.err_syntax("expected ']' closing array literal"));
+        }
+        p.advance();
+        return ok(move arr);
+    }
+    if (k == .ident) {
+        let id = String.from(p.peek().text.view());
+        let idv = id.view();
+        if (idv == "true") {
+            var e = Expr.new(.literal, p.line, p.col);
+            e.lit_val = Value.from_bool(true);
+            p.advance();
+            return ok(move e);
+        }
+        if (idv == "false") {
+            var e = Expr.new(.literal, p.line, p.col);
+            e.lit_val = Value.from_bool(false);
+            p.advance();
+            return ok(move e);
+        }
+        if (idv == "null" || idv == "nil" || idv == "none") {
+            var e = Expr.new(.literal, p.line, p.col);
+            e.lit_val = Value.null_val();
+            p.advance();
+            return ok(move e);
+        }
+        if (idv == "super" && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].kind == .lparen) {
+            p.advance();
+            p.advance();
+            if (p.peek().kind != .rparen) {
+                return err(p.err_syntax("super() takes no arguments"));
+            }
+            p.advance();
+            return ok(Expr.new(.super_call, p.line, p.col));
+        }
+        p.advance();
+        var e = Expr.new(.ident, p.line, p.col);
+        e.name = move id;
+        return ok(move e);
+    }
+
+    return err(p.err_syntax("expected expression"));
+}
+
+fn parse_expr_str(
+    tpl_name: StringView,
+    src: StringView,
+    line: usize,
+    col: usize,
+    max_depth: usize
+): Expr fails SkeinError {
+    let toks = try lex_expr(src, tpl_name, line, col);
+    var parser = EParser {
+        toks: move toks,
+        pos: 0,
+        tpl_name: String.from(tpl_name),
+        line: line,
+        col: col,
+        max_depth: max_depth,
+    };
+    let expr = try parse_expr(&mut parser, 0);
+    if (parser.peek().kind != .eof) {
+        return err(parser.err_syntax("unexpected trailing tokens in expression"));
+    }
+    return ok(move expr);
+}
+
+// ---------- Statement / Block Parser ----------
+
+fn matches_stop(kw: StringView, stops: Slice<StringView>): bool {
+    var i: usize = 0;
+    while (i < stops.len()) {
+        if (kw == stops[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+struct BlockResult {
+    stmts: ArrayList<Stmt>;
+    stop_kw: String;
+    stop_body: String;
+    stop_line: usize;
+    stop_col: usize;
+}
+
+fn parse_stmts(
+    tpl_name: StringView,
+    toks: &ArrayList<OuterTok>,
+    idx: &mut usize,
+    stops: Slice<StringView>,
+    max_depth: usize,
+    depth: usize,
+    extends_out: &mut ArrayList<String>
+): BlockResult fails SkeinError {
+    if (depth > max_depth) {
+        let ln = if (*idx < toks.len()) { toks[*idx].line } else { 1 };
+        let cl = if (*idx < toks.len()) { toks[*idx].col } else { 1 };
+        return err(SkeinError.at(.limit_exceeded, tpl_name, ln, cl, "maximum template nesting depth exceeded"));
+    }
+
+    var out = ArrayList<Stmt>.new();
+
+    while (*idx < toks.len()) {
+        let t = &toks[*idx];
+        if (t.kind == .text) {
+            var st = Stmt.new(.text, t.line, t.col);
+            st.text = String.from(t.text.view());
+            out.push(move st);
+            *idx += 1;
+            continue;
+        }
+        if (t.kind == .expr) {
+            let e = try parse_expr_str(tpl_name, t.text.view(), t.line, t.col, max_depth);
+            var st = Stmt.new(.output_expr, t.line, t.col);
+            st.expr.push(move e);
+            out.push(move st);
+            *idx += 1;
+            continue;
+        }
+
+        // `.tag`
+        let body = trim_view(t.text.view());
+        let kw = tag_keyword(body);
+        if (matches_stop(kw, stops)) {
+            let sk = String.from(kw);
+            let sb = String.from(body);
+            let sl = t.line;
+            let sc = t.col;
+            *idx += 1;
+            return ok(
+                BlockResult {
+                    stmts: move out,
+                    stop_kw: move sk,
+                    stop_body: move sb,
+                    stop_line: sl,
+                    stop_col: sc,
+                }
+            );
+        }
+
+        let tline = t.line;
+        let tcol = t.col;
+        let rest = trim_view(body.slice(kw.byte_len(), body.byte_len()));
+        *idx += 1;
+
+        if (kw == "if") {
+            if (rest.is_empty()) {
+                return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "expected condition after 'if'"));
+            }
+            var if_stmt = Stmt.new(.if_stmt, tline, tcol);
+            var cur_cond: Expr? = try parse_expr_str(tpl_name, rest, tline, tcol, max_depth);
+            let if_stops: StringView[3] = ["elif", "else", "endif"];
+
+            while (true) {
+                let res = try parse_stmts(
+                    tpl_name,
+                    toks,
+                    idx,
+                    &if_stops[..],
+                    max_depth,
+                    depth + 1,
+                    extends_out
+                );
+                if (res.stop_kw.is_empty()) {
+                    return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "unclosed {% if %} block (expected {% endif %})"));
+                }
+                var cond_list = ArrayList<Expr>.new();
+                if let c = move cur_cond {
+                    cond_list.push(move c);
+                }
+                if_stmt.branches.push(IfBranch { cond: move cond_list, body: move res.stmts });
+
+                let skw = res.stop_kw.view();
+                let srest = trim_view(res.stop_body.view().slice(skw.byte_len(), res.stop_body.len()));
+                if (skw == "endif") {
+                    if (!srest.is_empty()) {
+                        return err(SkeinError.at(.syntax_error, tpl_name, res.stop_line, res.stop_col, "unexpected arguments after 'endif'"));
+                    }
+                    break;
+                } else if (skw == "elif") {
+                    if (srest.is_empty()) {
+                        return err(SkeinError.at(.syntax_error, tpl_name, res.stop_line, res.stop_col, "expected condition after 'elif'"));
+                    }
+                    cur_cond = try parse_expr_str(tpl_name, srest, res.stop_line, res.stop_col, max_depth);
+                } else {
+                    // `else` (also allow `else if <cond>`)
+                    if (srest.starts_with("if ")) {
+                        let econd = trim_view(srest.slice(3, srest.byte_len()));
+                        cur_cond = try parse_expr_str(tpl_name, econd, res.stop_line, res.stop_col, max_depth);
+                    } else if (!srest.is_empty()) {
+                        return err(SkeinError.at(.syntax_error, tpl_name, res.stop_line, res.stop_col, "unexpected tokens after 'else'"));
+                    } else {
+                        cur_cond = null;
+                        // Only `endif` valid after plain `else`
+                        let end_stop: StringView[1] = ["endif"];
+                        let er = try parse_stmts(
+                            tpl_name,
+                            toks,
+                            idx,
+                            &end_stop[..],
+                            max_depth,
+                            depth + 1,
+                            extends_out
+                        );
+                        if (er.stop_kw.view() != "endif") {
+                            return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "unclosed {% else %} block (expected {% endif %})"));
+                        }
+                        let end_rest = trim_view(er.stop_body.view().slice(5, er.stop_body.len()));
+                        if (!end_rest.is_empty()) {
+                            return err(SkeinError.at(.syntax_error, tpl_name, er.stop_line, er.stop_col, "unexpected arguments after 'endif'"));
+                        }
+                        if_stmt.branches.push(IfBranch { cond: ArrayList<Expr>.new(), body: move er.stmts });
+                        break;
+                    }
+                }
+            }
+            out.push(move if_stmt);
+            continue;
+        }
+
+        if (kw == "for") {
+            let etoks = try lex_expr(rest, tpl_name, tline, tcol);
+            var ep = EParser {
+                toks: move etoks,
+                pos: 0,
+                tpl_name: String.from(tpl_name),
+                line: tline,
+                col: tcol,
+                max_depth: max_depth,
+            };
+            if (ep.peek().kind != .ident) {
+                return err(ep.err_syntax("expected loop variable name after 'for'"));
+            }
+            let var1 = String.from(ep.peek().text.view());
+            ep.advance();
+            var var2 = String.new();
+            if (ep.peek().kind == .comma) {
+                ep.advance();
+                if (ep.peek().kind != .ident) {
+                    return err(ep.err_syntax("expected second loop variable name after ','"));
+                }
+                var2 = String.from(ep.peek().text.view());
+                ep.advance();
+            }
+            if (!ep.is_kw("in")) {
+                return err(ep.err_syntax("expected 'in' in {% for %} tag"));
+            }
+            ep.advance();
+            let iter_expr = try parse_expr(&mut ep, 0);
+            if (ep.peek().kind != .eof) {
+                return err(ep.err_syntax("unexpected trailing tokens in {% for %} tag"));
+            }
+
+            let for_stops: StringView[2] = ["else", "endfor"];
+            let body_res = try parse_stmts(
+                tpl_name,
+                toks,
+                idx,
+                &for_stops[..],
+                max_depth,
+                depth + 1,
+                extends_out
+            );
+            if (body_res.stop_kw.is_empty()) {
+                return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "unclosed {% for %} block (expected {% endfor %})"));
+            }
+
+            var else_stmts = ArrayList<Stmt>.new();
+            if (body_res.stop_kw.view() == "else") {
+                let else_rest = trim_view(body_res.stop_body.view().slice(4, body_res.stop_body.len()));
+                if (!else_rest.is_empty()) {
+                    return err(SkeinError.at(.syntax_error, tpl_name, body_res.stop_line, body_res.stop_col, "unexpected tokens after 'else'"));
+                }
+                let end_for: StringView[1] = ["endfor"];
+                let else_res = try parse_stmts(
+                    tpl_name,
+                    toks,
+                    idx,
+                    &end_for[..],
+                    max_depth,
+                    depth + 1,
+                    extends_out
+                );
+                if (else_res.stop_kw.view() != "endfor") {
+                    return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "unclosed {% for %}..{% else %} block (expected {% endfor %})"));
+                }
+                let efor_rest = trim_view(else_res.stop_body.view().slice(6, else_res.stop_body.len()));
+                if (!efor_rest.is_empty()) {
+                    return err(SkeinError.at(.syntax_error, tpl_name, else_res.stop_line, else_res.stop_col, "unexpected tokens after 'endfor'"));
+                }
+                else_stmts = move else_res.stmts;
+            } else {
+                let efor_rest = trim_view(body_res.stop_body.view().slice(6, body_res.stop_body.len()));
+                if (!efor_rest.is_empty()) {
+                    return err(SkeinError.at(.syntax_error, tpl_name, body_res.stop_line, body_res.stop_col, "unexpected tokens after 'endfor'"));
+                }
+            }
+
+            var fst = Stmt.new(.for_stmt, tline, tcol);
+            fst.text = move var1;
+            fst.aux_name = move var2;
+            fst.expr.push(move iter_expr);
+            fst.body = move body_res.stmts;
+            fst.else_body = move else_stmts;
+            out.push(move fst);
+            continue;
+        }
+
+        if (kw == "set") {
+            let etoks = try lex_expr(rest, tpl_name, tline, tcol);
+            var ep = EParser {
+                toks: move etoks,
+                pos: 0,
+                tpl_name: String.from(tpl_name),
+                line: tline,
+                col: tcol,
+                max_depth: max_depth,
+            };
+            if (ep.peek().kind != .ident) {
+                return err(ep.err_syntax("expected variable name after 'set'"));
+            }
+            let vname = String.from(ep.peek().text.view());
+            ep.advance();
+            if (ep.peek().kind != .assign) {
+                return err(ep.err_syntax("expected '=' in {% set var = expr %}"));
+            }
+            ep.advance();
+            let rhs = try parse_expr(&mut ep, 0);
+            if (ep.peek().kind != .eof) {
+                return err(ep.err_syntax("unexpected trailing tokens in {% set %}"));
+            }
+            var sst = Stmt.new(.set_stmt, tline, tcol);
+            sst.text = move vname;
+            sst.expr.push(move rhs);
+            out.push(move sst);
+            continue;
+        }
+
+        if (kw == "block") {
+            let etoks = try lex_expr(rest, tpl_name, tline, tcol);
+            if (etoks.len() != 2 || etoks[0].kind != .ident) {
+                return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "expected single identifier after 'block'"));
+            }
+            let bname = String.from(etoks[0].text.view());
+            let blk_stops: StringView[1] = ["endblock"];
+            let bres = try parse_stmts(
+                tpl_name,
+                toks,
+                idx,
+                &blk_stops[..],
+                max_depth,
+                depth + 1,
+                extends_out
+            );
+            if (bres.stop_kw.view() != "endblock") {
+                return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "unclosed {% block %} (expected {% endblock %})"));
+            }
+            let erest = trim_view(bres.stop_body.view().slice(8, bres.stop_body.len()));
+            if (!erest.is_empty() && erest != bname.view()) {
+                return err(SkeinError.at(.syntax_error, tpl_name, bres.stop_line, bres.stop_col, "mismatched block name in {% endblock %}"));
+            }
+            var bst = Stmt.new(.block_stmt, tline, tcol);
+            bst.text = move bname;
+            bst.body = move bres.stmts;
+            out.push(move bst);
+            continue;
+        }
+
+        if (kw == "include") {
+            if (rest.is_empty()) {
+                return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "expected template name expression after 'include'"));
+            }
+            let target_expr = try parse_expr_str(tpl_name, rest, tline, tcol, max_depth);
+            var ist = Stmt.new(.include_stmt, tline, tcol);
+            ist.expr.push(move target_expr);
+            out.push(move ist);
+            continue;
+        }
+
+        if (kw == "extends") {
+            if (depth != 0) {
+                return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "{% extends %} must appear at top level"));
+            }
+            if (!extends_out.is_empty()) {
+                return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "multiple {% extends %} tags in one template"));
+            }
+            let p_expr = try parse_expr_str(tpl_name, rest, tline, tcol, max_depth);
+            if (p_expr.kind != .literal || p_expr.lit_val.kind != .string || p_expr.lit_val.str_val.is_empty()) {
+                return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, "{% extends %} requires a non-empty string literal"));
+            }
+            extends_out.push(String.from(p_expr.lit_val.str_val.view()));
+            continue;
+        }
+
+        var msg = String.from("unknown or unexpected template tag '");
+        msg.push_str(kw);
+        msg.push_byte(b'\'');
+        return err(SkeinError.at(.syntax_error, tpl_name, tline, tcol, msg.view()));
+    }
+
+    return ok(
+        BlockResult {
+            stmts: move out,
+            stop_kw: String.new(),
+            stop_body: String.new(),
+            stop_line: 0,
+            stop_col: 0,
+        }
+    );
+}
+
+/// Parses and compiles `source` into a `CompiledTemplate`.
+pub fn parse_template(
+    name: StringView,
+    source: StringView,
+    auto_escape: AutoEscape,
+    max_depth: usize
+): CompiledTemplate fails SkeinError {
+    let toks = try lex_outer(name, source);
+    var idx: usize = 0;
+    let empty_stops: StringView[0] = [];
+    var extends_list = ArrayList<String>.new();
+    let res = try parse_stmts(
+        name,
+        &toks,
+        &mut idx,
+        &empty_stops[..],
+        max_depth,
+        0,
+        &mut extends_list
+    );
+    let extends_name: String? = if (!extends_list.is_empty()) {
+        String.from(extends_list[0].view())
+    } else {
+        null
+    };
+    return ok(
+        CompiledTemplate {
+            name: String.from(name),
+            auto_escape: auto_escape,
+            extends_name: move extends_name,
+            body: move res.stmts,
+        }
+    );
+}

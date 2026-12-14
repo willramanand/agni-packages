@@ -1,0 +1,130 @@
+module main;
+
+import std::http::types::Headers;
+import std::http::types::HttpError;
+import std::string::String;
+import s3;
+
+fn main() fails s3::S3Error {
+    // 1. ListAllMyBucketsResult XML parsing.
+    let buckets_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Owner><ID>owner1</ID><DisplayName>alice</DisplayName></Owner><Buckets><Bucket><Name>alpha</Name><CreationDate>2026-01-01T00:00:00Z</CreationDate></Bucket><Bucket><Name>beta</Name><CreationDate>2026-02-01T00:00:00Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>";
+    let lb = try s3::parse_list_buckets(buckets_xml.bytes());
+    assert(lb.owner_id.view() == "owner1", "owner ID");
+    assert(lb.owner_display_name.view() == "alice", "owner name");
+    assert(lb.buckets.len() == 2, "2 buckets");
+    assert(lb.buckets[0].name.view() == "alpha", "bucket 0");
+    assert(lb.buckets[1].name.view() == "beta", "bucket 1");
+
+    // 2. ListObjectsV2 XML parsing.
+    let list_xml = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>my-bucket</Name><Prefix>logs/</Prefix><Delimiter>/</Delimiter><MaxKeys>2</MaxKeys><KeyCount>2</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>tok-2</NextContinuationToken><Contents><Key>logs/a.txt</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"e1\"</ETag><Size>42</Size><StorageClass>STANDARD</StorageClass></Contents><CommonPrefixes><Prefix>logs/2026/</Prefix></CommonPrefixes></ListBucketResult>";
+    let lo = try s3::parse_list_objects_v2(list_xml.bytes());
+    assert(lo.name.view() == "my-bucket", "bucket name");
+    assert(lo.is_truncated, "truncated");
+    if let tok = &lo.next_continuation_token {
+        assert(tok.view() == "tok-2", "next token");
+    } else {
+        assert(false, "expected next_continuation_token");
+    }
+    assert(lo.contents.len() == 1, "1 content item");
+    assert(lo.contents[0].key.view() == "logs/a.txt", "key");
+    assert(lo.contents[0].size == 42, "size");
+    assert(lo.common_prefixes.len() == 1, "1 common prefix");
+    assert(lo.common_prefixes[0].view() == "logs/2026/", "common prefix");
+
+    // 3. DeleteObjects encode & parse.
+    let del_entries: s3::DeleteObjectEntry[2] = [
+        s3::DeleteObjectEntry.of("a&b.txt"),
+        s3::DeleteObjectEntry.with_version("c.txt", "v1"),
+    ];
+    let del_req_xml = try s3::encode_delete_objects(&del_entries[..], true);
+    assert(del_req_xml.view().contains("<Quiet>true</Quiet>"), "Quiet flag");
+    assert(del_req_xml.view().contains("<Key>a&amp;b.txt</Key>"), "XML escaping");
+    assert(del_req_xml.view().contains("<VersionId>v1</VersionId>"), "VersionId");
+
+    let del_resp_xml = "<DeleteResult><Deleted><Key>a&amp;b.txt</Key></Deleted><Error><Key>c.txt</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>";
+    let dr = try s3::parse_delete_objects(del_resp_xml.bytes());
+    assert(dr.deleted.len() == 1, "1 deleted");
+    assert(dr.deleted[0].key.view() == "a&b.txt", "unescaped key");
+    assert(dr.errors.len() == 1, "1 error");
+    assert(dr.errors[0].code.view() == "AccessDenied", "delete error code");
+
+    // 4. CopyObject & Multipart XML.
+    let copy_xml = "<CopyObjectResult><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"copy-etag\"</ETag></CopyObjectResult>";
+    let co = try s3::parse_copy_object(copy_xml.bytes());
+    assert(co.etag.view() == "\"copy-etag\"", "copy etag");
+
+    let init_xml = "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>up-99</UploadId></InitiateMultipartUploadResult>";
+    let init_res = try s3::parse_create_multipart_upload(init_xml.bytes());
+    assert(init_res.upload_id.view() == "up-99", "upload id");
+
+    let parts: s3::CompletedPart[2] = [
+        s3::CompletedPart { part_number: 1, etag: String.from("\"p1\"") },
+        s3::CompletedPart { part_number: 2, etag: String.from("\"p2\"") },
+    ];
+    let comp_req = try s3::encode_complete_multipart_upload(&parts[..]);
+    assert(comp_req.view().contains("<PartNumber>1</PartNumber>"), "part 1");
+    assert(comp_req.view().contains("<ETag>\"p2\"</ETag>"), "part 2 etag");
+
+    let comp_xml = "<CompleteMultipartUploadResult><Location>http://s3/b/k</Location><Bucket>b</Bucket><Key>k</Key><ETag>\"final-2\"</ETag></CompleteMultipartUploadResult>";
+    let comp_res = try s3::parse_complete_multipart_upload(comp_xml.bytes());
+    assert(comp_res.etag.view() == "\"final-2\"", "complete etag");
+
+    // 5. Structured S3Error parsing & retryability classification.
+    let err_xml = "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Resource>/b/missing.txt</Resource><RequestId>req-1</RequestId><HostId>host-1</HostId></Error>";
+    let hdrs = Headers.new();
+    let e_404 = s3::parse_s3_error(404, &hdrs, err_xml.bytes());
+    assert(e_404.kind == .not_found, "NoSuchKey -> not_found");
+    assert(e_404.code.view() == "NoSuchKey", "code");
+    assert(e_404.request_id.view() == "req-1", "request_id");
+    assert(e_404.resource.view() == "/b/missing.txt", "resource");
+    assert(!e_404.is_retryable(), "404 not retryable");
+
+    var hdrs_503 = Headers.new();
+    discard hdrs_503.set("x-amz-request-id", "hdr-req-503");
+    let slow_xml = "<Error><Code>SlowDown</Code><Message>Reduce your request rate.</Message></Error>";
+    let e_503 = s3::parse_s3_error(503, &hdrs_503, slow_xml.bytes());
+    assert(e_503.kind == .throttled, "SlowDown -> throttled");
+    assert(e_503.request_id.view() == "hdr-req-503", "header fallback request_id");
+    assert(e_503.is_retryable(), "503 SlowDown is retryable");
+
+    let empty_b: u8[0] = [];
+    let e_403 = s3::parse_s3_error(403, &hdrs, &empty_b[..]);
+    assert(e_403.kind == .access_denied, "403 -> access_denied");
+    assert(!e_403.is_retryable(), "403 not retryable");
+
+    // 6. CreateBucketConfiguration XML escaping & overflow-safe Size/MaxKeys parsing.
+    let cb_xml = try s3::encode_create_bucket_configuration("eu-west-1&<x>");
+    assert(
+        cb_xml.view().contains("<LocationConstraint>eu-west-1&amp;&lt;x&gt;</LocationConstraint>"),
+        "CreateBucketConfiguration XML escaped"
+    );
+    let huge_xml = "<ListBucketResult><Name>b</Name><MaxKeys>99999999999</MaxKeys><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>k</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"e\"</ETag><Size>999999999999999999999999</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>";
+    let lo_huge = try s3::parse_list_objects_v2(huge_xml.bytes());
+    assert(lo_huge.max_keys == 4294967295, "MaxKeys saturates at u32::MAX");
+    assert(lo_huge.contents[0].size == 18446744073709551615, "Size saturates at u64::MAX");
+
+    // 7. HTTP 200 <Error> bodies in CopyObject / CompleteMultipartUpload.
+    let err200 = "<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>";
+    match s3::parse_copy_object(err200.bytes()) {
+        ok(_) => { assert(false, "200 <Error> in CopyObject must fail"); },
+        err(e) => {
+            assert(e.kind == .service_error, "CopyObject <Error> -> service_error");
+            assert(e.code.view() == "InternalError", "CopyObject <Error> code");
+            assert(e.is_retryable(), "InternalError is retryable");
+        },
+    }
+    match s3::parse_complete_multipart_upload(err200.bytes()) {
+        ok(_) => { assert(false, "200 <Error> in CompleteMultipartUpload must fail"); },
+        err(e) => {
+            assert(e.kind == .service_error, "CompleteMultipartUpload <Error> -> service_error");
+            assert(e.code.view() == "InternalError", "CompleteMultipartUpload <Error> code");
+        },
+    }
+
+    // 8. Non-retryable HttpError mapping for invalid_request / invalid_uri / invalid_header.
+    let e_inv = s3::S3Error.from_http(HttpError.of(.invalid_uri));
+    assert(e_inv.kind == .invalid_input, "invalid_uri -> invalid_input");
+    assert(!e_inv.is_retryable(), "invalid_input is not retryable");
+
+    return ok();
+}

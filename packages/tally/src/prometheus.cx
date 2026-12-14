@@ -1,0 +1,528 @@
+/// Prometheus text exposition format (`0.0.4`) renderer and HTTP scrape endpoint helpers.
+module prometheus;
+
+import collector::Collector;
+import collector::CollectorGuard;
+import collector::MetricFamily;
+import collector::MetricSeries;
+import collector::MetricSnapshot;
+import collector::SeriesValue;
+import collector::is_finite_f64;
+import collector::is_nan_f64;
+import collector::is_neg_inf_f64;
+import collector::push_f64_str;
+import collector::push_i64_dec;
+import collector::push_u64_dec;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::diag::metric::InstrumentKind;
+import std::diag::value::OwnedTag;
+import std::diag::value::OwnedValue;
+import std::http::message::Response;
+import std::http::server::Exchange;
+import std::http::server::Server;
+import std::http::types::Status;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+
+/// Canonical Prometheus text exposition format `0.0.4` media type.
+pub const PROMETHEUS_CONTENT_TYPE: StringView = "text/plain; version=0.0.4; charset=utf-8";
+
+fn is_ascii_alpha(b: u8): bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+}
+
+fn is_ascii_digit(b: u8): bool {
+    return b >= b'0' && b <= b'9';
+}
+
+/// Sanitizes an arbitrary metric name into `[a-zA-Z_:][a-zA-Z0-9_:]*`.
+pub fn sanitize_metric_name(name: StringView): String {
+    let raw = name.bytes();
+    if (raw.len() == 0) {
+        return String.from("_");
+    }
+    var out = String.with_capacity(raw.len() + 1);
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        let valid_first = is_ascii_alpha(b) || b == b'_' || b == b':';
+        if (i == 0) {
+            if (is_ascii_digit(b)) {
+                out.push_byte(b'_');
+                out.push_byte(b);
+            } else if (valid_first) {
+                out.push_byte(b);
+            } else {
+                out.push_byte(b'_');
+            }
+        } else if (valid_first || is_ascii_digit(b)) {
+            out.push_byte(b);
+        } else {
+            out.push_byte(b'_');
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+/// Sanitizes an arbitrary tag key into `[a-zA-Z_][a-zA-Z0-9_]*`.
+pub fn sanitize_label_name(name: StringView): String {
+    let raw = name.bytes();
+    if (raw.len() == 0) {
+        return String.from("_");
+    }
+    var out = String.with_capacity(raw.len() + 1);
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        let valid_first = is_ascii_alpha(b) || b == b'_';
+        if (i == 0) {
+            if (is_ascii_digit(b)) {
+                out.push_byte(b'_');
+                out.push_byte(b);
+            } else if (valid_first) {
+                out.push_byte(b);
+            } else {
+                out.push_byte(b'_');
+            }
+        } else if (valid_first || is_ascii_digit(b)) {
+            out.push_byte(b);
+        } else {
+            out.push_byte(b'_');
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+fn push_escaped_help(out: &mut String, text: StringView) {
+    let raw = text.bytes();
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        if (b == b'\\') {
+            out.push_str("\\\\");
+        } else if (b == b'\n') {
+            out.push_str("\\n");
+        } else if (b != b'\r') {
+            out.push_byte(b);
+        }
+        i += 1;
+    }
+}
+
+fn push_escaped_label_str(out: &mut String, text: StringView) {
+    let raw = text.bytes();
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        if (b == b'\\') {
+            out.push_str("\\\\");
+        } else if (b == b'"') {
+            out.push_str("\\\"");
+        } else if (b == b'\n') {
+            out.push_str("\\n");
+        } else {
+            out.push_byte(b);
+        }
+        i += 1;
+    }
+}
+
+fn push_prom_f64(out: &mut String, v: f64) {
+    if (is_nan_f64(v)) {
+        out.push_str("NaN");
+        return;
+    }
+    if (!is_finite_f64(v)) {
+        if (is_neg_inf_f64(v)) {
+            out.push_str("-Inf");
+        } else {
+            out.push_str("+Inf");
+        }
+        return;
+    }
+    push_f64_str(out, v);
+}
+
+fn push_label_value(out: &mut String, val: &OwnedValue) {
+    match val {
+        .str { value } => push_escaped_label_str(out, value.view()),
+        .i64 { value } => push_i64_dec(out, *value),
+        .u64 { value } => push_u64_dec(out, *value),
+        .f64 { value } => push_prom_f64(out, *value),
+        .bool { value } => out.push_str(if (*value) { "true" } else { "false" }),
+    }
+}
+
+struct SanitizedLabel {
+    name: String;
+    tag_idx: usize;
+}
+
+fn push_labels(
+    out: &mut String,
+    tags: &ArrayList<OwnedTag>,
+    extra_le: StringView?,
+    skip_le: bool
+) {
+    var dedup = ArrayList<SanitizedLabel>.with_capacity(tags.len());
+    var i: usize = 0;
+    while (i < tags.len()) {
+        let lname = sanitize_label_name(tags[i].key.view());
+        if (skip_le && lname.view() == "le") {
+            i += 1;
+            continue;
+        }
+        var found: usize? = null;
+        var k: usize = 0;
+        while (k < dedup.len()) {
+            if (dedup[k].name == lname) {
+                found = k;
+                break;
+            }
+            k += 1;
+        }
+        if let idx = found {
+            dedup[idx].tag_idx = i;
+        } else {
+            dedup.push(SanitizedLabel { name: move lname, tag_idx: i });
+        }
+        i += 1;
+    }
+
+    var wrote_any = false;
+    var j: usize = 0;
+    while (j < dedup.len()) {
+        if (!wrote_any) {
+            out.push_byte(b'{');
+            wrote_any = true;
+        } else {
+            out.push_byte(b',');
+        }
+        out.push_str(dedup[j].name.view());
+        out.push_str("=\"");
+        push_label_value(out, &tags[dedup[j].tag_idx].value);
+        out.push_byte(b'"');
+        j += 1;
+    }
+    if let le_val = extra_le {
+        if (!wrote_any) {
+            out.push_byte(b'{');
+            wrote_any = true;
+        } else {
+            out.push_byte(b',');
+        }
+        out.push_str("le=\"");
+        out.push_str(le_val);
+        out.push_byte(b'"');
+    }
+    if (wrote_any) {
+        out.push_byte(b'}');
+    }
+}
+
+fn prom_type_name(kind: InstrumentKind): StringView {
+    return match kind {
+        .counter_u64 => "counter",
+        .counter_f64 => "counter",
+        .gauge_i64 => "gauge",
+        .gauge_f64 => "gauge",
+        .histogram_f64 => "histogram",
+    };
+}
+
+fn render_series_lines(out: &mut String, prom_name: StringView, s: &MetricSeries) {
+    match &s.value {
+        .counter_u64 { value } => {
+            out.push_str(prom_name);
+            push_labels(out, &s.tags, null, false);
+            out.push_byte(b' ');
+            push_u64_dec(out, *value);
+            out.push_byte(b'\n');
+        },
+        .counter_f64 { value } => {
+            out.push_str(prom_name);
+            push_labels(out, &s.tags, null, false);
+            out.push_byte(b' ');
+            push_prom_f64(out, *value);
+            out.push_byte(b'\n');
+        },
+        .gauge_i64 { value } => {
+            out.push_str(prom_name);
+            push_labels(out, &s.tags, null, false);
+            out.push_byte(b' ');
+            push_i64_dec(out, *value);
+            out.push_byte(b'\n');
+        },
+        .gauge_f64 { value } => {
+            out.push_str(prom_name);
+            push_labels(out, &s.tags, null, false);
+            out.push_byte(b' ');
+            push_prom_f64(out, *value);
+            out.push_byte(b'\n');
+        },
+        .histogram { bounds, bucket_counts, count, sum, min: _, max: _ } => {
+            var cumulative: u64 = 0;
+            var i: usize = 0;
+            while (i < bounds.len()) {
+                cumulative += bucket_counts[i];
+                var b_str = String.new();
+                push_prom_f64(&mut b_str, bounds[i]);
+                out.push_str(prom_name);
+                out.push_str("_bucket");
+                push_labels(out, &s.tags, b_str.view(), true);
+                out.push_byte(b' ');
+                push_u64_dec(out, cumulative);
+                out.push_byte(b'\n');
+                i += 1;
+            }
+            out.push_str(prom_name);
+            out.push_str("_bucket");
+            push_labels(out, &s.tags, "+Inf", true);
+            out.push_byte(b' ');
+            push_u64_dec(out, *count);
+            out.push_byte(b'\n');
+
+            out.push_str(prom_name);
+            out.push_str("_sum");
+            push_labels(out, &s.tags, null, true);
+            out.push_byte(b' ');
+            push_prom_f64(out, *sum);
+            out.push_byte(b'\n');
+
+            out.push_str(prom_name);
+            out.push_str("_count");
+            push_labels(out, &s.tags, null, true);
+            out.push_byte(b' ');
+            push_u64_dec(out, *count);
+            out.push_byte(b'\n');
+        },
+    }
+}
+
+struct PromGroup {
+    prom_name: String;
+    kind: InstrumentKind;
+    description: String;
+    family_indices: ArrayList<usize>;
+}
+
+/// Renders a `MetricSnapshot` in Prometheus text exposition format (`0.0.4`).
+pub fn render_prometheus_snapshot(snapshot: &MetricSnapshot): String {
+    var groups = ArrayList<PromGroup>.new();
+    var group_idx_by_key = Map<String, usize>.new();
+    var used_prom_names = Map<String, String>.new();
+
+    var i: usize = 0;
+    while (i < snapshot.families.len()) {
+        let fam = &snapshot.families[i];
+        if (fam.series.is_empty()) {
+            i += 1;
+            continue;
+        }
+        let base_pname = sanitize_metric_name(fam.name.view());
+        let ptype = prom_type_name(fam.kind);
+        var gkey = String.from(base_pname.view());
+        gkey.push_byte(b'|');
+        gkey.push_str(ptype);
+
+        if let existing = group_idx_by_key.get(&gkey) {
+            let idx = *existing;
+            if (groups[idx].description.is_empty() && !fam.description.is_empty()) {
+                groups[idx].description = String.from(fam.description.view());
+            }
+            groups[idx].family_indices.push(i);
+        } else {
+            var unique_pname = String.from(base_pname.view());
+            if (used_prom_names.contains_key(&unique_pname)) {
+                var candidate = String.from(base_pname.view());
+                candidate.push_byte(b'_');
+                candidate.push_str(ptype);
+                if (used_prom_names.contains_key(&candidate)) {
+                    var suffix: u64 = 2;
+                    while (true) {
+                        var numbered = String.from(base_pname.view());
+                        numbered.push_byte(b'_');
+                        numbered.push_str(ptype);
+                        numbered.push_byte(b'_');
+                        push_u64_dec(&mut numbered, suffix);
+                        if (!used_prom_names.contains_key(&numbered)) {
+                            candidate = move numbered;
+                            break;
+                        }
+                        suffix += 1;
+                    }
+                }
+                unique_pname = move candidate;
+            }
+            discard used_prom_names.insert(
+                String.from(unique_pname.view()),
+                String.from(ptype)
+            );
+            let idx = groups.len();
+            var f_list = ArrayList<usize>.new();
+            f_list.push(i);
+            groups.push(
+                PromGroup {
+                    prom_name: move unique_pname,
+                    kind: fam.kind,
+                    description: String.from(fam.description.view()),
+                    family_indices: move f_list,
+                }
+            );
+            discard group_idx_by_key.insert(move gkey, idx);
+        }
+        i += 1;
+    }
+
+    var out = String.new();
+    var g: usize = 0;
+    while (g < groups.len()) {
+        let grp = &groups[g];
+        if (!grp.description.is_empty()) {
+            out.push_str("# HELP ");
+            out.push_str(grp.prom_name.view());
+            out.push_byte(b' ');
+            push_escaped_help(&mut out, grp.description.view());
+            out.push_byte(b'\n');
+        }
+        out.push_str("# TYPE ");
+        out.push_str(grp.prom_name.view());
+        out.push_byte(b' ');
+        out.push_str(prom_type_name(grp.kind));
+        out.push_byte(b'\n');
+
+        var fi: usize = 0;
+        while (fi < grp.family_indices.len()) {
+            let fam = &snapshot.families[grp.family_indices[fi]];
+            var si: usize = 0;
+            while (si < fam.series.len()) {
+                render_series_lines(&mut out, grp.prom_name.view(), &fam.series[si]);
+                si += 1;
+            }
+            fi += 1;
+        }
+        g += 1;
+    }
+    return move out;
+}
+
+/// Renders all metrics currently collected by `collector` in Prometheus `0.0.4` format.
+pub fn render_prometheus(collector: &Collector): String {
+    let snap = collector.snapshot_metrics();
+    return render_prometheus_snapshot(&snap);
+}
+
+/// Builds a `200 OK` HTTP `Response` containing Prometheus `0.0.4` payload and headers.
+pub fn prometheus_response(body: String): Response {
+    var resp = Response.bytes(200, PROMETHEUS_CONTENT_TYPE, (move body).into_bytes());
+    discard resp.headers.set("Cache-Control", "no-store");
+    return move resp;
+}
+
+/// Prometheus exporter wrapping a `Collector` with text rendering and HTTP scrape helpers.
+pub struct PrometheusExporter {
+    col: Collector;
+    scrape_path: String;
+}
+
+/// Creates a `PrometheusExporter` backed by a new `Collector` on default path `"/metrics"`.
+pub fn PrometheusExporter.new(): Self {
+    return PrometheusExporter {
+        col: Collector.new(),
+        scrape_path: String.from("/metrics"),
+    };
+}
+
+/// Creates a `PrometheusExporter` reading from an existing `collector`.
+pub fn PrometheusExporter.from_collector(collector: Collector): Self {
+    return PrometheusExporter {
+        col: move collector,
+        scrape_path: String.from("/metrics"),
+    };
+}
+
+pub(pkg) fn normalize_scrape_path(path: StringView): String {
+    let trimmed = path.trim();
+    if (trimmed.is_empty()) {
+        return String.from("/metrics");
+    }
+    if (trimmed.starts_with("/")) {
+        return String.from(trimmed);
+    }
+    var out = String.with_capacity(trimmed.byte_len() + 1);
+    out.push_byte(b'/');
+    out.push_str(trimmed);
+    return move out;
+}
+
+/// Overrides the HTTP route path matched by `handle_exchange` / `http_server` (default `"/metrics"`).
+pub fn PrometheusExporter.with_path<ref P: Text>(self: Self, path: P): Self {
+    var next = move self;
+    next.scrape_path = normalize_scrape_path(path.view());
+    return move next;
+}
+
+/// Clones this `PrometheusExporter` handle (shares the same underlying `Collector`).
+pub fn PrometheusExporter.clone(self: &Self): Self {
+    return PrometheusExporter {
+        col: self.col.clone(),
+        scrape_path: String.from(self.scrape_path.view()),
+    };
+}
+
+/// Borrows the underlying `Collector`.
+pub fn PrometheusExporter.collector(self: &Self): &Collector {
+    return &self.col;
+}
+
+/// Attaches the underlying `Collector` to `std::diag` metrics (zero-cost tracing remains disabled).
+pub fn PrometheusExporter.attach(self: &Self): CollectorGuard {
+    return self.col.attach_metrics_guard();
+}
+
+/// Renders current metrics in Prometheus `0.0.4` text format.
+pub fn PrometheusExporter.render(self: &Self): String {
+    return render_prometheus(&self.col);
+}
+
+/// Renders current metrics into a `200 OK` Prometheus `Response`.
+pub fn PrometheusExporter.response(self: &Self): Response {
+    return prometheus_response(self.render());
+}
+
+/// Handles an incoming `std::http::Exchange` for the configured scrape path (`GET` / `HEAD`).
+pub fn PrometheusExporter.handle_exchange(self: &Self, ex: &mut Exchange): Response {
+    if (ex.req.uri.path.view() != self.scrape_path.view()) {
+        return Response.new(Status.not_found());
+    }
+    if (ex.req.method == .get) {
+        return self.response();
+    }
+    if (ex.req.method == .head) {
+        let rendered = self.render();
+        var len_str = String.new();
+        push_u64_dec(&mut len_str, rendered.len() as u64);
+        var resp = Response.new(Status.ok());
+        discard resp.headers.set("Content-Type", PROMETHEUS_CONTENT_TYPE);
+        discard resp.headers.set("Cache-Control", "no-store");
+        discard resp.headers.set("Content-Length", len_str.view());
+        return move resp;
+    }
+    var resp = Response.new(Status.method_not_allowed());
+    discard resp.headers.set("Allow", "GET, HEAD");
+    return move resp;
+}
+
+/// Creates a `std::http::Server` serving Prometheus metrics at the configured scrape path.
+pub fn PrometheusExporter.http_server(self: &Self): Server {
+    let exp = self.clone();
+    return Server.new(
+        fn [move exp](ex: &mut Exchange): Response {
+            return exp.handle_exchange(ex);
+        }
+    );
+}

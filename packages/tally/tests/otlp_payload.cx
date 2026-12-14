@@ -1,0 +1,187 @@
+module main;
+
+import std::diag::metric::Meter;
+import std::diag::trace::Tracer;
+import std::diag::value::Tag;
+import std::json::document as jdoc;
+import tally;
+
+fn main() fails tally::TallyError {
+    let bounds: f64[2] = [0.2, 1.0];
+    let col_cfg = tally::CollectorConfig.default().with_histogram_buckets(&bounds[..]);
+    let collector = tally::Collector.with_config(move col_cfg);
+    let _guard = collector.attach();
+
+    let tracer = Tracer.new("orders-svc", "2.1.0");
+    let meter = Meter.new("orders-meter", "2.1.0");
+
+    // Emit root server span + child client span with event & error status.
+    {
+        let root_tags: Tag[4] = [
+            Tag.str("http.method", "POST"),
+            Tag.i64("http.status_code", 201),
+            Tag.bool("http.tls", true),
+            Tag.u64("big.u64", 18446744073709551615),
+        ];
+        var root = tracer.start_span_with_tags("POST /orders", null, .server, &root_tags[..]);
+        let ev_tags: Tag[1] = [Tag.u64("item.count", 4)];
+        root.add_event("validated", &ev_tags[..]);
+        {
+            let child_tags: Tag[1] = [Tag.f64("db.weight", 1.5)];
+            var child = tracer.start_span_with_tags(
+                "INSERT orders",
+                root.context(),
+                .client,
+                &child_tags[..]
+            );
+            child.set_error("deadlock");
+            (move child).end();
+        }
+        root.set_ok();
+        (move root).end();
+    }
+
+    // Emit counter, gauge, histogram, and > i64::MAX u64 counter.
+    let c = meter.counter("orders.created", "1", "Created orders");
+    let c_big = meter.counter("orders.big_counter", "1", "Large unsigned counter");
+    let g = meter.gauge("orders.queue_depth", "1", "Queue depth");
+    let h = meter.histogram("orders.latency", "s", "Order latency");
+    let mtags: Tag[1] = [Tag.str("region", "us-east")];
+    c.add(7, &mtags[..]);
+    c_big.add(9223372036854775808, &mtags[..]);
+    g.set(12, &mtags[..]);
+    h.record(0.1, &mtags[..]);
+    h.record(0.5, &mtags[..]);
+    h.record(2.5, &mtags[..]);
+
+    let otlp_cfg = tally::OtlpConfig.new("http://127.0.0.1:4318")
+        .with_service("checkout-api", "3.0.0")
+        .with_resource_str("deployment.environment", "prod");
+
+    // Verify traces OTLP JSON schema via std::json DOM parser.
+    let spans = collector.drain_spans();
+    assert(spans.len() == 2, "expected 2 spans");
+    let traces_json = try tally::encode_otlp_traces_json(&otlp_cfg, spans.as_slice());
+
+    let tdoc = match jdoc::parse(traces_json.view()) {
+        ok(d) => move d,
+        err(_) => { assert(false, "traces JSON must parse"); return ok(); },
+    };
+    let rs0 = tdoc.root().get("resourceSpans").at(0);
+    let rattrs = rs0.get("resource").get("attributes");
+    assert(rattrs.len() == 3, "3 resource attrs");
+    assert((rattrs.at(0).get("key").as_str() ?? "") == "service.name", "service.name");
+    assert(
+        (rattrs.at(0).get("value").get("stringValue").as_str() ?? "") == "checkout-api",
+        "svc val"
+    );
+    assert((rattrs.at(1).get("key").as_str() ?? "") == "service.version", "service.version");
+    assert(
+        (rattrs.at(2).get("key").as_str() ?? "") == "deployment.environment",
+        "env attr"
+    );
+
+    let ss0 = rs0.get("scopeSpans").at(0);
+    assert((ss0.get("scope").get("name").as_str() ?? "") == "orders-svc", "scope name");
+    assert((ss0.get("scope").get("version").as_str() ?? "") == "2.1.0", "scope version");
+
+    let jspans = ss0.get("spans");
+    assert(jspans.len() == 2, "2 spans in scope");
+    let s_child = jspans.at(0);
+    let s_root = jspans.at(1);
+    assert((s_child.get("name").as_str() ?? "") == "INSERT orders", "child span name");
+    assert((s_child.get("kind").as_u64() ?? 0) == 3, "OTLP SpanKind.CLIENT == 3");
+    assert(s_child.get("parentSpanId").kind() != .missing, "child has parentSpanId");
+    assert(
+        (s_child.get("parentSpanId").as_str() ?? "") == (s_root.get("spanId").as_str() ?? ""),
+        "parentSpanId matches root spanId"
+    );
+    assert(
+        (s_child.get("traceId").as_str() ?? "") == (s_root.get("traceId").as_str() ?? ""),
+        "same traceId"
+    );
+    assert((s_child.get("status").get("code").as_u64() ?? 0) == 2, "ERROR status == 2");
+    assert(
+        (s_child.get("status").get("message").as_str() ?? "") == "deadlock",
+        "error message"
+    );
+    assert(
+        (s_child.get("attributes").at(0).get("value").get("doubleValue").as_f64() ?? 0.0) == 1.5,
+        "f64 attr"
+    );
+
+    assert((s_root.get("name").as_str() ?? "") == "POST /orders", "root span name");
+    assert((s_root.get("kind").as_u64() ?? 0) == 2, "OTLP SpanKind.SERVER == 2");
+    assert(s_root.get("parentSpanId").kind() == .missing, "root omits parentSpanId");
+    assert((s_root.get("status").get("code").as_u64() ?? 0) == 1, "OK status == 1");
+    assert(s_root.get("events").len() == 1, "1 event on root");
+    assert((s_root.get("events").at(0).get("name").as_str() ?? "") == "validated", "event name");
+    assert(
+        (s_root.get("attributes").at(1).get("value").get("intValue").as_str() ?? "") == "201",
+        "intValue serialized as string"
+    );
+    assert(
+        (s_root.get("attributes").at(2).get("value").get("boolValue").as_bool() ?? false) == true,
+        "boolValue"
+    );
+    assert(
+        s_root.get("attributes").at(3).get("value").get("intValue").kind() == .missing,
+        "u64 > i64::MAX must not use intValue"
+    );
+    assert(
+        (s_root.get("attributes").at(3).get("value").get("doubleValue").as_f64() ?? 0.0) > 0.0,
+        "u64 > i64::MAX uses doubleValue"
+    );
+
+    // Verify metrics OTLP JSON schema.
+    let snap = collector.snapshot_metrics();
+    let metrics_json = try tally::encode_otlp_metrics_json(&otlp_cfg, &snap);
+    let mdoc = match jdoc::parse(metrics_json.view()) {
+        ok(d) => move d,
+        err(_) => { assert(false, "metrics JSON must parse"); return ok(); },
+    };
+    let sm0 = mdoc.root().get("resourceMetrics").at(0).get("scopeMetrics").at(0);
+    assert((sm0.get("scope").get("name").as_str() ?? "") == "orders-meter", "metric scope name");
+    let jm = sm0.get("metrics");
+    assert(jm.len() == 4, "4 metric instruments");
+
+    // Sum (counter_u64 <= i64::MAX)
+    let m0 = jm.at(0);
+    assert((m0.get("name").as_str() ?? "") == "orders.created", "counter name");
+    assert((m0.get("sum").get("aggregationTemporality").as_u64() ?? 0) == 2, "cumulative");
+    assert((m0.get("sum").get("isMonotonic").as_bool() ?? false) == true, "monotonic");
+    assert((m0.get("sum").get("dataPoints").at(0).get("asInt").as_str() ?? "") == "7", "counter value");
+
+    // Sum (counter_u64 > i64::MAX -> asDouble)
+    let m_big = jm.at(1);
+    assert((m_big.get("name").as_str() ?? "") == "orders.big_counter", "big counter name");
+    assert(
+        m_big.get("sum").get("dataPoints").at(0).get("asInt").kind() == .missing,
+        "u64 > i64::MAX must not use asInt"
+    );
+    assert(
+        (m_big.get("sum").get("dataPoints").at(0).get("asDouble").as_f64() ?? 0.0) > 0.0,
+        "u64 > i64::MAX uses asDouble"
+    );
+
+    // Gauge (gauge_i64)
+    let m1 = jm.at(2);
+    assert((m1.get("name").as_str() ?? "") == "orders.queue_depth", "gauge name");
+    assert((m1.get("gauge").get("dataPoints").at(0).get("asInt").as_str() ?? "") == "12", "gauge value");
+
+    // Histogram (bounds [0.2, 1.0], samples 0.1, 0.5, 2.5 -> bucketCounts ["1", "1", "1"])
+    let m2 = jm.at(3);
+    assert((m2.get("name").as_str() ?? "") == "orders.latency", "histogram name");
+    let hdp = m2.get("histogram").get("dataPoints").at(0);
+    assert((hdp.get("count").as_str() ?? "") == "3", "histogram count");
+    assert((hdp.get("sum").as_f64() ?? 0.0) == 3.1, "histogram sum");
+    assert((hdp.get("min").as_f64() ?? 0.0) == 0.1, "histogram min");
+    assert((hdp.get("max").as_f64() ?? 0.0) == 2.5, "histogram max");
+    assert(hdp.get("explicitBounds").len() == 2, "2 bounds");
+    assert(hdp.get("bucketCounts").len() == 3, "3 non-cumulative bucketCounts");
+    assert((hdp.get("bucketCounts").at(0).as_str() ?? "") == "1", "bucket 0");
+    assert((hdp.get("bucketCounts").at(1).as_str() ?? "") == "1", "bucket 1");
+    assert((hdp.get("bucketCounts").at(2).as_str() ?? "") == "1", "bucket 2 (+Inf)");
+
+    return ok();
+}

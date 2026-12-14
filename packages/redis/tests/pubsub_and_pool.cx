@@ -1,0 +1,808 @@
+module main;
+
+import redis;
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::context::CancelSource;
+import std::context::Context;
+import std::io::error::IoError;
+import std::io::stream::write_all;
+import std::net::addr::SocketAddr;
+import std::net::tcp::TcpListener;
+import std::net::tcp::TcpStream;
+import std::result;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+import std::thread;
+import std::time::duration::Duration;
+
+fn clone_bytes(s: Slice<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>.with_capacity(s.len());
+    out.extend_from_slice(s);
+    return move out;
+}
+
+fn arg_str(args: &ArrayList<ArrayList<u8>>, idx: usize): StringView {
+    return match utf8::view(args[idx].as_slice()) {
+        ok(v) => v,
+        err(_) => "",
+    };
+}
+
+fn i64_to_string(v: i64): String {
+    if (v == 0) {
+        return String.from("0");
+    }
+    var neg = false;
+    var u: u64 = 0;
+    if (v < 0) {
+        neg = true;
+        u = (0 - v) as u64;
+    } else {
+        u = v as u64;
+    }
+    var rev = ArrayList<u8>.new();
+    while (u > 0) {
+        rev.push(((u % 10) as u8) + 48);
+        u = u / 10;
+    }
+    var out = String.new();
+    if (neg) {
+        out.push_byte(45);
+    }
+    var i: usize = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push_byte(rev[i]);
+    }
+    return move out;
+}
+
+fn ascii_upper(s: StringView): String {
+    let b = s.bytes();
+    var out = String.with_capacity(b.len());
+    var i: usize = 0;
+    while (i < b.len()) {
+        var c = b[i];
+        if (c >= 97 && c <= 122) {
+            c = c - 32;
+        }
+        out.push_byte(c);
+        i += 1;
+    }
+    return move out;
+}
+
+struct OutboundFrame {
+    bytes: ArrayList<u8>;
+}
+
+struct SubEntry {
+    id: u64;
+    resp3: bool;
+    channels: ArrayList<String>;
+    patterns: ArrayList<String>;
+    queue: AtomicShared<Mutex<ArrayList<OutboundFrame>>>;
+}
+
+struct HubState {
+    next_id: u64;
+    kv: Map<String, i64>;
+    subs: ArrayList<SubEntry>;
+    fail_next_ping_count: i64;
+    select_calls: i64;
+    unwatch_calls: i64;
+}
+
+fn HubState.new(): HubState {
+    return HubState {
+        next_id: 1,
+        kv: Map<String, i64>.new(),
+        subs: ArrayList<SubEntry>.new(),
+        fail_next_ping_count: 0,
+        select_calls: 0,
+        unwatch_calls: 0,
+    };
+}
+
+fn glob_match(pat: StringView, ch: StringView): bool {
+    if (pat.ends_with("*")) {
+        let prefix = pat.slice(0, pat.bytes().len() - 1);
+        return ch.starts_with(prefix);
+    }
+    return pat == ch;
+}
+
+fn contains_str(list: &ArrayList<String>, s: StringView): bool {
+    var i: usize = 0;
+    while (i < list.len()) {
+        if (list[i].view() == s) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn remove_str(list: &mut ArrayList<String>, s: StringView) {
+    var i: usize = 0;
+    while (i < list.len()) {
+        if (list[i].view() == s) {
+            discard list.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn push_frame_to(q: &AtomicShared<Mutex<ArrayList<OutboundFrame>>>, val: &redis::RespValue) {
+    var wire = ArrayList<u8>.new();
+    redis::encode_value(val, &mut wire);
+    var g = q.get().lock();
+    g.get_mut().push(OutboundFrame { bytes: move wire });
+}
+
+fn handle_hub_conn(
+    var sock: TcpStream,
+    hub_arc: AtomicShared<Mutex<HubState>>,
+    stop_arc: AtomicShared<Atomic<bool>>,
+    allow_resp3: bool
+) {
+    let out_q = AtomicShared.new(Mutex<ArrayList<OutboundFrame>>.new(ArrayList<OutboundFrame>.new()));
+    discard sock.set_nonblocking(true);
+
+    var my_id: u64 = 0;
+    {
+        var g = hub_arc.get().lock();
+        let st = g.get_mut();
+        my_id = st.next_id;
+        st.next_id += 1;
+        st.subs.push(SubEntry {
+            id: my_id,
+            resp3: false,
+            channels: ArrayList<String>.new(),
+            patterns: ArrayList<String>.new(),
+            queue: out_q.clone(),
+        });
+    }
+
+    var reader = redis::RespReader.new(redis::RespLimits.default());
+    var resp3 = false;
+
+    while (!stop_arc.get().load_explicit(.acquire)) {
+        // Flush any queued pubsub frames.
+        var pending = ArrayList<OutboundFrame>.new();
+        {
+            var qg = out_q.get().lock();
+            let q = qg.get_mut();
+            while (!q.is_empty()) {
+                pending.push(q.remove(0));
+            }
+        }
+        var pi: usize = 0;
+        var write_failed = false;
+        while (pi < pending.len()) {
+            match write_all(&mut sock, pending[pi].bytes.as_slice()) {
+                ok() => {},
+                err(_) => {
+                    write_failed = true;
+                    break;
+                },
+            }
+            pi += 1;
+        }
+        if (write_failed) {
+            break;
+        }
+
+        var buf: u8[2048] = [0; 2048];
+        match sock.read(&mut buf[..]) {
+            ok(n) => {
+                if (n == 0) {
+                    break;
+                }
+                var slice_src = redis::SliceByteSource.new(&buf[..n], 0);
+                var frame = redis::RespValue.null_val;
+                var ok_read = false;
+                match reader.read_value(&mut slice_src) {
+                    ok(v) => {
+                        frame = move v;
+                        ok_read = true;
+                    },
+                    err(_) => {},
+                }
+                if (!ok_read) {
+                    continue;
+                }
+                var raw_args = ArrayList<ArrayList<u8>>.new();
+                match move frame {
+                    .array { items } => {
+                        var i: usize = 0;
+                        while (i < items.len()) {
+                            match &items[i] {
+                                .bulk_string { bytes } => { raw_args.push(clone_bytes(bytes.as_slice())); },
+                                .simple_string { text } => { raw_args.push(clone_bytes(text.view().bytes())); },
+                                _ => {},
+                            }
+                            i += 1;
+                        }
+                    },
+                    _ => { continue; },
+                }
+                if (raw_args.is_empty()) {
+                    continue;
+                }
+                let upper = ascii_upper(arg_str(&raw_args, 0));
+                let cv = upper.view();
+
+                if (cv == "QUIT") {
+                    let ok_r = redis::RespValue.simple_string { text: String.from("OK") };
+                    var wire = ArrayList<u8>.new();
+                    redis::encode_value(&ok_r, &mut wire);
+                    discard write_all(&mut sock, wire.as_slice());
+                    break;
+                }
+
+                if (cv == "HELLO") {
+                    if (!allow_resp3) {
+                        let er = redis::RespValue.error { code: String.from("ERR"), message: String.from("no hello") };
+                        var wire = ArrayList<u8>.new();
+                        redis::encode_value(&er, &mut wire);
+                        discard write_all(&mut sock, wire.as_slice());
+                        continue;
+                    }
+                    resp3 = true;
+                    {
+                        var g = hub_arc.get().lock();
+                        let st = g.get_mut();
+                        var si: usize = 0;
+                        while (si < st.subs.len()) {
+                            if (st.subs[si].id == my_id) {
+                                st.subs[si].resp3 = true;
+                                break;
+                            }
+                            si += 1;
+                        }
+                    }
+                    var entries = ArrayList<redis::RespPair>.new();
+                    entries.push(redis::RespPair { key: redis::RespValue.from_text("proto"), value: redis::RespValue.integer { value: 3 } });
+                    let mp = redis::RespValue.map { entries: move entries };
+                    var wire = ArrayList<u8>.new();
+                    redis::encode_value(&mp, &mut wire);
+                    discard write_all(&mut sock, wire.as_slice());
+                    continue;
+                }
+
+                if (cv == "PING") {
+                    var should_drop = false;
+                    {
+                        var g = hub_arc.get().lock();
+                        let st = g.get_mut();
+                        if (st.fail_next_ping_count > 0) {
+                            st.fail_next_ping_count -= 1;
+                            should_drop = true;
+                        }
+                    }
+                    if (should_drop) {
+                        break;
+                    }
+                    let pr = redis::RespValue.simple_string { text: String.from("PONG") };
+                    var wire = ArrayList<u8>.new();
+                    redis::encode_value(&pr, &mut wire);
+                    discard write_all(&mut sock, wire.as_slice());
+                    continue;
+                }
+
+                if (cv == "INCR") {
+                    let k = String.from(arg_str(&raw_args, 1));
+                    var next: i64 = 1;
+                    {
+                        var g = hub_arc.get().lock();
+                        let st = g.get_mut();
+                        let cur = if let v = st.kv.get(&k) { *v } else { 0 };
+                        next = cur + 1;
+                        discard st.kv.insert(move k, next);
+                    }
+                    let ir = redis::RespValue.integer { value: next };
+                    var wire = ArrayList<u8>.new();
+                    redis::encode_value(&ir, &mut wire);
+                    discard write_all(&mut sock, wire.as_slice());
+                    continue;
+                }
+
+                if (cv == "GET") {
+                    let k = String.from(arg_str(&raw_args, 1));
+                    var found: i64? = null;
+                    {
+                        var g = hub_arc.get().lock();
+                        if let v = g.get().kv.get(&k) {
+                            found = *v;
+                        }
+                    }
+                    let gr = if let fv = found {
+                        let fs = i64_to_string(fv);
+                        redis::RespValue.from_text(fs.view())
+                    } else {
+                        redis::RespValue.null_val
+                    };
+                    var wire = ArrayList<u8>.new();
+                    redis::encode_value(&gr, &mut wire);
+                    discard write_all(&mut sock, wire.as_slice());
+                    continue;
+                }
+
+                if (cv == "SELECT" || cv == "WATCH" || cv == "UNWATCH") {
+                    {
+                        var g = hub_arc.get().lock();
+                        let st = g.get_mut();
+                        if (cv == "SELECT") {
+                            st.select_calls += 1;
+                        } else if (cv == "UNWATCH") {
+                            st.unwatch_calls += 1;
+                        }
+                    }
+                    let ok_r = redis::RespValue.simple_string { text: String.from("OK") };
+                    var wire = ArrayList<u8>.new();
+                    redis::encode_value(&ok_r, &mut wire);
+                    discard write_all(&mut sock, wire.as_slice());
+                    continue;
+                }
+
+                if (cv == "SUBSCRIBE" || cv == "UNSUBSCRIBE" || cv == "PSUBSCRIBE" || cv == "PUNSUBSCRIBE") {
+                    var g = hub_arc.get().lock();
+                    let st = g.get_mut();
+                    var sub_idx: usize = 0;
+                    while (sub_idx < st.subs.len()) {
+                        if (st.subs[sub_idx].id == my_id) {
+                            break;
+                        }
+                        sub_idx += 1;
+                    }
+                    if (raw_args.len() == 1 && (cv == "UNSUBSCRIBE" || cv == "PUNSUBSCRIBE") && sub_idx < st.subs.len()) {
+                        if (cv == "UNSUBSCRIBE") {
+                            while (!st.subs[sub_idx].channels.is_empty()) {
+                                let ch_s = st.subs[sub_idx].channels.remove(0);
+                                let total = (st.subs[sub_idx].channels.len() + st.subs[sub_idx].patterns.len()) as i64;
+                                var items = ArrayList<redis::RespValue>.new();
+                                items.push(redis::RespValue.from_text("unsubscribe"));
+                                items.push(redis::RespValue.from_text(ch_s.view()));
+                                items.push(redis::RespValue.integer { value: total });
+                                let frame_v = if (resp3) {
+                                    redis::RespValue.push { items: move items }
+                                } else {
+                                    redis::RespValue.array { items: move items }
+                                };
+                                var wire = ArrayList<u8>.new();
+                                redis::encode_value(&frame_v, &mut wire);
+                                discard write_all(&mut sock, wire.as_slice());
+                            }
+                        } else {
+                            while (!st.subs[sub_idx].patterns.is_empty()) {
+                                let p_s = st.subs[sub_idx].patterns.remove(0);
+                                let total = (st.subs[sub_idx].channels.len() + st.subs[sub_idx].patterns.len()) as i64;
+                                var items = ArrayList<redis::RespValue>.new();
+                                items.push(redis::RespValue.from_text("punsubscribe"));
+                                items.push(redis::RespValue.from_text(p_s.view()));
+                                items.push(redis::RespValue.integer { value: total });
+                                let frame_v = if (resp3) {
+                                    redis::RespValue.push { items: move items }
+                                } else {
+                                    redis::RespValue.array { items: move items }
+                                };
+                                var wire = ArrayList<u8>.new();
+                                redis::encode_value(&frame_v, &mut wire);
+                                discard write_all(&mut sock, wire.as_slice());
+                            }
+                        }
+                        continue;
+                    }
+                    var i: usize = 1;
+                    while (i < raw_args.len() && sub_idx < st.subs.len()) {
+                        let ch = arg_str(&raw_args, i);
+                        var kind_str = "subscribe";
+                        if (cv == "SUBSCRIBE") {
+                            if (!contains_str(&st.subs[sub_idx].channels, ch)) {
+                                st.subs[sub_idx].channels.push(String.from(ch));
+                            }
+                            kind_str = "subscribe";
+                        } else if (cv == "UNSUBSCRIBE") {
+                            remove_str(&mut st.subs[sub_idx].channels, ch);
+                            kind_str = "unsubscribe";
+                        } else if (cv == "PSUBSCRIBE") {
+                            if (!contains_str(&st.subs[sub_idx].patterns, ch)) {
+                                st.subs[sub_idx].patterns.push(String.from(ch));
+                            }
+                            kind_str = "psubscribe";
+                        } else {
+                            remove_str(&mut st.subs[sub_idx].patterns, ch);
+                            kind_str = "punsubscribe";
+                        }
+                        let total = (st.subs[sub_idx].channels.len() + st.subs[sub_idx].patterns.len()) as i64;
+                        var items = ArrayList<redis::RespValue>.new();
+                        items.push(redis::RespValue.from_text(kind_str));
+                        items.push(redis::RespValue.from_text(ch));
+                        items.push(redis::RespValue.integer { value: total });
+                        let frame_v = if (resp3) {
+                            redis::RespValue.push { items: move items }
+                        } else {
+                            redis::RespValue.array { items: move items }
+                        };
+                        var wire = ArrayList<u8>.new();
+                        redis::encode_value(&frame_v, &mut wire);
+                        discard write_all(&mut sock, wire.as_slice());
+                        i += 1;
+                    }
+                    continue;
+                }
+
+                if (cv == "PUBLISH" && raw_args.len() >= 3) {
+                    let ch = arg_str(&raw_args, 1);
+                    let payload = raw_args[2].as_slice();
+                    var delivered: i64 = 0;
+                    {
+                        var g = hub_arc.get().lock();
+                        let st = g.get();
+                        var si: usize = 0;
+                        while (si < st.subs.len()) {
+                            if (contains_str(&st.subs[si].channels, ch)) {
+                                var items = ArrayList<redis::RespValue>.new();
+                                items.push(redis::RespValue.from_text("message"));
+                                items.push(redis::RespValue.from_text(ch));
+                                items.push(redis::RespValue.from_bytes(payload));
+                                let fv = if (st.subs[si].resp3) {
+                                    redis::RespValue.push { items: move items }
+                                } else {
+                                    redis::RespValue.array { items: move items }
+                                };
+                                push_frame_to(&st.subs[si].queue, &fv);
+                                delivered += 1;
+                            }
+                            var pi2: usize = 0;
+                            while (pi2 < st.subs[si].patterns.len()) {
+                                let pat = st.subs[si].patterns[pi2].view();
+                                if (glob_match(pat, ch)) {
+                                    var items = ArrayList<redis::RespValue>.new();
+                                    items.push(redis::RespValue.from_text("pmessage"));
+                                    items.push(redis::RespValue.from_text(pat));
+                                    items.push(redis::RespValue.from_text(ch));
+                                    items.push(redis::RespValue.from_bytes(payload));
+                                    let fv = if (st.subs[si].resp3) {
+                                        redis::RespValue.push { items: move items }
+                                    } else {
+                                        redis::RespValue.array { items: move items }
+                                    };
+                                    push_frame_to(&st.subs[si].queue, &fv);
+                                    delivered += 1;
+                                }
+                                pi2 += 1;
+                            }
+                            si += 1;
+                        }
+                    }
+                    let dr = redis::RespValue.integer { value: delivered };
+                    var wire = ArrayList<u8>.new();
+                    redis::encode_value(&dr, &mut wire);
+                    discard write_all(&mut sock, wire.as_slice());
+                    continue;
+                }
+            },
+            err(e) => {
+                let is_wb = match e.kind {
+                    .would_block => true,
+                    _ => false,
+                };
+                if (is_wb) {
+                    thread::sleep(Duration.from_millis(2));
+                } else {
+                    break;
+                }
+            },
+        }
+    }
+
+    var g = hub_arc.get().lock();
+    let st = g.get_mut();
+    var si: usize = 0;
+    while (si < st.subs.len()) {
+        if (st.subs[si].id == my_id) {
+            discard st.subs.remove(si);
+            break;
+        }
+        si += 1;
+    }
+}
+
+struct HubServer {
+    port: u16;
+    hub: AtomicShared<Mutex<HubState>>;
+    stop: AtomicShared<Atomic<bool>>;
+}
+
+fn HubServer.start(allow_resp3: bool): HubServer fails IoError {
+    let listener = try TcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    let local = try listener.local_addr();
+    let port = local.port;
+    try listener.set_nonblocking(true);
+
+    let hub = AtomicShared.new(Mutex<HubState>.new(HubState.new()));
+    let hub_bg = hub.clone();
+    let stop = AtomicShared.new(Atomic<bool>.new(false));
+    let stop_bg = stop.clone();
+    let resp3_flag = AtomicShared.new(Atomic<bool>.new(allow_resp3));
+
+    discard thread::spawn_void(fn [move listener, move hub_bg, move stop_bg, move resp3_flag](): void {
+        while (!stop_bg.get().load_explicit(.acquire)) {
+            match listener.accept() {
+                ok((sock, _)) => {
+                    let h = hub_bg.clone();
+                    let s = stop_bg.clone();
+                    let r3 = resp3_flag.get().load_explicit(.acquire);
+                    let r3_box = AtomicShared.new(Atomic<bool>.new(r3));
+                    discard thread::spawn_void(fn [move sock, move h, move s, move r3_box](): void {
+                        handle_hub_conn(move sock, move h, move s, r3_box.get().load_explicit(.acquire));
+                    });
+                },
+                err(_) => {
+                    thread::sleep(Duration.from_millis(2));
+                },
+            }
+        }
+    });
+
+    return ok(HubServer { port: port, hub: move hub, stop: move stop });
+}
+
+fn HubServer.shutdown(self: &Self) {
+    self.stop.get().store_explicit(true, .release);
+}
+
+fn test_pubsub_resp3_and_resp2_and_cancel() fails redis::RedisError {
+    // 1) RESP3 push-frame mode
+    let srv3 = match HubServer.start(true) {
+        ok(s) => move s,
+        err(e) => { return err(redis::RedisError.from_io(e)); },
+    };
+
+    var sub = try redis::PubSub.connect(redis::RedisConfig.new("127.0.0.1", srv3.port));
+    var pub_c = try redis::RedisClient.connect(redis::RedisConfig.new("127.0.0.1", srv3.port));
+
+    let chs: StringView[2] = ["news", "alerts"];
+    try sub.subscribe(&chs[..]);
+    match try sub.next_event() {
+        .subscribed { channel, count } => {
+            assert(channel.view() == "news" && count == 1, "sub ack 1 mismatch");
+        },
+        _ => { assert(false, "expected subscribed event 1"); },
+    }
+    match try sub.next_event() {
+        .subscribed { channel, count } => {
+            assert(channel.view() == "alerts" && count == 2, "sub ack 2 mismatch");
+        },
+        _ => { assert(false, "expected subscribed event 2"); },
+    }
+
+    let n1 = try pub_c.publish("news", "line1\r\nline2");
+    assert(n1 == 1, "expected 1 subscriber on news");
+    let msg1 = try sub.next_message();
+    assert(msg1.channel.view() == "news" && msg1.pattern == null, "msg1 channel/pattern mismatch");
+    assert(slice::eq<u8>(msg1.payload.as_slice(), "line1\r\nline2".bytes()), "msg1 binary payload mismatch");
+
+    let pats: StringView[1] = ["events.*"];
+    try sub.psubscribe(&pats[..]);
+    match try sub.next_event() {
+        .psubscribed { pattern, count: _ } => {
+            assert(pattern.view() == "events.*", "psubscribe ack mismatch");
+        },
+        _ => { assert(false, "expected psubscribed event"); },
+    }
+
+    discard try pub_c.publish("events.login", "user=ada");
+    let msg2 = try sub.next_message();
+    assert(msg2.channel.view() == "events.login", "pmessage channel mismatch");
+    if let pat = &msg2.pattern {
+        assert(pat.view() == "events.*", "pmessage pattern mismatch");
+    } else {
+        assert(false, "expected pmessage pattern");
+    }
+    assert(slice::eq<u8>(msg2.payload.as_slice(), "user=ada".bytes()), "pmessage payload mismatch");
+
+    let u_ch: StringView[1] = ["alerts"];
+    try sub.unsubscribe(&u_ch[..]);
+    match try sub.next_event() {
+        .unsubscribed { channel, count: _ } => {
+            assert(channel.view() == "alerts", "unsubscribe ack mismatch");
+        },
+        _ => { assert(false, "expected unsubscribed event"); },
+    }
+
+    // Timeout between frames must NOT poison PubSub stream; subsequent publish + receive + 0-arg UNSUBSCRIBE still works.
+    match sub.next_message_with_context(&Context.timeout(Duration.from_millis(15))) {
+        ok(_) => { assert(false, "timed out next_message must fail"); },
+        err(e) => { assert(e.kind == .timed_out, "expected timed_out"); },
+    }
+    discard try pub_c.publish("news", "still-alive");
+    let msg_after = try sub.next_message();
+    assert(msg_after.channel.view() == "news" && slice::eq<u8>(msg_after.payload.as_slice(), "still-alive".bytes()), "pubsub must remain usable after boundary timeout");
+
+    // 0-arg UNSUBSCRIBE sends UNSUBSCRIBE all and receives confirmation for remaining channel ("news")
+    let empty_chs: StringView[0] = [];
+    try sub.unsubscribe(&empty_chs[..]);
+    match try sub.next_event() {
+        .unsubscribed { channel, count: _ } => {
+            assert(channel.view() == "news", "0-arg unsubscribe must confirm 'news'");
+        },
+        _ => { assert(false, "expected unsubscribed event from 0-arg UNSUBSCRIBE"); },
+    }
+
+    let cs = CancelSource.new();
+    let stopper = cs.canceller();
+    discard thread::spawn_void(fn [move stopper](): void {
+        thread::sleep(Duration.from_millis(25));
+        stopper.cancel();
+    });
+    match sub.next_message_with_context(&cs.context()) {
+        ok(_) => { assert(false, "cancelled next_message must fail"); },
+        err(e) => { assert(e.kind == .cancelled || e.kind == .timed_out, "expected cancel on next_message"); },
+    }
+
+    sub.close();
+    pub_c.close();
+    srv3.shutdown();
+
+    // 2) RESP2 array-frame mode
+    let srv2 = match HubServer.start(false) {
+        ok(s) => move s,
+        err(e) => { return err(redis::RedisError.from_io(e)); },
+    };
+    var sub2 = try redis::PubSub.connect(redis::RedisConfig.new("127.0.0.1", srv2.port));
+    var pub2 = try redis::RedisClient.connect(redis::RedisConfig.new("127.0.0.1", srv2.port));
+    let ch2: StringView[1] = ["jobs"];
+    try sub2.subscribe(&ch2[..]);
+    match try sub2.next_event() {
+        .subscribed { channel, count: _ } => {
+            assert(channel.view() == "jobs", "RESP2 subscribe ack mismatch");
+        },
+        _ => { assert(false, "expected RESP2 subscribed event"); },
+    }
+    discard try pub2.publish("jobs", "done");
+    let m2 = try sub2.next_message();
+    assert(m2.channel.view() == "jobs" && slice::eq<u8>(m2.payload.as_slice(), "done".bytes()), "RESP2 pubsub msg mismatch");
+    sub2.close();
+    pub2.close();
+    srv2.shutdown();
+
+    return ok();
+}
+
+fn test_pool_concurrency_health_and_timeouts() fails redis::RedisError {
+    let srv = match HubServer.start(true) {
+        ok(s) => move s,
+        err(e) => { return err(redis::RedisError.from_io(e)); },
+    };
+
+    var pcfg = redis::PoolConfig.default();
+    pcfg.max_size = 2;
+    pcfg.acquire_timeout = Duration.from_millis(60);
+    pcfg.test_on_acquire = true;
+
+    let rcfg = redis::RedisConfig.new("127.0.0.1", srv.port);
+    let pool = try redis::RedisPool.connect(move rcfg, pcfg);
+
+    let ok_count = AtomicShared.new(Atomic<i64>.new(0));
+    var handles = ArrayList<thread::VoidJoinHandle>.new();
+    var t: usize = 0;
+    while (t < 4) {
+        let p_clone = pool.clone();
+        let cnt_arc = ok_count.clone();
+        handles.push(thread::spawn_void(fn [move p_clone, move cnt_arc](): void {
+            var k: usize = 0;
+            while (k < 3) {
+                match p_clone.acquire() {
+                    ok(guard) => {
+                        var g = move guard;
+                        match g.incr("pool:seq") {
+                            ok(_) => {
+                                discard cnt_arc.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                            },
+                            err(_) => {},
+                        }
+                        thread::sleep(Duration.from_millis(5));
+                    },
+                    err(_) => {},
+                }
+                k += 1;
+            }
+        }));
+        t += 1;
+    }
+    while (!handles.is_empty()) {
+        handles.remove(0).join();
+    }
+    assert(ok_count.get().load_explicit(.acquire) == 12, "expected all 12 concurrent pool INCRs to succeed");
+
+    {
+        var g = try pool.acquire();
+        assert(try g.incr("pool:seq") == 13, "counter must equal 13");
+    }
+    let m1 = pool.metrics();
+    assert(m1.active == 0 && m1.idle <= 2, "pool bounds mismatch after workers");
+
+    // Exhaustion timeout & context cancellation while both slots are held
+    {
+        let _hold1 = try pool.acquire();
+        let _hold2 = try pool.acquire();
+        assert(pool.metrics().active == 2, "expected 2 connections in use");
+
+        match pool.acquire() {
+            ok(_) => { assert(false, "3rd acquire beyond max_size must timeout"); },
+            err(e) => { assert(e.kind == .pool_timeout, "expected pool_timeout"); },
+        }
+        assert(pool.metrics().total_timeouts >= 1, "total_timeouts must increment");
+
+        let cs = CancelSource.new();
+        let cancel_t = cs.canceller();
+        discard thread::spawn_void(fn [move cancel_t](): void {
+            thread::sleep(Duration.from_millis(15));
+            cancel_t.cancel();
+        });
+        match pool.acquire_with_context(&cs.context()) {
+            ok(_) => { assert(false, "cancelled acquire must fail"); },
+            err(e) => { assert(e.kind == .cancelled, "expected cancelled acquire error"); },
+        }
+    }
+
+    // Pool reset_for_reuse: SELECT + WATCH on borrowed conn are cleared before next borrower
+    {
+        {
+            var g = try pool.acquire();
+            try g.conn().select_db(3);
+            let wk: StringView[1] = ["pool:watched"];
+            try g.conn().watch(&wk[..]);
+            assert(g.conn().db() == 3 && g.conn().has_watch(), "borrowed conn must reflect SELECT and WATCH");
+        }
+        var g2 = try pool.acquire();
+        assert(g2.conn().db() == 0 && !g2.conn().has_watch(), "reset_for_reuse must restore default DB and UNWATCH");
+        let hg = srv.hub.get().lock();
+        assert(hg.get().select_calls >= 2 && hg.get().unwatch_calls >= 1, "server must receive UNWATCH and SELECT 0 on return");
+    }
+
+    // Health check / discard broken connection on test_on_acquire -> exact total_evicted + 1
+    let before_evict = pool.metrics().total_evicted;
+    {
+        {
+            var hg = srv.hub.get().lock();
+            hg.get_mut().fail_next_ping_count = 2;
+        }
+        var g = try pool.acquire();
+        assert(try g.incr("pool:seq") == 14, "pool must replace dead connection transparently");
+    }
+    let after_evict = pool.metrics().total_evicted;
+    assert(after_evict >= before_evict + 1, "broken connection must increment total_evicted");
+
+    // Explicit discard_conn() -> exact total_evicted + 1
+    {
+        var g = try pool.acquire();
+        (move g).discard_conn();
+    }
+    assert(pool.metrics().total_evicted == after_evict + 1, "discard_conn must increment total_evicted by exactly 1");
+
+    pool.close();
+    match pool.acquire() {
+        ok(_) => { assert(false, "acquire on closed pool must fail"); },
+        err(e) => { assert(e.kind == .closed, "expected closed pool error"); },
+    }
+
+    srv.shutdown();
+    return ok();
+}
+
+fn main() fails redis::RedisError {
+    try test_pubsub_resp3_and_resp2_and_cancel();
+    try test_pool_concurrency_health_and_timeouts();
+    return ok();
+}

@@ -1,0 +1,341 @@
+/// Block-style YAML 1.2 emitter (`to_string`, `to_string_all`, `to_writer`, `to_writer_all`).
+module emitter;
+
+import std::collection::array_list::ArrayList;
+import std::io::buffered::ByteWriter;
+import std::io::stream::Write;
+import std::io::stream::write_all;
+import std::string::String;
+import std::string::StringView;
+import std::string::float;
+import std::string::view::Text;
+
+import error::YamlError;
+import error::YamlErrorKind;
+import scalar;
+import value::Value;
+import value::YamlEntry;
+
+fn append_bytes(out: &mut ArrayList<u8>, bytes: Slice<u8>) {
+    out.extend_from_slice(bytes);
+}
+
+fn append_str<ref S: Text>(out: &mut ArrayList<u8>, s: S) {
+    out.extend_from_slice(s.view().bytes());
+}
+
+fn append_indent(out: &mut ArrayList<u8>, level: usize) {
+    var i: usize = 0;
+    while (i < level * 2) {
+        out.push(b' ');
+        i += 1;
+    }
+}
+
+fn append_i64(out: &mut ArrayList<u8>, v: i64) {
+    if (v == 0) {
+        out.push(b'0');
+        return;
+    }
+    var mag: u64 = 0;
+    if (v < 0) {
+        out.push(b'-');
+        let i64_min: i64 = -9223372036854775808;
+        let i64_max: i64 = 9223372036854775807;
+        mag = if (v == i64_min) { (i64_max as u64) + 1 } else { (-v) as u64 };
+    } else {
+        mag = v as u64;
+    }
+    var buf: u8[24] = [0; 24];
+    var n: usize = 0;
+    while (mag > 0) {
+        buf[n] = b'0' + ((mag % 10) as u8);
+        mag /= 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push(buf[n]);
+    }
+}
+
+fn append_f64(out: &mut ArrayList<u8>, v: f64) {
+    if (v != v) {
+        append_str(out, ".nan");
+        return;
+    }
+    if (v > 1.7976931348623157e308) {
+        append_str(out, ".inf");
+        return;
+    }
+    if (v < -1.7976931348623157e308) {
+        append_str(out, "-.inf");
+        return;
+    }
+    var buf: u8[64] = [0; 64];
+    let n = float::format_f64(v, &mut buf[..]);
+    let slice = buf[0..n];
+    append_bytes(out, slice);
+    // Ensure emitted number parses back as float under YAML 1.2 Core Schema (contains '.' or 'e').
+    var has_float_mark = false;
+    var i: usize = 0;
+    while (i < n) {
+        if (slice[i] == b'.' || slice[i] == b'e' || slice[i] == b'E') {
+            has_float_mark = true;
+            break;
+        }
+        i += 1;
+    }
+    if (!has_float_mark) {
+        append_str(out, ".0");
+    }
+}
+
+fn looks_like_yaml_nonstring(s: StringView): bool {
+    if (s == "null" || s == "Null" || s == "NULL" || s == "~"
+        || s == "true" || s == "True" || s == "TRUE"
+        || s == "false" || s == "False" || s == "FALSE"
+        || s == ".inf" || s == ".Inf" || s == ".INF"
+        || s == "+.inf" || s == "+.Inf" || s == "+.INF"
+        || s == "-.inf" || s == "-.Inf" || s == "-.INF"
+        || s == ".nan" || s == ".NaN" || s == ".NAN") {
+        return true;
+    }
+    // Check if scalar resolves to integer or float under Core Schema.
+    match scalar::resolve_plain_scalar(s, 0, 0) {
+        ok(v) => {
+            return match move v {
+                .string { value: _ } => false,
+                _ => true,
+            };
+        },
+        err(_) => { return true; },
+    }
+}
+
+fn needs_quoting(s: StringView, is_key: bool): bool {
+    let b = s.bytes();
+    if (b.len() == 0) {
+        return true;
+    }
+    if (b[0] == b' ' || b[0] == b'\t' || b[b.len() - 1] == b' ' || b[b.len() - 1] == b'\t') {
+        return true;
+    }
+    let f = b[0];
+    if (f == b'-' || f == b'?' || f == b':' || f == b'[' || f == b']'
+        || f == b'{' || f == b'}' || f == b'#' || f == b'&' || f == b'*'
+        || f == b'!' || f == b'|' || f == b'>' || f == b'\'' || f == b'"'
+        || f == b'%' || f == b'@' || f == b'`' || f == b',') {
+        return true;
+    }
+    if (is_key && s == "<<") {
+        return true;
+    }
+    if (s == "---" || s == "...") {
+        return true;
+    }
+    if (looks_like_yaml_nonstring(s)) {
+        return true;
+    }
+    var i: usize = 0;
+    while (i < b.len()) {
+        let c = b[i];
+        if (c < 0x20 || c == 0x7F) {
+            return true;
+        }
+        if (c == b':' && (i + 1 == b.len() || b[i + 1] == b' ' || b[i + 1] == b'\t')) {
+            return true;
+        }
+        if (c == b'#' && i > 0 && (b[i - 1] == b' ' || b[i - 1] == b'\t')) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn append_hex_byte(out: &mut ArrayList<u8>, b: u8) {
+    let hex = "0123456789ABCDEF".bytes();
+    out.push(hex[(b >> 4) as usize]);
+    out.push(hex[(b & 0x0F) as usize]);
+}
+
+fn append_double_quoted(out: &mut ArrayList<u8>, s: StringView) {
+    out.push(b'"');
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let c = b[i];
+        if (c == b'"') { append_str(out, "\\\""); }
+        else if (c == b'\\') { append_str(out, "\\\\"); }
+        else if (c == b'\0') { append_str(out, "\\0"); }
+        else if (c == 0x07) { append_str(out, "\\a"); }
+        else if (c == 0x08) { append_str(out, "\\b"); }
+        else if (c == b'\t') { append_str(out, "\\t"); }
+        else if (c == b'\n') { append_str(out, "\\n"); }
+        else if (c == 0x0B) { append_str(out, "\\v"); }
+        else if (c == 0x0C) { append_str(out, "\\f"); }
+        else if (c == b'\r') { append_str(out, "\\r"); }
+        else if (c == 0x1B) { append_str(out, "\\e"); }
+        else if (c < 0x20 || c == 0x7F) {
+            append_str(out, "\\x");
+            append_hex_byte(out, c);
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out.push(b'"');
+}
+
+fn append_scalar_str(out: &mut ArrayList<u8>, s: StringView, is_key: bool) {
+    if (needs_quoting(s, is_key)) {
+        append_double_quoted(out, s);
+    } else {
+        append_str(out, s);
+    }
+}
+
+fn emit_scalar_inline(out: &mut ArrayList<u8>, val: &Value) {
+    match val {
+        .null_val => { append_str(out, "null"); },
+        .boolean { value } => {
+            if (*value) { append_str(out, "true"); } else { append_str(out, "false"); }
+        },
+        .integer { value } => { append_i64(out, *value); },
+        .float { value } => { append_f64(out, *value); },
+        .string { value } => { append_scalar_str(out, value.view(), false); },
+        .sequence { items: _ } => { append_str(out, "[]"); },
+        .mapping { entries: _ } => { append_str(out, "{}"); },
+    }
+}
+
+fn is_inline_node(val: &Value): bool {
+    return match val {
+        .sequence { items } => items.is_empty(),
+        .mapping { entries } => entries.is_empty(),
+        _ => true,
+    };
+}
+
+fn emit_block_mapping(out: &mut ArrayList<u8>, entries: &ArrayList<YamlEntry>, indent: usize, skip_first_indent: bool) {
+    var i: usize = 0;
+    while (i < entries.len()) {
+        if (!(i == 0 && skip_first_indent)) {
+            append_indent(out, indent);
+        }
+        append_scalar_str(out, entries[i].key.view(), true);
+        let child = &entries[i].value;
+        if (is_inline_node(child)) {
+            append_str(out, ": ");
+            emit_scalar_inline(out, child);
+            out.push(b'\n');
+        } else {
+            append_str(out, ":\n");
+            emit_node(out, child, indent + 1);
+        }
+        i += 1;
+    }
+}
+
+fn emit_block_sequence(out: &mut ArrayList<u8>, items: &ArrayList<Value>, indent: usize) {
+    var i: usize = 0;
+    while (i < items.len()) {
+        append_indent(out, indent);
+        let item = &items[i];
+        if (is_inline_node(item)) {
+            append_str(out, "- ");
+            emit_scalar_inline(out, item);
+            out.push(b'\n');
+        } else {
+            match item {
+                .mapping { entries } => {
+                    append_str(out, "- ");
+                    emit_block_mapping(out, entries, indent + 1, true);
+                },
+                .sequence { items: _ } => {
+                    append_str(out, "-\n");
+                    emit_node(out, item, indent + 1);
+                },
+                _ => {},
+            }
+        }
+        i += 1;
+    }
+}
+
+fn emit_node(out: &mut ArrayList<u8>, val: &Value, indent: usize) {
+    match val {
+        .sequence { items } => {
+            if (items.is_empty()) {
+                append_indent(out, indent);
+                append_str(out, "[]\n");
+            } else {
+                emit_block_sequence(out, items, indent);
+            }
+        },
+        .mapping { entries } => {
+            if (entries.is_empty()) {
+                append_indent(out, indent);
+                append_str(out, "{}\n");
+            } else {
+                emit_block_mapping(out, entries, indent, false);
+            }
+        },
+        _ => {
+            append_indent(out, indent);
+            emit_scalar_inline(out, val);
+            out.push(b'\n');
+        },
+    }
+}
+
+/// Serializes a single YAML `Value` into an owned UTF-8 `String`.
+pub fn to_string(val: &Value): String fails YamlError {
+    var buf = ArrayList<u8>.with_capacity(128);
+    emit_node(&mut buf, val, 0);
+    return match String.from_utf8(move buf) {
+        ok(s) => ok(move s),
+        err(_) => err(YamlError.from_kind(.out_of_memory)),
+    };
+}
+
+/// Serializes a slice of YAML documents separated by `---` markers into an owned `String`.
+pub fn to_string_all(docs: Slice<Value>): String fails YamlError {
+    var buf = ArrayList<u8>.with_capacity(256);
+    var i: usize = 0;
+    while (i < docs.len()) {
+        append_str(&mut buf, "---\n");
+        emit_node(&mut buf, &docs[i], 0);
+        i += 1;
+    }
+    return match String.from_utf8(move buf) {
+        ok(s) => ok(move s),
+        err(_) => err(YamlError.from_kind(.out_of_memory)),
+    };
+}
+
+/// Writes a single YAML `Value` to `out`.
+pub fn to_writer<ref W: Write>(out: &mut W, val: &Value) fails YamlError {
+    var buf = ArrayList<u8>.with_capacity(128);
+    emit_node(&mut buf, val, 0);
+    return match write_all(out, buf.as_slice()) {
+        ok() => ok(),
+        err(e) => err(YamlError.from_io(e)),
+    };
+}
+
+/// Writes multiple YAML documents (`---` separated) to `out`.
+pub fn to_writer_all<ref W: Write>(out: &mut W, docs: Slice<Value>) fails YamlError {
+    var buf = ArrayList<u8>.with_capacity(256);
+    var i: usize = 0;
+    while (i < docs.len()) {
+        append_str(&mut buf, "---\n");
+        emit_node(&mut buf, &docs[i], 0);
+        i += 1;
+    }
+    return match write_all(out, buf.as_slice()) {
+        ok() => ok(),
+        err(e) => err(YamlError.from_io(e)),
+    };
+}

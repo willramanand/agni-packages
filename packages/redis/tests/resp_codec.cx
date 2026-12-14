@@ -1,0 +1,321 @@
+module main;
+
+import redis;
+import std::collection::array_list::ArrayList;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+
+fn must_str(opt: StringView?): StringView {
+    if let v = opt {
+        return v;
+    }
+    assert(false, "expected Some(StringView)");
+    return "";
+}
+
+fn must_i64(opt: i64?): i64 {
+    if let v = opt {
+        return v;
+    }
+    assert(false, "expected Some(i64)");
+    return 0;
+}
+
+fn must_f64(opt: f64?): f64 {
+    if let v = opt {
+        return v;
+    }
+    assert(false, "expected Some(f64)");
+    return 0.0;
+}
+
+fn must_bool(opt: bool?): bool {
+    if let v = opt {
+        return v;
+    }
+    assert(false, "expected Some(bool)");
+    return false;
+}
+
+/// Byte source feeding fixed small chunks (`max_chunk` bytes per `read`) to test partial reads.
+struct ChunkedSource impl redis::ByteSource {
+    data: ArrayList<u8>;
+    pos: usize;
+    max_chunk: usize;
+}
+
+fn ChunkedSource.new(raw: Slice<u8>, max_chunk: usize): ChunkedSource {
+    var d = ArrayList<u8>.with_capacity(raw.len());
+    d.extend_from_slice(raw);
+    return ChunkedSource { data: move d, pos: 0, max_chunk: max_chunk };
+}
+
+fn ChunkedSource.read_chunk(self: &mut Self, out: SliceMut<u8>): usize fails redis::RedisError {
+    if (self.pos >= self.data.len()) {
+        return ok(0);
+    }
+    let rem = self.data.len() - self.pos;
+    var n = if (rem < self.max_chunk) { rem } else { self.max_chunk };
+    if (out.len() < n) {
+        n = out.len();
+    }
+    var i: usize = 0;
+    while (i < n) {
+        out[i] = self.data[self.pos + i];
+        i += 1;
+    }
+    self.pos += n;
+    return ok(n);
+}
+
+fn expect_decode(raw: Slice<u8>, limits: redis::RespLimits): redis::RespValue fails redis::RedisError {
+    return redis::decode_from_slice(raw, limits);
+}
+
+fn expect_decode_err_kind(raw: Slice<u8>, limits: redis::RespLimits, expected: redis::RedisErrorKind) {
+    match redis::decode_from_slice(raw, limits) {
+        ok(_) => {
+            assert(false, "expected decode failure");
+        },
+        err(e) => {
+            assert(e.kind == expected, "unexpected decode error kind");
+        },
+    }
+}
+
+fn test_resp2_types() fails redis::RedisError {
+    let lim = redis::RespLimits.default();
+
+    // Simple string
+    let s = try expect_decode("+PONG\r\n".bytes(), lim);
+    assert(must_str(s.as_str()) == "PONG", "simple string mismatch");
+
+    // Error
+    let e = try expect_decode("-WRONGTYPE wrong kind\r\n".bytes(), lim);
+    match move e {
+        .error { code, message } => {
+            assert(code.view() == "WRONGTYPE", "error code mismatch");
+            assert(message.view() == "wrong kind", "error msg mismatch");
+        },
+        _ => { assert(false, "expected error variant"); },
+    }
+
+    // Integer positive & negative
+    let ipos = try expect_decode(":123456\r\n".bytes(), lim);
+    assert(must_i64(ipos.as_i64()) == 123456, "pos int mismatch");
+    let ineg = try expect_decode(":-99\r\n".bytes(), lim);
+    assert(must_i64(ineg.as_i64()) == -99, "neg int mismatch");
+
+    // Binary-safe bulk string containing \r\n and NUL bytes
+    var bin = ArrayList<u8>.new();
+    bin.push(0x00);
+    bin.push(0x0D);
+    bin.push(0x0A);
+    bin.push(0xFF);
+    bin.push(0x41);
+    let bin_val = redis::RespValue.bulk_string { bytes: move bin };
+    var wire = ArrayList<u8>.new();
+    redis::encode_value(&bin_val, &mut wire);
+    let decoded_bin = try expect_decode(wire.as_slice(), lim);
+    assert(decoded_bin == bin_val, "binary bulk roundtrip mismatch");
+
+    // Empty bulk string
+    let empty_b = try expect_decode("$0\r\n\r\n".bytes(), lim);
+    assert(must_str(empty_b.as_str()) == "", "empty bulk mismatch");
+
+    // Null bulk and null array
+    let nb = try expect_decode("$-1\r\n".bytes(), lim);
+    assert(nb.is_null(), "null bulk must be is_null");
+    let na = try expect_decode("*-1\r\n".bytes(), lim);
+    assert(na.is_null(), "null array must be is_null");
+
+    // Nested array + empty array
+    let arr = try expect_decode("*3\r\n+OK\r\n:7\r\n*2\r\n$3\r\nfoo\r\n$-1\r\n".bytes(), lim);
+    if let items = arr.as_array() {
+        assert(items.len() == 3, "outer len must be 3");
+        assert(must_str(items[0].as_str()) == "OK", "arr[0] mismatch");
+        assert(must_i64(items[1].as_i64()) == 7, "arr[1] mismatch");
+        if let inner = items[2].as_array() {
+            assert(inner.len() == 2, "inner len must be 2");
+            assert(must_str(inner[0].as_str()) == "foo", "inner[0] mismatch");
+            assert(inner[1].is_null(), "inner[1] must be null");
+        } else {
+            assert(false, "expected inner array");
+        }
+    } else {
+        assert(false, "expected outer array");
+    }
+
+    let empty_a = try expect_decode("*0\r\n".bytes(), lim);
+    if let ea = empty_a.as_array() {
+        assert(ea.len() == 0, "empty array len must be 0");
+    } else {
+        assert(false, "expected empty array");
+    }
+    return ok();
+}
+
+fn test_resp3_types() fails redis::RedisError {
+    let lim = redis::RespLimits.default();
+
+    // Null
+    assert((try expect_decode("_\r\n".bytes(), lim)).is_null(), "RESP3 null mismatch");
+
+    // Boolean
+    assert(must_bool((try expect_decode("#t\r\n".bytes(), lim)).as_bool()) == true, "#t mismatch");
+    assert(must_bool((try expect_decode("#f\r\n".bytes(), lim)).as_bool()) == false, "#f mismatch");
+
+    // Doubles: finite, inf, -inf, nan
+    let d1 = must_f64((try expect_decode(",3.5\r\n".bytes(), lim)).as_f64());
+    assert(d1 > 3.49 && d1 < 3.51, "double 3.5 mismatch");
+    let dinf = must_f64((try expect_decode(",inf\r\n".bytes(), lim)).as_f64());
+    assert(dinf > 1.0e300, "+inf mismatch");
+    let dninf = must_f64((try expect_decode(",-inf\r\n".bytes(), lim)).as_f64());
+    assert(dninf < -1.0e300, "-inf mismatch");
+    let dnan = must_f64((try expect_decode(",nan\r\n".bytes(), lim)).as_f64());
+    assert(dnan != dnan, "NaN mismatch");
+
+    // Big number
+    let bn = try expect_decode("(123456789012345678901234567890\r\n".bytes(), lim);
+    match move bn {
+        .big_number { digits } => { assert(digits.view() == "123456789012345678901234567890", "big_number digits mismatch"); },
+        _ => { assert(false, "expected big_number"); },
+    }
+
+    // Blob error
+    let be = try expect_decode("!11\r\nSYNTAX oops\r\n".bytes(), lim);
+    match move be {
+        .error { code, message } => {
+            assert(code.view() == "SYNTAX", "blob err code mismatch");
+            assert(message.view() == "oops", "blob err msg mismatch");
+        },
+        _ => { assert(false, "expected error from !"); },
+    }
+
+    // Verbatim string
+    let vb = try expect_decode("=15\r\ntxt:hello world\r\n".bytes(), lim);
+    match move vb {
+        .verbatim { format, data } => {
+            assert(format.view() == "txt", "verbatim fmt mismatch");
+            assert(slice::eq<u8>(data.as_slice(), "hello world".bytes()), "verbatim body mismatch");
+        },
+        _ => { assert(false, "expected verbatim"); },
+    }
+
+    // Map + map_get
+    let mp = try expect_decode("%2\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$5\r\nproto\r\n:3\r\n".bytes(), lim);
+    if let r = mp.map_get("role") {
+        assert(must_str(r.as_str()) == "master", "map role mismatch");
+    } else {
+        assert(false, "expected role key");
+    }
+    if let p = mp.map_get("proto") {
+        assert(must_i64(p.as_i64()) == 3, "map proto mismatch");
+    } else {
+        assert(false, "expected proto key");
+    }
+    assert(mp.map_get("missing") == null, "missing key must return null");
+
+    // Set
+    let st = try expect_decode("~2\r\n$1\r\na\r\n$1\r\nb\r\n".bytes(), lim);
+    match move st {
+        .set { items } => { assert(items.len() == 2, "set len mismatch"); },
+        _ => { assert(false, "expected set"); },
+    }
+
+    // Push
+    let pu = try expect_decode(">3\r\n$7\r\nmessage\r\n$4\r\nchan\r\n$2\r\nhi\r\n".bytes(), lim);
+    match move pu {
+        .push { items } => {
+            assert(items.len() == 3, "push len mismatch");
+            assert(must_str(items[2].as_str()) == "hi", "push payload mismatch");
+        },
+        _ => { assert(false, "expected push"); },
+    }
+
+    // Inline attribute `|` preceding value is consumed cleanly
+    let with_attr = try expect_decode("|1\r\n+ttl\r\n:30\r\n$3\r\nval\r\n".bytes(), lim);
+    assert(must_str(with_attr.as_str()) == "val", "value after attribute mismatch");
+
+    return ok();
+}
+
+fn test_chunked_streaming_and_cmd_encoding() fails redis::RedisError {
+    var wire = ArrayList<u8>.new();
+    let c1: StringView[3] = ["SET", "mykey", "hello\r\nworld"];
+    redis::encode_str_command(&c1[..], &mut wire);
+    let c2: StringView[2] = ["INCR", "counter"];
+    redis::encode_str_command(&c2[..], &mut wire);
+
+    // Feed 1 byte at a time across both concatenated commands.
+    var src = ChunkedSource.new(wire.as_slice(), 1);
+    var reader = redis::RespReader.new(redis::RespLimits.default());
+
+    let v1 = try reader.read_value(&mut src);
+    if let a1 = v1.as_array() {
+        assert(a1.len() == 3, "cmd1 len mismatch");
+        assert(must_str(a1[0].as_str()) == "SET", "cmd1[0] mismatch");
+        assert(must_str(a1[2].as_str()) == "hello\r\nworld", "cmd1[2] binary mismatch");
+    } else {
+        assert(false, "expected cmd1 array");
+    }
+
+    let v2 = try reader.read_value(&mut src);
+    if let a2 = v2.as_array() {
+        assert(a2.len() == 2, "cmd2 len mismatch");
+        assert(must_str(a2[1].as_str()) == "counter", "cmd2[1] mismatch");
+    } else {
+        assert(false, "expected cmd2 array");
+    }
+    return ok();
+}
+
+fn test_limits_and_malformed_frames() {
+    let tight = redis::RespLimits {
+        max_depth: 2,
+        max_bulk_bytes: 8,
+        max_collection_len: 3,
+    };
+
+    // Depth limit: depth 0 outer -> depth 1 -> depth 2 fails on 3rd nested `*`
+    expect_decode_err_kind("*1\r\n*1\r\n*1\r\n:1\r\n".bytes(), tight, .limit_exceeded);
+    // Bulk size limit
+    expect_decode_err_kind("$9\r\n123456789\r\n".bytes(), tight, .limit_exceeded);
+    // Collection len limit
+    expect_decode_err_kind("*4\r\n:1\r\n:2\r\n:3\r\n:4\r\n".bytes(), tight, .limit_exceeded);
+
+    // Malformed frames
+    let def = redis::RespLimits.default();
+    expect_decode_err_kind("?bad\r\n".bytes(), def, .protocol);
+    expect_decode_err_kind("$-2\r\n".bytes(), def, .protocol);
+    expect_decode_err_kind("#x\r\n".bytes(), def, .protocol);
+    expect_decode_err_kind(",notfloat\r\n".bytes(), def, .protocol);
+    expect_decode_err_kind("(12a\r\n".bytes(), def, .protocol);
+    expect_decode_err_kind("=4\r\nabcd\r\n".bytes(), def, .protocol);
+    // Consecutive inline attributes exceeding max_depth=2 must fail
+    expect_decode_err_kind("|0\r\n|0\r\n|0\r\n+OK\r\n".bytes(), tight, .limit_exceeded);
+
+    // Error with CRLF must encode as RESP3 blob error `!` (no frame injection)
+    let inj_err = redis::RespValue.error {
+        code: String.from("ERR"),
+        message: String.from("bad\r\n+INJECTED"),
+    };
+    var err_wire = ArrayList<u8>.new();
+    redis::encode_value(&inj_err, &mut err_wire);
+    assert(err_wire[0] == 33, "error containing CRLF must encode as '!' blob error");
+    match redis::decode_from_slice(err_wire.as_slice(), def) {
+        ok(decoded) => {
+            assert(decoded == inj_err, "blob error roundtrip mismatch");
+        },
+        err(_) => { assert(false, "expected encoded blob error to decode cleanly"); },
+    }
+}
+
+fn main() fails redis::RedisError {
+    try test_resp2_types();
+    try test_resp3_types();
+    try test_chunked_streaming_and_cmd_encoding();
+    test_limits_and_malformed_frames();
+    return ok();
+}

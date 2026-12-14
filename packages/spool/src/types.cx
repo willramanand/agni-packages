@@ -1,0 +1,553 @@
+/// Core domain models, policies, and configuration types for `spool`.
+module types;
+
+import std::context::Context;
+import std::fmt;
+import std::ops::Eq;
+import std::random::os as os_rng;
+import std::random::splitmix::SplitMix64;
+import std::string::String;
+import std::string::StringView;
+import std::string::view::Text;
+import std::time::duration::Duration;
+import std::time::system::SystemTime;
+import error::SpoolError;
+
+/// Lifecycle state of a durable job in `spool_jobs`.
+pub enum JobState: u8 impl Eq, fmt::Describe, Copy {
+    /// Waiting to be claimed once `run_at_ms` is reached.
+    pending = 0,
+    /// Currently leased and executing on a worker.
+    running = 1,
+    /// Finished successfully via `ack`.
+    completed = 2,
+    /// Exhausted `max_attempts` (or permanently failed) and archived to `spool_dead_letters`.
+    dead = 3,
+    /// Cancelled before completion.
+    cancelled = 4,
+}
+
+/// Equality check for `JobState`.
+pub fn JobState.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Canonical lowercase wire string stored in SQL.
+pub fn JobState.as_str(self: &Self): StringView {
+    return match *self {
+        .pending => "pending",
+        .running => "running",
+        .completed => "completed",
+        .dead => "dead",
+        .cancelled => "cancelled",
+    };
+}
+
+/// Human-readable description for `fmt::Describe`.
+pub fn JobState.description(self: &Self): StringView {
+    return self.as_str();
+}
+
+/// Parses a `JobState` from its SQL text representation.
+pub fn JobState.from_str(s: StringView): JobState? {
+    if (s == "pending") { return JobState.pending; }
+    if (s == "running") { return JobState.running; }
+    if (s == "completed") { return JobState.completed; }
+    if (s == "dead") { return JobState.dead; }
+    if (s == "cancelled") { return JobState.cancelled; }
+    return null;
+}
+
+/// A durable background job persisted in `spool_jobs`.
+pub struct Job {
+    /// Unique job identifier (UUIDv7).
+    pub id: String;
+    /// Logical queue name (default `"default"`).
+    pub queue: String;
+    /// Registered handler name (e.g. `"send_email"`).
+    pub name: String;
+    /// Job payload text (raw text or JSON).
+    pub payload: String;
+    /// Current lifecycle state.
+    pub state: JobState;
+    /// Scheduling priority (higher values run first).
+    pub priority: i32;
+    /// Number of execution attempts started so far (`1` on first claim).
+    pub attempts: i32;
+    /// Maximum execution attempts before moving to the dead-letter queue.
+    pub max_attempts: i32;
+    /// Optional per-queue deduplication key.
+    pub idempotency_key: String?;
+    /// Earliest UTC Unix epoch milliseconds when this job may be claimed.
+    pub run_at_ms: i64;
+    /// Lease expiration timestamp in UTC Unix milliseconds while `running`.
+    pub locked_until_ms: i64?;
+    /// Identifier of the worker currently holding the lease.
+    pub worker_id: String?;
+    /// Last recorded error message from a failed attempt or lease expiration.
+    pub last_error: String?;
+    /// Creation timestamp in UTC Unix milliseconds.
+    pub created_at_ms: i64;
+    /// Last update timestamp in UTC Unix milliseconds.
+    pub updated_at_ms: i64;
+}
+
+/// Clones a `Job`.
+pub fn Job.clone(self: &Self): Job {
+    let ik: String? = if let k = &self.idempotency_key { String.from(k.view()) } else { null };
+    let wid: String? = if let w = &self.worker_id { String.from(w.view()) } else { null };
+    let le: String? = if let e = &self.last_error { String.from(e.view()) } else { null };
+    return Job {
+        id: String.from(self.id.view()),
+        queue: String.from(self.queue.view()),
+        name: String.from(self.name.view()),
+        payload: String.from(self.payload.view()),
+        state: self.state,
+        priority: self.priority,
+        attempts: self.attempts,
+        max_attempts: self.max_attempts,
+        idempotency_key: move ik,
+        run_at_ms: self.run_at_ms,
+        locked_until_ms: self.locked_until_ms,
+        worker_id: move wid,
+        last_error: move le,
+        created_at_ms: self.created_at_ms,
+        updated_at_ms: self.updated_at_ms,
+    };
+}
+
+/// An exhausted or permanently failed job recorded in `spool_dead_letters`.
+pub struct DeadLetter {
+    /// Unique dead-letter record identifier (UUIDv7).
+    pub id: String;
+    /// Identifier of the originating job row in `spool_jobs`.
+    pub original_job_id: String;
+    /// Queue the job belonged to.
+    pub queue: String;
+    /// Registered handler name.
+    pub name: String;
+    /// Job payload text.
+    pub payload: String;
+    /// Job priority.
+    pub priority: i32;
+    /// Total attempts executed before entering DLQ.
+    pub attempts: i32;
+    /// Configured `max_attempts`.
+    pub max_attempts: i32;
+    /// Optional idempotency key from the original job.
+    pub idempotency_key: String?;
+    /// Final error message causing dead-lettering.
+    pub last_error: String?;
+    /// UTC Unix milliseconds when moved to DLQ.
+    pub failed_at_ms: i64;
+    /// UTC Unix milliseconds when replayed back to `spool_jobs`, or `null`.
+    pub replayed_at_ms: i64?;
+}
+
+/// A recurring cron job definition persisted in `spool_schedules`.
+pub struct Schedule {
+    /// Unique schedule name.
+    pub name: String;
+    /// Target queue for triggered jobs.
+    pub queue: String;
+    /// Job handler name triggered by this schedule.
+    pub job_name: String;
+    /// Standard 5-field cron expression or macro (`@hourly`, `@daily`, etc.).
+    pub cron_expr: String;
+    /// Payload passed to each triggered job.
+    pub payload: String;
+    /// Priority assigned to triggered jobs.
+    pub priority: i32;
+    /// Max attempts assigned to triggered jobs.
+    pub max_attempts: i32;
+    /// Whether the schedule is active.
+    pub enabled: bool;
+    /// Next scheduled UTC fire time in Unix milliseconds.
+    pub next_run_ms: i64;
+    /// Last triggered UTC time in Unix milliseconds, or `null`.
+    pub last_run_ms: i64?;
+    /// Creation timestamp in UTC Unix milliseconds.
+    pub created_at_ms: i64;
+    /// Last update timestamp in UTC Unix milliseconds.
+    pub updated_at_ms: i64;
+}
+
+/// Options for `enqueue_with` / `enqueue_json_with`.
+pub struct EnqueueOptions {
+    /// Target queue name (`null` inherits `SpoolConfig.queue` on `Spool`, or `"default"` on `SqlSpoolStore`).
+    pub queue: String?;
+    /// Job priority (higher values execute first; default `0`).
+    pub priority: i32;
+    /// Maximum attempts before moving to DLQ (default `3`, clamped to `>= 1`).
+    pub max_attempts: i32;
+    /// Optional relative delay before the job becomes eligible.
+    pub delay: Duration?;
+    /// Optional absolute UTC `run_at` in Unix milliseconds (overrides `delay` when set).
+    pub run_at_ms: i64?;
+    /// Optional per-queue deduplication key.
+    pub idempotency_key: String?;
+}
+
+/// Returns default `EnqueueOptions` (`queue: null`, `priority: 0`, `max_attempts: 3`).
+pub fn EnqueueOptions.default(): EnqueueOptions {
+    return EnqueueOptions {
+        queue: null,
+        priority: 0,
+        max_attempts: 3,
+        delay: null,
+        run_at_ms: null,
+        idempotency_key: null,
+    };
+}
+
+/// Builder helper: sets target queue.
+pub fn EnqueueOptions.with_queue<ref S: Text>(self: Self, queue: S): EnqueueOptions {
+    var next = move self;
+    next.queue = String.from(queue.view());
+    return move next;
+}
+
+/// Builder helper: sets priority (higher executes first).
+pub fn EnqueueOptions.with_priority(self: Self, priority: i32): EnqueueOptions {
+    var next = move self;
+    next.priority = priority;
+    return move next;
+}
+
+/// Builder helper: sets `max_attempts` (must be >= 1).
+pub fn EnqueueOptions.with_max_attempts(self: Self, max_attempts: i32): EnqueueOptions {
+    var next = move self;
+    next.max_attempts = max_attempts;
+    return move next;
+}
+
+/// Builder helper: sets relative execution delay.
+pub fn EnqueueOptions.with_delay(self: Self, delay: Duration): EnqueueOptions {
+    var next = move self;
+    next.delay = delay;
+    next.run_at_ms = null;
+    return move next;
+}
+
+/// Builder helper: sets absolute UTC `run_at` Unix milliseconds.
+pub fn EnqueueOptions.with_run_at_ms(self: Self, run_at_ms: i64): EnqueueOptions {
+    var next = move self;
+    next.run_at_ms = run_at_ms;
+    next.delay = null;
+    return move next;
+}
+
+/// Builder helper: sets per-queue idempotency key.
+pub fn EnqueueOptions.with_idempotency_key<ref S: Text>(self: Self, key: S): EnqueueOptions {
+    var next = move self;
+    next.idempotency_key = String.from(key.view());
+    return move next;
+}
+
+/// Result of an idempotent enqueue operation.
+pub struct EnqueueResult {
+    /// Resulting job record (newly inserted or existing deduplicated row).
+    pub job: Job;
+    /// `true` when an existing job matched `idempotency_key` instead of inserting a new one.
+    pub deduplicated: bool;
+}
+
+/// Outcome of `nack` after a failed attempt.
+pub enum NackOutcome impl Eq {
+    /// Job was re-queued as `pending` with backoff delay `delay_ms` until `next_run_ms`.
+    retried {
+        /// Scheduled UTC Unix milliseconds for the next attempt.
+        pub next_run_ms: i64,
+        /// Computed backoff delay in milliseconds.
+        pub delay_ms: i64,
+    },
+    /// Job exhausted `max_attempts` and was moved to `spool_dead_letters`.
+    dead_lettered {
+        /// Identifier of the new `DeadLetter` record.
+        pub dead_letter_id: String,
+    },
+    /// Job was no longer owned by `worker_id` in `running` state.
+    lease_lost,
+}
+
+/// Equality check for `NackOutcome`.
+pub fn NackOutcome.eq(self: &Self, other: &Self): bool {
+    return match self {
+        .retried { next_run_ms: a_next, delay_ms: a_delay } => match other {
+            .retried { next_run_ms: b_next, delay_ms: b_delay } => *a_next == *b_next && *a_delay == *b_delay,
+            _ => false,
+        },
+        .dead_lettered { dead_letter_id: a_id } => match other {
+            .dead_lettered { dead_letter_id: b_id } => *a_id == *b_id,
+            _ => false,
+        },
+        .lease_lost => match other {
+            .lease_lost => true,
+            _ => false,
+        },
+    };
+}
+
+/// Exponential backoff and jitter policy for retries.
+pub struct RetryPolicy impl Copy {
+    /// Base delay applied on the first retry (`attempt == 1`).
+    pub base_delay: Duration;
+    /// Maximum backoff ceiling before jitter.
+    pub max_delay: Duration;
+    /// Exponential growth factor per attempt (e.g. `2.0`).
+    pub multiplier: f64;
+    /// Symmetric jitter fraction in `[0.0, 1.0]` (e.g. `0.2` for +/-20%).
+    pub jitter_ratio: f64;
+}
+
+/// Default exponential backoff (`base = 500ms`, `max = 60s`, `multiplier = 2.0`, `jitter = 0.2`).
+pub fn RetryPolicy.default(): RetryPolicy {
+    return RetryPolicy {
+        base_delay: Duration.from_millis(500),
+        max_delay: Duration.from_secs(60),
+        multiplier: 2.0,
+        jitter_ratio: 0.2,
+    };
+}
+
+/// Fixed delay policy with no jitter (handy for deterministic tests).
+pub fn RetryPolicy.fixed(delay: Duration): RetryPolicy {
+    return RetryPolicy {
+        base_delay: delay,
+        max_delay: delay,
+        multiplier: 1.0,
+        jitter_ratio: 0.0,
+    };
+}
+
+/// Deterministic exponential backoff calculation (without jitter) in milliseconds for `attempt >= 1`.
+pub fn RetryPolicy.base_delay_ms(self: &Self, attempt: i32): i64 {
+    let base_ms = self.base_delay.as_millis() as f64;
+    let max_ms = self.max_delay.as_millis() as f64;
+    if (!(base_ms > 0.0) || !(max_ms > 0.0)) {
+        return 0;
+    }
+    if (!(self.multiplier > 1.0)) {
+        let clamped = if (base_ms > max_ms) { max_ms } else { base_ms };
+        return clamped as i64;
+    }
+    let exp = if (attempt <= 1) { 0 } else { attempt - 1 };
+    var delay = base_ms;
+    var i: i32 = 0;
+    while (i < exp) {
+        delay = delay * self.multiplier;
+        if (delay >= max_ms) {
+            delay = max_ms;
+            break;
+        }
+        i += 1;
+    }
+    if (delay > max_ms) {
+        delay = max_ms;
+    }
+    if (!(delay > 0.0)) {
+        return 0;
+    }
+    return delay as i64;
+}
+
+/// Computes backoff delay in milliseconds using a caller-supplied unit random value `u` in `[0.0, 1.0)`.
+pub fn RetryPolicy.compute_delay_ms_with_unit(self: &Self, attempt: i32, unit_sample: f64): i64 {
+    let base = self.base_delay_ms(attempt);
+    if (base <= 0) {
+        return 0;
+    }
+    var jr = self.jitter_ratio;
+    if (!(jr > 0.0)) {
+        return base;
+    }
+    if (jr > 1.0) {
+        jr = 1.0;
+    }
+    // Map unit_sample in [0, 1) to [-1.0, 1.0).
+    var clamped = unit_sample;
+    if (!(clamped >= 0.0)) { clamped = 0.0; }
+    if (!(clamped < 1.0)) { clamped = 0.999999; }
+    let signed_factor = (clamped * 2.0) - 1.0;
+    let scaled = (base as f64) * (1.0 + jr * signed_factor);
+    if (!(scaled > 0.0)) {
+        return 0;
+    }
+    return scaled as i64;
+}
+
+/// Computes backoff delay in milliseconds with OS-seeded jitter.
+pub fn RetryPolicy.next_delay_ms(self: &Self, attempt: i32): i64 {
+    if (!(self.jitter_ratio > 0.0)) {
+        return self.base_delay_ms(attempt);
+    }
+    var sm = SplitMix64.new(os_rng::seed_u64());
+    let u = ((sm.next_u64() >> 11) as f64) / 9007199254740992.0;
+    return self.compute_delay_ms_with_unit(attempt, u);
+}
+
+/// Point-in-time queue counts from `SpoolStore.stats`.
+pub struct QueueStats impl Eq, Copy, Plain {
+    /// Jobs waiting to run.
+    pub pending: u64;
+    /// Jobs currently leased by workers.
+    pub running: u64;
+    /// Jobs successfully completed.
+    pub completed: u64;
+    /// Jobs currently marked dead.
+    pub dead: u64;
+    /// Jobs cancelled before completion.
+    pub cancelled: u64;
+    /// Unreplayed entries in `spool_dead_letters`.
+    pub dead_letters_unreplayed: u64;
+    /// Active enabled schedules.
+    pub active_schedules: u64;
+}
+
+/// Configuration for `Spool` and its background worker pool.
+pub struct SpoolConfig {
+    /// Queue consumed by workers (default `"default"`).
+    pub queue: String;
+    /// Number of concurrent worker threads (default `4`, clamped to `>= 1`).
+    pub concurrency: usize;
+    /// Sleep interval when no jobs are ready (default `50ms`).
+    pub poll_interval: Duration;
+    /// Lease duration granted when a worker claims a job (default `30s`).
+    pub lease_duration: Duration;
+    /// Interval at which running jobs renew their lease (default `10s`).
+    pub heartbeat_interval: Duration;
+    /// Interval for stale-lease recovery sweeps (default `5s`).
+    pub stale_recovery_interval: Duration;
+    /// Interval for evaluating due cron schedules (default `1s`).
+    pub schedule_poll_interval: Duration;
+    /// Backoff policy applied on failed attempts.
+    pub retry_policy: RetryPolicy;
+    /// Prefix for SQL table names (default `"spool_"`).
+    pub table_prefix: String;
+    /// Prefix for generated worker IDs (default `"worker"`).
+    pub worker_id_prefix: String;
+}
+
+/// Default `SpoolConfig` suitable for production SQLite/Postgres/MSSQL workloads.
+pub fn SpoolConfig.default(): SpoolConfig {
+    return SpoolConfig {
+        queue: String.from("default"),
+        concurrency: 4,
+        poll_interval: Duration.from_millis(50),
+        lease_duration: Duration.from_secs(30),
+        heartbeat_interval: Duration.from_secs(10),
+        stale_recovery_interval: Duration.from_secs(5),
+        schedule_poll_interval: Duration.from_secs(1),
+        retry_policy: RetryPolicy.default(),
+        table_prefix: String.from("spool_"),
+        worker_id_prefix: String.from("worker"),
+    };
+}
+
+/// Builder helper: sets queue name.
+pub fn SpoolConfig.with_queue<ref S: Text>(self: Self, queue: S): SpoolConfig {
+    var next = move self;
+    next.queue = String.from(queue.view());
+    return move next;
+}
+
+/// Builder helper: sets worker concurrency.
+pub fn SpoolConfig.with_concurrency(self: Self, concurrency: usize): SpoolConfig {
+    var next = move self;
+    next.concurrency = if (concurrency == 0) { 1 } else { concurrency };
+    return move next;
+}
+
+/// Builder helper: sets poll interval.
+pub fn SpoolConfig.with_poll_interval(self: Self, interval: Duration): SpoolConfig {
+    var next = move self;
+    next.poll_interval = interval;
+    return move next;
+}
+
+/// Builder helper: sets job lease duration.
+pub fn SpoolConfig.with_lease_duration(self: Self, lease: Duration): SpoolConfig {
+    var next = move self;
+    next.lease_duration = lease;
+    return move next;
+}
+
+/// Builder helper: sets lease heartbeat renewal interval.
+pub fn SpoolConfig.with_heartbeat_interval(self: Self, interval: Duration): SpoolConfig {
+    var next = move self;
+    next.heartbeat_interval = interval;
+    return move next;
+}
+
+/// Builder helper: sets stale-lease recovery interval.
+pub fn SpoolConfig.with_stale_recovery_interval(self: Self, interval: Duration): SpoolConfig {
+    var next = move self;
+    next.stale_recovery_interval = interval;
+    return move next;
+}
+
+/// Builder helper: sets cron schedule evaluation interval.
+pub fn SpoolConfig.with_schedule_poll_interval(self: Self, interval: Duration): SpoolConfig {
+    var next = move self;
+    next.schedule_poll_interval = interval;
+    return move next;
+}
+
+/// Builder helper: sets retry backoff policy.
+pub fn SpoolConfig.with_retry_policy(self: Self, policy: RetryPolicy): SpoolConfig {
+    var next = move self;
+    next.retry_policy = policy;
+    return move next;
+}
+
+/// Builder helper: sets SQL table prefix (validated to plain identifier characters).
+pub fn SpoolConfig.with_table_prefix<ref S: Text>(self: Self, prefix: S): SpoolConfig {
+    var next = move self;
+    next.table_prefix = String.from(prefix.view());
+    return move next;
+}
+
+/// Clones `SpoolConfig`.
+pub fn SpoolConfig.clone(self: &Self): SpoolConfig {
+    return SpoolConfig {
+        queue: String.from(self.queue.view()),
+        concurrency: self.concurrency,
+        poll_interval: self.poll_interval,
+        lease_duration: self.lease_duration,
+        heartbeat_interval: self.heartbeat_interval,
+        stale_recovery_interval: self.stale_recovery_interval,
+        schedule_poll_interval: self.schedule_poll_interval,
+        retry_policy: self.retry_policy,
+        table_prefix: String.from(self.table_prefix.view()),
+        worker_id_prefix: String.from(self.worker_id_prefix.view()),
+    };
+}
+
+/// Execution context passed to every job handler invocation.
+pub struct JobContext {
+    /// Job identifier.
+    pub job_id: String;
+    /// Queue name.
+    pub queue: String;
+    /// Job handler name.
+    pub name: String;
+    /// Current 1-based attempt number.
+    pub attempt: i32;
+    /// Maximum attempts configured for this job.
+    pub max_attempts: i32;
+    /// Worker identifier holding the lease.
+    pub worker_id: String;
+    /// Cancellation context for cooperative shutdown.
+    pub ctx: Context;
+}
+
+/// Returns `true` if the worker runtime has requested shutdown or cancellation.
+pub fn JobContext.is_cancelled(self: &Self): bool {
+    return self.ctx.is_done();
+}
+
+/// Returns current wall-clock UTC Unix milliseconds.
+pub fn now_unix_ms(): i64 {
+    let now = SystemTime.now();
+    return now.unix_secs() * 1000 + (now.subsec_millis() as i64);
+}

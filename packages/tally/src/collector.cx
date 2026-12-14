@@ -1,0 +1,1057 @@
+/// Thread-safe `std::diag` collector capturing counters, gauges, histograms, and spans.
+module collector;
+
+import std::collection::array_list::ArrayList;
+import std::collection::deque::Deque;
+import std::collection::hash_map::Map;
+import std::diag::listener::ListenerGuard;
+import std::diag::listener::MetricListener;
+import std::diag::listener::TraceListener;
+import std::diag::listener::register_metric_listener;
+import std::diag::listener::register_trace_listener;
+import std::diag::metric::InstrumentInfo;
+import std::diag::metric::InstrumentKind;
+import std::diag::metric::MetricValue;
+import std::diag::trace::SpanContext;
+import std::diag::trace::SpanId;
+import std::diag::trace::SpanKind;
+import std::diag::trace::SpanRecord;
+import std::diag::trace::SpanStatus;
+import std::diag::value::OwnedTag;
+import std::diag::value::OwnedValue;
+import std::diag::value::Tag;
+import std::memory::core as memory;
+import std::ops::Ordering;
+import std::string::String;
+import std::string::StringView;
+import std::string::float;
+import std::string::view::Text;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+import std::time::instant::Instant;
+import std::time::system::SystemTime;
+
+const U64_MAX: u64 = 18446744073709551615;
+const NANOS_PER_SEC_U64: u64 = 1000000000;
+const EXP_MASK: u64 = 0x7FF0000000000000;
+
+/// Default maximum unique label combinations tracked per metric instrument.
+pub const DEFAULT_MAX_SERIES_PER_METRIC: usize = 4096;
+/// Default maximum completed spans buffered before oldest spans are evicted.
+pub const DEFAULT_MAX_PENDING_SPANS: usize = 10000;
+
+/// Default explicit histogram bucket upper bounds (matching OpenTelemetry / Prometheus defaults).
+pub fn default_histogram_buckets(): ArrayList<f64> {
+    var out = ArrayList<f64>.with_capacity(11);
+    out.push(0.005);
+    out.push(0.01);
+    out.push(0.025);
+    out.push(0.05);
+    out.push(0.1);
+    out.push(0.25);
+    out.push(0.5);
+    out.push(1.0);
+    out.push(2.5);
+    out.push(5.0);
+    out.push(10.0);
+    return move out;
+}
+
+pub(pkg) fn is_finite_f64(v: f64): bool {
+    let bits = memory::bitcast<u64>(v);
+    return (bits & EXP_MASK) != EXP_MASK;
+}
+
+pub(pkg) fn is_nan_f64(v: f64): bool {
+    return v != v;
+}
+
+pub(pkg) fn is_neg_inf_f64(v: f64): bool {
+    let bits = memory::bitcast<u64>(v);
+    return bits == 0xFFF0000000000000;
+}
+
+pub(pkg) fn push_u64_dec(out: &mut String, value: u64) {
+    if (value == 0) {
+        out.push_byte(b'0');
+        return;
+    }
+    var tmp: u8[24] = [0; 24];
+    var n: usize = 0;
+    var v = value;
+    while (v > 0) {
+        tmp[n] = ((v % 10) as u8) + b'0';
+        v = v / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push_byte(tmp[n]);
+    }
+}
+
+pub(pkg) fn push_i64_dec(out: &mut String, value: i64) {
+    if (value < 0) {
+        out.push_byte(b'-');
+        let mag = ((0 - (value + 1)) as u64) + 1;
+        push_u64_dec(out, mag);
+        return;
+    }
+    push_u64_dec(out, value as u64);
+}
+
+pub(pkg) fn push_f64_str(out: &mut String, value: f64) {
+    var buf: u8[32] = [0; 32];
+    let n = float::format_f64(value, (&mut buf)[0..32]);
+    /// SAFETY(pun): `float::format_f64` emits strictly ASCII digits, '.', '-', 'e', '+', 'NaN', or 'Inf'.
+    unsafe {
+        out.push_str(StringView.from_utf8_unchecked(buf[0..n]));
+    }
+}
+
+fn saturating_add_u64(a: u64, b: u64): u64 {
+    if (b > U64_MAX - a) {
+        return U64_MAX;
+    }
+    return a + b;
+}
+
+fn saturating_sub_u64(a: u64, b: u64): u64 {
+    if (b >= a) {
+        return 0;
+    }
+    return a - b;
+}
+
+fn normalize_buckets(raw: Slice<f64>): ArrayList<f64> {
+    var clean = ArrayList<f64>.with_capacity(raw.len());
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let v = raw[i];
+        if (is_finite_f64(v)) {
+            clean.push(v);
+        }
+        i += 1;
+    }
+    clean.as_mut_slice().sort_by(
+        fn(a: &f64, b: &f64): Ordering {
+            if (*a < *b) {
+                return .less;
+            }
+            if (*a > *b) {
+                return .greater;
+            }
+            return .equal;
+        }
+    );
+    var dedup = ArrayList<f64>.with_capacity(clean.len());
+    var j: usize = 0;
+    while (j < clean.len()) {
+        if (dedup.is_empty() || dedup[dedup.len() - 1] != clean[j]) {
+            dedup.push(clean[j]);
+        }
+        j += 1;
+    }
+    return move dedup;
+}
+
+fn clone_f64_list(src: &ArrayList<f64>): ArrayList<f64> {
+    var out = ArrayList<f64>.with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i]);
+        i += 1;
+    }
+    return move out;
+}
+
+fn clone_u64_list(src: &ArrayList<u64>): ArrayList<u64> {
+    var out = ArrayList<u64>.with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i]);
+        i += 1;
+    }
+    return move out;
+}
+
+pub(pkg) fn clone_owned_tags(src: &ArrayList<OwnedTag>): ArrayList<OwnedTag> {
+    var out = ArrayList<OwnedTag>.with_capacity(src.len());
+    var i: usize = 0;
+    while (i < src.len()) {
+        out.push(src[i].clone());
+        i += 1;
+    }
+    return move out;
+}
+
+/// Configuration for `Collector` cardinality limits and histogram boundaries.
+pub struct CollectorConfig {
+    /// Default explicit upper boundaries for `Histogram` instruments.
+    pub default_histogram_buckets: ArrayList<f64>;
+    /// Per-instrument histogram bucket overrides keyed by metric name.
+    pub histogram_buckets_by_name: Map<String, ArrayList<f64>>;
+    /// Maximum unique label combinations tracked per metric instrument.
+    pub max_series_per_metric: usize;
+    /// Maximum completed spans retained before oldest spans are dropped.
+    pub max_pending_spans: usize;
+}
+
+/// Returns default `CollectorConfig` with standard latency buckets and bounded buffers.
+pub fn CollectorConfig.default(): Self {
+    return CollectorConfig {
+        default_histogram_buckets: default_histogram_buckets(),
+        histogram_buckets_by_name: Map<String, ArrayList<f64>>.new(),
+        max_series_per_metric: DEFAULT_MAX_SERIES_PER_METRIC,
+        max_pending_spans: DEFAULT_MAX_PENDING_SPANS,
+    };
+}
+
+/// Overrides the default histogram bucket upper bounds (sorted and deduplicated).
+pub fn CollectorConfig.with_histogram_buckets(self: Self, bounds: Slice<f64>): Self {
+    var next = move self;
+    next.default_histogram_buckets = normalize_buckets(bounds);
+    return move next;
+}
+
+/// Overrides histogram bucket upper bounds for a specific metric `name`.
+pub fn CollectorConfig.with_metric_buckets<ref N: Text>(
+    self: Self,
+    name: N,
+    bounds: Slice<f64>
+): Self {
+    var next = move self;
+    discard next.histogram_buckets_by_name.insert(
+        String.from(name.view()),
+        normalize_buckets(bounds)
+    );
+    return move next;
+}
+
+/// Sets the per-metric series cardinality cap.
+pub fn CollectorConfig.with_max_series_per_metric(self: Self, max_series: usize): Self {
+    var next = move self;
+    next.max_series_per_metric = if (max_series == 0) { 1 } else { max_series };
+    return move next;
+}
+
+/// Sets the maximum pending completed spans buffered by the collector.
+pub fn CollectorConfig.with_max_pending_spans(self: Self, max_spans: usize): Self {
+    var next = move self;
+    next.max_pending_spans = max_spans;
+    return move next;
+}
+
+/// Monotonic-to-Unix-epoch timestamp anchor captured at collector creation.
+struct TimeAnchor {
+    wall_nanos: u64;
+    mono: Instant;
+}
+
+fn TimeAnchor.now(): Self {
+    let mono = Instant.now();
+    let wall = SystemTime.now();
+    let secs = wall.unix_secs();
+    var wall_nanos: u64 = 0;
+    if (secs >= 0) {
+        let s = secs as u64;
+        let mul_res = if (s > U64_MAX / NANOS_PER_SEC_U64) { U64_MAX } else { s * NANOS_PER_SEC_U64 };
+        wall_nanos = saturating_add_u64(mul_res, wall.subsec_nanos() as u64);
+    }
+    return TimeAnchor { wall_nanos: wall_nanos, mono: mono };
+}
+
+fn TimeAnchor.instant_to_unix_nanos(self: &Self, t: Instant): u64 {
+    if (t >= self.mono) {
+        let delta = t.duration_since(self.mono);
+        let dn = delta.as_nanos() ?? U64_MAX;
+        return saturating_add_u64(self.wall_nanos, dn);
+    }
+    let delta = self.mono.duration_since(t);
+    let dn = delta.as_nanos() ?? U64_MAX;
+    return saturating_sub_u64(self.wall_nanos, dn);
+}
+
+fn TimeAnchor.now_unix_nanos(self: &Self): u64 {
+    return self.instant_to_unix_nanos(Instant.now());
+}
+
+/// Aggregated metric value for a single label set in a `MetricSnapshot`.
+pub enum SeriesValue {
+    /// Cumulative `u64` counter total.
+    counter_u64 {
+        /// Accumulated integer total.
+        pub value: u64,
+    },
+    /// Cumulative `f64` counter total.
+    counter_f64 {
+        /// Accumulated floating-point total.
+        pub value: f64,
+    },
+    /// Latest `i64` gauge value.
+    gauge_i64 {
+        /// Point-in-time integer value.
+        pub value: i64,
+    },
+    /// Latest `f64` gauge value.
+    gauge_f64 {
+        /// Point-in-time floating-point value.
+        pub value: f64,
+    },
+    /// Explicit-bucket histogram summary (`bucket_counts.len() == bounds.len() + 1`).
+    histogram {
+        /// Sorted finite upper boundaries.
+        pub bounds: ArrayList<f64>,
+        /// Per-bucket sample counts (last element is `+Inf` overflow bucket).
+        pub bucket_counts: ArrayList<u64>,
+        /// Total number of recorded samples.
+        pub count: u64,
+        /// Sum of all recorded samples.
+        pub sum: f64,
+        /// Minimum observed sample (valid when `count > 0`).
+        pub min: f64,
+        /// Maximum observed sample (valid when `count > 0`).
+        pub max: f64,
+    },
+}
+
+/// Clones a `SeriesValue`.
+pub fn SeriesValue.clone(self: &Self): SeriesValue {
+    return match self {
+        .counter_u64 { value } => SeriesValue.counter_u64 { value: *value },
+        .counter_f64 { value } => SeriesValue.counter_f64 { value: *value },
+        .gauge_i64 { value } => SeriesValue.gauge_i64 { value: *value },
+        .gauge_f64 { value } => SeriesValue.gauge_f64 { value: *value },
+        .histogram { bounds, bucket_counts, count, sum, min, max } => SeriesValue.histogram {
+            bounds: clone_f64_list(bounds),
+            bucket_counts: clone_u64_list(bucket_counts),
+            count: *count,
+            sum: *sum,
+            min: *min,
+            max: *max,
+        },
+    };
+}
+
+/// Single time-series (unique canonical label set) within a `MetricFamily`.
+pub struct MetricSeries {
+    /// Canonical sorted label set.
+    pub tags: ArrayList<OwnedTag>;
+    /// Unix epoch timestamp (ns) when this series was first observed.
+    pub start_unix_nanos: u64;
+    /// Unix epoch timestamp (ns) of the most recent update.
+    pub time_unix_nanos: u64;
+    /// Current aggregated value.
+    pub value: SeriesValue;
+}
+
+/// Clones a `MetricSeries`.
+pub fn MetricSeries.clone(self: &Self): MetricSeries {
+    return MetricSeries {
+        tags: clone_owned_tags(&self.tags),
+        start_unix_nanos: self.start_unix_nanos,
+        time_unix_nanos: self.time_unix_nanos,
+        value: self.value.clone(),
+    };
+}
+
+/// All series belonging to a single `(meter_name, meter_version, name, kind)` instrument.
+pub struct MetricFamily {
+    /// Owning meter name.
+    pub meter_name: String;
+    /// Owning meter version.
+    pub meter_version: String;
+    /// Instrument name.
+    pub name: String;
+    /// Instrument unit string.
+    pub unit: String;
+    /// Instrument description.
+    pub description: String;
+    /// Instrument kind.
+    pub kind: InstrumentKind;
+    /// Recorded time-series in insertion order.
+    pub series: ArrayList<MetricSeries>;
+}
+
+/// Clones a `MetricFamily`.
+pub fn MetricFamily.clone(self: &Self): MetricFamily {
+    var cloned_series = ArrayList<MetricSeries>.with_capacity(self.series.len());
+    var i: usize = 0;
+    while (i < self.series.len()) {
+        cloned_series.push(self.series[i].clone());
+        i += 1;
+    }
+    return MetricFamily {
+        meter_name: String.from(self.meter_name.view()),
+        meter_version: String.from(self.meter_version.view()),
+        name: String.from(self.name.view()),
+        unit: String.from(self.unit.view()),
+        description: String.from(self.description.view()),
+        kind: self.kind,
+        series: move cloned_series,
+    };
+}
+
+/// Point-in-time cloned snapshot of all collected metrics.
+pub struct MetricSnapshot {
+    /// Metric families captured by the collector.
+    pub families: ArrayList<MetricFamily>;
+}
+
+/// Completed span event with converted Unix-epoch timestamp.
+pub struct CapturedSpanEvent {
+    /// Event name.
+    pub name: String;
+    /// Event timestamp in Unix epoch nanoseconds.
+    pub time_unix_nanos: u64;
+    /// Event attributes.
+    pub tags: ArrayList<OwnedTag>;
+}
+
+/// Clones a `CapturedSpanEvent`.
+pub fn CapturedSpanEvent.clone(self: &Self): CapturedSpanEvent {
+    return CapturedSpanEvent {
+        name: String.from(self.name.view()),
+        time_unix_nanos: self.time_unix_nanos,
+        tags: clone_owned_tags(&self.tags),
+    };
+}
+
+/// Completed span captured by `Collector` with Unix-epoch nanosecond timestamps.
+pub struct CapturedSpan {
+    /// Owning tracer name.
+    pub tracer_name: String;
+    /// Owning tracer version.
+    pub tracer_version: String;
+    /// Span operation name.
+    pub name: String;
+    /// Span propagation context (`trace_id`, `span_id`, `trace_flags`).
+    pub context: SpanContext;
+    /// Parent span identifier, or `null` for root spans.
+    pub parent_span_id: SpanId?;
+    /// Span relationship kind.
+    pub kind: SpanKind;
+    /// Span start timestamp in Unix epoch nanoseconds.
+    pub start_unix_nanos: u64;
+    /// Span end timestamp in Unix epoch nanoseconds.
+    pub end_unix_nanos: u64;
+    /// Span attributes.
+    pub tags: ArrayList<OwnedTag>;
+    /// Span events.
+    pub events: ArrayList<CapturedSpanEvent>;
+    /// Final span completion status.
+    pub status: SpanStatus;
+}
+
+/// Clones a `CapturedSpan`.
+pub fn CapturedSpan.clone(self: &Self): CapturedSpan {
+    var cloned_events = ArrayList<CapturedSpanEvent>.with_capacity(self.events.len());
+    var i: usize = 0;
+    while (i < self.events.len()) {
+        cloned_events.push(self.events[i].clone());
+        i += 1;
+    }
+    return CapturedSpan {
+        tracer_name: String.from(self.tracer_name.view()),
+        tracer_version: String.from(self.tracer_version.view()),
+        name: String.from(self.name.view()),
+        context: self.context,
+        parent_span_id: self.parent_span_id,
+        kind: self.kind,
+        start_unix_nanos: self.start_unix_nanos,
+        end_unix_nanos: self.end_unix_nanos,
+        tags: clone_owned_tags(&self.tags),
+        events: move cloned_events,
+        status: self.status.clone(),
+    };
+}
+
+struct MetricFamilyState {
+    meter_name: String;
+    meter_version: String;
+    name: String;
+    unit: String;
+    description: String;
+    kind: InstrumentKind;
+    series: ArrayList<MetricSeries>;
+    series_index: Map<String, usize>;
+}
+
+struct CollectorState {
+    config: CollectorConfig;
+    families: ArrayList<MetricFamilyState>;
+    family_index: Map<String, usize>;
+    spans: Deque<CapturedSpan>;
+    dropped_spans: u64;
+    dropped_series: u64;
+}
+
+struct CollectorInner {
+    anchor: TimeAnchor;
+    mu: Mutex<CollectorState>;
+}
+
+/// SAFETY(sync): `anchor` is immutable after construction and all mutable state is guarded by `mu`.
+CollectorInner impl unsafe Share;
+/// SAFETY(owner): `CollectorInner` owns `anchor` and `Mutex<CollectorState>`, whose fields are `Transfer`.
+CollectorInner impl unsafe Transfer;
+
+fn compare_str_views(a: StringView, b: StringView): Ordering {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let min_len = if (ab.len() < bb.len()) { ab.len() } else { bb.len() };
+    var i: usize = 0;
+    while (i < min_len) {
+        if (ab[i] < bb[i]) {
+            return .less;
+        }
+        if (ab[i] > bb[i]) {
+            return .greater;
+        }
+        i += 1;
+    }
+    if (ab.len() < bb.len()) {
+        return .less;
+    }
+    if (ab.len() > bb.len()) {
+        return .greater;
+    }
+    return .equal;
+}
+
+fn canonicalize_tags(tags: Slice<Tag>): (ArrayList<OwnedTag>, String) {
+    var owned = ArrayList<OwnedTag>.with_capacity(tags.len());
+    var i: usize = 0;
+    while (i < tags.len()) {
+        owned.push(tags[i].to_owned());
+        i += 1;
+    }
+    if (owned.len() > 1) {
+        owned.as_mut_slice().sort_by(
+            fn(a: &OwnedTag, b: &OwnedTag): Ordering {
+                let cmp = compare_str_views(a.key.view(), b.key.view());
+                if (cmp != .equal) {
+                    return cmp;
+                }
+                return .equal;
+            }
+        );
+    }
+    // Deduplicate identical keys (last wins, matching map semantics).
+    var dedup = ArrayList<OwnedTag>.with_capacity(owned.len());
+    var j: usize = 0;
+    while (j < owned.len()) {
+        if (j + 1 < owned.len() && owned[j].key == owned[j + 1].key) {
+            j += 1;
+            continue;
+        }
+        dedup.push(owned[j].clone());
+        j += 1;
+    }
+
+    var key_buf = String.new();
+    var k: usize = 0;
+    while (k < dedup.len()) {
+        let t = &dedup[k];
+        push_u64_dec(&mut key_buf, t.key.len() as u64);
+        key_buf.push_byte(b':');
+        key_buf.push_str(t.key.view());
+        key_buf.push_byte(b'=');
+        match &t.value {
+            .i64 { value } => {
+                key_buf.push_byte(b'i');
+                push_i64_dec(&mut key_buf, *value);
+            },
+            .u64 { value } => {
+                key_buf.push_byte(b'u');
+                push_u64_dec(&mut key_buf, *value);
+            },
+            .f64 { value } => {
+                key_buf.push_byte(b'f');
+                push_f64_str(&mut key_buf, *value);
+            },
+            .bool { value } => {
+                key_buf.push_byte(b'b');
+                key_buf.push_byte(if (*value) { b'1' } else { b'0' });
+            },
+            .str { value } => {
+                key_buf.push_byte(b's');
+                push_u64_dec(&mut key_buf, value.len() as u64);
+                key_buf.push_byte(b':');
+                key_buf.push_str(value.view());
+            },
+        }
+        key_buf.push_byte(b';');
+        k += 1;
+    }
+    return (move dedup, move key_buf);
+}
+
+fn family_lookup_key(info: &InstrumentInfo): String {
+    var key = String.new();
+    push_u64_dec(&mut key, info.meter_name.len() as u64);
+    key.push_byte(b':');
+    key.push_str(info.meter_name.view());
+    key.push_byte(b'|');
+    push_u64_dec(&mut key, info.meter_version.len() as u64);
+    key.push_byte(b':');
+    key.push_str(info.meter_version.view());
+    key.push_byte(b'|');
+    push_u64_dec(&mut key, info.name.len() as u64);
+    key.push_byte(b':');
+    key.push_str(info.name.view());
+    key.push_byte(b'|');
+    push_u64_dec(&mut key, info.kind.raw() as u64);
+    return move key;
+}
+
+fn resolve_buckets(cfg: &CollectorConfig, metric_name: StringView): ArrayList<f64> {
+    let lookup = String.from(metric_name);
+    if let custom = cfg.histogram_buckets_by_name.get(&lookup) {
+        return clone_f64_list(custom);
+    }
+    return clone_f64_list(&cfg.default_histogram_buckets);
+}
+
+fn init_histogram_series_value(
+    cfg: &CollectorConfig,
+    metric_name: StringView,
+    value: f64
+): SeriesValue {
+    let bounds = resolve_buckets(cfg, metric_name);
+    var counts = ArrayList<u64>.with_capacity(bounds.len() + 1);
+    var i: usize = 0;
+    while (i <= bounds.len()) {
+        counts.push(0);
+        i += 1;
+    }
+    var sv = SeriesValue.histogram {
+        bounds: move bounds,
+        bucket_counts: move counts,
+        count: 0,
+        sum: 0.0,
+        min: value,
+        max: value,
+    };
+    update_series_value(&mut sv, MetricValue.histogram_f64 { value: value });
+    return move sv;
+}
+
+fn init_series_value(
+    cfg: &CollectorConfig,
+    metric_name: StringView,
+    mv: MetricValue
+): SeriesValue {
+    return match mv {
+        .counter_u64 { delta } => SeriesValue.counter_u64 { value: delta },
+        .counter_f64 { delta } => SeriesValue.counter_f64 {
+            value: if (delta >= 0.0 && is_finite_f64(delta)) { delta } else { 0.0 },
+        },
+        .gauge_i64 { value } => SeriesValue.gauge_i64 { value: value },
+        .gauge_f64 { value } => SeriesValue.gauge_f64 { value: value },
+        .histogram_f64 { value } => init_histogram_series_value(cfg, metric_name, value),
+    };
+}
+
+fn update_series_value(sv: &mut SeriesValue, mv: MetricValue) {
+    match sv {
+        .counter_u64 { value } => {
+            match mv {
+                .counter_u64 { delta } => {
+                    *value = saturating_add_u64(*value, delta);
+                },
+                _ => {},
+            }
+        },
+        .counter_f64 { value } => {
+            match mv {
+                .counter_f64 { delta } => {
+                    if (delta >= 0.0 && is_finite_f64(delta)) {
+                        *value = *value + delta;
+                    }
+                },
+                _ => {},
+            }
+        },
+        .gauge_i64 { value } => {
+            match mv {
+                .gauge_i64 { value: next_val } => {
+                    *value = next_val;
+                },
+                _ => {},
+            }
+        },
+        .gauge_f64 { value } => {
+            match mv {
+                .gauge_f64 { value: next_val } => {
+                    *value = next_val;
+                },
+                _ => {},
+            }
+        },
+        .histogram { bounds, bucket_counts, count, sum, min, max } => {
+            match mv {
+                .histogram_f64 { value: sample } => {
+                    if (is_nan_f64(sample)) {
+                        return;
+                    }
+                    var b_idx: usize = bounds.len();
+                    var i: usize = 0;
+                    while (i < bounds.len()) {
+                        if (sample <= bounds[i]) {
+                            b_idx = i;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    bucket_counts[b_idx] = saturating_add_u64(bucket_counts[b_idx], 1);
+                    if (*count == 0) {
+                        *min = sample;
+                        *max = sample;
+                    } else {
+                        if (sample < *min) {
+                            *min = sample;
+                        }
+                        if (sample > *max) {
+                            *max = sample;
+                        }
+                    }
+                    *count = saturating_add_u64(*count, 1);
+                    *sum = *sum + sample;
+                },
+                _ => {},
+            }
+        },
+    }
+}
+
+/// RAII guard holding metric and trace `ListenerGuard` registrations for a `Collector`.
+///
+/// Dropping this guard unregisters both listeners and waits for any in-flight callbacks on other
+/// threads to finish. Call `detach()` to keep the collector registered until process exit.
+pub struct CollectorGuard {
+    metric_guard: ListenerGuard?;
+    trace_guard: ListenerGuard?;
+}
+
+/// Detaches both underlying `ListenerGuard`s so collection continues until process exit.
+pub fn CollectorGuard.detach(var self: Self) {
+    let CollectorGuard { metric_guard, trace_guard } = move self;
+    if let mg = move metric_guard {
+        (move mg).detach();
+    }
+    if let tg = move trace_guard {
+        (move tg).detach();
+    }
+}
+
+/// Thread-safe `std::diag` collector implementing both `MetricListener` and `TraceListener`.
+pub struct Collector impl MetricListener, TraceListener {
+    inner: AtomicShared<CollectorInner>;
+}
+
+/// Creates a `Collector` with default histogram buckets and bounded span/series capacity.
+pub fn Collector.new(): Self {
+    return Collector.with_config(CollectorConfig.default());
+}
+
+/// Creates a `Collector` with custom `config`.
+pub fn Collector.with_config(config: CollectorConfig): Self {
+    return Collector {
+        inner: AtomicShared.new(
+            CollectorInner {
+                anchor: TimeAnchor.now(),
+                mu: Mutex<CollectorState>.new(
+                    CollectorState {
+                        config: move config,
+                        families: ArrayList<MetricFamilyState>.new(),
+                        family_index: Map<String, usize>.new(),
+                        spans: Deque<CapturedSpan>.new(),
+                        dropped_spans: 0,
+                        dropped_series: 0,
+                    }
+                ),
+            }
+        ),
+    };
+}
+
+/// Clones this `Collector` handle (shares the same underlying state).
+pub fn Collector.clone(self: &Self): Self {
+    return Collector { inner: self.inner.clone() };
+}
+
+/// Registers this collector for both `std::diag` metrics and traces, returning an RAII `CollectorGuard`.
+pub fn Collector.attach(self: &Self): CollectorGuard {
+    let mg = register_metric_listener(self.clone());
+    let tg = register_trace_listener(self.clone());
+    return CollectorGuard { metric_guard: move mg, trace_guard: move tg };
+}
+
+/// Registers this collector only for `std::diag` metrics, returning an RAII `CollectorGuard`.
+pub fn Collector.attach_metrics_guard(self: &Self): CollectorGuard {
+    let mg = register_metric_listener(self.clone());
+    return CollectorGuard { metric_guard: move mg, trace_guard: null };
+}
+
+/// Registers this collector only as a `std::diag` `MetricListener`.
+pub fn Collector.attach_metrics(self: &Self): ListenerGuard {
+    return register_metric_listener(self.clone());
+}
+
+/// Registers this collector only as a `std::diag` `TraceListener`.
+pub fn Collector.attach_traces(self: &Self): ListenerGuard {
+    return register_trace_listener(self.clone());
+}
+
+/// `MetricListener.on_metric` implementation recording counters, gauges, and histograms.
+pub fn Collector.on_metric(
+    self: &Self,
+    info: &InstrumentInfo,
+    value: MetricValue,
+    tags: Slice<Tag>
+) {
+    match value {
+        .counter_f64 { delta } => {
+            if (!(delta >= 0.0) || !is_finite_f64(delta)) {
+                return;
+            }
+        },
+        .histogram_f64 { value: sample } => {
+            if (is_nan_f64(sample)) {
+                return;
+            }
+        },
+        _ => {},
+    }
+
+    let inner_ref = self.inner.get();
+    let now_ns = inner_ref.anchor.now_unix_nanos();
+    let fam_key = family_lookup_key(info);
+    let (canon_tags, series_key) = canonicalize_tags(tags);
+
+    var guard = inner_ref.mu.lock();
+    let st = guard.get_mut();
+
+    var fam_idx: usize = 0;
+    if let existing = st.family_index.get(&fam_key) {
+        fam_idx = *existing;
+    } else {
+        fam_idx = st.families.len();
+        st.families.push(
+            MetricFamilyState {
+                meter_name: String.from(info.meter_name.view()),
+                meter_version: String.from(info.meter_version.view()),
+                name: String.from(info.name.view()),
+                unit: String.from(info.unit.view()),
+                description: String.from(info.description.view()),
+                kind: info.kind,
+                series: ArrayList<MetricSeries>.new(),
+                series_index: Map<String, usize>.new(),
+            }
+        );
+        discard st.family_index.insert(move fam_key, fam_idx);
+    }
+
+    let max_series = st.config.max_series_per_metric;
+    var found_series_idx: usize? = null;
+    if let existing_s = st.families[fam_idx].series_index.get(&series_key) {
+        found_series_idx = *existing_s;
+    }
+    if let s_idx = found_series_idx {
+        st.families[fam_idx].series[s_idx].time_unix_nanos = now_ns;
+        update_series_value(&mut st.families[fam_idx].series[s_idx].value, value);
+    } else {
+        if (st.families[fam_idx].series.len() >= max_series) {
+            st.dropped_series = saturating_add_u64(st.dropped_series, 1);
+            return;
+        }
+        let s_idx = st.families[fam_idx].series.len();
+        let initial_val = init_series_value(&st.config, info.name.view(), value);
+        st.families[fam_idx].series.push(
+            MetricSeries {
+                tags: move canon_tags,
+                start_unix_nanos: now_ns,
+                time_unix_nanos: now_ns,
+                value: move initial_val,
+            }
+        );
+        discard st.families[fam_idx].series_index.insert(move series_key, s_idx);
+    }
+}
+
+/// `TraceListener.on_span_end` implementation buffering completed spans with Unix-epoch timestamps.
+pub fn Collector.on_span_end(self: &Self, span: &SpanRecord) {
+    let inner_ref = self.inner.get();
+    let start_ns = inner_ref.anchor.instant_to_unix_nanos(span.start_time);
+    let end_ns = inner_ref.anchor.instant_to_unix_nanos(span.end_time);
+
+    var captured_events = ArrayList<CapturedSpanEvent>.with_capacity(span.events.len());
+    var i: usize = 0;
+    while (i < span.events.len()) {
+        let ev = &span.events[i];
+        captured_events.push(
+            CapturedSpanEvent {
+                name: String.from(ev.name.view()),
+                time_unix_nanos: inner_ref.anchor.instant_to_unix_nanos(ev.timestamp),
+                tags: clone_owned_tags(&ev.tags),
+            }
+        );
+        i += 1;
+    }
+
+    let captured = CapturedSpan {
+        tracer_name: String.from(span.tracer_name.view()),
+        tracer_version: String.from(span.tracer_version.view()),
+        name: String.from(span.name.view()),
+        context: span.context,
+        parent_span_id: span.parent_span_id,
+        kind: span.kind,
+        start_unix_nanos: start_ns,
+        end_unix_nanos: end_ns,
+        tags: clone_owned_tags(&span.tags),
+        events: move captured_events,
+        status: span.status.clone(),
+    };
+
+    var guard = inner_ref.mu.lock();
+    let st = guard.get_mut();
+    if (st.config.max_pending_spans == 0) {
+        st.dropped_spans = saturating_add_u64(st.dropped_spans, 1);
+        return;
+    }
+    while (st.spans.len() >= st.config.max_pending_spans) {
+        discard st.spans.pop_front();
+        st.dropped_spans = saturating_add_u64(st.dropped_spans, 1);
+    }
+    st.spans.push_back(move captured);
+}
+
+/// Returns a point-in-time cloned snapshot of all collected metric families.
+pub fn Collector.snapshot_metrics(self: &Self): MetricSnapshot {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    let st = guard.get();
+    var out = ArrayList<MetricFamily>.with_capacity(st.families.len());
+    var i: usize = 0;
+    while (i < st.families.len()) {
+        let fam = &st.families[i];
+        var series_copy = ArrayList<MetricSeries>.with_capacity(fam.series.len());
+        var j: usize = 0;
+        while (j < fam.series.len()) {
+            series_copy.push(fam.series[j].clone());
+            j += 1;
+        }
+        out.push(
+            MetricFamily {
+                meter_name: String.from(fam.meter_name.view()),
+                meter_version: String.from(fam.meter_version.view()),
+                name: String.from(fam.name.view()),
+                unit: String.from(fam.unit.view()),
+                description: String.from(fam.description.view()),
+                kind: fam.kind,
+                series: move series_copy,
+            }
+        );
+        i += 1;
+    }
+    return MetricSnapshot { families: move out };
+}
+
+/// Drains and returns all currently buffered completed spans in FIFO order.
+pub fn Collector.drain_spans(self: &Self): ArrayList<CapturedSpan> {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    let st = guard.get_mut();
+    var out = ArrayList<CapturedSpan>.with_capacity(st.spans.len());
+    while let sp = st.spans.pop_front() {
+        out.push(move sp);
+    }
+    return move out;
+}
+
+/// Drains up to `max_count` buffered spans in FIFO order.
+pub fn Collector.drain_spans_batch(self: &Self, max_count: usize): ArrayList<CapturedSpan> {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    let st = guard.get_mut();
+    let take = if (max_count < st.spans.len()) { max_count } else { st.spans.len() };
+    var out = ArrayList<CapturedSpan>.with_capacity(take);
+    var i: usize = 0;
+    while (i < take) {
+        if let sp = st.spans.pop_front() {
+            out.push(move sp);
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+/// Re-queues unsent spans at the front of the span buffer (respecting `max_pending_spans`).
+pub fn Collector.requeue_spans_front(self: &Self, var spans: ArrayList<CapturedSpan>) {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    let st = guard.get_mut();
+    while let sp = spans.pop() {
+        if (st.spans.len() >= st.config.max_pending_spans) {
+            discard move sp;
+            st.dropped_spans = saturating_add_u64(st.dropped_spans, 1);
+        } else {
+            st.spans.push_front(move sp);
+        }
+    }
+}
+
+/// Returns a cloned copy of currently buffered spans without removing them.
+pub fn Collector.peek_spans(self: &Self): ArrayList<CapturedSpan> {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    let st = guard.get();
+    var out = ArrayList<CapturedSpan>.with_capacity(st.spans.len());
+    var i: usize = 0;
+    while (i < st.spans.len()) {
+        out.push(st.spans.index(i).clone());
+        i += 1;
+    }
+    return move out;
+}
+
+/// Returns the number of buffered spans awaiting export.
+pub fn Collector.pending_span_count(self: &Self): usize {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    return guard.get().spans.len();
+}
+
+/// Returns the number of distinct metric families currently recorded.
+pub fn Collector.metric_family_count(self: &Self): usize {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    return guard.get().families.len();
+}
+
+/// Returns total spans dropped due to `max_pending_spans` saturation.
+pub fn Collector.dropped_span_count(self: &Self): u64 {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    return guard.get().dropped_spans;
+}
+
+/// Returns total metric series dropped due to `max_series_per_metric` saturation.
+pub fn Collector.dropped_series_count(self: &Self): u64 {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    return guard.get().dropped_series;
+}
+
+/// Clears all collected metrics and buffered spans.
+pub fn Collector.clear(self: &Self) {
+    let inner_ref = self.inner.get();
+    var guard = inner_ref.mu.lock();
+    let st = guard.get_mut();
+    st.families.clear();
+    st.family_index.clear();
+    st.spans.clear();
+}

@@ -27,6 +27,13 @@ First-party libraries and frameworks for the **Clynx** programming language (`cl
 | **http3** | [`packages/http3/README.md`](packages/http3/README.md) | RFC 9114 HTTP/3 multiplexed server and client with QPACK static-table compression over `quic`. |
 | **http-conditional** | [`packages/http-conditional/README.md`](packages/http-conditional/README.md) | HTTP conditional request (`ETag`, `If-None-Match`, `If-Modified-Since`) evaluation helpers. |
 | **smtp** | [`packages/smtp/README.md`](packages/smtp/README.md) | SMTP client (`STARTTLS`, `AUTH`) and RFC 5322 / MIME message builder. |
+| **tally** | [`packages/tally/README.md`](packages/tally/README.md) | OpenTelemetry (OTLP/HTTP JSON) and Prometheus (`0.0.4`) telemetry exporters for `std::diag` metrics and tracing spans. |
+| **spool** | [`packages/spool/README.md`](packages/spool/README.md) | Durable background job queue, retries with exponential backoff, cron schedules, stale-lease recovery, and dead-letter queue over `warp` / `std::sql`. |
+| **redis** | [`packages/redis/README.md`](packages/redis/README.md) | Pure-Clynx RESP2/RESP3 Redis client with TLS, typed commands, pipelining, transactions, Pub/Sub, and bounded connection pooling. |
+| **s3** | [`packages/s3/README.md`](packages/s3/README.md) | AWS SigV4 S3 / Cloudflare R2 / MinIO object storage client (bucket & object ops, multipart uploads, presigned URLs, retries). |
+| **cord** | [`packages/cord/README.md`](packages/cord/README.md) | CLI framework (subcommands, `@meta` typed arg parsing, auto-help, bash/zsh/fish/PowerShell completions) and `std::term` TUI widgets. |
+| **yaml** | [`packages/yaml/README.md`](packages/yaml/README.md) | YAML 1.2 Core Schema parser, emitter, DOM `Value`, multi-document streams, anchors/aliases, and `@serial::*` typed `decode<T>`/`encode<T>`. |
+| **skein** | [`packages/skein/README.md`](packages/skein/README.md) | Auto-escaped HTML and text template engine with inheritance (`extends`/`block`/`super()`), partials, filters, `std::meta` struct binding, and render limits. |
 
 ## Quickstart
 

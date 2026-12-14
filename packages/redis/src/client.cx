@@ -1,0 +1,1775 @@
+/// Synchronous Redis client (`RedisClient`), `Pipeline`, `MULTI`/`EXEC` transactions, and `PubSub`.
+module client;
+
+import std::collection::array_list::ArrayList;
+import std::context::Context;
+import std::io::error as io_err;
+import std::net::tcp::Shutdown;
+import std::net::tcp::TcpStream;
+import std::net::tls;
+import std::ops::Eq;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+import std::string::float;
+import std::string::utf8;
+import std::string::view::Text;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+import config::RedisConfig;
+import diag::RedisTelemetry;
+import error::RedisError;
+import error::RedisErrorKind;
+import resp::ByteSource;
+import resp::RespReader;
+import resp::RespValue;
+import resp::encode_cmd_arg;
+import resp::encode_cmd_head;
+import resp::encode_command;
+
+// -----------------------------------------------------------------------------
+// Underlying TCP / TLS transport
+// -----------------------------------------------------------------------------
+
+enum Transport {
+    tcp { pub s: TcpStream },
+    tls { pub s: tls::TlsStream<TcpStream> },
+}
+
+struct TransportSource impl ByteSource {
+    stream: Transport;
+}
+
+fn TransportSource.set_context(self: &mut Self, ctx: &Context) fails RedisError {
+    let res = match &mut self.stream {
+        .tcp { s } => (*s).set_context(ctx),
+        .tls { s } => (*s).get_mut().set_context(ctx),
+    };
+    match res {
+        ok() => { return ok(); },
+        err(e) => { return err(RedisError.from_io(e)); },
+    }
+}
+
+fn TransportSource.clear_context(self: &mut Self) {
+    match &mut self.stream {
+        .tcp { s } => { (*s).clear_context(); },
+        .tls { s } => { (*s).get_mut().clear_context(); },
+    }
+}
+
+fn TransportSource.read_chunk(self: &mut Self, dst: SliceMut<u8>): usize fails RedisError {
+    let res = match &mut self.stream {
+        .tcp { s } => (*s).read(dst),
+        .tls { s } => (*s).read(dst),
+    };
+    match res {
+        ok(n) => { return ok(n); },
+        err(e) => { return err(RedisError.from_io(e)); },
+    }
+}
+
+fn TransportSource.write_all(self: &mut Self, data: Slice<u8>) fails RedisError {
+    var offset: usize = 0;
+    while (offset < data.len()) {
+        let slice = data[offset..data.len()];
+        let res = match &mut self.stream {
+            .tcp { s } => (*s).write(slice),
+            .tls { s } => (*s).write(slice),
+        };
+        match res {
+            ok(n) => {
+                if (n == 0) {
+                    return err(RedisError.with_detail(.io, "socket write returned 0 bytes"));
+                }
+                offset += n;
+            },
+            err(e) => { return err(RedisError.from_io(e)); },
+        }
+    }
+    match &mut self.stream {
+        .tcp { s: _ } => { return ok(); },
+        .tls { s } => {
+            match (*s).flush() {
+                ok() => { return ok(); },
+                err(e) => { return err(RedisError.from_io(e)); },
+            }
+        },
+    }
+}
+
+fn TransportSource.close_stream(self: &mut Self) {
+    match &mut self.stream {
+        .tcp { s } => { discard (*s).shutdown(.both); },
+        .tls { s } => {
+            discard (*s).shutdown();
+            discard (*s).get_ref().shutdown(.both);
+        },
+    }
+}
+
+fn format_u64_string(var v: u64): String {
+    if (v == 0) {
+        return String.from("0");
+    }
+    var buf: u8[24] = [0; 24];
+    var len: usize = 0;
+    while (v > 0) {
+        buf[len] = b'0' + ((v % 10) as u8);
+        v /= 10;
+        len += 1;
+    }
+    var out = String.with_capacity(len);
+    while (len > 0) {
+        len -= 1;
+        if let ch = char.from_u32(buf[len] as u32) {
+            out.push(ch);
+        }
+    }
+    return move out;
+}
+
+fn format_i64_string(v: i64): String {
+    if (v == 0) {
+        return String.from("0");
+    }
+    var out = String.new();
+    var mag: u64 = 0;
+    if (v < 0) {
+        out.push('-');
+        let i64_min: i64 = -9223372036854775808;
+        let i64_max: i64 = 9223372036854775807;
+        mag = if (v == i64_min) { (i64_max as u64) + 1 } else { (-v) as u64 };
+    } else {
+        mag = v as u64;
+    }
+    let abs_str = format_u64_string(mag);
+    out.push_str(abs_str.view());
+    return move out;
+}
+
+fn format_f64_string(v: f64): String fails RedisError {
+    if (v != v) {
+        return err(RedisError.with_detail(.invalid_argument, "NaN score is not valid in Redis"));
+    }
+    if (v == (1.0 / 0.0)) {
+        return ok(String.from("+inf"));
+    }
+    if (v == (-1.0 / 0.0)) {
+        return ok(String.from("-inf"));
+    }
+    var buf: u8[64] = [0; 64];
+    let n = float::format_f64(v, &mut buf[..]);
+    match utf8::view(buf[0..n]) {
+        ok(sv) => { return ok(String.from(sv)); },
+        err(_) => { return err(RedisError.with_detail(.invalid_argument, "failed to format float")); },
+    }
+}
+
+/// Page returned by `RedisClient.scan`.
+pub struct ScanPage {
+    /// Cursor to pass to the next `SCAN` call (`0` when iteration is complete).
+    pub next_cursor: u64;
+    /// Keys returned in this batch.
+    pub keys: ArrayList<String>;
+}
+
+// -----------------------------------------------------------------------------
+// RedisClient
+// -----------------------------------------------------------------------------
+
+/// Synchronous Redis client supporting RESP2/RESP3, pipelining, transactions, and Pub/Sub.
+pub struct RedisClient {
+    src: TransportSource;
+    reader: RespReader;
+    cfg: RedisConfig;
+    tel: RedisTelemetry;
+    proto_ver: u8;
+    in_tx_flag: bool;
+    watched_flag: bool;
+    broken_flag: bool;
+    closed_flag: bool;
+    active_db: u32;
+}
+
+/// Connects to Redis using a `redis://` or `rediss://` URL.
+pub fn RedisClient.connect_url<ref S: Text>(url_str: S): RedisClient fails RedisError {
+    let cfg = try RedisConfig.from_url(url_str.view());
+    return RedisClient.connect(move cfg);
+}
+
+/// Connects to Redis with `cfg`.
+pub fn RedisClient.connect(cfg: RedisConfig): RedisClient fails RedisError {
+    return RedisClient.connect_with_context(move cfg, &Context.none());
+}
+
+/// Connects to Redis with `cfg` and a cooperative cancellation/deadline `ctx`.
+pub fn RedisClient.connect_with_context(cfg: RedisConfig, ctx: &Context): RedisClient fails RedisError {
+    try cfg.validate();
+    try check_ctx(ctx);
+
+    let dial_ctx = ctx.with_timeout(cfg.connect_timeout);
+    var sock = match TcpStream.connect_host(&dial_ctx, cfg.host.view(), cfg.port) {
+        ok(s) => move s,
+        err(e) => { return err(RedisError.from_io(e)); },
+    };
+    discard sock.set_nodelay(true);
+
+    var transport: Transport? = null;
+    if (cfg.use_tls) {
+        match sock.set_context(&dial_ctx) {
+            ok() => {},
+            err(e) => { return err(RedisError.from_io(e)); },
+        }
+        if let shared_tc = &cfg.tls_ctx {
+            let tls_stream = match shared_tc.get().connect(cfg.host.view(), move sock) {
+                ok(ts) => move ts,
+                err(e) => { return err(RedisError.from_tls(move e)); },
+            };
+            transport = Transport.tls { s: move tls_stream };
+        } else {
+            let tls_ctx = match tls::ClientContext.from_config_ref(cfg.tls.get()) {
+                ok(tc) => move tc,
+                err(e) => { return err(RedisError.from_tls(move e)); },
+            };
+            let tls_stream = match tls_ctx.connect(cfg.host.view(), move sock) {
+                ok(ts) => move ts,
+                err(e) => { return err(RedisError.from_tls(move e)); },
+            };
+            transport = Transport.tls { s: move tls_stream };
+        }
+    } else {
+        transport = Transport.tcp { s: move sock };
+    }
+
+    let tr = if let t = move transport { move t } else {
+        return err(RedisError.with_detail(.io, "failed to initialize transport"));
+    };
+
+    let limits = cfg.limits;
+    let db_target = cfg.db;
+    var client = RedisClient {
+        src: TransportSource { stream: move tr },
+        reader: RespReader.new(limits),
+        cfg: move cfg,
+        tel: RedisTelemetry.new(),
+        proto_ver: 2,
+        in_tx_flag: false,
+        watched_flag: false,
+        broken_flag: false,
+        closed_flag: false,
+        active_db: 0,
+    };
+    client.src.clear_context();
+
+    try client.run_handshake(ctx);
+    if (db_target > 0) {
+        try client.select_db_with_context(ctx, db_target);
+    }
+    return ok(move client);
+}
+
+fn check_ctx(ctx: &Context) fails RedisError {
+    if let r = ctx.reason() {
+        return match r {
+            .cancelled => err(RedisError.of(.cancelled)),
+            .deadline_exceeded => err(RedisError.of(.timed_out)),
+        };
+    }
+    return ok();
+}
+
+fn RedisClient.run_handshake(self: &mut Self, ctx: &Context) fails RedisError {
+    var authed = false;
+    var named = false;
+
+    if (self.cfg.prefer_resp3) {
+        var argc: usize = 2;
+        if (self.cfg.password != null) {
+            argc += 3;
+        }
+        if (self.cfg.client_name != null) {
+            argc += 2;
+        }
+        var wire = ArrayList<u8>.with_capacity(64);
+        encode_cmd_head(argc, &mut wire);
+        encode_cmd_arg("HELLO".bytes(), &mut wire);
+        encode_cmd_arg("3".bytes(), &mut wire);
+        if let pass = &self.cfg.password {
+            encode_cmd_arg("AUTH".bytes(), &mut wire);
+            if let user = &self.cfg.username {
+                encode_cmd_arg(user.view().bytes(), &mut wire);
+            } else {
+                encode_cmd_arg("default".bytes(), &mut wire);
+            }
+            encode_cmd_arg(pass.view().bytes(), &mut wire);
+        }
+        if let cname = &self.cfg.client_name {
+            encode_cmd_arg("SETNAME".bytes(), &mut wire);
+            encode_cmd_arg(cname.view().bytes(), &mut wire);
+        }
+        match self.exec_wire_with_context(ctx, "HELLO", wire.as_slice()) {
+            ok(_) => {
+                self.proto_ver = 3;
+                return ok();
+            },
+            err(e) => {
+                if (e.kind == .auth_failed || e.is_connection_broken()) {
+                    return err(move e);
+                }
+                // Fall back cleanly to RESP2 if server does not support HELLO 3.
+                self.proto_ver = 2;
+            },
+        }
+    }
+
+    if (!authed) {
+        if let pass = &self.cfg.password {
+            if let user = &self.cfg.username {
+                let auth_args: StringView[3] = ["AUTH", user.view(), pass.view()];
+                discard try self.cmd_with_context(ctx, &auth_args[..]);
+            } else {
+                let auth_args: StringView[2] = ["AUTH", pass.view()];
+                discard try self.cmd_with_context(ctx, &auth_args[..]);
+            }
+        }
+    }
+
+    if (!named) {
+        if let cname = &self.cfg.client_name {
+            let name_args: StringView[3] = ["CLIENT", "SETNAME", cname.view()];
+            discard try self.cmd_with_context(ctx, &name_args[..]);
+        }
+    }
+
+    if (!self.cfg.prefer_resp3 && self.cfg.password == null && self.cfg.client_name == null) {
+        try self.ping_with_context(ctx);
+    }
+    return ok();
+}
+
+/// Returns negotiated RESP protocol version (`2` or `3`).
+pub fn RedisClient.protocol_version(self: &Self): u8 {
+    return self.proto_ver;
+}
+
+/// Returns active Redis database index.
+pub fn RedisClient.db(self: &Self): u32 {
+    return self.active_db;
+}
+
+/// Returns the configured initial database index (`RedisConfig.db`).
+pub fn RedisClient.default_db(self: &Self): u32 {
+    return self.cfg.db;
+}
+
+/// Returns `true` if a `MULTI` transaction is currently open.
+pub fn RedisClient.in_transaction(self: &Self): bool {
+    return self.in_tx_flag;
+}
+
+/// Returns `true` if `WATCH` has been issued since the last `EXEC`/`DISCARD`/`UNWATCH`.
+pub fn RedisClient.has_watch(self: &Self): bool {
+    return self.watched_flag;
+}
+
+/// Returns `true` if the underlying stream was poisoned or closed.
+pub fn RedisClient.is_broken(self: &Self): bool {
+    return self.broken_flag || self.closed_flag;
+}
+
+/// Attaches a custom `RedisTelemetry` instance to this client.
+pub fn RedisClient.with_telemetry(self: Self, tel: RedisTelemetry): RedisClient {
+    var next = move self;
+    next.tel = move tel;
+    return move next;
+}
+
+/// Closes the underlying connection cleanly.
+pub fn RedisClient.close(self: &mut Self) {
+    if (!self.closed_flag) {
+        self.closed_flag = true;
+        self.src.close_stream();
+    }
+}
+
+drop fn RedisClient(self: &mut RedisClient) {
+    self.close();
+}
+
+fn RedisClient.write_and_read_one(
+    self: &mut Self,
+    ctx: &Context,
+    wire: Slice<u8>
+): RespValue fails RedisError {
+    if (self.closed_flag) {
+        return err(RedisError.of(.closed));
+    }
+    if (self.broken_flag) {
+        return err(RedisError.with_detail(.io, "Redis connection is broken"));
+    }
+    try check_ctx(ctx);
+
+    let op_ctx = ctx.with_timeout(self.cfg.command_timeout);
+    try self.src.set_context(&op_ctx);
+
+    let write_res = self.src.write_all(wire);
+    match move write_res {
+        ok() => {},
+        err(e) => {
+            self.src.clear_context();
+            self.broken_flag = true;
+            return err(move e);
+        },
+    }
+
+    let read_res = self.reader.read_value(&mut self.src);
+    self.src.clear_context();
+    match move read_res {
+        ok(val) => { return ok(move val); },
+        err(e) => {
+            self.broken_flag = true;
+            return err(move e);
+        },
+    }
+}
+
+fn unwrap_server_reply(val: RespValue): RespValue fails RedisError {
+    match &val {
+        .error { code, message } => {
+            return err(RedisError.from_server(code.view(), message.view()));
+        },
+        _ => {},
+    }
+    return ok(move val);
+}
+
+/// Executes a command given as raw byte slices (`Slice<Slice<u8>>`).
+pub fn RedisClient.cmd_bytes(self: &mut Self, args: Slice<Slice<u8>>): RespValue fails RedisError {
+    return self.cmd_bytes_with_context(&Context.none(), args);
+}
+
+fn RedisClient.exec_wire_with_context(
+    self: &mut Self,
+    ctx: &Context,
+    cmd_name: StringView,
+    wire: Slice<u8>
+): RespValue fails RedisError {
+    let started = Instant.now();
+    let span = self.tel.start_command_span(cmd_name, self.active_db);
+
+    match self.write_and_read_one(ctx, wire) {
+        ok(raw_val) => {
+            match unwrap_server_reply(move raw_val) {
+                ok(v) => {
+                    self.tel.finish_ok(move span, started, cmd_name);
+                    return ok(move v);
+                },
+                err(e) => {
+                    self.tel.finish_err(move span, started, cmd_name, &e);
+                    return err(move e);
+                },
+            }
+        },
+        err(e) => {
+            self.tel.finish_err(move span, started, cmd_name, &e);
+            return err(move e);
+        },
+    }
+}
+
+/// Executes a command given as raw byte slices under cancellation/deadline `ctx`.
+pub fn RedisClient.cmd_bytes_with_context(
+    self: &mut Self,
+    ctx: &Context,
+    args: Slice<Slice<u8>>
+): RespValue fails RedisError {
+    if (args.len() == 0) {
+        return err(RedisError.with_detail(.invalid_argument, "Redis command must have at least one argument"));
+    }
+    let cmd_name: StringView = match utf8::view(args[0]) {
+        ok(sv) => sv,
+        err(_) => "CMD",
+    };
+
+    var wire = ArrayList<u8>.with_capacity(64);
+    encode_command(args, &mut wire);
+    return self.exec_wire_with_context(ctx, cmd_name, wire.as_slice());
+}
+
+/// Executes a command given as `Slice<StringView>`.
+pub fn RedisClient.cmd(self: &mut Self, args: Slice<StringView>): RespValue fails RedisError {
+    return self.cmd_with_context(&Context.none(), args);
+}
+
+/// Executes a command given as `Slice<StringView>` under cancellation/deadline `ctx`.
+pub fn RedisClient.cmd_with_context(
+    self: &mut Self,
+    ctx: &Context,
+    args: Slice<StringView>
+): RespValue fails RedisError {
+    if (args.len() == 0) {
+        return err(RedisError.with_detail(.invalid_argument, "Redis command must have at least one argument"));
+    }
+    var wire = ArrayList<u8>.with_capacity(64);
+    encode_cmd_head(args.len(), &mut wire);
+    var i: usize = 0;
+    while (i < args.len()) {
+        encode_cmd_arg(args[i].bytes(), &mut wire);
+        i += 1;
+    }
+    return self.exec_wire_with_context(ctx, args[0], wire.as_slice());
+}
+
+// -----------------------------------------------------------------------------
+// Typed Redis Commands
+// -----------------------------------------------------------------------------
+
+fn expect_ok(val: RespValue) fails RedisError {
+    if let sv = val.as_str() {
+        if (sv == "OK") {
+            return ok();
+        }
+    }
+    return err(RedisError.with_detail(.type_mismatch, "expected +OK reply"));
+}
+
+fn expect_int(val: RespValue): i64 fails RedisError {
+    if let n = val.as_i64() {
+        return ok(n);
+    }
+    return err(RedisError.with_detail(.type_mismatch, "expected integer reply"));
+}
+
+fn expect_string_list(val: RespValue): ArrayList<String> fails RedisError {
+    let items = if let arr = val.as_array() {
+        arr
+    } else {
+        return err(RedisError.with_detail(.type_mismatch, "expected array reply"));
+    };
+    var out = ArrayList<String>.with_capacity(items.len());
+    var i: usize = 0;
+    while (i < items.len()) {
+        if let s = try items[i].to_opt_string() {
+            out.push(move s);
+        } else {
+            return err(RedisError.with_detail(.type_mismatch, "unexpected null element in string array"));
+        }
+        i += 1;
+    }
+    return ok(move out);
+}
+
+/// Sends `PING` and verifies `PONG` reply.
+pub fn RedisClient.ping(self: &mut Self) fails RedisError {
+    return self.ping_with_context(&Context.none());
+}
+
+fn RedisClient.ping_with_context(self: &mut Self, ctx: &Context) fails RedisError {
+    let args: StringView[1] = ["PING"];
+    let r = try self.cmd_with_context(ctx, &args[..]);
+    if let sv = r.as_str() {
+        if (sv == "PONG") {
+            return ok();
+        }
+    }
+    return err(RedisError.with_detail(.type_mismatch, "expected PONG reply"));
+}
+
+/// Sends `PING <msg>` and returns the echoed string.
+pub fn RedisClient.ping_msg<ref M: Text>(self: &mut Self, msg: M): String fails RedisError {
+    let args: StringView[2] = ["PING", msg.view()];
+    let r = try self.cmd(&args[..]);
+    if let s = try r.to_opt_string() {
+        return ok(move s);
+    }
+    return err(RedisError.with_detail(.type_mismatch, "expected string reply from PING"));
+}
+
+/// Switches logical database (`SELECT <db>`).
+pub fn RedisClient.select_db(self: &mut Self, db: u32) fails RedisError {
+    return self.select_db_with_context(&Context.none(), db);
+}
+
+fn RedisClient.select_db_with_context(self: &mut Self, ctx: &Context, db: u32) fails RedisError {
+    let db_s = format_u64_string(db as u64);
+    let args: StringView[2] = ["SELECT", db_s.view()];
+    let r = try self.cmd_with_context(ctx, &args[..]);
+    try expect_ok(move r);
+    self.active_db = db;
+    return ok();
+}
+
+/// `GET key` returning UTF-8 `String?` (`null` if missing).
+pub fn RedisClient.get<ref K: Text>(self: &mut Self, key: K): String? fails RedisError {
+    let args: StringView[2] = ["GET", key.view()];
+    let r = try self.cmd(&args[..]);
+    return r.to_opt_string();
+}
+
+/// `GET key` returning raw binary `ArrayList<u8>?` (`null` if missing).
+pub fn RedisClient.get_bytes<ref K: Text>(self: &mut Self, key: K): ArrayList<u8>? fails RedisError {
+    let args: StringView[2] = ["GET", key.view()];
+    let r = try self.cmd(&args[..]);
+    if (r.is_null()) {
+        return ok(null);
+    }
+    match move r {
+        .bulk_string { bytes } => { return ok(move bytes); },
+        .simple_string { text } => {
+            var out = ArrayList<u8>.new();
+            out.extend_from_slice(text.view().bytes());
+            return ok(move out);
+        },
+        _ => { return err(RedisError.with_detail(.type_mismatch, "expected bulk string or null from GET")); },
+    }
+}
+
+/// `SET key value`.
+pub fn RedisClient.set<ref K: Text, ref V: Text>(self: &mut Self, key: K, val: V) fails RedisError {
+    let args: StringView[3] = ["SET", key.view(), val.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_ok(move r);
+}
+
+/// `SET key value` with binary value bytes.
+pub fn RedisClient.set_bytes<ref K: Text>(self: &mut Self, key: K, val: Slice<u8>) fails RedisError {
+    let args: Slice<u8>[3] = ["SET".bytes(), key.view().bytes(), val];
+    let r = try self.cmd_bytes(&args[..]);
+    return expect_ok(move r);
+}
+
+/// `SET key value EX ttl_secs`.
+pub fn RedisClient.set_ex<ref K: Text, ref V: Text>(
+    self: &mut Self,
+    key: K,
+    val: V,
+    ttl_secs: u64
+): void fails RedisError {
+    let ttl_s = format_u64_string(ttl_secs);
+    let args: StringView[5] = ["SET", key.view(), val.view(), "EX", ttl_s.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_ok(move r);
+}
+
+/// `SET key value PX ttl_ms NX` returning `true` if the lock/key was acquired, `false` if already exists.
+pub fn RedisClient.set_nx_px<ref K: Text, ref V: Text>(
+    self: &mut Self,
+    key: K,
+    val: V,
+    ttl_ms: u64
+): bool fails RedisError {
+    let px_s = format_u64_string(ttl_ms);
+    let args: StringView[6] = ["SET", key.view(), val.view(), "PX", px_s.view(), "NX"];
+    let r = try self.cmd(&args[..]);
+    if (r.is_null()) {
+        return ok(false);
+    }
+    try expect_ok(move r);
+    return ok(true);
+}
+
+/// `MGET key1 key2 ...` returning `ArrayList<String?>`.
+pub fn RedisClient.mget(self: &mut Self, keys: Slice<StringView>): ArrayList<String?> fails RedisError {
+    if (keys.len() == 0) {
+        return ok(ArrayList<String?>.new());
+    }
+    var wire = ArrayList<u8>.with_capacity(32 + keys.len() * 16);
+    encode_cmd_head(1 + keys.len(), &mut wire);
+    encode_cmd_arg("MGET".bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < keys.len()) {
+        encode_cmd_arg(keys[i].bytes(), &mut wire);
+        i += 1;
+    }
+    let r = try self.exec_wire_with_context(&Context.none(), "MGET", wire.as_slice());
+    let items = if let arr = r.as_array() {
+        arr
+    } else {
+        return err(RedisError.with_detail(.type_mismatch, "expected array reply from MGET"));
+    };
+    var out = ArrayList<String?>.with_capacity(items.len());
+    i = 0;
+    while (i < items.len()) {
+        out.push(try items[i].to_opt_string());
+        i += 1;
+    }
+    return ok(move out);
+}
+
+/// `MSET k1 v1 k2 v2 ...`.
+pub fn RedisClient.mset(self: &mut Self, pairs: Slice<(StringView, StringView)>) fails RedisError {
+    if (pairs.len() == 0) {
+        return ok();
+    }
+    var wire = ArrayList<u8>.with_capacity(32 + pairs.len() * 24);
+    encode_cmd_head(1 + pairs.len() * 2, &mut wire);
+    encode_cmd_arg("MSET".bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < pairs.len()) {
+        encode_cmd_arg(pairs[i].0.bytes(), &mut wire);
+        encode_cmd_arg(pairs[i].1.bytes(), &mut wire);
+        i += 1;
+    }
+    let r = try self.exec_wire_with_context(&Context.none(), "MSET", wire.as_slice());
+    return expect_ok(move r);
+}
+
+/// `DEL key1 key2 ...` returning number of removed keys.
+pub fn RedisClient.del(self: &mut Self, keys: Slice<StringView>): i64 fails RedisError {
+    if (keys.len() == 0) {
+        return ok(0);
+    }
+    var wire = ArrayList<u8>.with_capacity(32 + keys.len() * 16);
+    encode_cmd_head(1 + keys.len(), &mut wire);
+    encode_cmd_arg("DEL".bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < keys.len()) {
+        encode_cmd_arg(keys[i].bytes(), &mut wire);
+        i += 1;
+    }
+    let r = try self.exec_wire_with_context(&Context.none(), "DEL", wire.as_slice());
+    return expect_int(move r);
+}
+
+/// `DEL key` returning `true` if deleted.
+pub fn RedisClient.del_one<ref K: Text>(self: &mut Self, key: K): bool fails RedisError {
+    let keys: StringView[1] = [key.view()];
+    return ok((try self.del(&keys[..])) > 0);
+}
+
+/// `EXISTS key1 ...` returning count of existing keys.
+pub fn RedisClient.exists(self: &mut Self, keys: Slice<StringView>): i64 fails RedisError {
+    if (keys.len() == 0) {
+        return ok(0);
+    }
+    var wire = ArrayList<u8>.with_capacity(32 + keys.len() * 16);
+    encode_cmd_head(1 + keys.len(), &mut wire);
+    encode_cmd_arg("EXISTS".bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < keys.len()) {
+        encode_cmd_arg(keys[i].bytes(), &mut wire);
+        i += 1;
+    }
+    let r = try self.exec_wire_with_context(&Context.none(), "EXISTS", wire.as_slice());
+    return expect_int(move r);
+}
+
+/// `EXPIRE key ttl_secs` returning `true` if timeout was set.
+pub fn RedisClient.expire<ref K: Text>(self: &mut Self, key: K, ttl_secs: u64): bool fails RedisError {
+    let ttl_s = format_u64_string(ttl_secs);
+    let args: StringView[3] = ["EXPIRE", key.view(), ttl_s.view()];
+    let r = try self.cmd(&args[..]);
+    return ok((try expect_int(move r)) == 1);
+}
+
+/// `TTL key` returning remaining seconds (`-1` no expiry, `-2` missing).
+pub fn RedisClient.ttl<ref K: Text>(self: &mut Self, key: K): i64 fails RedisError {
+    let args: StringView[2] = ["TTL", key.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+/// `PTTL key` returning remaining milliseconds (`-1` no expiry, `-2` missing).
+pub fn RedisClient.pttl<ref K: Text>(self: &mut Self, key: K): i64 fails RedisError {
+    let args: StringView[2] = ["PTTL", key.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+/// `INCR key`.
+pub fn RedisClient.incr<ref K: Text>(self: &mut Self, key: K): i64 fails RedisError {
+    let args: StringView[2] = ["INCR", key.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+/// `INCRBY key delta`.
+pub fn RedisClient.incr_by<ref K: Text>(self: &mut Self, key: K, delta: i64): i64 fails RedisError {
+    let d_s = format_i64_string(delta);
+    let args: StringView[3] = ["INCRBY", key.view(), d_s.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+/// `DECR key`.
+pub fn RedisClient.decr<ref K: Text>(self: &mut Self, key: K): i64 fails RedisError {
+    let args: StringView[2] = ["DECR", key.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+/// `HGET key field`.
+pub fn RedisClient.hget<ref K: Text, ref F: Text>(
+    self: &mut Self,
+    key: K,
+    field: F
+): String? fails RedisError {
+    let args: StringView[3] = ["HGET", key.view(), field.view()];
+    let r = try self.cmd(&args[..]);
+    return r.to_opt_string();
+}
+
+/// `HSET key field val` returning number of new fields added.
+pub fn RedisClient.hset<ref K: Text, ref F: Text, ref V: Text>(
+    self: &mut Self,
+    key: K,
+    field: F,
+    val: V
+): i64 fails RedisError {
+    let args: StringView[4] = ["HSET", key.view(), field.view(), val.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+/// `HDEL key field1 ...`.
+pub fn RedisClient.hdel<ref K: Text>(
+    self: &mut Self,
+    key: K,
+    fields: Slice<StringView>
+): i64 fails RedisError {
+    if (fields.len() == 0) {
+        return ok(0);
+    }
+    var wire = ArrayList<u8>.with_capacity(32 + fields.len() * 16);
+    encode_cmd_head(2 + fields.len(), &mut wire);
+    encode_cmd_arg("HDEL".bytes(), &mut wire);
+    encode_cmd_arg(key.view().bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < fields.len()) {
+        encode_cmd_arg(fields[i].bytes(), &mut wire);
+        i += 1;
+    }
+    let r = try self.exec_wire_with_context(&Context.none(), "HDEL", wire.as_slice());
+    return expect_int(move r);
+}
+
+/// `HGETALL key` supporting both RESP2 flat arrays and RESP3 `%` maps.
+pub fn RedisClient.hgetall<ref K: Text>(
+    self: &mut Self,
+    key: K
+): ArrayList<(String, String)> fails RedisError {
+    let args: StringView[2] = ["HGETALL", key.view()];
+    let r = try self.cmd(&args[..]);
+    var out = ArrayList<(String, String)>.new();
+    match move r {
+        .map { entries } => {
+            var i: usize = 0;
+            while (i < entries.len()) {
+                let ks = if let s = try entries[i].key.to_opt_string() { move s } else {
+                    return err(RedisError.with_detail(.type_mismatch, "null hash key"));
+                };
+                let vs = if let s = try entries[i].value.to_opt_string() { move s } else {
+                    return err(RedisError.with_detail(.type_mismatch, "null hash value"));
+                };
+                out.push((move ks, move vs));
+                i += 1;
+            }
+            return ok(move out);
+        },
+        .array { items } => {
+            if (items.len() % 2 != 0) {
+                return err(RedisError.with_detail(.protocol, "odd-length HGETALL array"));
+            }
+            var i: usize = 0;
+            while (i + 1 < items.len()) {
+                let ks = if let s = try items[i].to_opt_string() { move s } else {
+                    return err(RedisError.with_detail(.type_mismatch, "null hash key"));
+                };
+                let vs = if let s = try items[i + 1].to_opt_string() { move s } else {
+                    return err(RedisError.with_detail(.type_mismatch, "null hash value"));
+                };
+                out.push((move ks, move vs));
+                i += 2;
+            }
+            return ok(move out);
+        },
+        _ => { return err(RedisError.with_detail(.type_mismatch, "expected map or array from HGETALL")); },
+    }
+}
+
+/// `HEXISTS key field`.
+pub fn RedisClient.hexists<ref K: Text, ref F: Text>(
+    self: &mut Self,
+    key: K,
+    field: F
+): bool fails RedisError {
+    let args: StringView[3] = ["HEXISTS", key.view(), field.view()];
+    let r = try self.cmd(&args[..]);
+    return ok((try expect_int(move r)) == 1);
+}
+
+fn push_list_cmd(
+    client: &mut RedisClient,
+    cmd_name: StringView,
+    key: StringView,
+    values: Slice<StringView>
+): i64 fails RedisError {
+    if (values.len() == 0) {
+        return err(RedisError.with_detail(.invalid_argument, "LPUSH/RPUSH requires at least one value"));
+    }
+    var wire = ArrayList<u8>.with_capacity(32 + values.len() * 16);
+    encode_cmd_head(2 + values.len(), &mut wire);
+    encode_cmd_arg(cmd_name.bytes(), &mut wire);
+    encode_cmd_arg(key.bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < values.len()) {
+        encode_cmd_arg(values[i].bytes(), &mut wire);
+        i += 1;
+    }
+    let r = try client.exec_wire_with_context(&Context.none(), cmd_name, wire.as_slice());
+    return expect_int(move r);
+}
+
+/// `LPUSH key val1 ...`.
+pub fn RedisClient.lpush<ref K: Text>(
+    self: &mut Self,
+    key: K,
+    values: Slice<StringView>
+): i64 fails RedisError {
+    return push_list_cmd(self, "LPUSH", key.view(), values);
+}
+
+/// `RPUSH key val1 ...`.
+pub fn RedisClient.rpush<ref K: Text>(
+    self: &mut Self,
+    key: K,
+    values: Slice<StringView>
+): i64 fails RedisError {
+    return push_list_cmd(self, "RPUSH", key.view(), values);
+}
+
+/// `LPOP key`.
+pub fn RedisClient.lpop<ref K: Text>(self: &mut Self, key: K): String? fails RedisError {
+    let args: StringView[2] = ["LPOP", key.view()];
+    let r = try self.cmd(&args[..]);
+    return r.to_opt_string();
+}
+
+/// `RPOP key`.
+pub fn RedisClient.rpop<ref K: Text>(self: &mut Self, key: K): String? fails RedisError {
+    let args: StringView[2] = ["RPOP", key.view()];
+    let r = try self.cmd(&args[..]);
+    return r.to_opt_string();
+}
+
+/// `LRANGE key start stop`.
+pub fn RedisClient.lrange<ref K: Text>(
+    self: &mut Self,
+    key: K,
+    start: i64,
+    stop: i64
+): ArrayList<String> fails RedisError {
+    let s1 = format_i64_string(start);
+    let s2 = format_i64_string(stop);
+    let args: StringView[4] = ["LRANGE", key.view(), s1.view(), s2.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_string_list(move r);
+}
+
+/// `LLEN key`.
+pub fn RedisClient.llen<ref K: Text>(self: &mut Self, key: K): i64 fails RedisError {
+    let args: StringView[2] = ["LLEN", key.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+fn set_cmd_multi(
+    client: &mut RedisClient,
+    cmd_name: StringView,
+    key: StringView,
+    members: Slice<StringView>
+): i64 fails RedisError {
+    if (members.len() == 0) {
+        return ok(0);
+    }
+    var wire = ArrayList<u8>.with_capacity(32 + members.len() * 16);
+    encode_cmd_head(2 + members.len(), &mut wire);
+    encode_cmd_arg(cmd_name.bytes(), &mut wire);
+    encode_cmd_arg(key.bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < members.len()) {
+        encode_cmd_arg(members[i].bytes(), &mut wire);
+        i += 1;
+    }
+    let r = try client.exec_wire_with_context(&Context.none(), cmd_name, wire.as_slice());
+    return expect_int(move r);
+}
+
+/// `SADD key member1 ...`.
+pub fn RedisClient.sadd<ref K: Text>(
+    self: &mut Self,
+    key: K,
+    members: Slice<StringView>
+): i64 fails RedisError {
+    return set_cmd_multi(self, "SADD", key.view(), members);
+}
+
+/// `SREM key member1 ...`.
+pub fn RedisClient.srem<ref K: Text>(
+    self: &mut Self,
+    key: K,
+    members: Slice<StringView>
+): i64 fails RedisError {
+    return set_cmd_multi(self, "SREM", key.view(), members);
+}
+
+/// `SMEMBERS key` (supports both RESP2 `*` arrays and RESP3 `~` sets).
+pub fn RedisClient.smembers<ref K: Text>(self: &mut Self, key: K): ArrayList<String> fails RedisError {
+    let args: StringView[2] = ["SMEMBERS", key.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_string_list(move r);
+}
+
+/// `SISMEMBER key member` (supports integer 0/1 and RESP3 bool).
+pub fn RedisClient.sismember<ref K: Text, ref M: Text>(
+    self: &mut Self,
+    key: K,
+    member: M
+): bool fails RedisError {
+    let args: StringView[3] = ["SISMEMBER", key.view(), member.view()];
+    let r = try self.cmd(&args[..]);
+    if let b = r.as_bool() {
+        return ok(b);
+    }
+    return err(RedisError.with_detail(.type_mismatch, "expected boolean or integer reply from SISMEMBER"));
+}
+
+/// `SCARD key`.
+pub fn RedisClient.scard<ref K: Text>(self: &mut Self, key: K): i64 fails RedisError {
+    let args: StringView[2] = ["SCARD", key.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+/// `ZADD key score member`.
+pub fn RedisClient.zadd<ref K: Text, ref M: Text>(
+    self: &mut Self,
+    key: K,
+    score: f64,
+    member: M
+): i64 fails RedisError {
+    let sc = try format_f64_string(score);
+    let args: StringView[4] = ["ZADD", key.view(), sc.view(), member.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+/// `ZREM key member1 ...`.
+pub fn RedisClient.zrem<ref K: Text>(
+    self: &mut Self,
+    key: K,
+    members: Slice<StringView>
+): i64 fails RedisError {
+    return set_cmd_multi(self, "ZREM", key.view(), members);
+}
+
+/// `ZRANGE key start stop`.
+pub fn RedisClient.zrange<ref K: Text>(
+    self: &mut Self,
+    key: K,
+    start: i64,
+    stop: i64
+): ArrayList<String> fails RedisError {
+    let s1 = format_i64_string(start);
+    let s2 = format_i64_string(stop);
+    let args: StringView[4] = ["ZRANGE", key.view(), s1.view(), s2.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_string_list(move r);
+}
+
+/// `ZSCORE key member` returning `f64?` (`null` if missing).
+pub fn RedisClient.zscore<ref K: Text, ref M: Text>(
+    self: &mut Self,
+    key: K,
+    member: M
+): f64? fails RedisError {
+    let args: StringView[3] = ["ZSCORE", key.view(), member.view()];
+    let r = try self.cmd(&args[..]);
+    if (r.is_null()) {
+        return ok(null);
+    }
+    if let v = r.as_f64() {
+        return ok(v);
+    }
+    return err(RedisError.with_detail(.type_mismatch, "expected float or null from ZSCORE"));
+}
+
+/// `ZCARD key`.
+pub fn RedisClient.zcard<ref K: Text>(self: &mut Self, key: K): i64 fails RedisError {
+    let args: StringView[2] = ["ZCARD", key.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+fn exec_eval_cmd(
+    client: &mut RedisClient,
+    cmd_name: StringView,
+    script_or_sha: StringView,
+    keys: Slice<StringView>,
+    args: Slice<StringView>
+): RespValue fails RedisError {
+    let nk = format_u64_string(keys.len() as u64);
+    var wire = ArrayList<u8>.with_capacity(64 + (keys.len() + args.len()) * 16);
+    encode_cmd_head(3 + keys.len() + args.len(), &mut wire);
+    encode_cmd_arg(cmd_name.bytes(), &mut wire);
+    encode_cmd_arg(script_or_sha.bytes(), &mut wire);
+    encode_cmd_arg(nk.view().bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < keys.len()) {
+        encode_cmd_arg(keys[i].bytes(), &mut wire);
+        i += 1;
+    }
+    i = 0;
+    while (i < args.len()) {
+        encode_cmd_arg(args[i].bytes(), &mut wire);
+        i += 1;
+    }
+    return client.exec_wire_with_context(&Context.none(), cmd_name, wire.as_slice());
+}
+
+/// `EVAL script numkeys key... arg...`.
+pub fn RedisClient.eval<ref S: Text>(
+    self: &mut Self,
+    script: S,
+    keys: Slice<StringView>,
+    args: Slice<StringView>
+): RespValue fails RedisError {
+    return exec_eval_cmd(self, "EVAL", script.view(), keys, args);
+}
+
+/// `EVALSHA sha1 numkeys key... arg...`.
+pub fn RedisClient.evalsha<ref S: Text>(
+    self: &mut Self,
+    sha1: S,
+    keys: Slice<StringView>,
+    args: Slice<StringView>
+): RespValue fails RedisError {
+    return exec_eval_cmd(self, "EVALSHA", sha1.view(), keys, args);
+}
+
+/// `SCAN cursor [MATCH pattern] [COUNT count]`.
+pub fn RedisClient.scan(
+    self: &mut Self,
+    cursor: u64,
+    pattern: StringView?,
+    count: u64?
+): ScanPage fails RedisError {
+    let cur_s = format_u64_string(cursor);
+    var cnt_s = String.new();
+    var argc: usize = 2;
+    if (pattern != null) { argc += 2; }
+    if (count != null) { argc += 2; }
+
+    var wire = ArrayList<u8>.with_capacity(64);
+    encode_cmd_head(argc, &mut wire);
+    encode_cmd_arg("SCAN".bytes(), &mut wire);
+    encode_cmd_arg(cur_s.view().bytes(), &mut wire);
+    if let p = pattern {
+        encode_cmd_arg("MATCH".bytes(), &mut wire);
+        encode_cmd_arg(p.bytes(), &mut wire);
+    }
+    if let c = count {
+        cnt_s = format_u64_string(c);
+        encode_cmd_arg("COUNT".bytes(), &mut wire);
+        encode_cmd_arg(cnt_s.view().bytes(), &mut wire);
+    }
+    let r = try self.exec_wire_with_context(&Context.none(), "SCAN", wire.as_slice());
+    let outer = if let arr = r.as_array() {
+        arr
+    } else {
+        return err(RedisError.with_detail(.type_mismatch, "expected 2-element array from SCAN"));
+    };
+    if (outer.len() != 2) {
+        return err(RedisError.with_detail(.type_mismatch, "SCAN reply must have 2 elements"));
+    }
+    let next_i = if let v = outer[0].as_i64() {
+        v
+    } else {
+        return err(RedisError.with_detail(.type_mismatch, "SCAN cursor must be an integer"));
+    };
+    if (next_i < 0) {
+        return err(RedisError.with_detail(.protocol, "negative SCAN cursor"));
+    }
+    let keys = try expect_string_list(outer[1].clone());
+    return ok(ScanPage { next_cursor: next_i as u64, keys: move keys });
+}
+
+/// `PUBLISH channel message` returning number of subscribers that received the message.
+pub fn RedisClient.publish<ref C: Text, ref M: Text>(
+    self: &mut Self,
+    channel: C,
+    message: M
+): i64 fails RedisError {
+    let args: StringView[3] = ["PUBLISH", channel.view(), message.view()];
+    let r = try self.cmd(&args[..]);
+    return expect_int(move r);
+}
+
+// -----------------------------------------------------------------------------
+// Transactions (MULTI / EXEC / DISCARD / WATCH)
+// -----------------------------------------------------------------------------
+
+/// Enters a Redis transaction (`MULTI`).
+pub fn RedisClient.multi(self: &mut Self) fails RedisError {
+    let args: StringView[1] = ["MULTI"];
+    let r = try self.cmd(&args[..]);
+    try expect_ok(move r);
+    self.in_tx_flag = true;
+    return ok();
+}
+
+/// Executes queued `MULTI` commands (`EXEC`). Returns `null` if aborted by `WATCH` (`*-1\r\n`).
+pub fn RedisClient.exec_tx(self: &mut Self): ArrayList<RespValue>? fails RedisError {
+    let args: StringView[1] = ["EXEC"];
+    let res = self.cmd(&args[..]);
+    self.in_tx_flag = false;
+    self.watched_flag = false;
+    let r = try move res;
+    if (r.is_null()) {
+        return ok(null);
+    }
+    match move r {
+        .array { items } => { return ok(move items); },
+        _ => { return err(RedisError.with_detail(.type_mismatch, "expected array or null from EXEC")); },
+    }
+}
+
+/// Discards all queued commands in the active `MULTI` transaction (`DISCARD`).
+pub fn RedisClient.discard_tx(self: &mut Self) fails RedisError {
+    let args: StringView[1] = ["DISCARD"];
+    let res = self.cmd(&args[..]);
+    self.in_tx_flag = false;
+    self.watched_flag = false;
+    let r = try move res;
+    return expect_ok(move r);
+}
+
+/// Watches `keys` for optimistic concurrency (`WATCH`).
+pub fn RedisClient.watch(self: &mut Self, keys: Slice<StringView>) fails RedisError {
+    if (keys.len() == 0) {
+        return ok();
+    }
+    var wire = ArrayList<u8>.with_capacity(32 + keys.len() * 16);
+    encode_cmd_head(1 + keys.len(), &mut wire);
+    encode_cmd_arg("WATCH".bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < keys.len()) {
+        encode_cmd_arg(keys[i].bytes(), &mut wire);
+        i += 1;
+    }
+    let r = try self.exec_wire_with_context(&Context.none(), "WATCH", wire.as_slice());
+    try expect_ok(move r);
+    self.watched_flag = true;
+    return ok();
+}
+
+/// Flushes all previously watched keys (`UNWATCH`).
+pub fn RedisClient.unwatch(self: &mut Self) fails RedisError {
+    let args: StringView[1] = ["UNWATCH"];
+    let r = try self.cmd(&args[..]);
+    try expect_ok(move r);
+    self.watched_flag = false;
+    return ok();
+}
+
+// -----------------------------------------------------------------------------
+// Pipelining
+// -----------------------------------------------------------------------------
+
+/// Batched command pipeline flushed in one TCP write with ordered reply reading.
+pub ref struct Pipeline {
+    client: &mut RedisClient;
+    buf: ArrayList<u8>;
+    count: usize;
+}
+
+/// Begins a command `Pipeline` borrowing `self`.
+pub fn RedisClient.pipeline(self: &mut Self): Pipeline from self {
+    return Pipeline {
+        client: move self,
+        buf: ArrayList<u8>.with_capacity(256),
+        count: 0,
+    };
+}
+
+/// Returns the number of commands currently queued in the pipeline.
+pub fn Pipeline.len(self: &Self): usize {
+    return self.count;
+}
+
+/// Queues a raw command (`Slice<StringView>`); ignores empty `args`.
+pub fn Pipeline.push(self: &mut Self, args: Slice<StringView>) {
+    if (args.len() == 0) {
+        return;
+    }
+    encode_cmd_head(args.len(), &mut self.buf);
+    var i: usize = 0;
+    while (i < args.len()) {
+        encode_cmd_arg(args[i].bytes(), &mut self.buf);
+        i += 1;
+    }
+    self.count += 1;
+}
+
+/// Queues a raw command (`Slice<Slice<u8>>`); ignores empty `args`.
+pub fn Pipeline.push_bytes(self: &mut Self, args: Slice<Slice<u8>>) {
+    if (args.len() == 0) {
+        return;
+    }
+    encode_command(args, &mut self.buf);
+    self.count += 1;
+}
+
+/// Queues `GET key`.
+pub fn Pipeline.get<ref K: Text>(self: &mut Self, key: K) {
+    let args: StringView[2] = ["GET", key.view()];
+    self.push(&args[..]);
+}
+
+/// Queues `SET key val`.
+pub fn Pipeline.set<ref K: Text, ref V: Text>(self: &mut Self, key: K, val: V) {
+    let args: StringView[3] = ["SET", key.view(), val.view()];
+    self.push(&args[..]);
+}
+
+/// Queues `INCR key`.
+pub fn Pipeline.incr<ref K: Text>(self: &mut Self, key: K) {
+    let args: StringView[2] = ["INCR", key.view()];
+    self.push(&args[..]);
+}
+
+/// Queues `DEL key`.
+pub fn Pipeline.del_one<ref K: Text>(self: &mut Self, key: K) {
+    let args: StringView[2] = ["DEL", key.view()];
+    self.push(&args[..]);
+}
+
+/// Flushes all queued commands in one write and returns one `Result<RespValue, RedisError>` per command,
+/// keeping the stream synchronized even if an individual command returns a server error. Clears the pipeline buffer.
+pub fn Pipeline.exec_results(self: &mut Self): ArrayList<Result<RespValue, RedisError>> fails RedisError {
+    return self.exec_results_with_context(&Context.none());
+}
+
+/// Flushes all queued commands under `ctx` and returns per-command `Result`s, clearing the pipeline buffer.
+pub fn Pipeline.exec_results_with_context(
+    self: &mut Self,
+    ctx: &Context
+): ArrayList<Result<RespValue, RedisError>> fails RedisError {
+    let n = self.count;
+    var wire = ArrayList<u8>.new();
+    while (!self.buf.is_empty()) {
+        // Move out buffered bytes cleanly so `self` is empty even if I/O fails.
+        wire.extend_from_slice(self.buf.as_slice());
+        self.buf.clear();
+    }
+    self.count = 0;
+
+    var out = ArrayList<Result<RespValue, RedisError>>.with_capacity(n);
+    if (n == 0) {
+        return ok(move out);
+    }
+    if (self.client.closed_flag) {
+        return err(RedisError.of(.closed));
+    }
+    if (self.client.broken_flag) {
+        return err(RedisError.with_detail(.io, "Redis connection is broken"));
+    }
+    try check_ctx(ctx);
+
+    let started = Instant.now();
+    let span = self.client.tel.start_command_span("PIPELINE", self.client.active_db);
+    let op_ctx = ctx.with_timeout(self.client.cfg.command_timeout);
+    match self.client.src.set_context(&op_ctx) {
+        ok() => {},
+        err(e) => {
+            self.client.tel.finish_err(move span, started, "PIPELINE", &e);
+            return err(move e);
+        },
+    }
+
+    match self.client.src.write_all(wire.as_slice()) {
+        ok() => {},
+        err(e) => {
+            self.client.src.clear_context();
+            self.client.broken_flag = true;
+            self.client.tel.finish_err(move span, started, "PIPELINE", &e);
+            return err(move e);
+        },
+    }
+
+    var i: usize = 0;
+    while (i < n) {
+        match self.client.reader.read_value(&mut self.client.src) {
+            ok(val) => {
+                out.push(unwrap_server_reply(move val));
+            },
+            err(e) => {
+                self.client.src.clear_context();
+                self.client.broken_flag = true;
+                self.client.tel.finish_err(move span, started, "PIPELINE", &e);
+                return err(move e);
+            },
+        }
+        i += 1;
+    }
+    self.client.src.clear_context();
+    self.client.tel.finish_ok(move span, started, "PIPELINE");
+    return ok(move out);
+}
+
+/// Flushes all queued commands and returns `ArrayList<RespValue>` (fails on the first server error
+/// after reading all replies so the connection stays clean).
+pub fn Pipeline.exec(self: &mut Self): ArrayList<RespValue> fails RedisError {
+    return self.exec_with_context(&Context.none());
+}
+
+/// Flushes all queued commands under `ctx` and returns `ArrayList<RespValue>` (O(N)).
+pub fn Pipeline.exec_with_context(self: &mut Self, ctx: &Context): ArrayList<RespValue> fails RedisError {
+    var results = try self.exec_results_with_context(ctx);
+    var rev = ArrayList<Result<RespValue, RedisError>>.with_capacity(results.len());
+    while (!results.is_empty()) {
+        if let item = results.pop() {
+            rev.push(move item);
+        }
+    }
+    var out = ArrayList<RespValue>.with_capacity(rev.len());
+    var first_err: RedisError? = null;
+    while (!rev.is_empty()) {
+        if let item = rev.pop() {
+            match move item {
+                ok(v) => { out.push(move v); },
+                err(e) => {
+                    if (first_err == null) {
+                        first_err = move e;
+                    }
+                },
+            }
+        }
+    }
+    if let err_val = move first_err {
+        return err(move err_val);
+    }
+    return ok(move out);
+}
+
+// -----------------------------------------------------------------------------
+// Pub/Sub
+// -----------------------------------------------------------------------------
+
+/// Event received from a `PubSub` subscription connection.
+pub enum PubSubEvent impl Eq {
+    /// Published message on an exact channel subscription.
+    message {
+        /// Channel name.
+        pub channel: String,
+        /// Raw binary message payload.
+        pub payload: ArrayList<u8>,
+    },
+    /// Published message matching a pattern subscription (`PSUBSCRIBE`).
+    pmessage {
+        /// Subscribed glob pattern.
+        pub pattern: String,
+        /// Channel name.
+        pub channel: String,
+        /// Raw binary message payload.
+        pub payload: ArrayList<u8>,
+    },
+    /// Subscription confirmation for `SUBSCRIBE`.
+    subscribed {
+        /// Channel name.
+        pub channel: String,
+        /// Total active subscriptions on this connection.
+        pub count: i64,
+    },
+    /// Unsubscription confirmation for `UNSUBSCRIBE`.
+    unsubscribed {
+        /// Channel name.
+        pub channel: String,
+        /// Remaining active subscriptions.
+        pub count: i64,
+    },
+    /// Pattern subscription confirmation for `PSUBSCRIBE`.
+    psubscribed {
+        /// Pattern string.
+        pub pattern: String,
+        /// Total active subscriptions.
+        pub count: i64,
+    },
+    /// Pattern unsubscription confirmation for `PUNSUBSCRIBE`.
+    punsubscribed {
+        /// Pattern string.
+        pub pattern: String,
+        /// Remaining active subscriptions.
+        pub count: i64,
+    },
+}
+
+/// Equality check for `PubSubEvent`.
+pub fn PubSubEvent.eq(self: &Self, other: &Self): bool {
+    return match self {
+        .message { channel: ac, payload: ap } => match other {
+            .message { channel: bc, payload: bp } => *ac == *bc && slice::eq<u8>(ap.as_slice(), bp.as_slice()),
+            _ => false,
+        },
+        .pmessage { pattern: apat, channel: ac, payload: ap } => match other {
+            .pmessage { pattern: bpat, channel: bc, payload: bp } => *apat == *bpat && *ac == *bc && slice::eq<u8>(ap.as_slice(), bp.as_slice()),
+            _ => false,
+        },
+        .subscribed { channel: ac, count: an } => match other {
+            .subscribed { channel: bc, count: bn } => *ac == *bc && *an == *bn,
+            _ => false,
+        },
+        .unsubscribed { channel: ac, count: an } => match other {
+            .unsubscribed { channel: bc, count: bn } => *ac == *bc && *an == *bn,
+            _ => false,
+        },
+        .psubscribed { pattern: ap, count: an } => match other {
+            .psubscribed { pattern: bp, count: bn } => *ap == *bp && *an == *bn,
+            _ => false,
+        },
+        .punsubscribed { pattern: ap, count: an } => match other {
+            .punsubscribed { pattern: bp, count: bn } => *ap == *bp && *an == *bn,
+            _ => false,
+        },
+    };
+}
+
+/// Delivered message returned by `PubSub.next_message()`.
+pub struct PubSubMessage impl Eq {
+    /// Pattern that matched when received via `PSUBSCRIBE`, or `null` for exact `SUBSCRIBE`.
+    pub pattern: String?;
+    /// Channel on which the message was published.
+    pub channel: String;
+    /// Binary-safe message payload bytes.
+    pub payload: ArrayList<u8>;
+}
+
+/// Returns the message payload as a UTF-8 `StringView` (or `null` if non-UTF-8).
+pub fn PubSubMessage.payload_str(self: &Self): StringView? {
+    match utf8::view(self.payload.as_slice()) {
+        ok(sv) => { return sv; },
+        err(_) => { return null; },
+    }
+}
+
+/// Equality check for `PubSubMessage`.
+pub fn PubSubMessage.eq(self: &Self, other: &Self): bool {
+    if (self.channel != other.channel || !slice::eq<u8>(self.payload.as_slice(), other.payload.as_slice())) {
+        return false;
+    }
+    if let a = &self.pattern {
+        if let b = &other.pattern {
+            return *a == *b;
+        }
+        return false;
+    }
+    return other.pattern == null;
+}
+
+/// Dedicated Redis Pub/Sub connection supporting RESP2 arrays and RESP3 `>` push frames.
+pub struct PubSub {
+    client: RedisClient;
+}
+
+/// Transitions an existing `RedisClient` into a dedicated `PubSub` handle.
+pub fn RedisClient.into_pubsub(self: Self): PubSub {
+    return PubSub { client: move self };
+}
+
+/// Connects directly as a `PubSub` subscriber.
+pub fn PubSub.connect(cfg: RedisConfig): PubSub fails RedisError {
+    let c = try RedisClient.connect(move cfg);
+    return ok((move c).into_pubsub());
+}
+
+/// Connects directly as a `PubSub` subscriber from a Redis URL.
+pub fn PubSub.connect_url<ref S: Text>(url_str: S): PubSub fails RedisError {
+    let c = try RedisClient.connect_url(url_str.view());
+    return ok((move c).into_pubsub());
+}
+
+fn PubSub.send_control(
+    self: &mut Self,
+    verb: StringView,
+    items: Slice<StringView>,
+    allow_empty: bool
+) fails RedisError {
+    if (items.len() == 0 && !allow_empty) {
+        return ok();
+    }
+    if (self.client.is_broken()) {
+        return err(RedisError.of(.closed));
+    }
+    var wire = ArrayList<u8>.with_capacity(64);
+    encode_cmd_head(1 + items.len(), &mut wire);
+    encode_cmd_arg(verb.bytes(), &mut wire);
+    var i: usize = 0;
+    while (i < items.len()) {
+        encode_cmd_arg(items[i].bytes(), &mut wire);
+        i += 1;
+    }
+
+    let op_ctx = Context.timeout(self.client.cfg.command_timeout);
+    try self.client.src.set_context(&op_ctx);
+    let res = self.client.src.write_all(wire.as_slice());
+    self.client.src.clear_context();
+    match move res {
+        ok() => { return ok(); },
+        err(e) => {
+            self.client.broken_flag = true;
+            return err(move e);
+        },
+    }
+}
+
+/// Sends `SUBSCRIBE channel1 ...`.
+pub fn PubSub.subscribe(self: &mut Self, channels: Slice<StringView>) fails RedisError {
+    return self.send_control("SUBSCRIBE", channels, false);
+}
+
+/// Sends `UNSUBSCRIBE [channel1 ...]` (0 arguments unsubscribes from all channels).
+pub fn PubSub.unsubscribe(self: &mut Self, channels: Slice<StringView>) fails RedisError {
+    return self.send_control("UNSUBSCRIBE", channels, true);
+}
+
+/// Sends `PSUBSCRIBE pattern1 ...`.
+pub fn PubSub.psubscribe(self: &mut Self, patterns: Slice<StringView>) fails RedisError {
+    return self.send_control("PSUBSCRIBE", patterns, false);
+}
+
+/// Sends `PUNSUBSCRIBE [pattern1 ...]` (0 arguments unsubscribes from all patterns).
+pub fn PubSub.punsubscribe(self: &mut Self, patterns: Slice<StringView>) fails RedisError {
+    return self.send_control("PUNSUBSCRIBE", patterns, true);
+}
+
+fn take_bytes_from_resp(val: RespValue): ArrayList<u8> fails RedisError {
+    return match move val {
+        .bulk_string { bytes } => ok(move bytes),
+        .simple_string { text } => {
+            var out = ArrayList<u8>.new();
+            out.extend_from_slice(text.view().bytes());
+            return ok(move out);
+        },
+        _ => err(RedisError.with_detail(.protocol, "expected string/bytes payload in PubSub frame")),
+    };
+}
+
+fn decode_pubsub_frame(val: RespValue): PubSubEvent fails RedisError {
+    var items = match move val {
+        .array { items } => move items,
+        .push { items } => move items,
+        .error { code, message } => { return err(RedisError.from_server(code.view(), message.view())); },
+        _ => { return err(RedisError.with_detail(.protocol, "unexpected frame type on PubSub stream")); },
+    };
+    if (items.is_empty()) {
+        return err(RedisError.with_detail(.protocol, "empty PubSub frame"));
+    }
+    let kind_s = if let s = try items[0].to_opt_string() { move s } else {
+        return err(RedisError.with_detail(.protocol, "null PubSub event kind"));
+    };
+    let kind = kind_s.view();
+
+    if (kind == "message") {
+        if (items.len() != 3) {
+            return err(RedisError.with_detail(.protocol, "PubSub message frame requires 3 elements"));
+        }
+        let ch = if let s = try items[1].to_opt_string() { move s } else { String.new() };
+        let payload = try take_bytes_from_resp(items.remove(2));
+        return ok(PubSubEvent.message { channel: move ch, payload: move payload });
+    }
+    if (kind == "pmessage") {
+        if (items.len() != 4) {
+            return err(RedisError.with_detail(.protocol, "PubSub pmessage frame requires 4 elements"));
+        }
+        let pat = if let s = try items[1].to_opt_string() { move s } else { String.new() };
+        let ch = if let s = try items[2].to_opt_string() { move s } else { String.new() };
+        let payload = try take_bytes_from_resp(items.remove(3));
+        return ok(PubSubEvent.pmessage { pattern: move pat, channel: move ch, payload: move payload });
+    }
+    if (kind == "subscribe" || kind == "unsubscribe" || kind == "psubscribe" || kind == "punsubscribe") {
+        if (items.len() != 3) {
+            return err(RedisError.with_detail(.protocol, "PubSub subscription ack requires 3 elements"));
+        }
+        let name = if let s = try items[1].to_opt_string() { move s } else { String.new() };
+        let cnt = if let n = items[2].as_i64() { n } else { 0 };
+        if (kind == "subscribe") {
+            return ok(PubSubEvent.subscribed { channel: move name, count: cnt });
+        }
+        if (kind == "unsubscribe") {
+            return ok(PubSubEvent.unsubscribed { channel: move name, count: cnt });
+        }
+        if (kind == "psubscribe") {
+            return ok(PubSubEvent.psubscribed { pattern: move name, count: cnt });
+        }
+        return ok(PubSubEvent.punsubscribed { pattern: move name, count: cnt });
+    }
+    return err(RedisError.with_detail(.protocol, "unknown PubSub event kind"));
+}
+
+/// Reads the next `PubSubEvent` (subscription ack or message) using `Context.none()`.
+pub fn PubSub.next_event(self: &mut Self): PubSubEvent fails RedisError {
+    return self.next_event_with_context(&Context.none());
+}
+
+/// Reads the next `PubSubEvent` under cooperative cancellation/deadline `ctx`.
+pub fn PubSub.next_event_with_context(self: &mut Self, ctx: &Context): PubSubEvent fails RedisError {
+    if (self.client.is_broken()) {
+        return err(RedisError.of(.closed));
+    }
+    try check_ctx(ctx);
+    try self.client.src.set_context(ctx);
+    let read_res = self.client.reader.read_value(&mut self.client.src);
+    self.client.src.clear_context();
+    match move read_res {
+        ok(v) => {
+            return decode_pubsub_frame(move v);
+        },
+        err(e) => {
+            // Only preserve the stream on a clean boundary `timed_out` (SO_RCVTIMEO);
+            // `CancelSource` aborts/shuts down the underlying socket via `stream_abort_hook`,
+            // and mid-frame timeouts lose framing state.
+            let clean_boundary_timeout =
+                e.kind == .timed_out && !self.client.reader.is_mid_frame();
+            if (!clean_boundary_timeout) {
+                self.client.broken_flag = true;
+            }
+            return err(move e);
+        },
+    }
+}
+
+/// Reads the next published message (automatically skipping subscribe/unsubscribe confirmations).
+pub fn PubSub.next_message(self: &mut Self): PubSubMessage fails RedisError {
+    return self.next_message_with_context(&Context.none());
+}
+
+/// Reads the next published message under `ctx` (skipping subscribe/unsubscribe confirmations).
+pub fn PubSub.next_message_with_context(self: &mut Self, ctx: &Context): PubSubMessage fails RedisError {
+    while (true) {
+        let ev = try self.next_event_with_context(ctx);
+        match move ev {
+            .message { channel, payload } => {
+                return ok(PubSubMessage {
+                    pattern: null,
+                    channel: move channel,
+                    payload: move payload,
+                });
+            },
+            .pmessage { pattern, channel, payload } => {
+                return ok(PubSubMessage {
+                    pattern: move pattern,
+                    channel: move channel,
+                    payload: move payload,
+                });
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Closes the Pub/Sub connection.
+pub fn PubSub.close(self: &mut Self) {
+    self.client.close();
+}

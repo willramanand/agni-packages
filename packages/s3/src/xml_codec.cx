@@ -1,0 +1,518 @@
+/// XML request builders and response parsers for S3 REST API payloads.
+module xml_codec;
+
+import error::S3Error;
+import error::S3ErrorKind;
+import error::parse_s3_error;
+import std::collection::array_list::ArrayList;
+import std::http::types::Headers;
+import std::io::buffered::ByteWriter;
+import std::string::String;
+import std::string::StringView;
+import std::xml::document as xdoc;
+import std::xml::error as xml_error;
+import std::xml::writer::writer_to;
+import types::BucketInfo;
+import types::CompleteMultipartUploadOutput;
+import types::CompletedPart;
+import types::CopyObjectOutput;
+import types::CreateMultipartUploadOutput;
+import types::DeleteObjectEntry;
+import types::DeleteObjectError;
+import types::DeleteObjectsOutput;
+import types::DeletedObject;
+import types::ListBucketsOutput;
+import types::ListObjectsV2Output;
+import types::ObjectSummary;
+
+fn push_u64_dec(out: &mut String, value: u64) {
+    if (value == 0) {
+        out.push_byte(b'0');
+        return;
+    }
+    var tmp: u8[24] = [0; 24];
+    var n: usize = 0;
+    var v = value;
+    while (v > 0) {
+        tmp[n] = ((v % 10) as u8) + b'0';
+        v = v / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push_byte(tmp[n]);
+    }
+}
+
+const U64_MAX: u64 = 18446744073709551615;
+const U32_MAX_U64: u64 = 4294967295;
+const U32_MAX: u32 = 4294967295;
+
+fn parse_u64_str(s: StringView): u64 {
+    let raw = s.trim().bytes();
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < raw.len()) {
+        let b = raw[i];
+        if (b < b'0' || b > b'9') {
+            return acc;
+        }
+        let d = (b - b'0') as u64;
+        if (acc > (U64_MAX - d) / 10) {
+            return U64_MAX;
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    return acc;
+}
+
+fn parse_u32_str(s: StringView): u32 {
+    let v = parse_u64_str(s);
+    if (v > U32_MAX_U64) {
+        return U32_MAX;
+    }
+    return v as u32;
+}
+
+fn child_text(parent: xdoc::Element, tag: StringView): String {
+    if let el = parent.first_element(tag) {
+        match el.text() {
+            ok(s) => {
+                return move s;
+            },
+            err(_) => {
+                return String.new();
+            },
+        }
+    }
+    return String.new();
+}
+
+fn child_text_opt(parent: xdoc::Element, tag: StringView): String? {
+    if let el = parent.first_element(tag) {
+        match el.text() {
+            ok(s) => {
+                if (!s.is_empty()) {
+                    return move s;
+                }
+                return null;
+            },
+            err(_) => {
+                return null;
+            },
+        }
+    }
+    return null;
+}
+
+/// Parses S3 `ListAllMyBucketsResult` XML into `ListBucketsOutput`.
+pub fn parse_list_buckets(body: Slice<u8>): ListBucketsOutput fails S3Error {
+    let xml_opts = xml_error::Options.default();
+    let doc = match xdoc::parse_bytes(body, &xml_opts) {
+        ok(d) => move d,
+        err(e) => { return err(S3Error.from_xml(move e)); },
+    };
+    let root = doc.root();
+    if (root.name() != "ListAllMyBucketsResult") {
+        return err(
+            S3Error.with_detail(.xml_error, "expected <ListAllMyBucketsResult> root element")
+        );
+    }
+    var owner_id = String.new();
+    var owner_name = String.new();
+    if let owner_el = root.first_element("Owner") {
+        owner_id = child_text(owner_el, "ID");
+        owner_name = child_text(owner_el, "DisplayName");
+    }
+    var buckets = ArrayList<BucketInfo>.new();
+    if let buckets_el = root.first_element("Buckets") {
+        for (b_el in buckets_el.elements("Bucket")) {
+            buckets.push(
+                BucketInfo {
+                    name: child_text(b_el, "Name"),
+                    creation_date: child_text(b_el, "CreationDate"),
+                }
+            );
+        }
+    }
+    return ok(
+        ListBucketsOutput {
+            owner_id: move owner_id,
+            owner_display_name: move owner_name,
+            buckets: move buckets,
+        }
+    );
+}
+
+/// Parses S3 `ListBucketResult` (`ListObjectsV2`) XML into `ListObjectsV2Output`.
+pub fn parse_list_objects_v2(body: Slice<u8>): ListObjectsV2Output fails S3Error {
+    let xml_opts = xml_error::Options.default();
+    let doc = match xdoc::parse_bytes(body, &xml_opts) {
+        ok(d) => move d,
+        err(e) => { return err(S3Error.from_xml(move e)); },
+    };
+    let root = doc.root();
+    if (root.name() != "ListBucketResult") {
+        return err(
+            S3Error.with_detail(.xml_error, "expected <ListBucketResult> root element")
+        );
+    }
+    let name = child_text(root, "Name");
+    let prefix = child_text(root, "Prefix");
+    let delimiter = child_text(root, "Delimiter");
+    let max_keys = parse_u32_str(child_text(root, "MaxKeys").view());
+    let key_count = parse_u32_str(child_text(root, "KeyCount").view());
+    let trunc_s = child_text(root, "IsTruncated");
+    let is_truncated = trunc_s.view().trim().eq_ignore_ascii_case("true");
+    let cont_tok = child_text_opt(root, "ContinuationToken");
+    let next_tok = child_text_opt(root, "NextContinuationToken");
+
+    var contents = ArrayList<ObjectSummary>.new();
+    for (item in root.elements("Contents")) {
+        contents.push(
+            ObjectSummary {
+                key: child_text(item, "Key"),
+                last_modified: child_text(item, "LastModified"),
+                etag: child_text(item, "ETag"),
+                size: parse_u64_str(child_text(item, "Size").view()),
+                storage_class: child_text(item, "StorageClass"),
+            }
+        );
+    }
+
+    var common_prefixes = ArrayList<String>.new();
+    for (cp in root.elements("CommonPrefixes")) {
+        let p = child_text(cp, "Prefix");
+        if (!p.is_empty()) {
+            common_prefixes.push(move p);
+        }
+    }
+
+    return ok(
+        ListObjectsV2Output {
+            name: move name,
+            prefix: move prefix,
+            delimiter: move delimiter,
+            max_keys: max_keys,
+            is_truncated: is_truncated,
+            key_count: key_count,
+            continuation_token: move cont_tok,
+            next_continuation_token: move next_tok,
+            contents: move contents,
+            common_prefixes: move common_prefixes,
+        }
+    );
+}
+
+/// Serializes `<CreateBucketConfiguration><LocationConstraint>...</LocationConstraint></CreateBucketConfiguration>`.
+pub fn encode_create_bucket_configuration(region: StringView): String fails S3Error {
+    var sink = ByteWriter.new();
+    {
+        var w = writer_to(&mut sink);
+        match w.start_element("CreateBucketConfiguration") {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        match w.attr("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/") {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        match w.start_element("LocationConstraint") {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        match w.write_text_view(region) {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        match w.end_element() {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        match w.end_element() {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        match w.finish() {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+    }
+    match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => {
+            return ok(move s);
+        },
+        err(_) => {
+            return err(S3Error.with_detail(.xml_error, "non-UTF-8 XML output"));
+        },
+    }
+}
+
+/// Parses S3 `CopyObjectResult` XML (or HTTP 200 `<Error>` XML) into `CopyObjectOutput`.
+pub fn parse_copy_object(body: Slice<u8>): CopyObjectOutput fails S3Error {
+    let xml_opts = xml_error::Options.default();
+    let doc = match xdoc::parse_bytes(body, &xml_opts) {
+        ok(d) => move d,
+        err(e) => { return err(S3Error.from_xml(move e)); },
+    };
+    let root = doc.root();
+    if (root.name() == "Error") {
+        return err(parse_s3_error(500, &Headers.new(), body));
+    }
+    if (root.name() != "CopyObjectResult") {
+        return err(
+            S3Error.with_detail(.xml_error, "expected <CopyObjectResult> root element")
+        );
+    }
+    return ok(
+        CopyObjectOutput {
+            etag: child_text(root, "ETag"),
+            last_modified: child_text_opt(root, "LastModified"),
+        }
+    );
+}
+
+/// Serializes an S3 `Delete` XML request payload for `delete_objects`.
+pub fn encode_delete_objects(
+    entries: Slice<DeleteObjectEntry>,
+    quiet: bool
+): String fails S3Error {
+    var sink = ByteWriter.new();
+    {
+        var w = writer_to(&mut sink);
+        match w.start_element("Delete") {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        if (quiet) {
+            match w.start_element("Quiet") {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.write_text("true") {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.end_element() {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+        }
+        var i: usize = 0;
+        while (i < entries.len()) {
+            match w.start_element("Object") {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.start_element("Key") {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.write_text_view(entries[i].key.view()) {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.end_element() {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            if let vid = &entries[i].version_id {
+                match w.start_element("VersionId") {
+                    ok() => {},
+                    err(e) => { return err(S3Error.from_xml(move e)); },
+                }
+                match w.write_text_view(vid.view()) {
+                    ok() => {},
+                    err(e) => { return err(S3Error.from_xml(move e)); },
+                }
+                match w.end_element() {
+                    ok() => {},
+                    err(e) => { return err(S3Error.from_xml(move e)); },
+                }
+            }
+            match w.end_element() {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            i += 1;
+        }
+        match w.end_element() {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        match w.finish() {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+    }
+    match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => {
+            return ok(move s);
+        },
+        err(_) => {
+            return err(S3Error.with_detail(.xml_error, "non-UTF-8 XML output"));
+        },
+    }
+}
+
+/// Parses S3 `DeleteResult` XML into `DeleteObjectsOutput`.
+pub fn parse_delete_objects(body: Slice<u8>): DeleteObjectsOutput fails S3Error {
+    let xml_opts = xml_error::Options.default();
+    let doc = match xdoc::parse_bytes(body, &xml_opts) {
+        ok(d) => move d,
+        err(e) => { return err(S3Error.from_xml(move e)); },
+    };
+    let root = doc.root();
+    if (root.name() != "DeleteResult") {
+        return err(
+            S3Error.with_detail(.xml_error, "expected <DeleteResult> root element")
+        );
+    }
+    var deleted = ArrayList<DeletedObject>.new();
+    for (del_el in root.elements("Deleted")) {
+        deleted.push(
+            DeletedObject {
+                key: child_text(del_el, "Key"),
+                version_id: child_text_opt(del_el, "VersionId"),
+            }
+        );
+    }
+    var errors = ArrayList<DeleteObjectError>.new();
+    for (err_el in root.elements("Error")) {
+        errors.push(
+            DeleteObjectError {
+                key: child_text(err_el, "Key"),
+                code: child_text(err_el, "Code"),
+                message: child_text(err_el, "Message"),
+            }
+        );
+    }
+    return ok(DeleteObjectsOutput { deleted: move deleted, errors: move errors });
+}
+
+/// Parses S3 `InitiateMultipartUploadResult` XML into `CreateMultipartUploadOutput`.
+pub fn parse_create_multipart_upload(
+    body: Slice<u8>
+): CreateMultipartUploadOutput fails S3Error {
+    let xml_opts = xml_error::Options.default();
+    let doc = match xdoc::parse_bytes(body, &xml_opts) {
+        ok(d) => move d,
+        err(e) => { return err(S3Error.from_xml(move e)); },
+    };
+    let root = doc.root();
+    if (root.name() != "InitiateMultipartUploadResult") {
+        return err(
+            S3Error.with_detail(
+                .xml_error,
+                "expected <InitiateMultipartUploadResult> root element"
+            )
+        );
+    }
+    return ok(
+        CreateMultipartUploadOutput {
+            bucket: child_text(root, "Bucket"),
+            key: child_text(root, "Key"),
+            upload_id: child_text(root, "UploadId"),
+        }
+    );
+}
+
+/// Serializes an S3 `CompleteMultipartUpload` XML request payload.
+pub fn encode_complete_multipart_upload(
+    parts: Slice<CompletedPart>
+): String fails S3Error {
+    var sink = ByteWriter.new();
+    {
+        var w = writer_to(&mut sink);
+        match w.start_element("CompleteMultipartUpload") {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        var i: usize = 0;
+        while (i < parts.len()) {
+            var pn = String.new();
+            push_u64_dec(&mut pn, parts[i].part_number as u64);
+            match w.start_element("Part") {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.start_element("PartNumber") {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.write_text_view(pn.view()) {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.end_element() {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.start_element("ETag") {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.write_text_view(parts[i].etag.view()) {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.end_element() {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            match w.end_element() {
+                ok() => {},
+                err(e) => { return err(S3Error.from_xml(move e)); },
+            }
+            i += 1;
+        }
+        match w.end_element() {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+        match w.finish() {
+            ok() => {},
+            err(e) => { return err(S3Error.from_xml(move e)); },
+        }
+    }
+    match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => {
+            return ok(move s);
+        },
+        err(_) => {
+            return err(S3Error.with_detail(.xml_error, "non-UTF-8 XML output"));
+        },
+    }
+}
+
+/// Parses S3 `CompleteMultipartUploadResult` XML (or HTTP 200 `<Error>` XML) into `CompleteMultipartUploadOutput`.
+pub fn parse_complete_multipart_upload(
+    body: Slice<u8>
+): CompleteMultipartUploadOutput fails S3Error {
+    let xml_opts = xml_error::Options.default();
+    let doc = match xdoc::parse_bytes(body, &xml_opts) {
+        ok(d) => move d,
+        err(e) => { return err(S3Error.from_xml(move e)); },
+    };
+    let root = doc.root();
+    if (root.name() == "Error") {
+        return err(parse_s3_error(500, &Headers.new(), body));
+    }
+    if (root.name() != "CompleteMultipartUploadResult") {
+        return err(
+            S3Error.with_detail(
+                .xml_error,
+                "expected <CompleteMultipartUploadResult> root element"
+            )
+        );
+    }
+    return ok(
+        CompleteMultipartUploadOutput {
+            location: child_text(root, "Location"),
+            bucket: child_text(root, "Bucket"),
+            key: child_text(root, "Key"),
+            etag: child_text(root, "ETag"),
+        }
+    );
+}
