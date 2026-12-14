@@ -6,6 +6,7 @@ import error::SeamErrorKind;
 import std::collection::ArrayList;
 import std::env;
 import std::fs;
+import std::io::stream::Read;
 import std::io::stream::Write;
 import std::memory;
 import std::path::Path;
@@ -16,6 +17,8 @@ import std::process::find_program;
 import std::string::String;
 import std::string::StringView;
 import std::string::ascii;
+import std::thread;
+import std::time::Duration;
 
 @target::os("windows")
 import std::dylib::Library;
@@ -353,17 +356,18 @@ fn parse_colorfgbg_is_dark(val: StringView): bool? {
     return (bg >= 0 && bg <= 6) || bg == 8;
 }
 
-/// Evaluates Linux dark-mode preference from `GTK_THEME`, `COLORFGBG`, and portal/override env values.
-pub fn detect_linux_dark_mode_from_env(
+/// Evaluates Linux dark-mode preference from `GTK_THEME`, `COLORFGBG`, and GNOME `gsettings` scheme,
+/// returning `null` when inconclusive (e.g. `'default'` or plain theme name without `:dark`/`:light`).
+pub fn try_detect_linux_dark_mode_from_env(
     gtk_theme: StringView?,
     colorfgbg: StringView?,
-    portal_pref: StringView?,
-): bool {
-    if let p = portal_pref {
-        if (sv_contains_ci(p, "prefer-dark") || sv_contains_ci(p, "dark")) {
+    gsettings_scheme: StringView?,
+): bool? {
+    if let p = gsettings_scheme {
+        if (sv_contains_ci(p, "prefer-dark")) {
             return true;
         }
-        if (sv_contains_ci(p, "prefer-light") || sv_contains_ci(p, "light")) {
+        if (sv_contains_ci(p, "prefer-light")) {
             return false;
         }
     }
@@ -380,6 +384,18 @@ pub fn detect_linux_dark_mode_from_env(
             return dark;
         }
     }
+    return null;
+}
+
+/// Evaluates Linux dark-mode preference from `GTK_THEME`, `COLORFGBG`, and GNOME `gsettings` scheme.
+pub fn detect_linux_dark_mode_from_env(
+    gtk_theme: StringView?,
+    colorfgbg: StringView?,
+    gsettings_scheme: StringView?,
+): bool {
+    if let v = try_detect_linux_dark_mode_from_env(gtk_theme, colorfgbg, gsettings_scheme) {
+        return v;
+    }
     return false;
 }
 
@@ -389,24 +405,26 @@ pub fn detect_system_dark_mode(): bool {
     return query_os_preferences().dark_mode;
 }
 
-/// Detects whether the current OS session prefers dark mode via Linux env & GTK settings.
+/// Detects whether the current OS session prefers dark mode via GNOME `gsettings`,
+/// `GTK_THEME`, `COLORFGBG`, and `gtk-3.0/settings.ini`.
 @target::os("linux")
 pub fn detect_system_dark_mode(): bool {
-    let portal = env_var_nonempty("ADW_DEBUG_COLOR_SCHEME");
-    let xdg_pref = env_var_nonempty("XDG_THEME_PREFERENCE");
+    var gsettings_scheme: String? = null;
+    let gs = find_program_opt("gsettings");
+    if let p = move gs {
+        let args: StringView[3] = ["get", "org.gnome.desktop.interface", "color-scheme"];
+        gsettings_scheme = read_cmd_bounded(&p, &args[..], 1024);
+    }
+
     let gtk_theme = env_var_nonempty("GTK_THEME");
     let colorfgbg = env_var_nonempty("COLORFGBG");
 
-    var p_view: StringView? = non_empty_view(&portal);
-    if (p_view == null) {
-        p_view = non_empty_view(&xdg_pref);
-    }
-    if (p_view != null || gtk_theme != null || colorfgbg != null) {
-        return detect_linux_dark_mode_from_env(
-            non_empty_view(&gtk_theme),
-            non_empty_view(&colorfgbg),
-            p_view,
-        );
+    if let dark = try_detect_linux_dark_mode_from_env(
+        non_empty_view(&gtk_theme),
+        non_empty_view(&colorfgbg),
+        non_empty_view(&gsettings_scheme),
+    ) {
+        return dark;
     }
 
     // Fallback: inspect `$XDG_CONFIG_HOME/gtk-3.0/settings.ini` or `$HOME/.config/gtk-3.0/settings.ini`.
@@ -607,6 +625,23 @@ type FnGlobalUnlock = extern C fn(void*?): i32;
 @target::os("windows")
 type FnGlobalSize = extern C fn(void*?): usize;
 
+@target::os("windows")
+unsafe fn win32_open_clipboard_retry(f_open: FnOpenClipboard, hwnd: void*?): bool {
+    for (var attempt: usize = 0; attempt < 10; attempt += 1) {
+        var opened = false;
+        unsafe {
+            opened = f_open(hwnd) != 0;
+        }
+        if (opened) {
+            return true;
+        }
+        if (attempt + 1 < 10) {
+            thread::sleep(Duration.from_millis(10));
+        }
+    }
+    return false;
+}
+
 /// Reads UTF-8 text from the Windows clipboard (`CF_UNICODETEXT`).
 @target::os("windows")
 pub fn os_clipboard_get(): String? fails SeamError {
@@ -640,8 +675,8 @@ pub fn os_clipboard_get(): String? fails SeamError {
         if let f_unlock = gunlock {
         if let f_size = gsize {
             unsafe {
-                if (f_open(null) == 0) {
-                    return err(SeamError.new(.clipboard_failed, "OpenClipboard failed"));
+                if (!win32_open_clipboard_retry(f_open, null)) {
+                    return err(SeamError.new(.clipboard_failed, "OpenClipboard failed after retries"));
                 }
                 var out: String? = null;
                 if let hmem = f_get(CF_UNICODETEXT) {
@@ -683,9 +718,9 @@ pub fn os_clipboard_get(): String? fails SeamError {
     return err(SeamError.new(.clipboard_failed, "failed to load user32.dll"));
 }
 
-/// Writes UTF-8 text to the Windows clipboard (`CF_UNICODETEXT`).
+/// Writes UTF-8 text to the Windows clipboard (`CF_UNICODETEXT`), optionally owned by `hwnd`.
 @target::os("windows")
-pub fn os_clipboard_set(text: StringView) fails SeamError {
+pub fn os_clipboard_set_with_hwnd(hwnd: void*?, text: StringView) fails SeamError {
     var u32_opt: Library? = null;
     var k32_opt: Library? = null;
     unsafe {
@@ -727,8 +762,8 @@ pub fn os_clipboard_set(text: StringView) fails SeamError {
         if let f_lock = glock {
         if let f_unlock = gunlock {
             unsafe {
-                if (f_open(null) == 0) {
-                    return err(SeamError.new(.clipboard_failed, "OpenClipboard failed"));
+                if (!win32_open_clipboard_retry(f_open, hwnd)) {
+                    return err(SeamError.new(.clipboard_failed, "OpenClipboard failed after retries"));
                 }
                 if (f_empty() == 0) {
                     discard f_close();
@@ -763,22 +798,73 @@ pub fn os_clipboard_set(text: StringView) fails SeamError {
     return err(SeamError.new(.clipboard_failed, "failed to load user32.dll"));
 }
 
+/// Writes UTF-8 text to the Windows clipboard (`CF_UNICODETEXT`).
+@target::os("windows")
+pub fn os_clipboard_set(text: StringView) fails SeamError {
+    return os_clipboard_set_with_hwnd(null, text);
+}
+
 @target::os("linux")
-fn try_clipboard_read_cmd(prog: &Path, args: Slice<StringView>): String? {
+const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+
+@target::os("linux")
+fn read_cmd_bounded(prog: &Path, args: Slice<StringView>, max_bytes: usize): String? {
     var cmd = Command.new(prog);
     for (var i: usize = 0; i < args.len(); i += 1) {
         let next_cmd = (move cmd).arg(args[i]);
         cmd = move next_cmd;
     }
-    match cmd.output() {
-        ok(out) => {
-            if (out.status.success()) {
-                return String.from_utf8_lossy(out.stdout.as_slice());
+    let piped_cmd = (move cmd).stdin(.null_io).stdout(.piped).stderr(.null_io);
+    match piped_cmd.start() {
+        ok(child_val) => {
+            var child = move child_val;
+            var out = ArrayList<u8>.new();
+            var overflow = false;
+            var read_err = false;
+            if let stdout_val = child.take_stdout() {
+                var stdout = move stdout_val;
+                var chunk: u8[4096] = [0; 4096];
+                while (true) {
+                    match stdout.read(&mut chunk[..]) {
+                        ok(n) => {
+                            if (n == 0) {
+                                break;
+                            }
+                            if (out.len() + n > max_bytes) {
+                                overflow = true;
+                                break;
+                            }
+                            out.extend_from_slice(&chunk[0..n]);
+                        },
+                        err(_) => {
+                            read_err = true;
+                            break;
+                        },
+                    };
+                }
             }
+            if (overflow) {
+                discard child.kill();
+                discard child.wait();
+                return null;
+            }
+            match child.wait() {
+                ok(st) => {
+                    if (!read_err && st.success()) {
+                        return String.from_utf8_lossy(out.as_slice());
+                    }
+                },
+                err(_) => {},
+            };
         },
         err(_) => {},
     };
     return null;
+}
+
+@target::os("linux")
+fn try_clipboard_read_cmd(prog: &Path, args: Slice<StringView>): String? {
+    return read_cmd_bounded(prog, args, MAX_CLIPBOARD_BYTES);
 }
 
 @target::os("linux")

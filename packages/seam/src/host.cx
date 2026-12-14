@@ -4,6 +4,7 @@ module host;
 import error::SeamError;
 import error::SeamErrorKind;
 import platform::PlatformServices;
+import platform::sanitize_app_id;
 import std::collection::ArrayList;
 import std::diag::Counter;
 import std::diag::Histogram;
@@ -18,6 +19,7 @@ import theme::SeamTheme;
 import theme::ThemeMode;
 import veyl::A11ySnapshot;
 import veyl::AvailableSpace;
+import veyl::DesktopHostError;
 import veyl::EmbeddedHost;
 import veyl::FontId;
 import veyl::GlyphAtlas;
@@ -30,6 +32,7 @@ import veyl::NodeStore;
 import veyl::ParagraphReq;
 import veyl::RenderFrameResult;
 import veyl::RendererConfig;
+import veyl::SceneHost;
 import veyl::ShapedParagraph;
 import veyl::TextBackend;
 import veyl::TextSyncSink;
@@ -47,6 +50,7 @@ import rhift::Backend;
 import rhift::CLEAR_COLOR_UNSPECIFIED;
 import rhift::DebugLevel;
 import rhift::Format;
+import rhift::GpuError;
 import rhift::Instance;
 import rhift::InstanceDesc;
 import rhift::LoadOp;
@@ -62,6 +66,8 @@ import rhift::Vulkan;
 @target::os("windows")
 import rhift::D3d12;
 @target::os("windows")
+import std::dylib::Library;
+@target::os("windows")
 import veyl::DwmBackdrop;
 @target::os("windows")
 import veyl::Win32DesktopHost;
@@ -73,11 +79,100 @@ import veyl::set_window_dark_mode;
 @target::os("linux")
 import rhift::AlphaMode;
 @target::os("linux")
+import std::dylib::Library;
+@target::os("linux")
 import veyl::LinuxDesktopHost;
+@target::os("linux")
+import veyl::LinuxWindow;
 @target::os("linux")
 import veyl::LinuxWindowBackend;
 @target::os("linux")
 import veyl::SurfaceRole;
+
+// ============================================================================
+// Error Formatting Helpers (preserving real DesktopHostError & GpuError details)
+// ============================================================================
+
+fn append_u64_dec(out: &mut String, val: u64) {
+    if (val == 0) {
+        out.push('0');
+        return;
+    }
+    var buf: u8[24] = [0; 24];
+    var len: usize = 0;
+    var v = val;
+    while (v > 0) {
+        buf[len] = b'0' + ((v % 10) as u8);
+        v = v / 10;
+        len += 1;
+    }
+    while (len > 0) {
+        len -= 1;
+        out.push_byte(buf[len]);
+    }
+}
+
+fn append_i32_dec(out: &mut String, val: i32) {
+    if (val < 0) {
+        out.push('-');
+        let mag = (-(val as i64)) as u64;
+        append_u64_dec(out, mag);
+        return;
+    }
+    append_u64_dec(out, val as u64);
+}
+
+fn gpu_error_detail(e: GpuError): String {
+    return match e {
+        .device_lost { reason: _ } => String.from("gpu device lost"),
+        .out_of_memory { kind: _ } => String.from("gpu out of memory"),
+        .unsupported { feature: _ } => String.from("unsupported gpu feature"),
+        .invalid { what: _ } => String.from("invalid gpu operation"),
+        .surface_lost => String.from("swapchain surface lost"),
+        .timeout => String.from("gpu wait timeout"),
+        .library_unavailable => String.from("graphics driver/library unavailable"),
+        .validation_unavailable => String.from("gpu validation layer unavailable"),
+        .validation_messages { count } => {
+            var s = String.from("gpu validation messages: ");
+            append_u64_dec(&mut s, count);
+            return move s;
+        },
+        .no_suitable_adapter => String.from("no suitable GPU adapter found"),
+        .alloc { cause: _ } => String.from("gpu host allocation failed"),
+        .native { cause } => {
+            var s = String.from("native gpu error (backend=");
+            append_u64_dec(&mut s, cause.backend as u64);
+            s.push_str(", code=");
+            append_i32_dec(&mut s, cause.code);
+            s.push_str(", site=");
+            append_u64_dec(&mut s, cause.site as u64);
+            s.push(')');
+            return move s;
+        },
+    };
+}
+
+fn desktop_host_err_to_seam(prefix: StringView, e: DesktopHostError): SeamError {
+    var msg = String.from(prefix);
+    msg.push_str(": ");
+    match move e {
+        .window_failed => { msg.push_str("native window creation failed"); },
+        .text_failed => { msg.push_str("platform text backend initialization failed"); },
+        .a11y_failed => { msg.push_str("platform accessibility bridge failed"); },
+        .swapchain_failed => { msg.push_str("swapchain creation failed"); },
+        .gpu_failed { cause } => {
+            msg.push_str(gpu_error_detail(cause).view());
+        },
+    };
+    return SeamError.host_init(msg.view());
+}
+
+fn gpu_err_to_seam(kind: SeamErrorKind, prefix: StringView, e: GpuError): SeamError {
+    var msg = String.from(prefix);
+    msg.push_str(": ");
+    msg.push_str(gpu_error_detail(e).view());
+    return SeamError.new(kind, msg.view());
+}
 
 // ============================================================================
 // Headless Text Shaping & Layout Bridge (`MockTextBackend`)
@@ -311,59 +406,287 @@ fn make_renderer_config(cfg: &WindowConfig): RendererConfig {
     } else {
         rc.debug = DebugLevel.off;
     }
-    rc.waitable_swapchain = cfg.vsync;
+    // Note: `veyl::SwapchainSurface` presents with `PresentMode.fifo` (vsync) by default;
+    // keep `waitable_swapchain` independent of `cfg.vsync`.
     return move rc;
 }
 
 // ============================================================================
-// SeamHost — Headless & Embedded UI Host (`veyl::EmbeddedHost<rhift::Null>`)
+// Platform Native Window Helpers (Win32 attributes & Linux XCB/Wayland show/title)
 // ============================================================================
 
-/// Unified Seam UI host backed by `veyl::EmbeddedHost<rhift::Null>` for deterministic
-/// headless/CI execution, UIX mounting, hot reload, theming, input dispatch, and a11y inspection.
-pub struct SeamHost {
-    inst: Instance<Null>;
+@target::os("windows")
+const GWL_STYLE_IDX: i32 = -16;
+@target::os("windows")
+const WS_MAXIMIZEBOX_FLAG: isize = 0x0001_0000;
+@target::os("windows")
+const WS_THICKFRAME_FLAG: isize = 0x0004_0000;
+@target::os("windows")
+const SWP_NOSIZE_FLAG: u32 = 0x0001;
+@target::os("windows")
+const SWP_NOMOVE_FLAG: u32 = 0x0002;
+@target::os("windows")
+const SWP_NOZORDER_FLAG: u32 = 0x0004;
+@target::os("windows")
+const SWP_FRAMECHANGED_FLAG: u32 = 0x0020;
+@target::os("windows")
+const SW_MAXIMIZE_CMD: i32 = 3;
+
+@target::os("windows")
+type FnGetWindowLongPtrW = extern C fn(void*, i32): isize;
+@target::os("windows")
+type FnSetWindowLongPtrW = extern C fn(void*, i32, isize): isize;
+@target::os("windows")
+type FnSetWindowPos = extern C fn(void*, void*?, i32, i32, i32, i32, u32): i32;
+@target::os("windows")
+type FnShowWindow = extern C fn(void*, i32): i32;
+
+@target::os("windows")
+fn to_dwm_backdrop(b: BackdropStyle): DwmBackdrop {
+    return match b {
+        .none => .none,
+        .mica => .mica,
+        .acrylic => .acrylic,
+        .tabbed => .mica_alt,
+    };
+}
+
+@target::os("windows")
+fn apply_win32_window_config(hwnd: void*, config: &WindowConfig, theme_dark: bool) {
+    if (config.dark_titlebar) {
+        discard set_window_dark_mode(hwnd, theme_dark);
+    }
+    if (!(config.backdrop == .none)) {
+        discard set_window_backdrop(hwnd, to_dwm_backdrop(config.backdrop));
+    }
+    if (!config.resizable) {
+        var u32_opt: Library? = null;
+        unsafe {
+            match Library.open("user32.dll") { ok(l) => { u32_opt = move l; }, err(_) => {}, };
+        }
+        if let lib = move u32_opt {
+            var get_long: FnGetWindowLongPtrW? = null;
+            var set_long: FnSetWindowLongPtrW? = null;
+            var set_pos: FnSetWindowPos? = null;
+            unsafe {
+                match lib.symbol<FnGetWindowLongPtrW>("GetWindowLongPtrW") { ok(s) => { get_long = s.get(); }, err(_) => {}, };
+                match lib.symbol<FnSetWindowLongPtrW>("SetWindowLongPtrW") { ok(s) => { set_long = s.get(); }, err(_) => {}, };
+                match lib.symbol<FnSetWindowPos>("SetWindowPos") { ok(s) => { set_pos = s.get(); }, err(_) => {}, };
+            }
+            if let f_get = get_long {
+            if let f_set = set_long {
+            if let f_pos = set_pos {
+                unsafe {
+                    let cur = f_get(hwnd, GWL_STYLE_IDX);
+                    let next = cur & ~(WS_THICKFRAME_FLAG | WS_MAXIMIZEBOX_FLAG);
+                    discard f_set(hwnd, GWL_STYLE_IDX, next);
+                    discard f_pos(
+                        hwnd,
+                        null,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE_FLAG | SWP_NOSIZE_FLAG | SWP_NOZORDER_FLAG | SWP_FRAMECHANGED_FLAG,
+                    );
+                }
+            } } }
+        }
+    }
+}
+
+@target::os("windows")
+fn show_win32_window(hwnd: void*, maximized: bool) {
+    if (!maximized) {
+        return;
+    }
+    var u32_opt: Library? = null;
+    unsafe {
+        match Library.open("user32.dll") { ok(l) => { u32_opt = move l; }, err(_) => {}, };
+    }
+    if let lib = move u32_opt {
+        var sw_opt: FnShowWindow? = null;
+        unsafe {
+            match lib.symbol<FnShowWindow>("ShowWindow") { ok(s) => { sw_opt = s.get(); }, err(_) => {}, };
+        }
+        if let f_sw = sw_opt {
+            unsafe { discard f_sw(hwnd, SW_MAXIMIZE_CMD); }
+        }
+    }
+}
+
+@target::os("linux")
+type FnXcbMapWindow = extern C fn(void*, u32): u32;
+@target::os("linux")
+type FnXcbFlush = extern C fn(void*): i32;
+@target::os("linux")
+type FnXcbChangeProperty = extern C fn(void*, u8, u32, u32, u32, u8, u32, const void*): u32;
+
+@target::os("linux")
+fn open_libxcb(): Library? {
+    var xcb_opt: Library? = null;
+    unsafe {
+        match Library.open("libxcb.so.1") { ok(l) => { xcb_opt = move l; }, err(_) => {}, };
+        if (xcb_opt == null) {
+            match Library.open("libxcb.so") { ok(l) => { xcb_opt = move l; }, err(_) => {}, };
+        }
+    }
+    return move xcb_opt;
+}
+
+@target::os("linux")
+fn show_xcb_window(win: &LinuxWindow) {
+    let conn_raw = win.native_xcb_connection();
+    if (conn_raw == 0) {
+        return;
+    }
+    if let xcb = open_libxcb() {
+        var f_map: FnXcbMapWindow? = null;
+        var f_flush: FnXcbFlush? = null;
+        unsafe {
+            match xcb.symbol<FnXcbMapWindow>("xcb_map_window") { ok(s) => { f_map = s.get(); }, err(_) => {}, };
+            match xcb.symbol<FnXcbFlush>("xcb_flush") { ok(s) => { f_flush = s.get(); }, err(_) => {}, };
+        }
+        if let map_fn = f_map {
+        if let flush_fn = f_flush {
+            unsafe {
+                let conn = memory::with_exposed_provenance<void>(conn_raw);
+                discard map_fn(conn, win.native_xcb_window());
+                discard flush_fn(conn);
+            }
+        } }
+    }
+}
+
+@target::os("linux")
+fn set_xcb_title(win: &LinuxWindow, title: StringView) {
+    let conn_raw = win.native_xcb_connection();
+    if (conn_raw == 0) {
+        return;
+    }
+    if let xcb = open_libxcb() {
+        var f_chg: FnXcbChangeProperty? = null;
+        var f_flush: FnXcbFlush? = null;
+        unsafe {
+            match xcb.symbol<FnXcbChangeProperty>("xcb_change_property") { ok(s) => { f_chg = s.get(); }, err(_) => {}, };
+            match xcb.symbol<FnXcbFlush>("xcb_flush") { ok(s) => { f_flush = s.get(); }, err(_) => {}, };
+        }
+        if let chg_fn = f_chg {
+        if let flush_fn = f_flush {
+            unsafe {
+                let conn = memory::with_exposed_provenance<void>(conn_raw);
+                // XCB_PROP_MODE_REPLACE=0, XCB_ATOM_WM_NAME=39, XCB_ATOM_STRING=31
+                discard chg_fn(
+                    conn,
+                    0,
+                    win.native_xcb_window(),
+                    39,
+                    31,
+                    8,
+                    title.bytes().len() as u32,
+                    title.bytes().as_ptr().cast<void>(),
+                );
+                discard flush_fn(conn);
+            }
+        } }
+    }
+}
+
+@target::os("linux")
+fn apply_linux_window_config(host: &LinuxDesktopHost<Vulkan>, config: &WindowConfig) {
+    match &host.host_window {
+        .wayland { session: _, surface } => {
+            surface.set_title(config.title.view());
+            if (!config.resizable) {
+                surface.set_size_bounds(
+                    config.width as i32,
+                    config.height as i32,
+                    config.width as i32,
+                    config.height as i32,
+                );
+            } else if (config.min_width > 0 || config.min_height > 0) {
+                surface.set_size_bounds(config.min_width as i32, config.min_height as i32, 0, 0);
+            }
+            surface.commit();
+        },
+        .xcb { win } => {
+            set_xcb_title(win, config.title.view());
+        },
+    };
+}
+
+// ============================================================================
+// SeamHostBackend & Unified SeamHost
+// ============================================================================
+
+/// Headless embedded UI host state inside `SeamHostBackend.headless`.
+pub struct HeadlessHostState {
     pub embedded: EmbeddedHost<Null>;
-    pub platform: PlatformServices;
-    cur_theme: SeamTheme;
-    config: WindowConfig;
-    cur_metrics: WindowMetrics;
-    raw_uix_src: String;
-    has_mounted_uix: bool;
+    inst: Instance<Null>;
     text_sink: HeadlessTextSink;
     target_tex: Texture?;
     target_view: TextureView?;
     target_w: u32;
     target_h: u32;
+}
+
+/// Platform-specific backend held by `SeamHost`.
+@target::os("windows")
+pub enum SeamHostBackend {
+    headless { pub state: HeadlessHostState },
+    win32_d3d12 { pub host: Win32DesktopHost<D3d12>, inst: Instance<D3d12>, shown: bool },
+    win32_vulkan { pub host: Win32DesktopHost<Vulkan>, inst: Instance<Vulkan>, shown: bool },
+}
+
+/// Platform-specific backend held by `SeamHost`.
+@target::os("linux")
+pub enum SeamHostBackend {
+    headless { pub state: HeadlessHostState },
+    linux_vulkan { pub host: LinuxDesktopHost<Vulkan>, inst: Instance<Vulkan>, shown: bool },
+}
+
+/// Unified Seam UI host over `veyl::EmbeddedHost<Null>` (headless/CI),
+/// `veyl::Win32DesktopHost<D3d12|Vulkan>` (Windows), and `veyl::LinuxDesktopHost<Vulkan>` (Linux).
+pub struct SeamHost {
+    pub backend: SeamHostBackend;
+    pub platform: PlatformServices;
+    app_id_val: String;
+    cur_theme: SeamTheme;
+    cur_config: WindowConfig;
+    cur_metrics: WindowMetrics;
+    raw_uix_src: String;
+    has_mounted_uix: bool;
     diag: FrameDiagTracker;
 }
 
-/// Opens a headless `SeamHost` backed by `rhift::Instance<Null>` and `veyl::EmbeddedHost<Null>`.
-pub fn SeamHost.open_headless(
+/// Opens a headless `SeamHost` with explicit `app_id` backed by `rhift::Instance<Null>` and `veyl::EmbeddedHost<Null>`.
+pub fn SeamHost.open_headless_with_id(
+    app_id: StringView,
     config: WindowConfig,
     theme: SeamTheme,
 ): SeamHost fails SeamError {
     try config.validate();
-    let plat = try PlatformServices.headless("dev.clynx.seam.headless", theme.is_dark());
-    var idesc = InstanceDesc { .. };
-    if (config.validation) {
-        idesc.debug = DebugLevel.validation;
-    } else {
-        idesc.debug = DebugLevel.off;
+    let safe_id = sanitize_app_id(app_id);
+    if (safe_id.is_empty()) {
+        return err(SeamError.invalid_config("app_id is empty or invalid after sanitization"));
     }
+    let plat = try PlatformServices.headless(safe_id.view(), theme.is_dark());
+
+    var idesc = InstanceDesc { .. };
+    idesc.debug = if (config.validation) { DebugLevel.validation } else { DebugLevel.off };
     idesc.allow_software = true;
 
     let inst = match Instance<Null>.create(idesc) {
         ok(i) => move i,
-        err(_) => {
-            return err(SeamError.host_init("failed to create rhift::Instance<Null>"));
+        err(ge) => {
+            return err(gpu_err_to_seam(.host_init_failed, "Instance<Null>.create failed", ge));
         },
     };
     let rcfg = make_renderer_config(&config);
     let emb = match EmbeddedHost<Null>.new(&inst, 0, config.width, config.height, 4096, move rcfg) {
         ok(e) => move e,
-        err(_) => {
-            return err(SeamError.host_init("failed to create veyl::EmbeddedHost<Null>"));
+        err(ge) => {
+            return err(gpu_err_to_seam(.host_init_failed, "EmbeddedHost<Null>.new failed", ge));
         },
     };
 
@@ -375,39 +698,292 @@ pub fn SeamHost.open_headless(
     metrics.scale_factor = 1.0;
 
     return ok(SeamHost {
-        inst: move inst,
-        embedded: move emb,
+        backend: .headless {
+            state: HeadlessHostState {
+                embedded: move emb,
+                inst: move inst,
+                text_sink: HeadlessTextSink { backend: MockTextBackend.new() },
+                target_tex: null,
+                target_view: null,
+                target_w: 0,
+                target_h: 0,
+            },
+        },
         platform: move plat,
+        app_id_val: move safe_id,
         cur_theme: move theme,
-        config: move config,
+        cur_config: move config,
         cur_metrics: metrics,
         raw_uix_src: String.new(),
         has_mounted_uix: false,
-        text_sink: HeadlessTextSink { backend: MockTextBackend.new() },
-        target_tex: null,
-        target_view: null,
-        target_w: 0,
-        target_h: 0,
         diag: FrameDiagTracker.new(),
     });
+}
+
+/// Opens a headless `SeamHost` backed by `rhift::Instance<Null>` and `veyl::EmbeddedHost<Null>`.
+pub fn SeamHost.open_headless(
+    config: WindowConfig,
+    theme: SeamTheme,
+): SeamHost fails SeamError {
+    return SeamHost.open_headless_with_id("dev.clynx.seam.headless", move config, move theme);
+}
+
+/// Opens a native desktop `SeamHost` (D3D12 or Vulkan on Windows; Wayland/XCB Vulkan on Linux).
+/// Falls back to headless mode ONLY when `config.backend == .headless`.
+@target::os("windows")
+pub fn SeamHost.open_native(
+    app_id: StringView,
+    config: WindowConfig,
+    theme: &SeamTheme,
+): SeamHost fails SeamError {
+    try config.validate();
+    if (config.backend == .headless) {
+        return SeamHost.open_headless_with_id(app_id, move config, theme.clone());
+    }
+    let safe_id = sanitize_app_id(app_id);
+    if (safe_id.is_empty()) {
+        return err(SeamError.invalid_config("app_id is empty or invalid after sanitization"));
+    }
+    let plat = try PlatformServices.native(safe_id.view());
+
+    var idesc = InstanceDesc { .. };
+    idesc.debug = if (config.validation) { DebugLevel.validation } else { DebugLevel.off };
+    idesc.allow_software = true;
+    let rcfg = make_renderer_config(&config);
+
+    var metrics = WindowMetrics.zero();
+    metrics.logical_width = config.width;
+    metrics.logical_height = config.height;
+    metrics.physical_width = config.width;
+    metrics.physical_height = config.height;
+
+    if (config.backend == .vulkan) {
+        let inst = match Instance<Vulkan>.create(idesc) {
+            ok(i) => move i,
+            err(ge) => {
+                return err(gpu_err_to_seam(.host_init_failed, "Instance<Vulkan>.create failed", ge));
+            },
+        };
+        var wh = match Win32DesktopHost<Vulkan>.open(
+            &inst,
+            0,
+            config.title.view(),
+            config.width,
+            config.height,
+            false,
+            true,
+            move rcfg,
+        ) {
+            ok(h) => move h,
+            err(de) => {
+                return err(desktop_host_err_to_seam("Win32DesktopHost<Vulkan>.open", move de));
+            },
+        };
+        apply_win32_window_config(wh.window.hwnd_raw(), &config, theme.is_dark());
+        metrics.scale_factor = wh.dpi_scale;
+        return ok(SeamHost {
+            backend: .win32_vulkan { host: move wh, inst: move inst, shown: false },
+            platform: move plat,
+            app_id_val: move safe_id,
+            cur_theme: theme.clone(),
+            cur_config: move config,
+            cur_metrics: metrics,
+            raw_uix_src: String.new(),
+            has_mounted_uix: false,
+            diag: FrameDiagTracker.new(),
+        });
+    }
+
+    let inst = match Instance<D3d12>.create(idesc) {
+        ok(i) => move i,
+        err(ge) => {
+            return err(gpu_err_to_seam(.host_init_failed, "Instance<D3d12>.create failed", ge));
+        },
+    };
+    var wh = match Win32DesktopHost<D3d12>.open(
+        &inst,
+        0,
+        config.title.view(),
+        config.width,
+        config.height,
+        false,
+        true,
+        move rcfg,
+    ) {
+        ok(h) => move h,
+        err(de) => {
+            return err(desktop_host_err_to_seam("Win32DesktopHost<D3d12>.open", move de));
+        },
+    };
+    apply_win32_window_config(wh.window.hwnd_raw(), &config, theme.is_dark());
+    metrics.scale_factor = wh.dpi_scale;
+    return ok(SeamHost {
+        backend: .win32_d3d12 { host: move wh, inst: move inst, shown: false },
+        platform: move plat,
+        app_id_val: move safe_id,
+        cur_theme: theme.clone(),
+        cur_config: move config,
+        cur_metrics: metrics,
+        raw_uix_src: String.new(),
+        has_mounted_uix: false,
+        diag: FrameDiagTracker.new(),
+    });
+}
+
+/// Opens a native desktop `SeamHost` (Wayland with XCB fallback over Vulkan on Linux).
+/// Falls back to headless mode ONLY when `config.backend == .headless`.
+@target::os("linux")
+pub fn SeamHost.open_native(
+    app_id: StringView,
+    config: WindowConfig,
+    theme: &SeamTheme,
+): SeamHost fails SeamError {
+    try config.validate();
+    if (config.backend == .headless) {
+        return SeamHost.open_headless_with_id(app_id, move config, theme.clone());
+    }
+    if (config.backend == .d3d12) {
+        return err(SeamError.invalid_config("D3D12 backend is not supported on Linux"));
+    }
+    let safe_id = sanitize_app_id(app_id);
+    if (safe_id.is_empty()) {
+        return err(SeamError.invalid_config("app_id is empty or invalid after sanitization"));
+    }
+    let plat = try PlatformServices.native(safe_id.view());
+
+    var idesc = InstanceDesc { .. };
+    idesc.debug = if (config.validation) { DebugLevel.validation } else { DebugLevel.off };
+    idesc.allow_software = true;
+
+    let inst = match Instance<Vulkan>.create(idesc) {
+        ok(i) => move i,
+        err(ge) => {
+            return err(gpu_err_to_seam(.host_init_failed, "Instance<Vulkan>.create failed", ge));
+        },
+    };
+    let rcfg = make_renderer_config(&config);
+    // Open with `visible = false` so first UIX frame presents before mapping, avoiding blank flash.
+    var lh = match LinuxDesktopHost<Vulkan>.open_with_backend(
+        &inst,
+        0,
+        LinuxWindowBackend.auto,
+        SurfaceRole.toplevel,
+        config.title.view(),
+        safe_id.view(),
+        config.width,
+        config.height,
+        false,
+        AlphaMode.opaque,
+        true,
+        move rcfg,
+    ) {
+        ok(h) => move h,
+        err(de) => {
+            return err(desktop_host_err_to_seam("LinuxDesktopHost<Vulkan>.open_with_backend", move de));
+        },
+    };
+    apply_linux_window_config(&lh, &config);
+
+    var metrics = WindowMetrics.zero();
+    metrics.logical_width = config.width;
+    metrics.logical_height = config.height;
+    metrics.physical_width = config.width;
+    metrics.physical_height = config.height;
+    metrics.scale_factor = lh.scale_factor();
+
+    return ok(SeamHost {
+        backend: .linux_vulkan { host: move lh, inst: move inst, shown: false },
+        platform: move plat,
+        app_id_val: move safe_id,
+        cur_theme: theme.clone(),
+        cur_config: move config,
+        cur_metrics: metrics,
+        raw_uix_src: String.new(),
+        has_mounted_uix: false,
+        diag: FrameDiagTracker.new(),
+    });
+}
+
+/// Returns the sanitized application identifier associated with this host.
+pub fn SeamHost.app_id(self: &SeamHost): StringView {
+    return self.app_id_val.view();
+}
+
+/// Returns the `WindowConfig` used to create this host.
+pub fn SeamHost.config(self: &SeamHost): &WindowConfig {
+    return &self.cur_config;
+}
+
+/// Returns `true` when running over `EmbeddedHost<Null>`.
+pub fn SeamHost.is_headless(self: &SeamHost): bool {
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state: _ } => true,
+            .win32_d3d12 { host: _, inst: _, shown: _ } => false,
+            .win32_vulkan { host: _, inst: _, shown: _ } => false,
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state: _ } => true,
+            .linux_vulkan { host: _, inst: _, shown: _ } => false,
+        };
+    }
+}
+
+/// Borrows the active `veyl::SceneHost` regardless of host backend.
+pub fn SeamHost.scene(self: &SeamHost): &SceneHost {
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state } => &state.embedded.scene,
+            .win32_d3d12 { host, inst: _, shown: _ } => &host.scene,
+            .win32_vulkan { host, inst: _, shown: _ } => &host.scene,
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state } => &state.embedded.scene,
+            .linux_vulkan { host, inst: _, shown: _ } => &host.scene,
+        };
+    }
+}
+
+/// Mutably borrows the active `veyl::SceneHost` regardless of host backend.
+pub fn SeamHost.scene_mut(self: &mut SeamHost): &mut SceneHost {
+    @target::os("windows") {
+        return match &mut self.backend {
+            .headless { state } => &mut state.embedded.scene,
+            .win32_d3d12 { host, inst: _, shown: _ } => &mut host.scene,
+            .win32_vulkan { host, inst: _, shown: _ } => &mut host.scene,
+        };
+    }
+    @target::os("linux") {
+        return match &mut self.backend {
+            .headless { state } => &mut state.embedded.scene,
+            .linux_vulkan { host, inst: _, shown: _ } => &mut host.scene,
+        };
+    }
+}
+
+/// Marks the underlying scene dirty so the next frame repaints.
+pub fn SeamHost.mark_needs_paint(self: &mut SeamHost) {
+    self.scene_mut().needs_paint = true;
 }
 
 /// Injects the active `SeamTheme` design tokens and compiles/mounts `src`.
 pub fn SeamHost.mount_uix(self: &mut SeamHost, src: StringView): UiCompileResult {
     let themed = self.cur_theme.inject_into_uix(src);
-    let res = self.embedded.compile_and_mount_uix_checked(themed.view());
+    let theme_name = self.cur_theme.resolved_theme_name();
+    let res = self.scene_mut().compile_and_mount_uix_checked(themed.view());
     if (res.ok) {
         self.raw_uix_src = String.from(src);
         self.has_mounted_uix = true;
-        if (self.embedded.scene.has_comp) {
-            discard self.embedded.scene.comp.set_theme_by_name(
-                self.cur_theme.resolved_theme_name(),
-                0,
-                &mut self.embedded.scene.store,
-            );
+        let sc = self.scene_mut();
+        if (sc.has_comp) {
+            discard sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
         }
-        self.embedded.scene.needs_layout = true;
-        self.embedded.scene.needs_paint = true;
+        sc.needs_layout = true;
+        sc.needs_paint = true;
     }
     return move res;
 }
@@ -415,45 +991,66 @@ pub fn SeamHost.mount_uix(self: &mut SeamHost, src: StringView): UiCompileResult
 /// Injects the active `SeamTheme` design tokens and hot-reloads `src` while preserving `@state` and focus.
 pub fn SeamHost.hot_reload_uix(self: &mut SeamHost, src: StringView): HotReloadReport {
     let themed = self.cur_theme.inject_into_uix(src);
-    let rep = self.embedded.hot_reload_uix(themed.view());
+    let theme_name = self.cur_theme.resolved_theme_name();
+    let rep = self.scene_mut().hot_reload_uix(themed.view());
     if (rep.ok) {
         self.raw_uix_src = String.from(src);
         self.has_mounted_uix = true;
-        if (self.embedded.scene.has_comp) {
-            discard self.embedded.scene.comp.set_theme_by_name(
-                self.cur_theme.resolved_theme_name(),
-                0,
-                &mut self.embedded.scene.store,
-            );
+        let sc = self.scene_mut();
+        if (sc.has_comp) {
+            discard sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
         }
     }
     return move rep;
 }
 
-/// Applies a new `SeamTheme` live (uses O(1) UIX theme-table switch when possible, or hot-reloads tokens).
+/// Applies a new `SeamTheme` live (updates Win32 titlebar dark mode when applicable, uses O(1)
+/// UIX theme-table switch when possible, or hot-reloads tokens).
 pub fn SeamHost.apply_theme(self: &mut SeamHost, theme: SeamTheme): bool {
     let preset_changed = !(self.cur_theme.preset == theme.preset);
     self.cur_theme = move theme;
     self.platform.set_headless_dark_mode(self.cur_theme.is_dark());
-    self.embedded.scene.needs_paint = true;
-    self.embedded.scene.force_full_present = true;
 
+    @target::os("windows") {
+        let dark_bar = self.cur_theme.is_dark() && self.cur_config.dark_titlebar;
+        match &self.backend {
+            .win32_d3d12 { host, inst: _, shown: _ } => {
+                discard set_window_dark_mode(host.window.hwnd_raw(), dark_bar);
+            },
+            .win32_vulkan { host, inst: _, shown: _ } => {
+                discard set_window_dark_mode(host.window.hwnd_raw(), dark_bar);
+            },
+            .headless { state: _ } => {},
+        };
+    }
+
+    let theme_name = self.cur_theme.resolved_theme_name();
+    {
+        let sc = self.scene_mut();
+        sc.needs_paint = true;
+        sc.force_full_present = true;
+    }
     if (!self.has_mounted_uix) {
         return true;
     }
-    if (!preset_changed && self.embedded.scene.has_comp) {
-        if (self.embedded.scene.comp.set_theme_by_name(
-            self.cur_theme.resolved_theme_name(),
-            0,
-            &mut self.embedded.scene.store,
-        )) {
-            self.embedded.scene.needs_layout = true;
-            self.embedded.scene.needs_paint = true;
+    if (!preset_changed) {
+        let sc = self.scene_mut();
+        if (sc.has_comp && sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store)) {
+            sc.needs_layout = true;
+            sc.needs_paint = true;
             return true;
         }
     }
     let themed = self.cur_theme.inject_into_uix(self.raw_uix_src.view());
-    let rep = self.embedded.hot_reload_uix(themed.view());
+    let rep = self.scene_mut().hot_reload_uix(themed.view());
+    if (rep.ok) {
+        let sc = self.scene_mut();
+        if (sc.has_comp) {
+            discard sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
+        }
+        sc.needs_layout = true;
+        sc.needs_paint = true;
+    }
     return rep.ok;
 }
 
@@ -464,189 +1061,425 @@ pub fn SeamHost.set_theme_mode(self: &mut SeamHost, mode: ThemeMode): bool {
     return self.apply_theme(move next);
 }
 
-/// Dispatches an input or resize event to the underlying `EmbeddedHost`.
+/// Updates the window title at runtime on native backends and in `config`.
+pub fn SeamHost.set_title(self: &mut SeamHost, title: StringView) {
+    self.cur_config.title = String.from(title);
+    @target::os("windows") {
+        match &self.backend {
+            .win32_d3d12 { host, inst: _, shown: _ } => { discard host.window.set_title(title); },
+            .win32_vulkan { host, inst: _, shown: _ } => { discard host.window.set_title(title); },
+            .headless { state: _ } => {},
+        };
+    }
+    @target::os("linux") {
+        match &self.backend {
+            .linux_vulkan { host, inst: _, shown: _ } => {
+                match &host.host_window {
+                    .wayland { session: _, surface } => {
+                        surface.set_title(title);
+                        surface.commit();
+                    },
+                    .xcb { win } => {
+                        set_xcb_title(win, title);
+                    },
+                };
+            },
+            .headless { state: _ } => {},
+        };
+    }
+}
+
+/// Reveals the native window (called after first frame render to avoid blank flash).
+pub fn SeamHost.show(self: &mut SeamHost) {
+    @target::os("windows") {
+        let max_flag = self.cur_config.maximized;
+        match &mut self.backend {
+            .win32_d3d12 { host, inst: _, shown } => {
+                if (!*shown) {
+                    host.window.show();
+                    show_win32_window(host.window.hwnd_raw(), max_flag);
+                    *shown = true;
+                }
+            },
+            .win32_vulkan { host, inst: _, shown } => {
+                if (!*shown) {
+                    host.window.show();
+                    show_win32_window(host.window.hwnd_raw(), max_flag);
+                    *shown = true;
+                }
+            },
+            .headless { state: _ } => {},
+        };
+    }
+    @target::os("linux") {
+        match &mut self.backend {
+            .linux_vulkan { host, inst: _, shown } => {
+                if (!*shown) {
+                    if let .xcb { win } = &host.host_window {
+                        show_xcb_window(win);
+                    }
+                    *shown = true;
+                }
+            },
+            .headless { state: _ } => {},
+        };
+    }
+}
+
+/// Drains recently pressed key codes from `SceneHost.recent_keys` so the buffer never leaks.
+pub fn SeamHost.take_keys(self: &mut SeamHost): ArrayList<u32> {
+    var out = ArrayList<u32>.new();
+    self.scene_mut().take_keys(&mut out);
+    return move out;
+}
+
+/// Drains emitted UI component events from `SceneHost.pending_events` so the buffer never leaks.
+pub fn SeamHost.drain_events(self: &mut SeamHost): ArrayList<UiEmittedEvent> {
+    return self.scene_mut().drain_events();
+}
+
+/// Dispatches an input or resize event to the underlying host backend.
 pub fn SeamHost.dispatch_event(self: &mut SeamHost, ev: &SeamInputEvent) {
+    if (self.is_headless()) {
+        if let .headless { state } = &mut self.backend {
+            match ev {
+                .pointer_move { x, y } => { state.embedded.pointer_move(*x, *y); },
+                .pointer_down { x, y, button, now_ms } => { state.embedded.pointer_down(*x, *y, *button, *now_ms); },
+                .pointer_up { x, y, button } => { state.embedded.pointer_up(*x, *y, *button); },
+                .scroll { x, y, dx, dy } => { state.embedded.scroll(*x, *y, *dx, *dy); },
+                .key_down { key, mods } => { state.embedded.key_down(*key, *mods); },
+                .key_up { key } => { state.embedded.key_up(*key); },
+                .text_input { text } => { state.embedded.text_input(text.view()); },
+                .resize { width, height, dpi_scale } => { state.embedded.resize(*width, *height, *dpi_scale); },
+            };
+        }
+        return;
+    }
+
+    let sc = self.scene_mut();
+    var scale = sc.dpi_scale;
+    if (scale <= 0.0) {
+        scale = 1.0;
+    }
     match ev {
-        .pointer_move { x, y } => {
-            self.embedded.pointer_move(*x, *y);
-        },
-        .pointer_down { x, y, button, now_ms } => {
-            self.embedded.pointer_down(*x, *y, *button, *now_ms);
-        },
-        .pointer_up { x, y, button } => {
-            self.embedded.pointer_up(*x, *y, *button);
-        },
-        .scroll { x, y, dx, dy } => {
-            self.embedded.scroll(*x, *y, *dx, *dy);
-        },
-        .key_down { key, mods } => {
-            self.embedded.key_down(*key, *mods);
-        },
-        .key_up { key } => {
-            self.embedded.key_up(*key);
-        },
-        .text_input { text } => {
-            self.embedded.text_input(text.view());
-        },
+        .pointer_move { x, y } => { sc.dispatch_pointer_move(*x / scale, *y / scale); },
+        .pointer_down { x, y, button, now_ms } => { sc.dispatch_pointer_down_at(*x / scale, *y / scale, *button, *now_ms); },
+        .pointer_up { x, y, button } => { sc.dispatch_pointer_up(*x / scale, *y / scale, *button); },
+        .scroll { x, y, dx, dy } => { sc.dispatch_scroll_at(*x / scale, *y / scale, *dx, *dy); },
+        .key_down { key, mods } => { sc.dispatch_key_down(*key, *mods); },
+        .key_up { key } => { sc.dispatch_key_up(*key); },
+        .text_input { text } => { sc.dispatch_text_str(text.view()); },
         .resize { width, height, dpi_scale } => {
-            self.embedded.resize(*width, *height, *dpi_scale);
+            if (*dpi_scale > 0.0) {
+                sc.dpi_scale = *dpi_scale;
+            }
+            sc.resize(*width, *height);
         },
     };
 }
 
-/// Advances animations/media/timers, performs layout+text+paint if dirty, and records metrics.
-/// Returns `true` if a scene paint was prepared, or `false` if skipped as idle.
+/// Advances animations/media/timers, prepares layout+text+paint if dirty (or presents on native backends).
+/// Returns `true` if a frame was rendered, or `false` if skipped as idle.
 pub fn SeamHost.tick_frame(self: &mut SeamHost, now_ms: u64): bool fails SeamError {
-    var meas = HeadlessTextMeasurerPtr {
-        backend: &raw mut self.text_sink.backend,
-        dpi_scale: self.embedded.scene.dpi_scale,
-    };
-    let prepared = match self.embedded.prepare_with_text<HeadlessTextSink, HeadlessTextMeasurerPtr>(
-        now_ms,
-        &mut self.text_sink,
-        &mut meas,
-    ) {
-        ok(b) => b,
-        err(_) => {
-            return err(SeamError.new(.render_failed, "EmbeddedHost.prepare_with_text failed"));
-        },
-    };
+    if (!self.is_headless()) {
+        return self.tick_present(now_ms);
+    }
 
-    if (!prepared) {
-        self.embedded.scene.frames_skipped_idle += 1;
+    var prepared = false;
+    var lw: u32 = 0;
+    var lh: u32 = 0;
+    var pw: u32 = 0;
+    var ph: u32 = 0;
+    var scale: f32 = 1.0;
+    var rendered_cnt: u64 = 0;
+    var skipped_cnt: u64 = 0;
+
+    if let .headless { state } = &mut self.backend {
+        var meas = HeadlessTextMeasurerPtr {
+            backend: &raw mut state.text_sink.backend,
+            dpi_scale: state.embedded.scene.dpi_scale,
+        };
+        prepared = match state.embedded.prepare_with_text<HeadlessTextSink, HeadlessTextMeasurerPtr>(
+            now_ms,
+            &mut state.text_sink,
+            &mut meas,
+        ) {
+            ok(b) => b,
+            err(ge) => {
+                return err(gpu_err_to_seam(.render_failed, "EmbeddedHost.prepare_with_text", ge));
+            },
+        };
+        if (!prepared) {
+            state.embedded.scene.frames_skipped_idle += 1;
+        }
+        lw = state.embedded.scene.width;
+        lh = state.embedded.scene.height;
+        pw = state.embedded.phys_width;
+        ph = state.embedded.phys_height;
+        scale = state.embedded.scene.dpi_scale;
+        rendered_cnt = state.embedded.scene.frames_rendered;
+        skipped_cnt = state.embedded.scene.frames_skipped_idle;
     }
 
     self.diag.record(
         now_ms,
         prepared,
         &mut self.cur_metrics,
-        self.embedded.scene.width,
-        self.embedded.scene.height,
-        self.embedded.phys_width,
-        self.embedded.phys_height,
-        self.embedded.scene.dpi_scale,
-        self.embedded.scene.frames_rendered,
-        self.embedded.scene.frames_skipped_idle,
+        lw,
+        lh,
+        pw,
+        ph,
+        scale,
+        rendered_cnt,
+        skipped_cnt,
     );
     return ok(prepared);
 }
 
-fn SeamHost.ensure_offscreen_target(self: &mut SeamHost) fails SeamError {
-    let w = self.embedded.phys_width;
-    let h = self.embedded.phys_height;
-    if (self.target_tex != null && self.target_w == w && self.target_h == h) {
-        return ok();
-    }
-    let old_sub = self.embedded.renderer.last_sub;
-    if let old_v = memory::replace(&mut self.target_view, null) {
-        discard self.embedded.renderer.dev.core.retire_texture_view(move old_v, old_sub);
-    }
-    if let old_t = memory::replace(&mut self.target_tex, null) {
-        discard self.embedded.renderer.dev.core.retire_texture(move old_t, old_sub);
-    }
-
-    let usage: TextureUsageFlags = .color_attachment | .copy_src | .copy_dst | .sampled;
-    let tex = match self.embedded.renderer.dev.core.create_texture(
-        TextureDesc {
-            width: w,
-            height: h,
-            depth: 1,
-            mip_levels: 1,
-            sample_count: 1,
-            format: Format.rgba8_unorm,
-            usage: usage,
-            clear_color: CLEAR_COLOR_UNSPECIFIED,
-            clear_depth: 1.0,
-        }
-    ) {
-        ok(t) => move t,
-        err(_) => {
-            return err(SeamError.new(.render_failed, "failed to create offscreen target texture"));
-        },
-    };
-    let view = match self.embedded.renderer.dev.core.create_texture_view(
-        &tex,
-        TextureViewDesc { .. },
-    ) {
-        ok(v) => move v,
-        err(_) => {
-            discard self.embedded.renderer.dev.core.retire_texture(move tex, old_sub);
-            return err(SeamError.new(.render_failed, "failed to create offscreen target view"));
-        },
-    };
-    if let stale_t = memory::replace(&mut self.target_tex, move tex) {
-        discard self.embedded.renderer.dev.core.retire_texture(move stale_t, old_sub);
-    }
-    if let stale_v = memory::replace(&mut self.target_view, move view) {
-        discard self.embedded.renderer.dev.core.retire_texture_view(move stale_v, old_sub);
-    }
-    self.target_w = w;
-    self.target_h = h;
-    return ok();
-}
-
-/// Renders the current `PaintList` into the host's offscreen `rhift::Texture` and waits for completion.
+/// Renders the current `PaintList` into the headless offscreen `rhift::Texture` and waits for completion.
 pub fn SeamHost.render_frame(self: &mut SeamHost): RenderFrameResult fails SeamError {
-    try self.ensure_offscreen_target();
-    if let tex = &self.target_tex {
-        if let view = &self.target_view {
-            let rf = match self.embedded.render_into_texture(
-                tex,
-                view,
-                ResourceState.undefined,
-                ResourceState.copy_src,
-                LoadOp.clear,
-                self.cur_theme.clear_color(),
+    let clear = self.cur_theme.clear_color();
+    if let .headless { state } = &mut self.backend {
+        let w = state.embedded.phys_width;
+        let h = state.embedded.phys_height;
+        if (state.target_tex == null || state.target_w != w || state.target_h != h) {
+            let old_sub = state.embedded.renderer.last_sub;
+            if let old_v = memory::replace(&mut state.target_view, null) {
+                discard state.embedded.renderer.dev.core.retire_texture_view(move old_v, old_sub);
+            }
+            if let old_t = memory::replace(&mut state.target_tex, null) {
+                discard state.embedded.renderer.dev.core.retire_texture(move old_t, old_sub);
+            }
+            let usage: TextureUsageFlags = .color_attachment | .copy_src | .copy_dst | .sampled;
+            let tex = match state.embedded.renderer.dev.core.create_texture(
+                TextureDesc {
+                    width: w,
+                    height: h,
+                    depth: 1,
+                    mip_levels: 1,
+                    sample_count: 1,
+                    format: Format.rgba8_unorm,
+                    usage: usage,
+                    clear_color: CLEAR_COLOR_UNSPECIFIED,
+                    clear_depth: 1.0,
+                }
             ) {
-                ok(r) => r,
-                err(_) => {
-                    return err(SeamError.new(.render_failed, "render_into_texture failed"));
+                ok(t) => move t,
+                err(ge) => {
+                    return err(gpu_err_to_seam(.render_failed, "create offscreen texture", ge));
                 },
             };
-            discard self.embedded.renderer.dev.core.wait(rf.submission, 10_000_000_000);
-            return ok(rf);
+            let view = match state.embedded.renderer.dev.core.create_texture_view(
+                &tex,
+                TextureViewDesc { .. },
+            ) {
+                ok(v) => move v,
+                err(ge) => {
+                    discard state.embedded.renderer.dev.core.retire_texture(move tex, old_sub);
+                    return err(gpu_err_to_seam(.render_failed, "create offscreen texture view", ge));
+                },
+            };
+            if let st = memory::replace(&mut state.target_tex, move tex) {
+                discard state.embedded.renderer.dev.core.retire_texture(move st, old_sub);
+            }
+            if let sv = memory::replace(&mut state.target_view, move view) {
+                discard state.embedded.renderer.dev.core.retire_texture_view(move sv, old_sub);
+            }
+            state.target_w = w;
+            state.target_h = h;
         }
+        if let tex = &state.target_tex {
+            if let view = &state.target_view {
+                let rf = match state.embedded.render_into_texture(
+                    tex,
+                    view,
+                    ResourceState.undefined,
+                    ResourceState.copy_src,
+                    LoadOp.clear,
+                    clear,
+                ) {
+                    ok(r) => r,
+                    err(ge) => {
+                        return err(gpu_err_to_seam(.render_failed, "render_into_texture", ge));
+                    },
+                };
+                discard state.embedded.renderer.dev.core.wait(rf.submission, 10_000_000_000);
+                return ok(rf);
+            }
+        }
+        return err(SeamError.new(.render_failed, "missing headless offscreen render target"));
     }
-    return err(SeamError.new(.render_failed, "missing offscreen render target"));
+    return err(SeamError.new(.render_failed, "render_frame is for headless offscreen targets; use tick_present on native hosts"));
 }
 
-/// Ticks frame state and renders into the offscreen target when dirty.
-pub fn SeamHost.step_frame(self: &mut SeamHost, now_ms: u64): bool fails SeamError {
-    let drew = try self.tick_frame(now_ms);
-    if (drew) {
-        discard try self.render_frame();
+/// Ticks animations/UI and renders/presents a frame across headless or native desktop backends.
+pub fn SeamHost.tick_present(self: &mut SeamHost, now_ms: u64): bool fails SeamError {
+    if (self.is_headless()) {
+        let drew = try self.tick_frame(now_ms);
+        if (drew) {
+            discard try self.render_frame();
+        }
+        return ok(drew);
     }
-    return ok(drew);
+
+    let clear = self.cur_theme.clear_color();
+    var rendered = false;
+    var lw: u32 = 0;
+    var lh: u32 = 0;
+    var pw: u32 = 0;
+    var ph: u32 = 0;
+    var scale: f32 = 1.0;
+    var rendered_cnt: u64 = 0;
+    var skipped_cnt: u64 = 0;
+
+    @target::os("windows") {
+        let max_flag = self.cur_config.maximized;
+        match &mut self.backend {
+            .win32_d3d12 { host, inst: _, shown } => {
+                discard host.scene.tick_animations(now_ms);
+                let pres = match host.tick_present(clear) {
+                    ok(r) => r,
+                    err(ge) => {
+                        return err(gpu_err_to_seam(.render_failed, "Win32DesktopHost<D3d12>.tick_present", ge));
+                    },
+                };
+                if (!*shown) {
+                    host.window.show();
+                    show_win32_window(host.window.hwnd_raw(), max_flag);
+                    *shown = true;
+                }
+                rendered = !pres.skipped_idle;
+                lw = host.scene.width;
+                lh = host.scene.height;
+                pw = host.window.width();
+                ph = host.window.height();
+                scale = host.dpi_scale;
+                rendered_cnt = host.scene.frames_rendered;
+                skipped_cnt = host.scene.frames_skipped_idle;
+            },
+            .win32_vulkan { host, inst: _, shown } => {
+                discard host.scene.tick_animations(now_ms);
+                let pres = match host.tick_present(clear) {
+                    ok(r) => r,
+                    err(ge) => {
+                        return err(gpu_err_to_seam(.render_failed, "Win32DesktopHost<Vulkan>.tick_present", ge));
+                    },
+                };
+                if (!*shown) {
+                    host.window.show();
+                    show_win32_window(host.window.hwnd_raw(), max_flag);
+                    *shown = true;
+                }
+                rendered = !pres.skipped_idle;
+                lw = host.scene.width;
+                lh = host.scene.height;
+                pw = host.window.width();
+                ph = host.window.height();
+                scale = host.dpi_scale;
+                rendered_cnt = host.scene.frames_rendered;
+                skipped_cnt = host.scene.frames_skipped_idle;
+            },
+            .headless { state: _ } => {},
+        };
+    }
+
+    @target::os("linux") {
+        match &mut self.backend {
+            .linux_vulkan { host, inst: _, shown } => {
+                discard host.scene.tick_animations(now_ms);
+                let pres = match host.tick_present(clear) {
+                    ok(r) => r,
+                    err(ge) => {
+                        return err(gpu_err_to_seam(.render_failed, "LinuxDesktopHost<Vulkan>.tick_present", ge));
+                    },
+                };
+                if (!*shown) {
+                    if let .xcb { win } = &host.host_window {
+                        show_xcb_window(win);
+                    }
+                    *shown = true;
+                }
+                rendered = !pres.skipped_idle;
+                lw = host.scene.width;
+                lh = host.scene.height;
+                scale = host.scale_factor();
+                pw = ((lw as f32) * scale + 0.5) as u32;
+                ph = ((lh as f32) * scale + 0.5) as u32;
+                rendered_cnt = host.scene.frames_rendered;
+                skipped_cnt = host.scene.frames_skipped_idle;
+            },
+            .headless { state: _ } => {},
+        };
+    }
+
+    self.diag.record(
+        now_ms,
+        rendered,
+        &mut self.cur_metrics,
+        lw,
+        lh,
+        pw,
+        ph,
+        scale,
+        rendered_cnt,
+        skipped_cnt,
+    );
+    return ok(rendered);
+}
+
+/// Alias for `tick_present(now_ms)` (used by `SeamApp.step_frame`).
+pub fn SeamHost.step_frame(self: &mut SeamHost, now_ms: u64): bool fails SeamError {
+    return self.tick_present(now_ms);
+}
+
+/// Sleeps efficiently waiting for OS window events up to `max_wait_ms` (no-op in headless mode).
+pub fn SeamHost.wait_idle(self: &SeamHost, max_wait_ms: u32) {
+    if (max_wait_ms == 0) {
+        return;
+    }
+    @target::os("windows") {
+        match &self.backend {
+            .win32_d3d12 { host, inst: _, shown: _ } => { host.wait_idle(max_wait_ms); },
+            .win32_vulkan { host, inst: _, shown: _ } => { host.wait_idle(max_wait_ms); },
+            .headless { state: _ } => {},
+        };
+    }
+    @target::os("linux") {
+        match &self.backend {
+            .linux_vulkan { host, inst: _, shown: _ } => { host.wait_idle(max_wait_ms); },
+            .headless { state: _ } => {},
+        };
+    }
+}
+
+/// Returns milliseconds until next animation/caret/GIF/timer wake deadline, or `null` if idle.
+pub fn SeamHost.next_wake_delay_ms(self: &SeamHost, now_ms: u64): u32? {
+    return self.scene().next_wake_delay_ms(now_ms);
 }
 
 /// Returns the committed accessibility tree snapshot for the mounted UI.
 pub fn SeamHost.a11y_snapshot(self: &SeamHost): &A11ySnapshot {
-    return &self.embedded.scene.a11y.committed;
-}
-
-/// Drains emitted UI component events since the last drain.
-pub fn SeamHost.drain_events(self: &mut SeamHost): ArrayList<UiEmittedEvent> {
-    return self.embedded.drain_events();
+    return &self.scene().a11y.committed;
 }
 
 /// Reads a component `@state` value by name.
 pub fn SeamHost.get_state(self: &SeamHost, name: StringView): Value? {
-    return self.embedded.get_state(name);
+    return self.scene().get_state(name);
 }
 
 /// Sets an `i64` `@state` slot by name.
 pub fn SeamHost.set_state_i64(self: &mut SeamHost, name: StringView, v: i64): bool {
-    return self.embedded.set_state_i64(name, v);
+    return self.scene_mut().set_state_i64(name, v);
 }
 
 /// Sets a `bool` `@state` slot by name.
 pub fn SeamHost.set_state_bool(self: &mut SeamHost, name: StringView, v: bool): bool {
-    return self.embedded.set_state_bool(name, v);
+    return self.scene_mut().set_state_bool(name, v);
 }
 
 /// Sets a `string` `@state` slot by name.
 pub fn SeamHost.set_state_str(self: &mut SeamHost, name: StringView, v: StringView): bool {
-    return self.embedded.set_state_str(name, v);
+    return self.scene_mut().set_state_str(name, v);
 }
 
 /// Returns the current `WindowMetrics` snapshot.
@@ -661,298 +1494,123 @@ pub fn SeamHost.theme(self: &SeamHost): &SeamTheme {
 
 /// Returns `true` if window/host closure has been requested.
 pub fn SeamHost.close_requested(self: &SeamHost): bool {
-    return self.embedded.scene.close_requested;
+    return self.scene().close_requested;
 }
 
 /// Requests orderly shutdown of this host.
 pub fn SeamHost.request_close(self: &mut SeamHost) {
-    self.embedded.scene.close_requested = true;
+    self.scene_mut().close_requested = true;
 }
 
 /// Returns GPU validation debug message count recorded by the underlying renderer.
 pub fn SeamHost.debug_message_count(self: &SeamHost): u64 {
-    return self.embedded.renderer.debug_message_count();
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state } => state.embedded.renderer.debug_message_count(),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.renderer.debug_message_count(),
+            .win32_vulkan { host, inst: _, shown: _ } => host.renderer.debug_message_count(),
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state } => state.embedded.renderer.debug_message_count(),
+            .linux_vulkan { host, inst: _, shown: _ } => host.renderer.debug_message_count(),
+        };
+    }
 }
 
-/// Releases offscreen GPU resources and closes the underlying `EmbeddedHost`.
+/// Releases GPU and window resources owned by this `SeamHost`.
 pub fn SeamHost.close(self: SeamHost) {
-    var s = move self;
-    let last_sub = s.embedded.renderer.last_sub;
-    if let v = move s.target_view {
-        discard s.embedded.renderer.dev.core.retire_texture_view(move v, last_sub);
-    }
-    if let t = move s.target_tex {
-        discard s.embedded.renderer.dev.core.retire_texture(move t, last_sub);
-    }
-    (move s.embedded).close();
-}
-
-// ============================================================================
-// Native Desktop Runner (`run_desktop_loop`) — Windows (D3D12/Vulkan) & Linux (Vulkan)
-// ============================================================================
-
-@target::os("windows")
-fn to_dwm_backdrop(b: BackdropStyle): DwmBackdrop {
-    return match b {
-        .none => .none,
-        .mica => .mica,
-        .acrylic => .acrylic,
-        .tabbed => .mica_alt,
-    };
-}
-
-@target::os("windows")
-fn run_win32_host_loop<B: Backend>(
-    host: &mut Win32DesktopHost<B>,
-    config: &WindowConfig,
-    theme: &SeamTheme,
-    uix_src: StringView,
-    hot_reload_path: StringView?,
-): WindowMetrics fails SeamError {
-    let hwnd = host.window.hwnd_raw();
-    if (config.dark_titlebar) {
-        discard set_window_dark_mode(hwnd, theme.is_dark());
-    }
-    if (!(config.backdrop == .none)) {
-        discard set_window_backdrop(hwnd, to_dwm_backdrop(config.backdrop));
-    }
-
-    let injected = theme.inject_into_uix(uix_src);
-    let comp_res = host.scene.compile_and_mount_uix_checked(injected.view());
-    if (!comp_res.ok) {
-        return err(SeamError.new(.uix_compile_failed, comp_res.error.view()));
-    }
-    if (host.scene.has_comp) {
-        discard host.scene.comp.set_theme_by_name(
-            theme.resolved_theme_name(),
-            0,
-            &mut host.scene.store,
-        );
-    }
-    host.window.show();
-
-    var watcher = UixFileWatcher.new(hot_reload_path);
-    var metrics = WindowMetrics.zero();
-    var diag = FrameDiagTracker.new();
-
-    while (!host.scene.close_requested) {
-        if let updated_src = watcher.poll_modified() {
-            let reinjected = theme.inject_into_uix(updated_src.view());
-            discard host.scene.hot_reload_uix(reinjected.view());
-        }
-
-        let now_ms = monotonic_ms();
-        discard host.scene.tick_animations(now_ms);
-        let pres = match host.tick_present(theme.clear_color()) {
-            ok(r) => r,
-            err(_) => {
-                return err(SeamError.new(.render_failed, "Win32DesktopHost.tick_present failed"));
+    var b = move self.backend;
+    @target::os("windows") {
+        match move b {
+            .headless { state } => {
+                var st = move state;
+                let last_sub = st.embedded.renderer.last_sub;
+                if let v = move st.target_view {
+                    discard st.embedded.renderer.dev.core.retire_texture_view(move v, last_sub);
+                }
+                if let t = move st.target_tex {
+                    discard st.embedded.renderer.dev.core.retire_texture(move t, last_sub);
+                }
+                (move st.embedded).close();
             },
-        };
-
-        diag.record(
-            now_ms,
-            !pres.skipped_idle,
-            &mut metrics,
-            host.scene.width,
-            host.scene.height,
-            host.window.width(),
-            host.window.height(),
-            host.dpi_scale,
-            host.scene.frames_rendered,
-            host.scene.frames_skipped_idle,
-        );
-
-        if (host.scene.close_requested) {
-            break;
-        }
-        var wait_ms: u32 = 250;
-        if let wake = host.scene.next_wake_delay_ms(now_ms) {
-            wait_ms = wake;
-        } else if (hot_reload_path != null) {
-            wait_ms = 100;
-        }
-        if (wait_ms > 0) {
-            host.wait_idle(wait_ms);
-        }
-    }
-    return ok(metrics);
-}
-
-/// Opens a native Win32 desktop window (`D3d12` by default, or `Vulkan` when requested)
-/// and runs the smart idle-sleep event/render loop until window close.
-@target::os("windows")
-pub fn run_desktop_loop(
-    config: &WindowConfig,
-    theme: SeamTheme,
-    uix_src: StringView,
-    hot_reload_path: StringView?,
-): WindowMetrics fails SeamError {
-    try config.validate();
-    if (config.backend == .headless) {
-        return err(SeamError.invalid_config("use SeamHost.open_headless for headless backend"));
-    }
-
-    var idesc = InstanceDesc { .. };
-    idesc.debug = if (config.validation) { DebugLevel.validation } else { DebugLevel.off };
-    idesc.allow_software = true;
-    let rcfg = make_renderer_config(config);
-
-    if (config.backend == .vulkan) {
-        let inst = match Instance<Vulkan>.create(idesc) {
-            ok(i) => move i,
-            err(_) => {
-                return err(SeamError.host_init("failed to create Vulkan instance"));
-            },
-        };
-        var host = match Win32DesktopHost<Vulkan>.open(
-            &inst,
-            0,
-            config.title.view(),
-            config.width,
-            config.height,
-            false,
-            true,
-            move rcfg,
-        ) {
-            ok(h) => move h,
-            err(_) => {
-                return err(SeamError.host_init("Win32DesktopHost<Vulkan>.open failed"));
-            },
-        };
-        let res = run_win32_host_loop<Vulkan>(&mut host, config, &theme, uix_src, hot_reload_path);
-        (move host).close();
-        return move res;
-    }
-
-    let inst = match Instance<D3d12>.create(idesc) {
-        ok(i) => move i,
-        err(_) => {
-            return err(SeamError.host_init("failed to create D3D12 instance"));
-        },
-    };
-    var host = match Win32DesktopHost<D3d12>.open(
-        &inst,
-        0,
-        config.title.view(),
-        config.width,
-        config.height,
-        false,
-        true,
-        move rcfg,
-    ) {
-        ok(h) => move h,
-        err(_) => {
-            return err(SeamError.host_init("Win32DesktopHost<D3d12>.open failed"));
-        },
-    };
-    let res = run_win32_host_loop<D3d12>(&mut host, config, &theme, uix_src, hot_reload_path);
-    (move host).close();
-    return move res;
-}
-
-/// Opens a native Linux desktop window (`Wayland` with automatic `XCB` fallback over `rhift::Vulkan`)
-/// and runs the smart idle-sleep event/render loop until window close.
-@target::os("linux")
-pub fn run_desktop_loop(
-    config: &WindowConfig,
-    theme: SeamTheme,
-    uix_src: StringView,
-    hot_reload_path: StringView?,
-): WindowMetrics fails SeamError {
-    try config.validate();
-    if (config.backend == .headless) {
-        return err(SeamError.invalid_config("use SeamHost.open_headless for headless backend"));
-    }
-    if (config.backend == .d3d12) {
-        return err(SeamError.invalid_config("D3D12 backend is not supported on Linux"));
-    }
-
-    var idesc = InstanceDesc { .. };
-    idesc.debug = if (config.validation) { DebugLevel.validation } else { DebugLevel.off };
-    idesc.allow_software = true;
-    let inst = match Instance<Vulkan>.create(idesc) {
-        ok(i) => move i,
-        err(_) => {
-            return err(SeamError.host_init("failed to create Vulkan instance"));
-        },
-    };
-    let rcfg = make_renderer_config(config);
-    var host = match LinuxDesktopHost<Vulkan>.open_with_backend(
-        &inst,
-        0,
-        LinuxWindowBackend.auto,
-        SurfaceRole.toplevel,
-        config.title.view(),
-        "dev.clynx.seam",
-        config.width,
-        config.height,
-        true,
-        AlphaMode.opaque,
-        true,
-        move rcfg,
-    ) {
-        ok(h) => move h,
-        err(_) => {
-            return err(SeamError.host_init("LinuxDesktopHost<Vulkan>.open_with_backend failed"));
-        },
-    };
-
-    let injected = theme.inject_into_uix(uix_src);
-    let comp_res = host.scene.compile_and_mount_uix_checked(injected.view());
-    if (!comp_res.ok) {
-        (move host).close();
-        return err(SeamError.new(.uix_compile_failed, comp_res.error.view()));
-    }
-    if (host.scene.has_comp) {
-        discard host.scene.comp.set_theme_by_name(
-            theme.resolved_theme_name(),
-            0,
-            &mut host.scene.store,
-        );
-    }
-
-    var watcher = UixFileWatcher.new(hot_reload_path);
-    var metrics = WindowMetrics.zero();
-    var diag = FrameDiagTracker.new();
-
-    while (!host.scene.close_requested) {
-        if let updated_src = watcher.poll_modified() {
-            let reinjected = theme.inject_into_uix(updated_src.view());
-            discard host.scene.hot_reload_uix(reinjected.view());
-        }
-
-        let now_ms = monotonic_ms();
-        discard host.scene.tick_animations(now_ms);
-        let pres = match host.tick_present(theme.clear_color()) {
-            ok(r) => r,
-            err(_) => {
+            .win32_d3d12 { host, inst: _, shown: _ } => {
                 (move host).close();
-                return err(SeamError.new(.render_failed, "LinuxDesktopHost.tick_present failed"));
+            },
+            .win32_vulkan { host, inst: _, shown: _ } => {
+                (move host).close();
             },
         };
+    }
+    @target::os("linux") {
+        match move b {
+            .headless { state } => {
+                var st = move state;
+                let last_sub = st.embedded.renderer.last_sub;
+                if let v = move st.target_view {
+                    discard st.embedded.renderer.dev.core.retire_texture_view(move v, last_sub);
+                }
+                if let t = move st.target_tex {
+                    discard st.embedded.renderer.dev.core.retire_texture(move t, last_sub);
+                }
+                (move st.embedded).close();
+            },
+            .linux_vulkan { host, inst: _, shown: _ } => {
+                (move host).close();
+            },
+        };
+    }
+}
 
-        let scale = host.scale_factor();
-        let phys_w = ((host.scene.width as f32) * scale + 0.5) as u32;
-        let phys_h = ((host.scene.height as f32) * scale + 0.5) as u32;
-        diag.record(
-            now_ms,
-            !pres.skipped_idle,
-            &mut metrics,
-            host.scene.width,
-            host.scene.height,
-            phys_w,
-            phys_h,
-            scale,
-            host.scene.frames_rendered,
-            host.scene.frames_skipped_idle,
-        );
+// ============================================================================
+// Native Desktop Runner (`run_desktop_loop`) — Unified over `SeamHost`
+// ============================================================================
 
-        if (host.scene.close_requested) {
+/// Opens a native desktop `SeamHost` with explicit `app_id` (Windows D3D12/Vulkan or Linux
+/// Wayland/XCB Vulkan), mounts `uix_src`, presents the first frame before showing, and runs
+/// the smart idle-sleep event/render loop until window close.
+pub fn run_desktop_loop_with_id(
+    app_id: StringView,
+    config: &WindowConfig,
+    theme: SeamTheme,
+    uix_src: StringView,
+    hot_reload_path: StringView?,
+): WindowMetrics fails SeamError {
+    if (config.backend == .headless) {
+        return err(SeamError.invalid_config("use SeamHost.open_headless for headless backend"));
+    }
+    var host = try SeamHost.open_native(app_id, config.clone(), &theme);
+    let comp_res = host.mount_uix(uix_src);
+    if (!comp_res.ok) {
+        let msg = String.from(comp_res.error.view());
+        (move host).close();
+        return err(SeamError.new(.uix_compile_failed, msg.view()));
+    }
+
+    var watcher = UixFileWatcher.new(hot_reload_path);
+    while (!host.close_requested()) {
+        if let updated_src = watcher.poll_modified() {
+            let hr = host.hot_reload_uix(updated_src.view());
+            discard hr.ok;
+        }
+
+        let now_ms = monotonic_ms();
+        match host.tick_present(now_ms) {
+            ok(_) => {},
+            err(e) => {
+                (move host).close();
+                return err(move e);
+            },
+        };
+        discard host.take_keys();
+        discard host.drain_events();
+
+        if (host.close_requested()) {
             break;
         }
         var wait_ms: u32 = 250;
-        if let wake = host.scene.next_wake_delay_ms(now_ms) {
+        if let wake = host.next_wake_delay_ms(now_ms) {
             wait_ms = wake;
         } else if (hot_reload_path != null) {
             wait_ms = 100;
@@ -962,6 +1620,17 @@ pub fn run_desktop_loop(
         }
     }
 
+    let final_metrics = host.metrics();
     (move host).close();
-    return ok(metrics);
+    return ok(final_metrics);
+}
+
+/// Opens a native desktop `SeamHost` using default `"dev.clynx.seam"` app_id and runs the loop.
+pub fn run_desktop_loop(
+    config: &WindowConfig,
+    theme: SeamTheme,
+    uix_src: StringView,
+    hot_reload_path: StringView?,
+): WindowMetrics fails SeamError {
+    return run_desktop_loop_with_id("dev.clynx.seam", config, move theme, uix_src, hot_reload_path);
 }
