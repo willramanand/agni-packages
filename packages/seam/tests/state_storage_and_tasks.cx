@@ -1,0 +1,553 @@
+module main;
+
+import seam::DialogDisposition;
+import seam::DialogKind;
+import seam::DialogQueue;
+import seam::DialogRequest;
+import seam::SeamError;
+import seam::SeamErrorKind;
+import seam::SettingsOptions;
+import seam::SettingsStore;
+import seam::Signal;
+import seam::StateStore;
+import seam::TaskBridge;
+import seam::TaskContext;
+import seam::TaskStatus;
+import seam::ToastQueue;
+import seam::ToastTone;
+import seam::UndoStack;
+import std::atomic::Atomic;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::env;
+import std::fs;
+import std::json::typed::Decode;
+import std::json::typed::Encode;
+import std::ops::Clone;
+import std::ops::Eq;
+import std::option;
+import std::serial;
+import std::string::String;
+import std::string::StringView;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+import std::thread;
+import std::time::duration::Duration;
+
+struct CounterState impl Clone, Eq {
+    pub count: i64;
+    pub label: String;
+}
+
+pub fn CounterState.Clone.clone(self: &Self): CounterState {
+    return CounterState {
+        count: self.count,
+        label: String.from(self.label.view()),
+    };
+}
+
+pub fn CounterState.Eq.eq(self: &Self, other: &Self): bool {
+    return self.count == other.count && self.label.view() == other.label.view();
+}
+
+struct UserProfile impl Encode, Decode {
+    @serial::Rename { name: "theme_mode" }
+    pub theme: String;
+    pub font_size: u32;
+    pub recent_files: ArrayList<String>;
+    @serial::Skip
+    pub transient_token: String;
+}
+
+struct TaskPayload impl Encode, Decode {
+    pub item_count: usize;
+    pub summary: String;
+}
+
+fn test_state_store_and_signal() {
+    let store = StateStore<CounterState>.new(CounterState { count: 0, label: String.from("init") });
+    let sig: Signal<i64> = Signal<i64>.new(10);
+
+    assert(store.revision() == 0, "initial revision must be 0");
+    assert(!store.is_dirty(), "initial dirty flag must be false");
+
+    let events = AtomicShared.new(Mutex<ArrayList<String>>.new(ArrayList<String>.new()));
+    let ev_sub = events.clone();
+    let sub_id = store.subscribe(fn [move ev_sub](st: &CounterState, rev: u64) {
+        var g = ev_sub.get().lock();
+        var item = String.from(st.label.view());
+        item.push(':');
+        if (rev == 1) { item.push('1'); }
+        else if (rev == 2) { item.push('2'); }
+        else if (rev == 4) { item.push('4'); }
+        else { item.push('?'); }
+        g.get_mut().push(move item);
+    });
+
+    // No-op update returning false must not bump revision, dirty flag, or notify.
+    let noop_changed = store.update(fn(_s: &mut CounterState): bool {
+        return false;
+    });
+    assert(!noop_changed, "no-op update must return false");
+    assert(store.revision() == 0 && !store.is_dirty(), "no-op must not mark dirty");
+
+    // Mutating update bumps revision, sets dirty, and fires subscriber.
+    let did_change = store.update(fn(s: &mut CounterState): bool {
+        s.count += 5;
+        s.label = String.from("step1");
+        return true;
+    });
+    assert(did_change, "update should return true");
+    assert(store.revision() == 1, "revision should be 1");
+    assert(store.take_dirty(), "take_dirty should return true once");
+    assert(!store.is_dirty(), "take_dirty should clear dirty flag");
+
+    // Batched transaction coalesces multiple updates into a single subscriber notification.
+    store.batch(fn(s: &StateStore<CounterState>) {
+        discard s.update(fn(st: &mut CounterState): bool {
+            st.count += 1;
+            return true;
+        });
+        discard s.update(fn(st: &mut CounterState): bool {
+            st.count += 2;
+            st.label = String.from("batched");
+            return true;
+        });
+    });
+    assert(store.revision() == 3, "two updates in batch must increment revision twice");
+    assert(store.get().count == 8, "batched count should be 8");
+    assert(store.take_dirty(), "batch mutations should mark store dirty");
+
+    // Verify subscriber saw step1:1 and batched:?(rev 3), total 2 callbacks.
+    {
+        let g = events.get().lock();
+        assert(g.get().len() == 2, "batched updates should fire subscriber once");
+        assert(g.get()[0].view() == "step1:1", "first notification mismatch");
+    }
+
+    // Unsubscribe stops further notifications.
+    assert(store.unsubscribe(sub_id), "unsubscribe should succeed");
+    assert(store.subscriber_count() == 0, "subscriber count should be 0");
+    discard store.set(CounterState { count: 100, label: String.from("after") });
+    {
+        let g = events.get().lock();
+        assert(g.get().len() == 2, "unsubscribed listener must not be called");
+    }
+
+    // Signal set_if_changed + multi-threaded concurrent updates.
+    assert(!sig.set_if_changed(10), "same value must return false");
+    assert(sig.set_if_changed(20), "new value must return true");
+    let sig_a = sig.clone();
+    let sig_b = sig.clone();
+    let t1 = thread::start_void(fn [move sig_a]() {
+        for (var i: usize = 0; i < 50; i += 1) {
+            discard sig_a.update(fn(v: &mut i64): bool {
+                *v += 1;
+                return true;
+            });
+        }
+    });
+    let t2 = thread::start_void(fn [move sig_b]() {
+        for (var i: usize = 0; i < 50; i += 1) {
+            discard sig_b.update(fn(v: &mut i64): bool {
+                *v += 1;
+                return true;
+            });
+        }
+    });
+    (move t1).join();
+    (move t2).join();
+    assert(sig.get() == 120, "concurrent Signal updates must total 120");
+}
+
+fn test_undo_stack() {
+    var stack = UndoStack<String>.with_max_depth(3);
+    var cur = String.from("v0");
+
+    assert(!stack.can_undo() && !stack.can_redo(), "empty undo stack");
+
+    stack.push(move cur);
+    cur = String.from("v1");
+    stack.push(move cur);
+    cur = String.from("v2");
+    stack.push(move cur);
+    cur = String.from("v3");
+    stack.push(move cur);
+    cur = String.from("v4");
+
+    // Max depth = 3 evicted "v0"; undo holds ["v1", "v2", "v3"].
+    assert(stack.undo_len() == 3, "undo stack must cap at max_depth 3");
+    assert(stack.can_undo(), "can_undo expected");
+
+    if let v = stack.undo(move cur) {
+        cur = move v;
+    } else {
+        cur = String.new();
+        assert(false, "undo 1 expected");
+    }
+    assert(cur.view() == "v3", "undo 1 should restore v3");
+    if let v = stack.undo(move cur) {
+        cur = move v;
+    } else {
+        cur = String.new();
+        assert(false, "undo 2 expected");
+    }
+    assert(cur.view() == "v2", "undo 2 should restore v2");
+    assert(stack.redo_len() == 2, "redo stack should hold v4 and v3");
+
+    // Redo restores v3.
+    if let v = stack.redo(move cur) {
+        cur = move v;
+    } else {
+        cur = String.new();
+        assert(false, "redo expected");
+    }
+    assert(cur.view() == "v3", "redo should restore v3");
+
+    // Pushing a new change truncates the remaining redo branch ("v4").
+    stack.push(move cur);
+    cur = String.from("v3_alt");
+    assert(!stack.can_redo(), "push must truncate redo branch");
+
+    // Coalesce keeps earlier baseline and clears redo.
+    let coalesced = stack.coalesce(String.from("ignored_intermediate"));
+    assert(coalesced, "coalesce on non-empty stack returns true");
+
+    // coalesce_if with replace_top=false preserves baseline; replace_top=true replaces top.
+    let kept = stack.coalesce_if(String.from("ignored_merge"), false, fn(_top: &String, _next: &String): bool {
+        return true;
+    });
+    assert(kept, "coalesce_if should report merge");
+    let replaced = stack.coalesce_if(String.from("merged_top"), true, fn(_top: &String, _next: &String): bool {
+        return true;
+    });
+    assert(replaced, "coalesce_if replace_top should report merge");
+    let popped = stack.undo(String.from("cur"));
+    if let p = move popped {
+        assert(p.view() == "merged_top", "coalesce_if(replace_top=true) should update top");
+    } else {
+        assert(false, "expected undo after coalesce_if");
+    }
+
+    stack.clear();
+    assert(!stack.can_undo() && !stack.can_redo(), "clear empties undo and redo");
+}
+
+fn test_settings_store_atomic_and_serial() fails SeamError {
+    // 1) In-memory mode + KV + typed struct.
+    let mem = SettingsStore.in_memory(1);
+    try mem.set_string("workspace", "alpha");
+    try mem.set_i64("zoom", 125);
+    try mem.set_bool("vim_mode", true);
+    if let ws = try mem.get_string("workspace") {
+        assert(ws.view() == "alpha", "mem string mismatch");
+    } else {
+        assert(false, "missing workspace");
+    }
+    if let z = try mem.get_i64("zoom") {
+        assert(z == 125, "mem i64 mismatch");
+    } else {
+        assert(false, "missing zoom");
+    }
+    if let vm = try mem.get_bool("vim_mode") {
+        assert(vm, "mem bool mismatch");
+    } else {
+        assert(false, "missing vim_mode");
+    }
+
+    // 2) Atomic file persistence round-trip with @serial struct.
+    let tmp_base = match env::temp_dir() {
+        ok(os) => os.to_string_lossy(),
+        err(e) => {
+            return err(SeamError.storage_io(e.description()));
+        },
+    };
+    var dir = String.from(tmp_base.view());
+    dir.push_str("/seam_l2_test_settings");
+    discard fs::remove_dir_all(dir.view());
+
+    var file_path = String.from(dir.view());
+    file_path.push_str("/nested/settings.json");
+
+    {
+        let store = try SettingsStore.open(file_path.view(), 1);
+        var files = ArrayList<String>.new();
+        files.push(String.from("main.cx"));
+        files.push(String.from("lib.cx"));
+        let prof = UserProfile {
+            theme: String.from("dark"),
+            font_size: 15,
+            recent_files: move files,
+            transient_token: String.from("should-not-serialize"),
+        };
+        try store.save<UserProfile>("profile", &prof);
+        try store.set_string("last_route", "/projects/42");
+    }
+
+    // Verify file exists and reopening loads exact data (and @serial::Skip field defaults to empty).
+    let reopened = try SettingsStore.open(file_path.view(), 1);
+    if let loaded = try reopened.load<UserProfile>("profile") {
+        assert(loaded.theme.view() == "dark", "persisted theme mismatch");
+        assert(loaded.font_size == 15, "persisted font_size mismatch");
+        assert(loaded.recent_files.len() == 2, "persisted list len mismatch");
+        assert(loaded.transient_token.view() == "", "@serial::Skip field should not be persisted");
+    } else {
+        assert(false, "expected persisted UserProfile");
+    }
+    if let lr = try reopened.get_string("last_route") {
+        assert(lr.view() == "/projects/42", "last_route mismatch");
+    } else {
+        assert(false, "missing last_route");
+    }
+
+    // Verify @serial::Rename appeared on disk.
+    let disk_text = match fs::read_to_string(file_path.view()) {
+        ok(s) => move s,
+        err(e) => { return err(SeamError.storage_io(e.description())); },
+    };
+    assert(disk_text.view().contains("theme_mode"), "expected @serial::Rename wire key");
+    assert(!disk_text.view().contains("should-not-serialize"), "skipped field leaked to disk");
+
+    // 3) Schema migration v1 -> v2.
+    var migrated_opts = SettingsOptions.file(file_path.view(), 2);
+    let migrated = try SettingsStore.open_with(
+        move migrated_opts,
+        fn(from_v: u32, to_v: u32, entries: &mut Map<String, String>): void fails SeamError {
+            assert(from_v == 1 && to_v == 2, "migration version args mismatch");
+            discard entries.insert(String.from("migrated_flag"), String.from("true"));
+            return ok();
+        }
+    );
+    assert(migrated.schema_version() == 2, "schema version should now be 2");
+    if let mf = try migrated.get_bool("migrated_flag") {
+        assert(mf, "migrated entry missing");
+    } else {
+        assert(false, "missing migrated_flag");
+    }
+
+    // 4) Size limit guard.
+    var small_opts = SettingsOptions.in_memory(1);
+    small_opts.max_bytes = 64;
+    let small = try SettingsStore.open_with(move small_opts, null);
+    match small.set_string("big", "012345678901234567890123456789012345678901234567890123456789") {
+        ok() => assert(false, "oversized settings write must fail"),
+        err(e) => assert(e.kind == .limit_exceeded, "expected limit_exceeded"),
+    }
+
+    // 5) Corrupt JSON handling.
+    var corrupt_path = String.from(dir.view());
+    corrupt_path.push_str("/corrupt.json");
+    discard fs::write_atomic(corrupt_path.view(), "{not valid json".bytes());
+    match SettingsStore.open(corrupt_path.view(), 1) {
+        ok(_) => assert(false, "corrupt JSON file must fail"),
+        err(e) => assert(e.kind == .storage_corrupt, "expected storage_corrupt"),
+    }
+
+    // 6) Oversized file pre-read metadata check.
+    var big_opts = SettingsOptions.file(file_path.view(), 2);
+    big_opts.max_bytes = 16;
+    match SettingsStore.open_with(move big_opts, null) {
+        ok(_) => assert(false, "oversized settings file must fail before decode"),
+        err(e) => assert(e.kind == .limit_exceeded, "expected limit_exceeded from metadata size guard"),
+    }
+
+    // 7) Concurrent SettingsStore writes + flushes remain consistent & clean.
+    var conc_path = String.from(dir.view());
+    conc_path.push_str("/concurrent.json");
+    let conc_store = try SettingsStore.open(conc_path.view(), 1);
+    let cs1 = conc_store.clone();
+    let cs2 = conc_store.clone();
+    let wt1 = thread::start_void(fn [move cs1]() {
+        for (var i: i64 = 0; i < 10; i += 1) {
+            discard cs1.set_i64("w1", i);
+        }
+    });
+    let wt2 = thread::start_void(fn [move cs2]() {
+        for (var i: i64 = 0; i < 10; i += 1) {
+            discard cs2.set_i64("w2", i);
+        }
+    });
+    (move wt1).join();
+    (move wt2).join();
+    assert(!conc_store.is_dirty(), "concurrent auto-flushed store should finish clean");
+    let conc_reopen = try SettingsStore.open(conc_path.view(), 1);
+    if let w1v = try conc_reopen.get_i64("w1") {
+        assert(w1v == 9, "concurrent writer 1 final value mismatch");
+    } else {
+        assert(false, "missing concurrent w1");
+    }
+    if let w2v = try conc_reopen.get_i64("w2") {
+        assert(w2v == 9, "concurrent writer 2 final value mismatch");
+    } else {
+        assert(false, "missing concurrent w2");
+    }
+
+    discard fs::remove_dir_all(dir.view());
+    return ok();
+}
+
+fn test_task_bridge_threads_progress_and_cancel() fails SeamError {
+    let bridge = TaskBridge.new();
+    let wakes = AtomicShared.new(Atomic<u64>.new(0));
+    let w_hook = wakes.clone();
+    bridge.set_wake_hook(fn [move w_hook]() {
+        discard w_hook.get().fetch_add_wrapping_explicit(1, .relaxed);
+    });
+
+    // 1) Typed background task with progress reporting (including NaN / out-of-range clamping).
+    let tid = try bridge.typed<TaskPayload>().spawn(
+        "seam-worker-ok",
+        "route:/projects/1",
+        fn(ctx: &TaskContext): Result<TaskPayload, SeamError> {
+            let zero: f32 = 0.0;
+            let nan_val: f32 = zero / zero;
+            ctx.report_progress(nan_val, "nan-clamped");
+            ctx.report_progress(0.5, "indexing");
+            try ctx.check_cancelled();
+            ctx.report_progress(1.5, "done");
+            return ok(TaskPayload { item_count: 7, summary: String.from("indexed") });
+        }
+    );
+
+    // 2) Long-running task cancelled by scope on route change.
+    let started = AtomicShared.new(Atomic<bool>.new(false));
+    let started_w = started.clone();
+    let cancel_tid = try bridge.spawn(
+        "seam-worker-cancel",
+        "route:/projects/2",
+        fn [move started_w](ctx: &TaskContext): Result<String, SeamError> {
+            started_w.get().store_explicit(true, .release);
+            discard ctx.context().wait(Duration.from_secs(5));
+            try ctx.check_cancelled();
+            return ok(String.from("unexpected"));
+        }
+    );
+
+    // Wait until cancel worker has entered wait, then cancel its scope.
+    while (!started.get().load_explicit(.acquire)) {
+        thread::sleep(Duration.from_millis(2));
+    }
+    let signalled = bridge.cancel_scope("route:/projects/2");
+    assert(signalled == 1, "cancel_scope should signal 1 task");
+
+    // Wait until both tasks reach completion queue, then verify drain_completed() reaps handles!
+    while (bridge.active_count() > 0 || bridge.pending_completions() < 2) {
+        thread::sleep(Duration.from_millis(2));
+    }
+
+    let prog = bridge.drain_progress();
+    assert(prog.len() == 3, "expected 3 progress updates");
+    assert(prog[0].id == tid && prog[0].fraction == 0.0, "NaN progress must clamp to 0.0");
+    assert(prog[1].id == tid && prog[1].fraction == 0.5, "second progress mismatch");
+    assert(prog[2].fraction == 1.0 && prog[2].message.view() == "done", "clamped >1.0 progress mismatch");
+
+    let done = bridge.drain_completed();
+    assert(done.len() == 2, "expected 2 completed task records");
+    assert(bridge.tracked_handle_count() == 0, "drain_completed() must reap finished worker handles");
+
+    var saw_ok = false;
+    var saw_cancelled = false;
+    for (var i: usize = 0; i < done.len(); i += 1) {
+        if (done[i].id == tid) {
+            assert(done[i].status == .completed, "expected completed status");
+            let decoded = try done[i].decode<TaskPayload>();
+            assert(decoded.item_count == 7 && decoded.summary.view() == "indexed", "typed decode mismatch");
+            saw_ok = true;
+        } else if (done[i].id == cancel_tid) {
+            assert(done[i].status == .cancelled, "expected cancelled status");
+            saw_cancelled = true;
+        }
+    }
+    assert(saw_ok && saw_cancelled, "both typed completion and cancelled task expected");
+    assert(wakes.get().load_explicit(.acquire) >= 3, "wake_hook should have fired");
+
+    // 3) Shutdown prevents new spawns.
+    bridge.shutdown();
+    match bridge.spawn("after-shutdown", "global", fn(_ctx: &TaskContext): Result<String, SeamError> {
+        return ok(String.new());
+    }) {
+        ok(_) => assert(false, "spawn after shutdown must fail"),
+        err(e) => assert(e.kind == .task_cancelled, "expected task_cancelled after shutdown"),
+    }
+    return ok();
+}
+
+fn test_toasts_and_dialogs() fails SeamError {
+    var toasts = ToastQueue.with_limits(2, 2);
+    let t1 = toasts.push(.info, "Info", "First", 1000, 500);
+    let t2 = toasts.push(.success, "OK", "Second", 1000, 1000);
+    let t3 = toasts.push(.warning, "Warn", "Third queued", 1000, 400);
+    assert(toasts.visible().len() == 2, "max_visible must cap at 2");
+    assert(toasts.queued_count() == 1, "t3 must be queued");
+
+    // Advancing clock to 1500 expires t1 and promotes t3 with fresh TTL starting at 1500.
+    let expired1 = toasts.tick(1500);
+    assert(expired1 == 1, "t1 should expire at 1500ms");
+    assert(toasts.visible().len() == 2, "t3 should promote into visible");
+    assert(toasts.queued_count() == 0, "queue should now be empty");
+    assert(toasts.visible()[0].id == t2 && toasts.visible()[1].id == t3, "promotion order mismatch");
+
+    // At 1899ms t3 (1500 + 400 = 1900) is still visible; at 1900ms t3 expires, t2 stays until 2000.
+    assert(toasts.tick(1899) == 0, "t3 should not expire before 1900");
+    assert(toasts.tick(1900) == 1, "t3 should expire at 1900");
+    assert(toasts.visible().len() == 1 && toasts.visible()[0].id == t2, "only t2 remains");
+
+    // DialogQueue lifecycle: alert, confirm, prompt.
+    var dialogs = DialogQueue.with_limit(4);
+    let d1 = try dialogs.enqueue(DialogRequest.alert("Notice", "Saved"));
+    let d2 = try dialogs.enqueue(DialogRequest.confirm("Delete?", "Remove item"));
+    let d3 = try dialogs.enqueue(DialogRequest.prompt("Rename", "New name:", "untitled"));
+    assert(dialogs.pending_count() == 2, "2 dialogs should be pending");
+    if let a = dialogs.active() {
+        assert(a.id == d1, "d1 must be active");
+    } else {
+        assert(false, "expected active dialog d1");
+    }
+
+    let r1 = try dialogs.resolve(true, null);
+    assert(r1.id == d1 && r1.disposition == .acknowledged && r1.accepted, "alert resolve mismatch");
+    if let a = dialogs.active() {
+        assert(a.id == d2, "d2 should promote to active");
+    } else {
+        assert(false, "expected active dialog d2");
+    }
+
+    let r2 = try dialogs.resolve(false, null);
+    assert(r2.id == d2 && r2.disposition == .declined && !r2.accepted, "confirm decline mismatch");
+    if let a = dialogs.active() {
+        assert(a.id == d3, "d3 should promote to active");
+    } else {
+        assert(false, "expected active dialog d3");
+    }
+
+    let r3 = try dialogs.resolve(true, "renamed.cx");
+    assert(r3.id == d3 && r3.kind == .prompt && r3.disposition == .submitted, "prompt submit mismatch");
+    if let inp = &r3.input {
+        assert((*inp).view() == "renamed.cx", "prompt input mismatch");
+    } else {
+        assert(false, "expected prompt input");
+    }
+    if let a = dialogs.active() {
+        let _unused = a;
+        assert(false, "queue should now be empty");
+    }
+    return ok();
+}
+
+fn run_all(): void fails SeamError {
+    test_state_store_and_signal();
+    test_undo_stack();
+    try test_settings_store_atomic_and_serial();
+    try test_task_bridge_threads_progress_and_cancel();
+    try test_toasts_and_dialogs();
+    return ok();
+}
+
+fn main() {
+    match run_all() {
+        ok() => {},
+        err(_e) => {
+            assert(false, "state_storage_and_tasks failed");
+        },
+    }
+}

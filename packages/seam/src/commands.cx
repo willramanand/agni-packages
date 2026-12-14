@@ -1,0 +1,632 @@
+/// Cross-platform `CommandRegistry`, `Modifier` / `KeyChord` shortcut dispatch,
+/// and fuzzy subsequence Command Palette search (`Ctrl+K` / `Ctrl+Shift+P`).
+module commands;
+
+import error::SeamError;
+import error::SeamErrorKind;
+import std::collection::array_list::ArrayList;
+import std::ops::Clone;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import std::sync::arc::AtomicShared;
+import veyl::input::router::MOD_ALT as VEYL_MOD_ALT;
+import veyl::input::router::MOD_CTRL as VEYL_MOD_CTRL;
+import veyl::input::router::MOD_META as VEYL_MOD_META;
+import veyl::input::router::MOD_SHIFT as VEYL_MOD_SHIFT;
+
+/// Individual cross-platform modifier flags (`primary` maps to `Ctrl` on Windows and Linux).
+pub enum Modifier: u8 impl Eq, Copy {
+    primary = 1,
+    shift = 2,
+    alt = 4,
+    super_key = 8,
+}
+
+/// Equality check for `Modifier`.
+pub fn Modifier.Eq.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Bitmask of keyboard modifiers for cross-platform shortcuts.
+pub struct Modifiers impl Eq, Copy {
+    /// Underlying bitmask (`Modifier.primary | Modifier.shift | ...`).
+    pub bits: u8;
+}
+
+/// Equality check for `Modifiers`.
+pub fn Modifiers.Eq.eq(self: &Self, other: &Self): bool {
+    return self.bits == other.bits;
+}
+
+/// Empty modifier set.
+pub fn Modifiers.none(): Modifiers {
+    return Modifiers { bits: 0 };
+}
+
+/// Primary command modifier (`Ctrl` on Windows and Linux).
+pub fn Modifiers.primary(): Modifiers {
+    return Modifiers { bits: Modifier.primary.raw() };
+}
+
+/// Primary + Shift modifier (`Ctrl+Shift` on Windows and Linux).
+pub fn Modifiers.primary_shift(): Modifiers {
+    return Modifiers { bits: Modifier.primary.raw() | Modifier.shift.raw() };
+}
+
+/// Adds a `Modifier` flag to the set.
+pub fn Modifiers.with(self: Modifiers, m: Modifier): Modifiers {
+    return Modifiers { bits: self.bits | m.raw() };
+}
+
+/// Returns `true` if `m` is set.
+pub fn Modifiers.has(self: Modifiers, m: Modifier): bool {
+    return (self.bits & m.raw()) != 0;
+}
+
+/// Converts `veyl` modifier flags (`MOD_CTRL`/`MOD_SHIFT`/`MOD_ALT`/`MOD_META`) into `Modifiers`.
+pub fn Modifiers.from_veyl(veyl_mods: u8): Modifiers {
+    var bits: u8 = 0;
+    if ((veyl_mods & VEYL_MOD_CTRL) != 0) { bits = bits | Modifier.primary.raw(); }
+    if ((veyl_mods & VEYL_MOD_SHIFT) != 0) { bits = bits | Modifier.shift.raw(); }
+    if ((veyl_mods & VEYL_MOD_ALT) != 0) { bits = bits | Modifier.alt.raw(); }
+    if ((veyl_mods & VEYL_MOD_META) != 0) { bits = bits | Modifier.super_key.raw(); }
+    return Modifiers { bits: bits };
+}
+
+/// Converts `Modifiers` into `veyl` modifier bitflags (`MOD_CTRL`/`MOD_SHIFT`/`MOD_ALT`/`MOD_META`).
+pub fn Modifiers.to_veyl(self: Modifiers): u8 {
+    var out: u8 = 0;
+    if (self.has(.primary)) { out = out | VEYL_MOD_CTRL; }
+    if (self.has(.shift)) { out = out | VEYL_MOD_SHIFT; }
+    if (self.has(.alt)) { out = out | VEYL_MOD_ALT; }
+    if (self.has(.super_key)) { out = out | VEYL_MOD_META; }
+    return out;
+}
+
+/// Normalized keyboard shortcut chord (`Modifiers` + virtual/ASCII key code).
+pub struct KeyChord impl Eq, Copy {
+    pub mods: Modifiers;
+    pub key: u32;
+}
+
+/// Equality check for `KeyChord`.
+pub fn KeyChord.Eq.eq(self: &Self, other: &Self): bool {
+    return self.mods == other.mods && self.key == other.key;
+}
+
+fn normalize_key_code(key: u32): u32 {
+    if (key >= (b'a' as u32) && key <= (b'z' as u32)) {
+        return key - (b'a' as u32) + (b'A' as u32);
+    }
+    return key;
+}
+
+/// Constructs a `KeyChord` from `mods` and `key` (normalizing ASCII `'a'..'z'` to `'A'..'Z'`).
+pub fn KeyChord.new(mods: Modifiers, key: u32): KeyChord {
+    return KeyChord {
+        mods: mods,
+        key: normalize_key_code(key),
+    };
+}
+
+/// Constructs a `KeyChord` from `mods` and an ASCII character (e.g. `'K'`, `'P'`).
+pub fn KeyChord.from_char(mods: Modifiers, ch: char): KeyChord {
+    return KeyChord.new(mods, ch as u32);
+}
+
+/// Convenience constructor for `Ctrl+<ch>` (`primary` + `ch`).
+pub fn KeyChord.primary(ch: char): KeyChord {
+    return KeyChord.from_char(Modifiers.primary(), ch);
+}
+
+/// Convenience constructor for `Ctrl+Shift+<ch>` (`primary` + `shift` + `ch`).
+pub fn KeyChord.primary_shift(ch: char): KeyChord {
+    return KeyChord.from_char(Modifiers.primary_shift(), ch);
+}
+
+/// Parses a human-readable chord string such as `"Ctrl+K"`, `"Primary+Shift+P"`, or `"Alt+Enter"`.
+pub fn KeyChord.parse(spec: StringView): KeyChord fails SeamError {
+    if (spec.is_empty()) {
+        return err(SeamError.invalid_config("empty key chord"));
+    }
+    var mods = Modifiers.none();
+    var key: u32 = 0;
+    var has_key = false;
+
+    let bytes = spec.bytes();
+    var start: usize = 0;
+    while (start <= bytes.len()) {
+        var end = start;
+        while (end < bytes.len() && bytes[end] != b'+') {
+            end += 1;
+        }
+        let token = spec.slice(start, end).trim();
+        if (token.is_empty()) {
+            return err(SeamError.invalid_config("invalid empty token in key chord"));
+        }
+        if (eq_ascii_ci(token, "ctrl") || eq_ascii_ci(token, "control") || eq_ascii_ci(token, "primary")) {
+            mods = mods.with(.primary);
+        } else if (eq_ascii_ci(token, "shift")) {
+            mods = mods.with(.shift);
+        } else if (eq_ascii_ci(token, "alt") || eq_ascii_ci(token, "option")) {
+            mods = mods.with(.alt);
+        } else if (eq_ascii_ci(token, "super") || eq_ascii_ci(token, "meta") || eq_ascii_ci(token, "win")) {
+            mods = mods.with(.super_key);
+        } else {
+            if (has_key) {
+                return err(SeamError.invalid_config("multiple non-modifier keys in chord"));
+            }
+            if (token.byte_len() == 1) {
+                key = normalize_key_code(token.bytes()[0] as u32);
+                has_key = true;
+            } else if (eq_ascii_ci(token, "enter") || eq_ascii_ci(token, "return")) {
+                key = 13;
+                has_key = true;
+            } else if (eq_ascii_ci(token, "esc") || eq_ascii_ci(token, "escape")) {
+                key = 27;
+                has_key = true;
+            } else if (eq_ascii_ci(token, "tab")) {
+                key = 9;
+                has_key = true;
+            } else if (eq_ascii_ci(token, "space")) {
+                key = 32;
+                has_key = true;
+            } else if (eq_ascii_ci(token, "backspace")) {
+                key = 8;
+                has_key = true;
+            } else {
+                return err(SeamError.invalid_config("unrecognized key token in chord"));
+            }
+        }
+        if (end >= bytes.len()) {
+            break;
+        }
+        start = end + 1;
+    }
+
+    if (!has_key) {
+        return err(SeamError.invalid_config("key chord missing primary key"));
+    }
+    return ok(KeyChord { mods: mods, key: key });
+}
+
+/// Formats the `KeyChord` as a human-readable shortcut label (e.g. `"Ctrl+Shift+P"`).
+pub fn KeyChord.format(self: KeyChord): String {
+    var out = String.new();
+    if (self.mods.has(.primary)) { out.push_str("Ctrl+"); }
+    if (self.mods.has(.alt)) { out.push_str("Alt+"); }
+    if (self.mods.has(.shift)) { out.push_str("Shift+"); }
+    if (self.mods.has(.super_key)) { out.push_str("Super+"); }
+    if (self.key == 13) { out.push_str("Enter"); }
+    else if (self.key == 27) { out.push_str("Esc"); }
+    else if (self.key == 9) { out.push_str("Tab"); }
+    else if (self.key == 32) { out.push_str("Space"); }
+    else if (self.key == 8) { out.push_str("Backspace"); }
+    else if (self.key >= 33 && self.key <= 126) {
+        if let ch = char.from_u32(self.key) {
+            out.push(ch);
+        }
+    } else {
+        out.push('#');
+        push_u32(&mut out, self.key);
+    }
+    return move out;
+}
+
+/// Metadata describing a registered command in `CommandRegistry`.
+pub struct CommandSpec impl Clone {
+    pub id: String;
+    pub title: String;
+    pub category: String;
+    pub shortcut: KeyChord?;
+    pub enabled: bool;
+}
+
+/// Constructs a `CommandSpec` (enabled by default).
+pub fn CommandSpec.new(
+    id: StringView,
+    title: StringView,
+    category: StringView,
+    shortcut: KeyChord?
+): CommandSpec {
+    return CommandSpec {
+        id: String.from(id),
+        title: String.from(title),
+        category: String.from(category),
+        shortcut: shortcut,
+        enabled: true,
+    };
+}
+
+/// Clones a `CommandSpec`.
+pub fn CommandSpec.Clone.clone(self: &Self): CommandSpec {
+    return CommandSpec {
+        id: String.from(self.id.view()),
+        title: String.from(self.title.view()),
+        category: String.from(self.category.view()),
+        shortcut: self.shortcut,
+        enabled: self.enabled,
+    };
+}
+
+/// Command handler closure executed when a command runs.
+pub type CommandHandlerFn = own Fn(): void fails SeamError;
+
+struct CommandEntry {
+    spec: CommandSpec;
+    handler: CommandHandlerFn;
+}
+
+/// Fuzzy search hit returned by `CommandRegistry.search` for Command Palette UIs.
+pub struct CommandMatch {
+    /// Matched command specification.
+    pub spec: CommandSpec;
+    /// Higher score indicates a stronger match.
+    pub score: i32;
+    /// Byte indices into `spec.title` matched by the query subsequence.
+    pub matched_indices: ArrayList<usize>;
+}
+
+/// Registry of desktop commands, keyboard shortcut bindings, and fuzzy palette search.
+pub struct CommandRegistry {
+    entries: ArrayList<AtomicShared<CommandEntry>>;
+    specs: ArrayList<CommandSpec>;
+}
+
+/// Creates an empty `CommandRegistry`.
+pub fn CommandRegistry.new(): CommandRegistry {
+    return CommandRegistry {
+        entries: ArrayList<AtomicShared<CommandEntry>>.new(),
+        specs: ArrayList<CommandSpec>.new(),
+    };
+}
+
+/// Registers a command with a fallible handler `Fn(): void fails SeamError`.
+pub fn CommandRegistry.register<F: Fn(): void fails SeamError + Share + Transfer>(
+    self: &mut Self,
+    spec: CommandSpec,
+    handler: F
+): void fails SeamError {
+    if (spec.id.is_empty()) {
+        return err(SeamError.invalid_config("command id must not be empty"));
+    }
+    if (spec.title.is_empty()) {
+        return err(SeamError.invalid_config("command title must not be empty"));
+    }
+    for (var i: usize = 0; i < self.specs.len(); i += 1) {
+        if (self.specs[i].id.view() == spec.id.view()) {
+            return err(SeamError.new(.duplicate_key, "duplicate command id"));
+        }
+    }
+    let boxed: CommandHandlerFn = new fn [move handler](): void fails SeamError {
+        return handler();
+    };
+    let spec_copy = spec.clone();
+    self.entries.push(AtomicShared.new(CommandEntry { spec: move spec, handler: move boxed }));
+    self.specs.push(move spec_copy);
+    return ok();
+}
+
+/// Registers a command with an infallible closure `Fn(): void`.
+pub fn CommandRegistry.register_action<F: Fn(): void + Share + Transfer>(
+    self: &mut Self,
+    spec: CommandSpec,
+    handler: F
+): void fails SeamError {
+    return self.register(move spec, fn [move handler](): void fails SeamError {
+        handler();
+        return ok();
+    });
+}
+
+/// Unregisters a command by `id`, returning `true` if found and removed.
+pub fn CommandRegistry.unregister(self: &mut Self, id: StringView): bool {
+    for (var i: usize = 0; i < self.specs.len(); i += 1) {
+        if (self.specs[i].id.view() == id) {
+            discard self.specs.remove(i);
+            discard self.entries.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Enables or disables a command by `id`.
+pub fn CommandRegistry.set_enabled(self: &mut Self, id: StringView, enabled: bool): void fails SeamError {
+    for (var i: usize = 0; i < self.specs.len(); i += 1) {
+        if (self.specs[i].id.view() == id) {
+            self.specs[i].enabled = enabled;
+            return ok();
+        }
+    }
+    return err(SeamError.new(.command_not_found, "command not found"));
+}
+
+/// Returns a reference to the `CommandSpec` for `id`, if registered.
+pub fn CommandRegistry.get(self: &Self, id: StringView): &CommandSpec? {
+    for (var i: usize = 0; i < self.specs.len(); i += 1) {
+        if (self.specs[i].id.view() == id) {
+            return &self.specs[i];
+        }
+    }
+    return null;
+}
+
+/// Returns the number of registered commands.
+pub fn CommandRegistry.len(self: &Self): usize {
+    return self.specs.len();
+}
+
+/// Executes a registered enabled command by `id`.
+pub fn CommandRegistry.execute(self: &Self, id: StringView): void fails SeamError {
+    for (var i: usize = 0; i < self.specs.len(); i += 1) {
+        if (self.specs[i].id.view() == id) {
+            if (!self.specs[i].enabled) {
+                return err(SeamError.new(.command_disabled, "command is disabled"));
+            }
+            let entry = self.entries[i].clone();
+            return (entry.get().handler)();
+        }
+    }
+    return err(SeamError.new(.command_not_found, "command not found"));
+}
+
+/// Dispatches a `KeyChord`, executing the matching enabled command and returning its ID.
+/// Returns `SeamErrorKind.command_disabled` if a matching command exists but is disabled,
+/// or `SeamErrorKind.command_not_found` if no command binds `chord`.
+pub fn CommandRegistry.dispatch_chord(self: &Self, chord: KeyChord): String fails SeamError {
+    var disabled_match = false;
+    for (var i: usize = 0; i < self.specs.len(); i += 1) {
+        if let sc = self.specs[i].shortcut {
+            if (sc == chord) {
+                if (self.specs[i].enabled) {
+                    let cmd_id = String.from(self.specs[i].id.view());
+                    let entry = self.entries[i].clone();
+                    try (entry.get().handler)();
+                    return ok(move cmd_id);
+                }
+                disabled_match = true;
+            }
+        }
+    }
+    if (disabled_match) {
+        return err(SeamError.new(.command_disabled, "shortcut bound to disabled command"));
+    }
+    return err(SeamError.new(.command_not_found, "no command bound to key chord"));
+}
+
+/// Fuzzy-searches registered commands for Command Palette display, ordered by descending relevance.
+pub fn CommandRegistry.search(self: &Self, query: StringView): ArrayList<CommandMatch> {
+    let trimmed = query.trim();
+    var matches = ArrayList<CommandMatch>.new();
+
+    for (var i: usize = 0; i < self.specs.len(); i += 1) {
+        let spec = &self.specs[i];
+        if (trimmed.is_empty()) {
+            let base_score: i32 = if (spec.enabled) { 10 } else { 0 };
+            matches.push(CommandMatch {
+                spec: spec.clone(),
+                score: base_score,
+                matched_indices: ArrayList<usize>.new(),
+            });
+            continue;
+        }
+
+        var best_score: i32? = null;
+        var best_indices = ArrayList<usize>.new();
+
+        if let title_hit = fuzzy_score(trimmed, spec.title.view()) {
+            best_score = title_hit.score + 20;
+            best_indices = move title_hit.indices;
+        }
+
+        // Also allow matching "<category>: <title>" or command id with lower base weight.
+        var combo = String.new();
+        if (!spec.category.is_empty()) {
+            combo.push_str(spec.category.view());
+            combo.push_str(": ");
+        }
+        combo.push_str(spec.title.view());
+        if let combo_hit = fuzzy_score(trimmed, combo.view()) {
+            var keep = false;
+            if let cur = best_score {
+                if (combo_hit.score > cur) {
+                    keep = true;
+                }
+            } else {
+                keep = true;
+            }
+            if (keep) {
+                best_score = combo_hit.score;
+                best_indices.clear();
+            }
+        }
+
+        if let id_hit = fuzzy_score(trimmed, spec.id.view()) {
+            let s = id_hit.score - 5;
+            var keep = false;
+            if let cur = best_score {
+                if (s > cur) {
+                    keep = true;
+                }
+            } else {
+                keep = true;
+            }
+            if (keep) {
+                best_score = s;
+                best_indices.clear();
+            }
+        }
+
+        if let score = best_score {
+            let final_score = score + (if (spec.enabled) { 5 } else { 0 });
+            matches.push(CommandMatch {
+                spec: spec.clone(),
+                score: final_score,
+                matched_indices: move best_indices,
+            });
+        }
+    }
+
+    // Stable insertion sort descending by score, then ascending by title/id for determinism.
+    for (var i: usize = 1; i < matches.len(); i += 1) {
+        var j = i;
+        while (j > 0 && should_swap(&matches[j - 1], &matches[j])) {
+            swap_matches(&mut matches, j - 1, j);
+            j -= 1;
+        }
+    }
+
+    return move matches;
+}
+
+fn swap_matches(matches: &mut ArrayList<CommandMatch>, a: usize, b: usize) {
+    let right = matches.remove(b);
+    let left = matches.remove(a);
+    matches.insert(a, move right);
+    matches.insert(b, move left);
+}
+
+fn cmp_str_lt(a: StringView, b: StringView): bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let min_len = if (ab.len() < bb.len()) { ab.len() } else { bb.len() };
+    for (var i: usize = 0; i < min_len; i += 1) {
+        if (ab[i] < bb[i]) { return true; }
+        if (ab[i] > bb[i]) { return false; }
+    }
+    return ab.len() < bb.len();
+}
+
+fn should_swap(left: &CommandMatch, right: &CommandMatch): bool {
+    if (right.score > left.score) {
+        return true;
+    }
+    if (right.score < left.score) {
+        return false;
+    }
+    return cmp_str_lt(right.spec.id.view(), left.spec.id.view());
+}
+
+struct FuzzyScore {
+    score: i32;
+    indices: ArrayList<usize>;
+}
+
+fn fuzzy_score(query: StringView, target: StringView): FuzzyScore? {
+    let q = query.bytes();
+    let t = target.bytes();
+    if (q.len() == 0 || q.len() > t.len()) {
+        return null;
+    }
+
+    var indices = ArrayList<usize>.new();
+    indices.reserve(q.len());
+    var qi: usize = 0;
+    var score: i32 = 0;
+    var prev_match: usize = 0;
+    var has_prev = false;
+
+    for (var ti: usize = 0; ti < t.len() && qi < q.len(); ti += 1) {
+        if (to_lower_ascii(t[ti]) == to_lower_ascii(q[qi])) {
+            var bonus: i32 = 10;
+            if (ti == 0) {
+                bonus += 30;
+            } else {
+                let prev = t[ti - 1];
+                if (prev == b' ' || prev == b'-' || prev == b'_' || prev == b':' || prev == b'/' || prev == b'.') {
+                    bonus += 25;
+                } else if (is_lower_ascii(prev) && is_upper_ascii(t[ti])) {
+                    bonus += 20;
+                }
+            }
+            if (has_prev) {
+                if (ti == prev_match + 1) {
+                    bonus += 18;
+                } else {
+                    let gap = (ti - prev_match - 1) as i32;
+                    bonus -= gap * 2;
+                }
+            } else if (ti > 0) {
+                bonus -= (ti as i32);
+            }
+            if (t[ti] == q[qi]) {
+                bonus += 1;
+            }
+            score += bonus;
+            indices.push(ti);
+            prev_match = ti;
+            has_prev = true;
+            qi += 1;
+        }
+    }
+
+    if (qi < q.len()) {
+        return null;
+    }
+
+    // Prefer shorter, tighter matches.
+    let extra_len = (t.len() - q.len()) as i32;
+    score -= extra_len;
+
+    // Prefix match bonus.
+    if (indices.len() == q.len() && indices[0] == 0 && indices[q.len() - 1] == q.len() - 1) {
+        score += 40;
+    }
+
+    return FuzzyScore {
+        score: score,
+        indices: move indices,
+    };
+}
+
+fn to_lower_ascii(b: u8): u8 {
+    if (b >= b'A' && b <= b'Z') {
+        return b + (b'a' - b'A');
+    }
+    return b;
+}
+
+fn is_lower_ascii(b: u8): bool {
+    return b >= b'a' && b <= b'z';
+}
+
+fn is_upper_ascii(b: u8): bool {
+    return b >= b'A' && b <= b'Z';
+}
+
+fn eq_ascii_ci(a: StringView, b: StringView): bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    if (ab.len() != bb.len()) {
+        return false;
+    }
+    for (var i: usize = 0; i < ab.len(); i += 1) {
+        if (to_lower_ascii(ab[i]) != to_lower_ascii(bb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn push_u32(out: &mut String, value: u32) {
+    if (value == 0) {
+        out.push('0');
+        return;
+    }
+    var n = value;
+    var buf: u8[16] = [0; 16];
+    var len: usize = 0;
+    while (n > 0) {
+        buf[len] = b'0' + ((n % 10) as u8);
+        n /= 10;
+        len += 1;
+    }
+    while (len > 0) {
+        len -= 1;
+        if let ch = char.from_u32(buf[len] as u32) {
+            out.push(ch);
+        }
+    }
+}

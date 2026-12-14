@@ -1,0 +1,508 @@
+/// Crash-safe persistent and in-memory settings storage (`SettingsStore`) with key-value
+/// helpers, typed `@serial::*` JSON persistence (`save<T>` / `load<T>`), schema version
+/// migration checks, size limits, and atomic write-temp + rename (`std::fs::write_atomic*`).
+module storage;
+
+import error::SeamError;
+import error::SeamErrorKind;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::fs;
+import std::json::error::Options as JsonOptions;
+import std::json::typed::Decode;
+import std::json::typed::Encode;
+import std::json::typed::decode;
+import std::json::typed::decode_bytes;
+import std::json::typed::encode_with;
+import std::json::writer::Format;
+import std::ops::Eq;
+import std::option;
+import std::path::PathView;
+import std::serial;
+import std::string::String;
+import std::string::StringView;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+
+/// Default maximum serialized settings file size (4 MiB).
+pub const DEFAULT_MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
+
+const ROOT_SETTINGS_KEY: StringView = "$root";
+
+@serial::DenyUnknown
+struct SettingsEnvelope impl Encode, Decode {
+    pub schema_version: u32;
+    pub entries: Map<String, String>;
+}
+
+/// Configuration options for opening a `SettingsStore`.
+pub struct SettingsOptions {
+    /// Destination file path (`null` enables pure in-memory mode).
+    pub path: String?;
+    /// Expected schema version for the persisted settings envelope.
+    pub schema_version: u32;
+    /// Maximum allowed file/payload byte size (`0` uses `DEFAULT_MAX_SETTINGS_BYTES`).
+    pub max_bytes: usize;
+    /// Automatically flush atomically after mutations (`true` by default).
+    pub auto_flush: bool;
+    /// Use fsync + directory sync (`write_atomic_durable`) when flushing to disk.
+    pub durable_writes: bool;
+}
+
+/// Constructs `SettingsOptions` for a file-backed `SettingsStore`.
+pub fn SettingsOptions.file(path: StringView, schema_version: u32): SettingsOptions {
+    return SettingsOptions {
+        path: String.from(path),
+        schema_version: schema_version,
+        max_bytes: DEFAULT_MAX_SETTINGS_BYTES,
+        auto_flush: true,
+        durable_writes: true,
+    };
+}
+
+/// Constructs `SettingsOptions` for an in-memory `SettingsStore` (for tests or ephemeral state).
+pub fn SettingsOptions.in_memory(schema_version: u32): SettingsOptions {
+    return SettingsOptions {
+        path: null,
+        schema_version: schema_version,
+        max_bytes: DEFAULT_MAX_SETTINGS_BYTES,
+        auto_flush: false,
+        durable_writes: false,
+    };
+}
+
+/// Migration hook invoked when an on-disk settings file has an older `from_version < to_version`.
+pub type MigrationFn = own Fn(u32, u32, &mut Map<String, String>): void fails SeamError;
+
+struct StoreInner {
+    options: SettingsOptions;
+    entries: Map<String, String>;
+    dirty: bool;
+    write_gen: u64;
+}
+
+/// Thread-safe, crash-safe settings store supporting typed `@serial` structs and key-value pairs.
+pub struct SettingsStore {
+    inner: AtomicShared<Mutex<StoreInner>>;
+    flush_mu: AtomicShared<Mutex<u8>>;
+}
+
+/// SAFETY(sync): `inner` and `flush_mu` are `AtomicShared<Mutex<...>>` guarding state and serialized disk flushes.
+SettingsStore impl unsafe Share, unsafe Transfer;
+
+/// Clones the shared handle to the `SettingsStore`.
+pub fn SettingsStore.clone(self: &Self): SettingsStore {
+    return SettingsStore {
+        inner: self.inner.clone(),
+        flush_mu: self.flush_mu.clone(),
+    };
+}
+
+/// Opens (or initializes) a file-backed `SettingsStore` at `path` with `schema_version`.
+pub fn SettingsStore.open(path: StringView, schema_version: u32): SettingsStore fails SeamError {
+    return SettingsStore.open_with(SettingsOptions.file(path, schema_version), null);
+}
+
+/// Creates an in-memory `SettingsStore` with `schema_version`.
+pub fn SettingsStore.in_memory(schema_version: u32): SettingsStore {
+    let opts = SettingsOptions.in_memory(schema_version);
+    return SettingsStore {
+        inner: AtomicShared.new(
+            Mutex<StoreInner>.new(
+                StoreInner {
+                    options: move opts,
+                    entries: Map<String, String>.new(),
+                    dirty: false,
+                    write_gen: 0,
+                }
+            )
+        ),
+        flush_mu: AtomicShared.new(Mutex<u8>.new(0)),
+    };
+}
+
+/// Opens a `SettingsStore` from `options` and an optional schema `migrator`.
+pub fn SettingsStore.open_with(
+    var options: SettingsOptions,
+    migrator: MigrationFn?
+): SettingsStore fails SeamError {
+    if (options.max_bytes == 0) {
+        options.max_bytes = DEFAULT_MAX_SETTINGS_BYTES;
+    }
+    var entries = Map<String, String>.new();
+    var migrated = false;
+
+    if let path_ref = &options.path {
+        let p = (*path_ref).view();
+        if (p.is_empty()) {
+            return err(SeamError.invalid_config("settings file path must not be empty"));
+        }
+        let exists = match fs::exists(p) {
+            ok(b) => b,
+            err(e) => {
+                return err(SeamError.storage_io(e.description()));
+            },
+        };
+        if (exists) {
+            let meta = match fs::metadata(p) {
+                ok(m) => m,
+                err(e) => {
+                    return err(SeamError.storage_io(e.description()));
+                },
+            };
+            if (meta.size > (options.max_bytes as u64)) {
+                return err(SeamError.new(.limit_exceeded, "settings file exceeds max_bytes limit"));
+            }
+            let bytes = match fs::read_file(p) {
+                ok(b) => move b,
+                err(e) => {
+                    return err(SeamError.storage_io(e.description()));
+                },
+            };
+            if (bytes.len() > options.max_bytes) {
+                return err(SeamError.new(.limit_exceeded, "settings file exceeds max_bytes limit"));
+            }
+            var jopts = JsonOptions.default();
+            var env = match decode_bytes<SettingsEnvelope>(bytes.as_slice(), &jopts) {
+                ok(v) => move v,
+                err(e) => {
+                    return err(SeamError.new(.storage_corrupt, e.description()));
+                },
+            };
+            if (env.schema_version > options.schema_version) {
+                return err(SeamError.new(.storage_corrupt, "settings schema_version is newer than supported"));
+            }
+            if (env.schema_version < options.schema_version) {
+                if let mig = move migrator {
+                    try mig(env.schema_version, options.schema_version, &mut env.entries);
+                    migrated = true;
+                } else {
+                    return err(SeamError.new(.storage_corrupt, "settings schema_version mismatch; no migration provided"));
+                }
+            }
+            entries = move env.entries;
+        }
+    }
+
+    let store = SettingsStore {
+        inner: AtomicShared.new(
+            Mutex<StoreInner>.new(
+                StoreInner {
+                    options: move options,
+                    entries: move entries,
+                    dirty: migrated,
+                    write_gen: 0,
+                }
+            )
+        ),
+        flush_mu: AtomicShared.new(Mutex<u8>.new(0)),
+    };
+    if (migrated) {
+        try store.flush();
+    }
+    return ok(move store);
+}
+
+/// Returns the configured schema version.
+pub fn SettingsStore.schema_version(self: &Self): u32 {
+    let g = self.inner.get().lock();
+    return g.get().options.schema_version;
+}
+
+/// Returns whether the store has unflushed in-memory changes.
+pub fn SettingsStore.is_dirty(self: &Self): bool {
+    let g = self.inner.get().lock();
+    return g.get().dirty;
+}
+
+/// Enables or disables automatic atomic disk flushes after writes.
+pub fn SettingsStore.set_auto_flush(self: &Self, enabled: bool) {
+    var g = self.inner.get().lock();
+    g.get_mut().options.auto_flush = enabled;
+}
+
+/// Persists a typed `@serial` / `std::json::typed::Encode` value under `key`.
+pub fn SettingsStore.save<T: Encode>(
+    self: &Self,
+    key: StringView,
+    value: &T
+): void fails SeamError {
+    if (key.is_empty()) {
+        return err(SeamError.invalid_config("settings key must not be empty"));
+    }
+    let encoded = match encode_with<T>(value, Format.compact()) {
+        ok(s) => move s,
+        err(e) => {
+            return err(SeamError.new(.storage_corrupt, e.description()));
+        },
+    };
+    return self.set_encoded_entry(key, move encoded);
+}
+
+/// Loads and decodes a typed `@serial` / `std::json::typed::Decode` value stored under `key`.
+/// Returns `null` if `key` is absent, or `SeamErrorKind.storage_corrupt` if decoding fails.
+pub fn SettingsStore.load<T: Decode>(self: &Self, key: StringView): T? fails SeamError {
+    var raw: String? = null;
+    {
+        let g = self.inner.get().lock();
+        if let v = g.get().entries.get_str(key) {
+            raw = String.from((*v).view());
+        }
+    }
+    if let json_text = move raw {
+        match decode<T>(json_text.view()) {
+            ok(val) => {
+                return ok(move val);
+            },
+            err(e) => {
+                return err(SeamError.new(.storage_corrupt, e.description()));
+            },
+        }
+    }
+    return ok(null);
+}
+
+/// Saves a root-level typed settings struct (stored under the reserved `"$root"` key).
+pub fn SettingsStore.save_root<T: Encode>(self: &Self, value: &T): void fails SeamError {
+    return self.save<T>(ROOT_SETTINGS_KEY, value);
+}
+
+/// Loads the root-level typed settings struct, if present.
+pub fn SettingsStore.load_root<T: Decode>(self: &Self): T? fails SeamError {
+    return self.load<T>(ROOT_SETTINGS_KEY);
+}
+
+/// Stores a string setting under `key`.
+pub fn SettingsStore.set_string(self: &Self, key: StringView, value: StringView): void fails SeamError {
+    let owned = String.from(value);
+    return self.save<String>(key, &owned);
+}
+
+/// Retrieves a string setting stored under `key`, if present.
+pub fn SettingsStore.get_string(self: &Self, key: StringView): String? fails SeamError {
+    return self.load<String>(key);
+}
+
+/// Stores an `i64` setting under `key`.
+pub fn SettingsStore.set_i64(self: &Self, key: StringView, value: i64): void fails SeamError {
+    var v = value;
+    return self.save<i64>(key, &v);
+}
+
+/// Retrieves an `i64` setting stored under `key`, if present.
+pub fn SettingsStore.get_i64(self: &Self, key: StringView): i64? fails SeamError {
+    return self.load<i64>(key);
+}
+
+/// Stores an `f64` setting under `key`.
+pub fn SettingsStore.set_f64(self: &Self, key: StringView, value: f64): void fails SeamError {
+    var v = value;
+    return self.save<f64>(key, &v);
+}
+
+/// Retrieves an `f64` setting stored under `key`, if present.
+pub fn SettingsStore.get_f64(self: &Self, key: StringView): f64? fails SeamError {
+    return self.load<f64>(key);
+}
+
+/// Stores a `bool` setting under `key`.
+pub fn SettingsStore.set_bool(self: &Self, key: StringView, value: bool): void fails SeamError {
+    var v = value;
+    return self.save<bool>(key, &v);
+}
+
+/// Retrieves a `bool` setting stored under `key`, if present.
+pub fn SettingsStore.get_bool(self: &Self, key: StringView): bool? fails SeamError {
+    return self.load<bool>(key);
+}
+
+/// Removes a setting by `key`, returning `true` if it existed. Flushes if `auto_flush` is enabled.
+pub fn SettingsStore.remove(self: &Self, key: StringView): bool fails SeamError {
+    var removed = false;
+    var should_flush = false;
+    {
+        var g = self.inner.get().lock();
+        let inner = g.get_mut();
+        if (inner.entries.remove_str(key).is_some()) {
+            removed = true;
+            inner.dirty = true;
+            inner.write_gen += 1;
+            should_flush = inner.options.auto_flush && inner.options.path.is_some();
+        }
+    }
+    if (should_flush) {
+        try self.flush();
+    }
+    return ok(removed);
+}
+
+/// Returns `true` if `key` is stored.
+pub fn SettingsStore.contains(self: &Self, key: StringView): bool {
+    let g = self.inner.get().lock();
+    return g.get().entries.contains_str(key);
+}
+
+/// Returns a list of all stored setting keys.
+pub fn SettingsStore.keys(self: &Self): ArrayList<String> {
+    let g = self.inner.get().lock();
+    let entries = &g.get().entries;
+    var out = ArrayList<String>.new();
+    out.reserve(entries.len());
+    var it = entries.keys();
+    while (true) {
+        if let k = it.next() {
+            out.push(String.from((*k).view()));
+        } else {
+            break;
+        }
+    }
+    return move out;
+}
+
+/// Clears all entries and flushes if `auto_flush` is enabled.
+pub fn SettingsStore.clear(self: &Self): void fails SeamError {
+    var should_flush = false;
+    {
+        var g = self.inner.get().lock();
+        let inner = g.get_mut();
+        inner.entries.clear();
+        inner.dirty = true;
+        inner.write_gen += 1;
+        should_flush = inner.options.auto_flush && inner.options.path.is_some();
+    }
+    if (should_flush) {
+        try self.flush();
+    }
+    return ok();
+}
+
+/// Atomically writes the current settings envelope to disk (no-op in in-memory mode).
+/// Uses temp-file creation + fsync + atomic rename (`std::fs::write_atomic_durable` / `write_atomic`).
+pub fn SettingsStore.flush(self: &Self): void fails SeamError {
+    let _flush_guard = self.flush_mu.get().lock();
+    var payload = String.new();
+    var target_path: String? = null;
+    var durable = true;
+    var max_bytes: usize = DEFAULT_MAX_SETTINGS_BYTES;
+    var captured_gen: u64 = 0;
+
+    {
+        let g = self.inner.get().lock();
+        let inner = g.get();
+        captured_gen = inner.write_gen;
+        max_bytes = inner.options.max_bytes;
+        durable = inner.options.durable_writes;
+        if let p = &inner.options.path {
+            target_path = String.from((*p).view());
+        }
+        if (target_path.is_some()) {
+            let env = SettingsEnvelope {
+                schema_version: inner.options.schema_version,
+                entries: inner.entries.clone(),
+            };
+            payload = match encode_with<SettingsEnvelope>(&env, Format.pretty()) {
+                ok(s) => move s,
+                err(e) => {
+                    return err(SeamError.new(.storage_corrupt, e.description()));
+                },
+            };
+        }
+    }
+
+    if let p = move target_path {
+        let bytes = payload.as_bytes();
+        if (bytes.len() > max_bytes) {
+            return err(SeamError.new(.limit_exceeded, "serialized settings exceed max_bytes limit"));
+        }
+        let pv = PathView.new(p.view());
+        if let parent = pv.parent() {
+            if (!parent.is_empty()) {
+                match fs::create_dir_all(parent) {
+                    ok() => {},
+                    err(e) => {
+                        return err(SeamError.storage_io(e.description()));
+                    },
+                }
+            }
+        }
+        let write_res = if (durable) {
+            fs::write_atomic_durable(p.view(), bytes)
+        } else {
+            fs::write_atomic(p.view(), bytes)
+        };
+        match write_res {
+            ok() => {},
+            err(e) => {
+                return err(SeamError.storage_io(e.description()));
+            },
+        }
+    }
+
+    var g = self.inner.get().lock();
+    let inner = g.get_mut();
+    if (inner.write_gen == captured_gen) {
+        inner.dirty = false;
+    }
+    return ok();
+}
+
+fn SettingsStore.set_encoded_entry(
+    self: &Self,
+    key: StringView,
+    encoded: String
+): void fails SeamError {
+    var should_flush = false;
+    var prev_val: String? = null;
+    var had_prev = false;
+    var max_bytes: usize = DEFAULT_MAX_SETTINGS_BYTES;
+
+    {
+        var g = self.inner.get().lock();
+        let inner = g.get_mut();
+        max_bytes = inner.options.max_bytes;
+        if (encoded.len() > max_bytes) {
+            return err(SeamError.new(.limit_exceeded, "setting entry exceeds max_bytes limit"));
+        }
+        if let old = inner.entries.insert(String.from(key), move encoded) {
+            prev_val = move old;
+            had_prev = true;
+        }
+        // Validate total envelope byte budget before accepting mutation.
+        let env = SettingsEnvelope {
+            schema_version: inner.options.schema_version,
+            entries: inner.entries.clone(),
+        };
+        match encode_with<SettingsEnvelope>(&env, Format.pretty()) {
+            ok(full) => {
+                if (full.len() > max_bytes) {
+                    if (had_prev) {
+                        if let restore = move prev_val {
+                            discard inner.entries.insert(String.from(key), move restore);
+                        }
+                    } else {
+                        discard inner.entries.remove_str(key);
+                    }
+                    return err(SeamError.new(.limit_exceeded, "settings store exceeds max_bytes limit"));
+                }
+            },
+            err(e) => {
+                if (had_prev) {
+                    if let restore = move prev_val {
+                        discard inner.entries.insert(String.from(key), move restore);
+                    }
+                } else {
+                    discard inner.entries.remove_str(key);
+                }
+                return err(SeamError.new(.storage_corrupt, e.description()));
+            },
+        }
+        inner.dirty = true;
+        inner.write_gen += 1;
+        should_flush = inner.options.auto_flush && inner.options.path.is_some();
+    }
+
+    if (should_flush) {
+        try self.flush();
+    }
+    return ok();
+}

@@ -1,0 +1,414 @@
+/// Thread-safe reactive state (`Signal<T>`, `StateStore<S>`) with revision tracking,
+/// dirty flags for frame invalidation, subscriber IDs, batched transactions, and bounded `UndoStack<T>`.
+module state;
+
+import std::collection::array_list::ArrayList;
+import std::ops::Clone;
+import std::ops::Eq;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+
+/// Default maximum undo/redo stack depth.
+pub const DEFAULT_UNDO_MAX_DEPTH: usize = 64;
+
+/// Opaque identifier returned by `Signal.subscribe` and `StateStore.subscribe`.
+pub struct SubscriptionId impl Copy, Eq {
+    value: u64;
+}
+
+/// Equality check for `SubscriptionId`.
+pub fn SubscriptionId.Eq.eq(self: &Self, other: &Self): bool {
+    return self.value == other.value;
+}
+
+/// Returns the raw numeric representation of a `SubscriptionId`.
+pub fn SubscriptionId.raw(self: SubscriptionId): u64 => self.value;
+
+struct Subscriber<T: Owned> {
+    id: SubscriptionId;
+    func: own Fn(&T, u64): void;
+}
+
+/// SAFETY(sync): Subscriber closures are `Share + Transfer` boxed on registration and never mutated.
+Subscriber<T> impl unsafe Share, unsafe Transfer;
+
+struct StoreInner<T: Owned> {
+    value: T;
+    revision: u64;
+    dirty: bool;
+    next_sub_id: u64;
+    batch_depth: usize;
+    batch_changed: bool;
+    subscribers: ArrayList<AtomicShared<Subscriber<T>>>;
+}
+
+fn StoreInner.collect_targets(self: &Self): ArrayList<AtomicShared<Subscriber<T>>> {
+    var targets = ArrayList<AtomicShared<Subscriber<T>>>.new();
+    targets.reserve(self.subscribers.len());
+    for (var i: usize = 0; i < self.subscribers.len(); i += 1) {
+        targets.push(self.subscribers[i].clone());
+    }
+    return move targets;
+}
+
+fn dispatch_notifications<T: Owned>(
+    targets: &ArrayList<AtomicShared<Subscriber<T>>>,
+    snap: &T,
+    rev: u64
+) {
+    for (var i: usize = 0; i < targets.len(); i += 1) {
+        (targets[i].get().func)(snap, rev);
+    }
+}
+
+/// Thread-safe reactive state store with revision counter, dirty invalidation flag,
+/// subscriber notifications, and nested transaction batching.
+pub struct StateStore<T> {
+    inner: AtomicShared<Mutex<StoreInner<T>>>;
+}
+
+/// Fine-grained reactive `Signal<T>` sharing the same thread-safe `StateStore<T>` engine.
+pub type Signal<T> = StateStore<T>;
+
+/// SAFETY(sync): `inner` is an `AtomicShared<Mutex<StoreInner<T>>>` synchronizing all state access.
+StateStore<T: Transfer> impl unsafe Share, unsafe Transfer;
+
+/// Clones the shared handle to the underlying `StateStore`.
+pub fn StateStore.clone(self: &Self): Self {
+    return StateStore<T> { inner: self.inner.clone() };
+}
+
+/// Creates a new `StateStore` initialized with `initial` (`revision = 0`, `dirty = false`).
+pub fn StateStore.new(initial: T): Self {
+    return StateStore<T> {
+        inner: AtomicShared.new(
+            Mutex<StoreInner<T>>.new(
+                StoreInner<T> {
+                    value: move initial,
+                    revision: 0,
+                    dirty: false,
+                    next_sub_id: 1,
+                    batch_depth: 0,
+                    batch_changed: false,
+                    subscribers: ArrayList<AtomicShared<Subscriber<T>>>.new(),
+                }
+            )
+        ),
+    };
+}
+
+/// Returns a cloned snapshot of the current state.
+pub fn StateStore<T: Clone>.get(self: &Self): T {
+    let g = self.inner.get().lock();
+    return g.get().value.clone();
+}
+
+/// Runs `f` on an immutable borrow of the state while holding the store lock.
+pub fn StateStore.read<R, F: FnOnce(&T): R>(self: &Self, f: F): R {
+    let g = self.inner.get().lock();
+    return f(&g.get().value);
+}
+
+/// Returns the monotonic revision number (incremented on every committed change).
+pub fn StateStore.revision(self: &Self): u64 {
+    let g = self.inner.get().lock();
+    return g.get().revision;
+}
+
+/// Returns `true` if the state changed since the last `take_dirty()` / `mark_clean()`.
+pub fn StateStore.is_dirty(self: &Self): bool {
+    let g = self.inner.get().lock();
+    return g.get().dirty;
+}
+
+/// Atomically reads and clears the dirty flag for frame invalidation.
+pub fn StateStore.take_dirty(self: &Self): bool {
+    var g = self.inner.get().lock();
+    let inner = g.get_mut();
+    let was = inner.dirty;
+    inner.dirty = false;
+    return was;
+}
+
+/// Explicitly clears the dirty flag without changing revision.
+pub fn StateStore.mark_clean(self: &Self) {
+    var g = self.inner.get().lock();
+    g.get_mut().dirty = false;
+}
+
+/// Registers a subscriber callback invoked whenever state changes (outside the mutex lock).
+pub fn StateStore.subscribe<F: Fn(&T, u64): void + Share + Transfer>(
+    self: &Self,
+    cb: F
+): SubscriptionId {
+    let boxed: own Fn(&T, u64): void = new fn [move cb](val, rev) {
+        cb(val, rev);
+    };
+    var g = self.inner.get().lock();
+    let inner = g.get_mut();
+    let id = SubscriptionId { value: inner.next_sub_id };
+    inner.next_sub_id += 1;
+    inner.subscribers.push(AtomicShared.new(Subscriber<T> { id: id, func: move boxed }));
+    return id;
+}
+
+/// Unregisters a subscriber by `SubscriptionId`, returning `true` if found and removed.
+pub fn StateStore.unsubscribe(self: &Self, id: SubscriptionId): bool {
+    var g = self.inner.get().lock();
+    let subs = &mut g.get_mut().subscribers;
+    var i: usize = 0;
+    while (i < subs.len()) {
+        if (subs[i].get().id == id) {
+            discard subs.remove(i);
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Returns the number of active subscribers.
+pub fn StateStore.subscriber_count(self: &Self): usize {
+    let g = self.inner.get().lock();
+    return g.get().subscribers.len();
+}
+
+/// Replaces the state unconditionally, bumping revision, marking dirty, and notifying subscribers.
+/// Returns the new revision.
+pub fn StateStore<T: Clone>.set(self: &Self, value: T): u64 {
+    var snapshot: T? = null;
+    var rev: u64 = 0;
+    var targets = ArrayList<AtomicShared<Subscriber<T>>>.new();
+    {
+        var g = self.inner.get().lock();
+        let inner = g.get_mut();
+        inner.value = move value;
+        inner.revision += 1;
+        inner.dirty = true;
+        rev = inner.revision;
+        if (inner.batch_depth > 0) {
+            inner.batch_changed = true;
+        } else if (!inner.subscribers.is_empty()) {
+            snapshot = inner.value.clone();
+            targets = inner.collect_targets();
+        }
+    }
+    if let snap = &snapshot {
+        dispatch_notifications(&targets, snap, rev);
+    }
+    return rev;
+}
+
+/// Replaces the state only when `value != current` (`T: Eq`). Returns `true` if changed.
+pub fn StateStore<T: Clone + Eq>.set_if_changed(self: &Self, value: T): bool {
+    return self.update(fn [move value](cur): bool {
+        if (*cur == value) {
+            return false;
+        }
+        *cur = move value;
+        return true;
+    });
+}
+
+/// Mutates state in place via `f(&mut T): bool`. If `f` returns `true`, bumps revision,
+/// sets the dirty flag, and notifies subscribers (or defers notification until outermost `batch`).
+/// Returns whether the state changed.
+pub fn StateStore<T: Clone>.update<F: FnOnce(&mut T): bool>(self: &Self, f: F): bool {
+    var changed = false;
+    var snapshot: T? = null;
+    var rev: u64 = 0;
+    var targets = ArrayList<AtomicShared<Subscriber<T>>>.new();
+    {
+        var g = self.inner.get().lock();
+        let inner = g.get_mut();
+        changed = f(&mut inner.value);
+        if (changed) {
+            inner.revision += 1;
+            inner.dirty = true;
+            rev = inner.revision;
+            if (inner.batch_depth > 0) {
+                inner.batch_changed = true;
+            } else if (!inner.subscribers.is_empty()) {
+                snapshot = inner.value.clone();
+                targets = inner.collect_targets();
+            }
+        }
+    }
+    if (changed) {
+        if let snap = &snapshot {
+            dispatch_notifications(&targets, snap, rev);
+        }
+    }
+    return changed;
+}
+
+/// Executes `f(&StateStore<T>)` inside a batched transaction. Multiple `update`/`set` calls
+/// coalesce into a single subscriber notification when the outermost `batch` completes.
+pub fn StateStore<T: Clone>.batch<R, F: FnOnce(&StateStore<T>): R>(self: &Self, f: F): R {
+    {
+        var g = self.inner.get().lock();
+        g.get_mut().batch_depth += 1;
+    }
+    let result = f(self);
+    var snapshot: T? = null;
+    var rev: u64 = 0;
+    var targets = ArrayList<AtomicShared<Subscriber<T>>>.new();
+    {
+        var g = self.inner.get().lock();
+        let inner = g.get_mut();
+        if (inner.batch_depth > 0) {
+            inner.batch_depth -= 1;
+        }
+        if (inner.batch_depth == 0 && inner.batch_changed) {
+            inner.batch_changed = false;
+            rev = inner.revision;
+            if (!inner.subscribers.is_empty()) {
+                snapshot = inner.value.clone();
+                targets = inner.collect_targets();
+            }
+        }
+    }
+    if let snap = &snapshot {
+        dispatch_notifications(&targets, snap, rev);
+    }
+    return move result;
+}
+
+// --- Bounded Undo/Redo Stack ---
+
+/// Bounded undo/redo history stack.
+///
+/// Typical usage:
+/// - Before mutating state, call `undo_stack.push(prev_state)` (truncates redo branch).
+/// - On undo: `if let prev = undo_stack.undo(current_state) { current_state = prev; }`.
+/// - On redo: `if let next = undo_stack.redo(current_state) { current_state = next; }`.
+pub struct UndoStack<T> {
+    undo_entries: ArrayList<T>;
+    redo_entries: ArrayList<T>;
+    max_depth_cap: usize;
+}
+
+/// Creates an `UndoStack` with `DEFAULT_UNDO_MAX_DEPTH` (64).
+pub fn UndoStack.new(): Self {
+    return UndoStack<T>.with_max_depth(DEFAULT_UNDO_MAX_DEPTH);
+}
+
+/// Creates an `UndoStack` capped at `max_depth` entries (clamped to at least `1`).
+pub fn UndoStack.with_max_depth(max_depth: usize): Self {
+    let cap = if (max_depth == 0) { 1 as usize } else { max_depth };
+    return UndoStack<T> {
+        undo_entries: ArrayList<T>.new(),
+        redo_entries: ArrayList<T>.new(),
+        max_depth_cap: cap,
+    };
+}
+
+/// Returns the configured maximum history depth.
+pub fn UndoStack.max_depth(self: &Self): usize {
+    return self.max_depth_cap;
+}
+
+/// Pushes a snapshot onto the undo stack, clears any redo branch, and enforces `max_depth`.
+pub fn UndoStack.push(self: &mut Self, state: T) {
+    self.redo_entries.clear();
+    self.undo_entries.push(move state);
+    while (self.undo_entries.len() > self.max_depth_cap) {
+        discard self.undo_entries.remove(0);
+    }
+}
+
+/// Coalesces `state` into the top undo entry if one exists (preserving the earlier undo baseline
+/// and clearing redo history), or pushes `state` if empty. Returns `true` if coalesced into an
+/// existing entry.
+pub fn UndoStack.coalesce(self: &mut Self, state: T): bool {
+    self.redo_entries.clear();
+    if (self.undo_entries.is_empty()) {
+        self.undo_entries.push(move state);
+        return false;
+    }
+    // Keep the oldest baseline at the top of the stack (discard intermediate snapshot).
+    let _discarded = move state;
+    return true;
+}
+
+/// Conditionally coalesces `state` using `should_merge(&top, &state)`. When `should_merge`
+/// returns `true`, clears redo history and either replaces the top entry (`replace_top == true`)
+/// or keeps the older baseline (`replace_top == false`); otherwise pushes a new undo entry.
+pub fn UndoStack.coalesce_if<F: FnOnce(&T, &T): bool>(
+    self: &mut Self,
+    state: T,
+    replace_top: bool,
+    should_merge: F
+): bool {
+    self.redo_entries.clear();
+    if (!self.undo_entries.is_empty()) {
+        let top_idx = self.undo_entries.len() - 1;
+        if (should_merge(&self.undo_entries[top_idx], &state)) {
+            if (replace_top) {
+                self.undo_entries[top_idx] = move state;
+            } else {
+                let _discarded = move state;
+            }
+            return true;
+        }
+    }
+    self.undo_entries.push(move state);
+    while (self.undo_entries.len() > self.max_depth_cap) {
+        discard self.undo_entries.remove(0);
+    }
+    return false;
+}
+
+/// Returns `true` if at least one undo entry exists.
+pub fn UndoStack.can_undo(self: &Self): bool {
+    return !self.undo_entries.is_empty();
+}
+
+/// Returns `true` if at least one redo entry exists.
+pub fn UndoStack.can_redo(self: &Self): bool {
+    return !self.redo_entries.is_empty();
+}
+
+/// Returns the number of available undo entries.
+pub fn UndoStack.undo_len(self: &Self): usize {
+    return self.undo_entries.len();
+}
+
+/// Returns the number of available redo entries.
+pub fn UndoStack.redo_len(self: &Self): usize {
+    return self.redo_entries.len();
+}
+
+/// Pops the most recent undo entry and pushes `current` onto the redo stack.
+/// Returns `null` if `can_undo()` is `false`.
+pub fn UndoStack.undo(self: &mut Self, current: T): T? {
+    if (self.undo_entries.is_empty()) {
+        let _unused = move current;
+        return null;
+    }
+    self.redo_entries.push(move current);
+    while (self.redo_entries.len() > self.max_depth_cap) {
+        discard self.redo_entries.remove(0);
+    }
+    return self.undo_entries.pop();
+}
+
+/// Pops the most recent redo entry and pushes `current` onto the undo stack.
+/// Returns `null` if `can_redo()` is `false`.
+pub fn UndoStack.redo(self: &mut Self, current: T): T? {
+    if (self.redo_entries.is_empty()) {
+        let _unused = move current;
+        return null;
+    }
+    self.undo_entries.push(move current);
+    while (self.undo_entries.len() > self.max_depth_cap) {
+        discard self.undo_entries.remove(0);
+    }
+    return self.redo_entries.pop();
+}
+
+/// Clears all undo and redo entries.
+pub fn UndoStack.clear(self: &mut Self) {
+    self.undo_entries.clear();
+    self.redo_entries.clear();
+}

@@ -1,0 +1,814 @@
+/// Client-side desktop router with static/parameterized/wildcard routes, metadata,
+/// percent-decoded query parameters, `RouteGuard` hooks, and bounded navigation history.
+module router;
+
+import error::SeamError;
+import error::SeamErrorKind;
+import std::collection::array_list::ArrayList;
+import std::collection::hash_map::Map;
+import std::ops::Clone;
+import std::ops::Eq;
+import std::option;
+import std::string::String;
+import std::string::StringView;
+
+/// Default maximum navigation history entries retained by `Router`.
+pub const DEFAULT_MAX_HISTORY: usize = 128;
+
+/// Maximum consecutive guard redirects allowed before aborting a navigation.
+const MAX_GUARD_REDIRECTS: usize = 8;
+
+/// Optional display metadata attached to a registered route.
+pub struct RouteMeta impl Clone {
+    /// Human-readable page title (e.g. for window title or breadcrumbs).
+    pub title: String?;
+    /// Optional icon identifier (e.g. `"folder"`, `"settings"`).
+    pub icon: String?;
+}
+
+/// Constructs an empty `RouteMeta`.
+pub fn RouteMeta.empty(): RouteMeta {
+    return RouteMeta { title: null, icon: null };
+}
+
+/// Constructs a `RouteMeta` with `title` and optional `icon`.
+pub fn RouteMeta.new(title: StringView?, icon: StringView?): RouteMeta {
+    let t: String? = if let s = title { String.from(s) } else { null };
+    let ic: String? = if let s = icon { String.from(s) } else { null };
+    return RouteMeta { title: move t, icon: move ic };
+}
+
+/// Clones a `RouteMeta`.
+pub fn RouteMeta.Clone.clone(self: &Self): RouteMeta {
+    let t: String? = if let s = &self.title { String.from((*s).view()) } else { null };
+    let ic: String? = if let s = &self.icon { String.from((*s).view()) } else { null };
+    return RouteMeta { title: move t, icon: move ic };
+}
+
+/// Optional constraint on a `:param` route segment (`:id:int`, `:id:u64`, etc.).
+pub enum ParamConstraint: u8 impl Eq, Copy {
+    any = 0,
+    int_i64 = 1,
+    uint_u64 = 2,
+    bool_flag = 3,
+}
+
+/// Equality check for `ParamConstraint`.
+pub fn ParamConstraint.Eq.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Resolved route match produced by `Router.resolve` and navigation methods.
+pub struct RouteMatch impl Clone {
+    /// Registered route name.
+    pub name: String;
+    /// Normalized matched path without query string or fragment.
+    pub path: String;
+    /// Full normalized URI including query string if present.
+    pub full_uri: String;
+    /// Route pattern that matched (e.g. `"/projects/:id/files/:slug"`).
+    pub pattern: String;
+    /// Route metadata copied from the route definition.
+    pub meta: RouteMeta;
+    /// Extracted named path parameters (and `"*"` for wildcard remainder when present).
+    pub params: Map<String, String>;
+    /// Percent-decoded query parameters (`?tab=settings&q=hello`).
+    pub query: Map<String, String>;
+}
+
+/// Clones a `RouteMatch`.
+pub fn RouteMatch.Clone.clone(self: &Self): RouteMatch {
+    return RouteMatch {
+        name: String.from(self.name.view()),
+        path: String.from(self.path.view()),
+        full_uri: String.from(self.full_uri.view()),
+        pattern: String.from(self.pattern.view()),
+        meta: self.meta.clone(),
+        params: self.params.clone(),
+        query: self.query.clone(),
+    };
+}
+
+/// Returns a path parameter value by `key` if present.
+pub fn RouteMatch.param(self: &Self, key: StringView): StringView? {
+    if let v = self.params.get_str(key) {
+        return (*v).view();
+    }
+    return null;
+}
+
+/// Parses a path parameter as `i64` if present and valid.
+pub fn RouteMatch.param_i64(self: &Self, key: StringView): i64? {
+    if let v = self.params.get_str(key) {
+        return parse_i64_strict((*v).view());
+    }
+    return null;
+}
+
+/// Parses a path parameter as `u64` if present and valid.
+pub fn RouteMatch.param_u64(self: &Self, key: StringView): u64? {
+    if let v = self.params.get_str(key) {
+        return parse_u64_strict((*v).view());
+    }
+    return null;
+}
+
+/// Returns a decoded query parameter value by `key` if present.
+pub fn RouteMatch.query_param(self: &Self, key: StringView): StringView? {
+    if let v = self.query.get_str(key) {
+        return (*v).view();
+    }
+    return null;
+}
+
+/// Decision returned by a `RouteGuard`.
+pub enum GuardDecision {
+    allow,
+    redirect { pub to: String },
+    block { pub reason: String },
+}
+
+/// Context passed to `RouteGuard` hooks containing the previous and target matches.
+pub struct RouteGuardContext {
+    /// Currently active route before this navigation, if any.
+    pub from: RouteMatch?;
+    /// Candidate destination route being navigated to.
+    pub to: RouteMatch;
+}
+
+/// Guard callback evaluated prior to committing a navigation.
+pub type RouteGuardFn = own Fn(&RouteGuardContext): GuardDecision;
+
+enum SegmentKind {
+    literal { text: String },
+    param { name: String, constraint: ParamConstraint },
+    wildcard,
+}
+
+struct RouteDef {
+    name: String;
+    pattern: String;
+    meta: RouteMeta;
+    segments: ArrayList<SegmentKind>;
+    has_wildcard: bool;
+    static_count: usize;
+    param_count: usize;
+}
+
+struct RegisteredGuard {
+    name: String;
+    func: RouteGuardFn;
+}
+
+/// Maximum history entries field (private).
+pub struct Router {
+    routes: ArrayList<RouteDef>;
+    guards: ArrayList<RegisteredGuard>;
+    history: ArrayList<RouteMatch>;
+    cursor: usize;
+    has_current: bool;
+    max_history_cap: usize;
+}
+
+/// Constructs a `Router` with `DEFAULT_MAX_HISTORY` (128).
+pub fn Router.new(): Router {
+    return Router.with_max_history(DEFAULT_MAX_HISTORY);
+}
+
+/// Constructs a `Router` with a bounded history capacity (clamped to at least `1`).
+pub fn Router.with_max_history(max_history: usize): Router {
+    let cap = if (max_history == 0) { 1 as usize } else { max_history };
+    return Router {
+        routes: ArrayList<RouteDef>.new(),
+        guards: ArrayList<RegisteredGuard>.new(),
+        history: ArrayList<RouteMatch>.new(),
+        cursor: 0,
+        has_current: false,
+        max_history_cap: cap,
+    };
+}
+
+/// Returns the configured maximum history depth.
+pub fn Router.max_history(self: &Self): usize {
+    return self.max_history_cap;
+}
+
+/// Registers a route with `name`, `pattern`, and optional `RouteMeta`.
+///
+/// Supports static segments (`/settings`), named/typed params (`/projects/:id/files/:slug`,
+/// optional `:id:int` / `:id:u64` / `:flag:bool`), and trailing wildcard (`/files/*` or `*`).
+pub fn Router.register(
+    self: &mut Self,
+    name: StringView,
+    pattern: StringView,
+    meta: RouteMeta
+): void fails SeamError {
+    if (name.is_empty()) {
+        return err(SeamError.new(.invalid_route, "route name must not be empty"));
+    }
+    for (var i: usize = 0; i < self.routes.len(); i += 1) {
+        if (self.routes[i].name.view() == name) {
+            return err(SeamError.new(.duplicate_key, "duplicate route name"));
+        }
+    }
+
+    let parsed = try compile_pattern(pattern);
+    self.routes.push(RouteDef {
+        name: String.from(name),
+        pattern: move parsed.normalized,
+        meta: move meta,
+        segments: move parsed.segments,
+        has_wildcard: parsed.has_wildcard,
+        static_count: parsed.static_count,
+        param_count: parsed.param_count,
+    });
+    return ok();
+}
+
+/// Registers a global `RouteGuard` hook evaluated in registration order.
+pub fn Router.add_guard<F: Fn(&RouteGuardContext): GuardDecision + Share + Transfer>(
+    self: &mut Self,
+    name: StringView,
+    guard: F
+) {
+    let boxed: RouteGuardFn = new fn [move guard](ctx: &RouteGuardContext): GuardDecision {
+        return guard(ctx);
+    };
+    self.guards.push(RegisteredGuard {
+        name: String.from(name),
+        func: move boxed,
+    });
+}
+
+/// Removes a registered `RouteGuard` by `name`, returning `true` if removed.
+pub fn Router.remove_guard(self: &mut Self, name: StringView): bool {
+    var i: usize = 0;
+    while (i < self.guards.len()) {
+        if (self.guards[i].name.view() == name) {
+            discard self.guards.remove(i);
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Resolves a URI (e.g. `"/projects/42/files/readme?tab=preview&q=hello%20world"`) without
+/// mutating navigation history or invoking guards.
+pub fn Router.resolve(self: &Self, uri: StringView): RouteMatch fails SeamError {
+    let parts = split_uri(uri);
+    let norm_path = normalize_path(parts.path.view());
+    let path_segs = split_path_segments(norm_path.view());
+    let query = parse_query_string(parts.query.view());
+
+    var best_idx: usize? = null;
+    var best_static: usize = 0;
+    var best_literal_score: usize = 0;
+    var best_params: Map<String, String> = Map<String, String>.new();
+
+    for (var i: usize = 0; i < self.routes.len(); i += 1) {
+        let def = &self.routes[i];
+        if let matched_params = match_route(def, &path_segs) {
+            let score = specificity_score(def);
+            var take = false;
+            if (best_idx != null) {
+                if (score > best_literal_score || (score == best_literal_score && def.static_count > best_static)) {
+                    take = true;
+                }
+            } else {
+                take = true;
+            }
+            if (take) {
+                best_idx = i;
+                best_static = def.static_count;
+                best_literal_score = score;
+                best_params = move matched_params;
+            }
+        }
+    }
+
+    if let idx = best_idx {
+        let def = &self.routes[idx];
+        var full_uri = String.from(norm_path.view());
+        if (!parts.query.is_empty()) {
+            full_uri.push('?');
+            full_uri.push_str(parts.query.view());
+        }
+        return ok(RouteMatch {
+            name: String.from(def.name.view()),
+            path: move norm_path,
+            full_uri: move full_uri,
+            pattern: String.from(def.pattern.view()),
+            meta: def.meta.clone(),
+            params: move best_params,
+            query: move query,
+        });
+    }
+
+    return err(SeamError.new(.route_not_found, "no route matched uri"));
+}
+
+/// Pushes a new navigation entry onto the history stack (truncating forward entries).
+/// Evaluates `RouteGuard` hooks and respects `max_history`.
+pub fn Router.push(self: &mut Self, uri: StringView): RouteMatch fails SeamError {
+    let target = try self.resolve_with_guards(uri);
+    return ok(self.commit_push(move target));
+}
+
+fn Router.commit_push(self: &mut Self, target: RouteMatch): RouteMatch {
+    if (self.has_current) {
+        let keep_end = self.cursor + 1;
+        while (self.history.len() > keep_end) {
+            discard self.history.pop();
+        }
+    } else {
+        self.history.clear();
+    }
+    self.history.push(target.clone());
+    while (self.history.len() > self.max_history_cap) {
+        discard self.history.remove(0);
+    }
+    self.cursor = self.history.len() - 1;
+    self.has_current = true;
+    return move target;
+}
+
+/// Replaces the current history entry (or initializes history if empty).
+/// Evaluates `RouteGuard` hooks.
+pub fn Router.replace(self: &mut Self, uri: StringView): RouteMatch fails SeamError {
+    let target = try self.resolve_with_guards(uri);
+    if (!self.has_current || self.history.is_empty()) {
+        self.history.clear();
+        self.history.push(target.clone());
+        self.cursor = 0;
+        self.has_current = true;
+        return ok(move target);
+    }
+    self.history[self.cursor] = target.clone();
+    return ok(move target);
+}
+
+/// Returns `true` if `back()` can step backward in history.
+pub fn Router.can_go_back(self: &Self): bool {
+    return self.has_current && self.cursor > 0;
+}
+
+/// Returns `true` if `forward()` can step forward in history.
+pub fn Router.can_go_forward(self: &Self): bool {
+    return self.has_current && (self.cursor + 1) < self.history.len();
+}
+
+/// Navigates backward one entry in history, evaluating `RouteGuard` hooks.
+pub fn Router.back(self: &mut Self): RouteMatch fails SeamError {
+    if (!self.can_go_back()) {
+        return err(SeamError.new(.route_not_found, "cannot navigate back: at start of history"));
+    }
+    let next_cursor = self.cursor - 1;
+    let uri = String.from(self.history[next_cursor].full_uri.view());
+    let resolved = try self.resolve_with_guards(uri.view());
+    if (resolved.full_uri.view() != uri.view()) {
+        // Guard redirected during back navigation; commit directly without re-running guards.
+        return ok(self.commit_push(move resolved));
+    }
+    self.cursor = next_cursor;
+    self.history[self.cursor] = resolved.clone();
+    return ok(move resolved);
+}
+
+/// Navigates forward one entry in history, evaluating `RouteGuard` hooks.
+pub fn Router.forward(self: &mut Self): RouteMatch fails SeamError {
+    if (!self.can_go_forward()) {
+        return err(SeamError.new(.route_not_found, "cannot navigate forward: at end of history"));
+    }
+    let next_cursor = self.cursor + 1;
+    let uri = String.from(self.history[next_cursor].full_uri.view());
+    let resolved = try self.resolve_with_guards(uri.view());
+    if (resolved.full_uri.view() != uri.view()) {
+        return ok(self.commit_push(move resolved));
+    }
+    self.cursor = next_cursor;
+    self.history[self.cursor] = resolved.clone();
+    return ok(move resolved);
+}
+
+/// Returns the currently active `RouteMatch`, or `null` if no navigation occurred yet.
+pub fn Router.current(self: &Self): &RouteMatch? {
+    if (!self.has_current || self.cursor >= self.history.len()) {
+        return null;
+    }
+    return &self.history[self.cursor];
+}
+
+/// Returns the number of entries currently in the history stack.
+pub fn Router.history_len(self: &Self): usize {
+    return self.history.len();
+}
+
+/// Returns the zero-based cursor index inside the history stack.
+pub fn Router.history_index(self: &Self): usize {
+    return self.cursor;
+}
+
+/// Clears all history entries while keeping registered routes and guards intact.
+pub fn Router.clear_history(self: &mut Self) {
+    self.history.clear();
+    self.cursor = 0;
+    self.has_current = false;
+}
+
+fn Router.resolve_with_guards(self: &Self, initial_uri: StringView): RouteMatch fails SeamError {
+    var target_uri = String.from(initial_uri);
+    var hops: usize = 0;
+    let from_match: RouteMatch? = if let cur = self.current() { cur.clone() } else { null };
+
+    while (hops <= MAX_GUARD_REDIRECTS) {
+        let candidate = try self.resolve(target_uri.view());
+        let from_clone: RouteMatch? = if let f = &from_match { (*f).clone() } else { null };
+        let ctx = RouteGuardContext {
+            from: move from_clone,
+            to: candidate.clone(),
+        };
+        var redirected: String? = null;
+        for (var i: usize = 0; i < self.guards.len(); i += 1) {
+            let decision = (self.guards[i].func)(&ctx);
+            match move decision {
+                .allow => {},
+                .block { reason } => {
+                    return err(SeamError.new(.route_blocked, reason.view()));
+                },
+                .redirect { to } => {
+                    redirected = move to;
+                    break;
+                },
+            }
+        }
+        if let next_to = move redirected {
+            hops += 1;
+            if (hops > MAX_GUARD_REDIRECTS) {
+                return err(SeamError.new(.route_blocked, "route guard redirect limit exceeded"));
+            }
+            target_uri = move next_to;
+        } else {
+            return ok(move candidate);
+        }
+    }
+    return err(SeamError.new(.route_blocked, "route guard redirect limit exceeded"));
+}
+
+// --- Pattern Compilation & Matching Helpers ---
+
+struct CompiledPattern {
+    normalized: String;
+    segments: ArrayList<SegmentKind>;
+    has_wildcard: bool;
+    static_count: usize;
+    param_count: usize;
+}
+
+fn compile_pattern(pattern: StringView): CompiledPattern fails SeamError {
+    let bytes = pattern.bytes();
+    if (bytes.len() == 0) {
+        return err(SeamError.new(.invalid_route, "route pattern must not be empty"));
+    }
+    var work = String.new();
+    if (bytes[0] != b'/') {
+        if (pattern == "*") {
+            work.push_str("/*");
+        } else {
+            return err(SeamError.new(.invalid_route, "route pattern must start with '/'"));
+        }
+    } else {
+        work.push_str(pattern);
+    }
+
+    let norm = normalize_path(work.view());
+    let raw_segs = split_path_segments(norm.view());
+    var segments = ArrayList<SegmentKind>.new();
+    var seen_params = ArrayList<String>.new();
+    var has_wildcard = false;
+    var static_count: usize = 0;
+    var param_count: usize = 0;
+
+    for (var i: usize = 0; i < raw_segs.len(); i += 1) {
+        if (has_wildcard) {
+            return err(SeamError.new(.invalid_route, "wildcard '*' must be the final route segment"));
+        }
+        let seg = &raw_segs[i];
+        if (seg.view() == "*") {
+            has_wildcard = true;
+            segments.push(.wildcard);
+        } else if (seg.as_bytes()[0] == b':') {
+            let seg_len = seg.len();
+            if (seg_len <= 1) {
+                return err(SeamError.new(.invalid_route, "route parameter name cannot be empty"));
+            }
+            let body = seg.view().slice(1, seg_len);
+            var pname = body;
+            var constraint = ParamConstraint.any;
+            if let colon_pos = body.find(":") {
+                pname = body.slice(0, colon_pos);
+                let ctype = body.slice(colon_pos + 1, body.byte_len());
+                if (pname.is_empty()) {
+                    return err(SeamError.new(.invalid_route, "route parameter name cannot be empty"));
+                }
+                if (ctype == "int" || ctype == "i64") {
+                    constraint = .int_i64;
+                } else if (ctype == "u64" || ctype == "uint") {
+                    constraint = .uint_u64;
+                } else if (ctype == "bool") {
+                    constraint = .bool_flag;
+                } else {
+                    return err(SeamError.new(.invalid_route, "unsupported route parameter type constraint"));
+                }
+            }
+            for (var p: usize = 0; p < seen_params.len(); p += 1) {
+                if (seen_params[p].view() == pname) {
+                    return err(SeamError.new(.invalid_route, "duplicate parameter name in route pattern"));
+                }
+            }
+            seen_params.push(String.from(pname));
+            param_count += 1;
+            segments.push(.param { name: String.from(pname), constraint: constraint });
+        } else {
+            static_count += 1;
+            segments.push(.literal { text: String.from(seg.view()) });
+        }
+    }
+
+    return ok(CompiledPattern {
+        normalized: move norm,
+        segments: move segments,
+        has_wildcard: has_wildcard,
+        static_count: static_count,
+        param_count: param_count,
+    });
+}
+
+fn specificity_score(def: &RouteDef): usize {
+    // Prefer exact/no-wildcard routes, then static segments, then param segments.
+    let base: usize = if (def.has_wildcard) { 0 } else { 1_000_000 };
+    return base + def.static_count * 1000 + def.param_count * 10;
+}
+
+fn match_route(def: &RouteDef, path_segs: &ArrayList<String>): Map<String, String>? {
+    let seg_count = def.segments.len();
+    let path_count = path_segs.len();
+    if (!def.has_wildcard && seg_count != path_count) {
+        return null;
+    }
+    if (def.has_wildcard && path_count + 1 < seg_count) {
+        return null;
+    }
+
+    var params = Map<String, String>.new();
+    for (var i: usize = 0; i < seg_count; i += 1) {
+        let pat_seg = &def.segments[i];
+        match pat_seg {
+            .literal { text } => {
+                if (i >= path_count) {
+                    return null;
+                }
+                let decoded = percent_decode(path_segs[i].view(), false);
+                if (decoded.view() != (*text).view()) {
+                    return null;
+                }
+            },
+            .param { name, constraint } => {
+                if (i >= path_count) {
+                    return null;
+                }
+                let decoded = percent_decode(path_segs[i].view(), false);
+                if (!check_constraint(*constraint, decoded.view())) {
+                    return null;
+                }
+                discard params.insert(String.from((*name).view()), move decoded);
+            },
+            .wildcard => {
+                var rest = String.new();
+                for (var j: usize = i; j < path_count; j += 1) {
+                    if (j > i) {
+                        rest.push('/');
+                    }
+                    let decoded = percent_decode(path_segs[j].view(), false);
+                    rest.push_str(decoded.view());
+                }
+                discard params.insert(String.from("*"), move rest);
+                return move params;
+            },
+        }
+    }
+
+    return move params;
+}
+
+fn check_constraint(c: ParamConstraint, value: StringView): bool {
+    return match c {
+        .any => !value.is_empty(),
+        .int_i64 => parse_i64_strict(value).is_some(),
+        .uint_u64 => parse_u64_strict(value).is_some(),
+        .bool_flag => value == "true" || value == "false" || value == "1" || value == "0",
+    };
+}
+
+// --- URI, Query String, and Percent-Decoding Helpers ---
+
+struct UriParts {
+    path: String;
+    query: String;
+}
+
+fn split_uri(uri: StringView): UriParts {
+    var base = uri;
+    if let hash_pos = uri.find("#") {
+        base = uri.slice(0, hash_pos);
+    }
+    if let q_pos = base.find("?") {
+        return UriParts {
+            path: String.from(base.slice(0, q_pos)),
+            query: String.from(base.slice(q_pos + 1, base.byte_len())),
+        };
+    }
+    return UriParts {
+        path: String.from(base),
+        query: String.new(),
+    };
+}
+
+fn normalize_path(raw: StringView): String {
+    if (raw.is_empty()) {
+        return String.from("/");
+    }
+    let bytes = raw.bytes();
+    var out = ArrayList<u8>.new();
+    out.reserve(bytes.len() + 1);
+    var prev_slash = false;
+    if (bytes[0] != b'/') {
+        out.push(b'/');
+        prev_slash = true;
+    }
+    for (var i: usize = 0; i < bytes.len(); i += 1) {
+        let b = bytes[i];
+        if (b == b'/') {
+            if (!prev_slash) {
+                out.push(b'/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(b);
+            prev_slash = false;
+        }
+    }
+    // Strip trailing slash except for root "/".
+    if (out.len() > 1 && out[out.len() - 1] == b'/') {
+        discard out.pop();
+    }
+    return String.from_utf8_lossy(out.as_slice());
+}
+
+fn split_path_segments(norm_path: StringView): ArrayList<String> {
+    var out = ArrayList<String>.new();
+    let bytes = norm_path.bytes();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        while (i < bytes.len() && bytes[i] == b'/') {
+            i += 1;
+        }
+        if (i >= bytes.len()) {
+            break;
+        }
+        let start = i;
+        while (i < bytes.len() && bytes[i] != b'/') {
+            i += 1;
+        }
+        out.push(String.from(norm_path.slice(start, i)));
+    }
+    return move out;
+}
+
+/// Parses an HTTP/desktop query string (`a=1&b=hello%20world`) with percent-decoding.
+pub fn parse_query_string(raw: StringView): Map<String, String> {
+    var out = Map<String, String>.new();
+    if (raw.is_empty()) {
+        return move out;
+    }
+    let bytes = raw.bytes();
+    var start: usize = 0;
+    while (start <= bytes.len()) {
+        var end = start;
+        while (end < bytes.len() && bytes[end] != b'&') {
+            end += 1;
+        }
+        let pair = raw.slice(start, end);
+        if (!pair.is_empty()) {
+            if let eq_pos = pair.find("=") {
+                let k = percent_decode(pair.slice(0, eq_pos), true);
+                let v = percent_decode(pair.slice(eq_pos + 1, pair.byte_len()), true);
+                if (!k.is_empty()) {
+                    discard out.insert(move k, move v);
+                }
+            } else {
+                let k = percent_decode(pair, true);
+                if (!k.is_empty()) {
+                    discard out.insert(move k, String.new());
+                }
+            }
+        }
+        if (end >= bytes.len()) {
+            break;
+        }
+        start = end + 1;
+    }
+    return move out;
+}
+
+fn hex_val(b: u8): u8? {
+    if (b >= b'0' && b <= b'9') { return b - b'0'; }
+    if (b >= b'a' && b <= b'f') { return (b - b'a') + 10; }
+    if (b >= b'A' && b <= b'F') { return (b - b'A') + 10; }
+    return null;
+}
+
+/// Decodes `%XX` escape sequences (and `+` -> `' '` when `plus_as_space` is true).
+pub fn percent_decode(raw: StringView, plus_as_space: bool): String {
+    let bytes = raw.bytes();
+    var out = ArrayList<u8>.new();
+    out.reserve(bytes.len());
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (plus_as_space && b == b'+') {
+            out.push(b' ');
+            i += 1;
+        } else if (b == b'%' && i + 2 < bytes.len()) {
+            if let hi = hex_val(bytes[i + 1]) {
+                if let lo = hex_val(bytes[i + 2]) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b);
+            i += 1;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    return String.from_utf8_lossy(out.as_slice());
+}
+
+fn parse_u64_strict(s: StringView): u64? {
+    let bytes = s.bytes();
+    if (bytes.len() == 0) {
+        return null;
+    }
+    var acc: u64 = 0;
+    for (var i: usize = 0; i < bytes.len(); i += 1) {
+        let b = bytes[i];
+        if (b < b'0' || b > b'9') {
+            return null;
+        }
+        let digit = (b - b'0') as u64;
+        if (acc > (18446744073709551615 - digit) / 10) {
+            return null;
+        }
+        acc = acc * 10 + digit;
+    }
+    return acc;
+}
+
+fn parse_i64_strict(s: StringView): i64? {
+    let bytes = s.bytes();
+    if (bytes.len() == 0) {
+        return null;
+    }
+    var neg = false;
+    var start: usize = 0;
+    if (bytes[0] == b'-') {
+        neg = true;
+        start = 1;
+    } else if (bytes[0] == b'+') {
+        start = 1;
+    }
+    if (start >= bytes.len()) {
+        return null;
+    }
+    let mag_opt = parse_u64_strict(s.slice(start, bytes.len()));
+    if let mag = mag_opt {
+        if (neg) {
+            if (mag > 9223372036854775808) {
+                return null;
+            }
+            if (mag == 9223372036854775808) {
+                return -9223372036854775807 - 1;
+            }
+            return -(mag as i64);
+        } else {
+            if (mag > 9223372036854775807) {
+                return null;
+            }
+            return mag as i64;
+        }
+    }
+    return null;
+}
