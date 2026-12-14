@@ -1,6 +1,7 @@
 /// `std::diag` tracing spans and metric instruments for `warp`.
 module diag;
 
+import std::collection::array_list::ArrayList;
 import std::diag::metric::Counter;
 import std::diag::metric::Histogram;
 import std::diag::metric::Meter;
@@ -8,8 +9,16 @@ import std::diag::trace::Span;
 import std::diag::trace::SpanKind;
 import std::diag::trace::Tracer;
 import std::diag::value::Tag;
+import std::sql::conn::Connection;
+import std::sql::conn::SqlExecutor;
+import std::sql::conn::Statement;
+import std::sql::conn::Tx;
 import std::sql::dialect::Dialect;
 import std::sql::error::SqlError;
+import std::sql::value::IsolationLevel;
+import std::sql::value::Row;
+import std::sql::value::SqlParam;
+import std::sql::value::TxOptions;
 import std::string::StringView;
 import std::string::view::Text;
 import std::time::instant::Instant;
@@ -203,6 +212,211 @@ pub fn WarpTelemetry.record_migration(
     ];
     self.migrations_applied.inc(&tags[..]);
     self.query_duration_ms.record(ms, &tags[..]);
+}
+
+fn traced_exec_sv<ref E: SqlExecutor>(
+    inner: &mut E,
+    tel: &WarpTelemetry,
+    sql: StringView,
+    params: Slice<SqlParam>
+): u64 fails SqlError {
+    let dialect = (*inner).dialect();
+    let started = Instant.now();
+    var span = tel.start_query_span("EXEC", dialect, sql);
+    match (*inner).exec_sv(sql, params) {
+        ok(rows) => {
+            tel.finish_query_ok(move span, started, "EXEC", dialect, rows);
+            return ok(rows);
+        },
+        err(e) => {
+            tel.finish_query_err(move span, started, "EXEC", dialect, &e);
+            return err(move e);
+        },
+    }
+}
+
+fn traced_query_rows_sv<ref E: SqlExecutor>(
+    inner: &mut E,
+    tel: &WarpTelemetry,
+    sql: StringView,
+    params: Slice<SqlParam>
+): ArrayList<Row> fails SqlError {
+    let dialect = (*inner).dialect();
+    let started = Instant.now();
+    var span = tel.start_query_span("QUERY", dialect, sql);
+    match (*inner).query_rows_sv(sql, params) {
+        ok(rows) => {
+            tel.finish_query_ok(move span, started, "QUERY", dialect, rows.len() as u64);
+            return ok(move rows);
+        },
+        err(e) => {
+            tel.finish_query_err(move span, started, "QUERY", dialect, &e);
+            return err(move e);
+        },
+    }
+}
+
+fn traced_prepare<ref E: SqlExecutor>(
+    inner: &mut E,
+    tel: &WarpTelemetry,
+    sql: StringView
+): Statement fails SqlError {
+    let dialect = (*inner).dialect();
+    let started = Instant.now();
+    var span = tel.start_query_span("PREPARE", dialect, sql);
+    match (*inner).prepare(sql) {
+        ok(st) => {
+            tel.finish_query_ok(move span, started, "PREPARE", dialect, 1);
+            return ok(move st);
+        },
+        err(e) => {
+            tel.finish_query_err(move span, started, "PREPARE", dialect, &e);
+            return err(move e);
+        },
+    }
+}
+
+/// Telemetry-instrumented wrapper around a borrowed `SqlExecutor` (such as `Connection` or `PooledConn`).
+pub ref struct Traced<E: SqlExecutor> impl SqlExecutor {
+    /// Underlying SQL executor.
+    pub inner: &mut E;
+    /// Telemetry suite receiving query and transaction spans and metrics.
+    pub tel: &WarpTelemetry;
+}
+
+/// Wraps `inner` (`Connection` or `PooledConn`) so SQL operations emit spans and metrics.
+pub fn WarpTelemetry.wrap<E: SqlExecutor>(
+    self: &Self,
+    inner: &mut E
+): Traced<E> from self, inner {
+    return Traced<E> { inner: move inner, tel: self };
+}
+
+/// Returns the active SQL dialect of the wrapped executor.
+pub fn Traced.dialect(self: &Self): Dialect {
+    return (*self.inner).dialect();
+}
+
+/// Executes a raw SQL statement on the wrapped executor while recording span and metrics.
+/// @fails SqlError on SQL execution failure.
+pub fn Traced.exec_sv(self: &mut Self, sql: StringView, params: Slice<SqlParam>): u64 fails SqlError {
+    return traced_exec_sv(self.inner, self.tel, sql, params);
+}
+
+/// Queries raw rows on the wrapped executor while recording span and metrics.
+/// @fails SqlError on SQL failure or row decoding failure.
+pub fn Traced.query_rows_sv(
+    self: &mut Self,
+    sql: StringView,
+    params: Slice<SqlParam>
+): ArrayList<Row> fails SqlError {
+    return traced_query_rows_sv(self.inner, self.tel, sql, params);
+}
+
+/// Compiles `sql` into a prepared `Statement` on the wrapped executor while recording span and metrics.
+/// @fails SqlError on SQL prepare failure.
+pub fn Traced.prepare(self: &mut Self, sql: StringView): Statement fails SqlError {
+    return traced_prepare(self.inner, self.tel, sql);
+}
+
+/// Telemetry-instrumented `Tx` wrapper implementing `SqlExecutor` inside `WarpTelemetry.with_tx*`.
+pub ref struct TracedTx impl SqlExecutor {
+    /// Underlying RAII database transaction.
+    pub tx: Tx;
+    /// Telemetry suite receiving query spans and metrics.
+    pub tel: &WarpTelemetry;
+}
+
+/// Returns the active SQL dialect of this traced transaction.
+pub fn TracedTx.dialect(self: &Self): Dialect {
+    return self.tx.dialect();
+}
+
+/// Executes a raw SQL statement inside this traced transaction while recording span and metrics.
+/// @fails SqlError on SQL execution failure.
+pub fn TracedTx.exec_sv(self: &mut Self, sql: StringView, params: Slice<SqlParam>): u64 fails SqlError {
+    return traced_exec_sv(&mut self.tx, self.tel, sql, params);
+}
+
+/// Queries raw rows inside this traced transaction while recording span and metrics.
+/// @fails SqlError on SQL failure or row decoding failure.
+pub fn TracedTx.query_rows_sv(
+    self: &mut Self,
+    sql: StringView,
+    params: Slice<SqlParam>
+): ArrayList<Row> fails SqlError {
+    return traced_query_rows_sv(&mut self.tx, self.tel, sql, params);
+}
+
+/// Compiles `sql` into a prepared `Statement` inside this traced transaction while recording span and metrics.
+/// @fails SqlError on SQL prepare failure.
+pub fn TracedTx.prepare(self: &mut Self, sql: StringView): Statement fails SqlError {
+    return traced_prepare(&mut self.tx, self.tel, sql);
+}
+
+/// Runs `f(&mut tx)` inside a traced transaction configured with `TxOptions`, emitting span and tx metrics.
+/// Queries issued on `tx` (`&mut TracedTx`) are also traced automatically.
+/// @fails SqlError when starting the transaction, executing `f`, or committing fails.
+pub fn WarpTelemetry.with_tx_opts<R, F: FnOnce(&mut TracedTx): Result<R, SqlError>>(
+    self: &Self,
+    conn: &mut Connection,
+    opts: &TxOptions,
+    f: F
+): R fails SqlError {
+    let dialect = conn.dialect();
+    let started = Instant.now();
+    var span = self.start_tx_span(dialect, opts.read_only);
+    var tx = match conn.begin_with(opts) {
+        ok(t) => move t,
+        err(e) => {
+            self.finish_tx(move span, started, dialect, false, e.description());
+            return err(move e);
+        },
+    };
+    var traced_tx = TracedTx { tx: move tx, tel: self };
+    let out = match f(&mut traced_tx) {
+        ok(val) => move val,
+        err(e) => {
+            // RAII `drop fn Tx` rolls back the open transaction on return.
+            self.finish_tx(move span, started, dialect, false, e.description());
+            return err(move e);
+        },
+    };
+    match traced_tx.tx.commit() {
+        ok() => {
+            self.finish_tx(move span, started, dialect, true, "");
+            return ok(move out);
+        },
+        err(e) => {
+            // If COMMIT failed (e.g. busy), `drop fn Tx` rolls back when exiting.
+            self.finish_tx(move span, started, dialect, false, e.description());
+            return err(move e);
+        },
+    }
+}
+
+/// Runs `f(&mut tx)` inside a traced transaction with default options.
+/// @fails SqlError when starting the transaction, executing `f`, or committing fails.
+pub fn WarpTelemetry.with_tx<R, F: FnOnce(&mut TracedTx): Result<R, SqlError>>(
+    self: &Self,
+    conn: &mut Connection,
+    f: F
+): R fails SqlError {
+    let opts = TxOptions.default();
+    return self.with_tx_opts(conn, &opts, move f);
+}
+
+/// Runs `f(&mut tx)` inside a traced transaction with explicit `IsolationLevel`.
+/// @fails SqlError when starting the transaction, executing `f`, or committing fails.
+pub fn WarpTelemetry.with_tx_iso<R, F: FnOnce(&mut TracedTx): Result<R, SqlError>>(
+    self: &Self,
+    conn: &mut Connection,
+    iso: IsolationLevel,
+    f: F
+): R fails SqlError {
+    var opts = TxOptions.default();
+    opts.isolation = iso;
+    return self.with_tx_opts(conn, &opts, move f);
 }
 
 test "dialect_name maps all backends" {
