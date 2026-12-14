@@ -1,6 +1,7 @@
 /// `std::diag` tracing spans and metric instruments for `warp`.
 module diag;
 
+import std::atomic::Atomic;
 import std::collection::array_list::ArrayList;
 import std::diag::metric::Counter;
 import std::diag::metric::Histogram;
@@ -9,6 +10,7 @@ import std::diag::trace::Span;
 import std::diag::trace::SpanKind;
 import std::diag::trace::Tracer;
 import std::diag::value::Tag;
+import std::memory::core as mem_core;
 import std::sql::conn::Connection;
 import std::sql::conn::SqlExecutor;
 import std::sql::conn::Statement;
@@ -21,6 +23,9 @@ import std::sql::value::SqlParam;
 import std::sql::value::TxOptions;
 import std::string::StringView;
 import std::string::view::Text;
+import std::sync::mutex::Mutex;
+import std::sync::once::Once;
+import std::thread::current_id;
 import std::time::instant::Instant;
 
 /// Canonical backend name tag for `db.system`.
@@ -214,6 +219,152 @@ pub fn WarpTelemetry.record_migration(
     self.query_duration_ms.record(ms, &tags[..]);
 }
 
+/// Clones this telemetry suite handle (atomic reference-count increments on underlying instruments).
+pub fn WarpTelemetry.clone(self: &Self): WarpTelemetry {
+    return WarpTelemetry {
+        tracer: self.tracer.clone(),
+        queries_total: self.queries_total.clone(),
+        errors_total: self.errors_total.clone(),
+        tx_total: self.tx_total.clone(),
+        migrations_applied: self.migrations_applied.clone(),
+        query_duration_ms: self.query_duration_ms.clone(),
+    };
+}
+
+struct CapturedPreparedSpan {
+    tel: WarpTelemetry;
+    span: Span;
+    started: Instant;
+    dialect: Dialect;
+}
+
+struct PendingPreparedSlot {
+    tid: u64;
+    token: u64;
+    captured: CapturedPreparedSpan?;
+}
+
+static ACTIVE_TRACED_WRAPPERS: Atomic<usize> = Atomic<usize>.new(0);
+static NEXT_TRACE_TOKEN: Atomic<u64> = Atomic<u64>.new(1);
+static PENDING_PREPARES: Once<Mutex<ArrayList<PendingPreparedSlot>>> = Once.new();
+
+fn make_pending_mutex(): Mutex<ArrayList<PendingPreparedSlot>> {
+    return Mutex<ArrayList<PendingPreparedSlot>>.new(ArrayList<PendingPreparedSlot>.new());
+}
+
+fn find_slot_index(slots: &ArrayList<PendingPreparedSlot>, tid: u64, token: u64): usize? {
+    var i = slots.len();
+    while (i > 0) {
+        i -= 1;
+        if (slots[i].tid == tid && slots[i].token == token) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn capture_prepared_span(
+    tel: &WarpTelemetry,
+    span: Span,
+    started: Instant,
+    dialect: Dialect
+): Span? {
+    if (ACTIVE_TRACED_WRAPPERS.load_explicit(.acquire) == 0 || !PENDING_PREPARES.is_completed()) {
+        return move span;
+    }
+    let tid = current_id().as_u64();
+    var g = PENDING_PREPARES.get_or_init(make_pending_mutex).lock();
+    let slots = g.get_mut();
+    var i = slots.len();
+    while (i > 0) {
+        i -= 1;
+        if (slots[i].tid == tid && slots[i].captured == null) {
+            slots[i].captured = CapturedPreparedSpan {
+                tel: tel.clone(),
+                span: move span,
+                started: started,
+                dialect: dialect,
+            };
+            return null;
+        }
+    }
+    return move span;
+}
+
+fn take_captured_slot(tid: u64, token: u64): CapturedPreparedSpan? {
+    var g = PENDING_PREPARES.get_or_init(make_pending_mutex).lock();
+    let slots = g.get_mut();
+    if let idx = find_slot_index(slots, tid, token) {
+        var slot = PendingPreparedSlot { tid: 0, token: 0, captured: null };
+        if (idx + 1 == slots.len()) {
+            if let popped = slots.pop() {
+                slot = move popped;
+            }
+        } else {
+            slot = mem_core::replace(&mut slots[idx], PendingPreparedSlot { tid: 0, token: 0, captured: null });
+            if let tail = slots.pop() {
+                slots[idx] = move tail;
+            }
+        }
+        return move slot.captured;
+    }
+    return null;
+}
+
+/// RAII scope linking `SqlExecutor.prepare` with subsequent prepared `Statement` execution
+/// so `Traced` wrappers measure end-to-end prepare+execute latency, row count, and errors.
+pub ref struct PreparedQueryScope {
+    active: bool;
+    tid: u64;
+    token: u64;
+}
+
+drop fn PreparedQueryScope(self: &mut PreparedQueryScope) {
+    if (self.active) {
+        self.active = false;
+        if let cap = take_captured_slot(self.tid, self.token) {
+            var c = move cap;
+            c.tel.finish_query_ok(move c.span, c.started, "QUERY", c.dialect, 0);
+        }
+    }
+}
+
+/// Opens a synchronous prepared-query telemetry scope (zero-cost no-op when no `Traced` wrapper is live).
+pub fn begin_prepared_query(): PreparedQueryScope {
+    if (ACTIVE_TRACED_WRAPPERS.load_explicit(.acquire) == 0) {
+        return PreparedQueryScope { active: false, tid: 0, token: 0 };
+    }
+    let tid = current_id().as_u64();
+    let token = NEXT_TRACE_TOKEN.fetch_add_wrapping_explicit(1, .relaxed);
+    var g = PENDING_PREPARES.get_or_init(make_pending_mutex).lock();
+    g.get_mut().push(PendingPreparedSlot { tid: tid, token: token, captured: null });
+    return PreparedQueryScope { active: true, tid: tid, token: token };
+}
+
+/// Completes a successful prepared query scope, recording actual `rows` and total latency.
+pub fn PreparedQueryScope.finish_ok(self: &mut Self, rows: u64) {
+    if (!self.active) {
+        return;
+    }
+    self.active = false;
+    if let cap = take_captured_slot(self.tid, self.token) {
+        var c = move cap;
+        c.tel.finish_query_ok(move c.span, c.started, "QUERY", c.dialect, rows);
+    }
+}
+
+/// Completes a failed prepared query scope, recording `err_val` and total latency.
+pub fn PreparedQueryScope.finish_err(self: &mut Self, err_val: &SqlError) {
+    if (!self.active) {
+        return;
+    }
+    self.active = false;
+    if let cap = take_captured_slot(self.tid, self.token) {
+        var c = move cap;
+        c.tel.finish_query_err(move c.span, c.started, "QUERY", c.dialect, err_val);
+    }
+}
+
 fn traced_exec_sv<ref E: SqlExecutor>(
     inner: &mut E,
     tel: &WarpTelemetry,
@@ -263,14 +414,16 @@ fn traced_prepare<ref E: SqlExecutor>(
 ): Statement fails SqlError {
     let dialect = (*inner).dialect();
     let started = Instant.now();
-    var span = tel.start_query_span("PREPARE", dialect, sql);
+    var span = tel.start_query_span("QUERY", dialect, sql);
     match (*inner).prepare(sql) {
         ok(st) => {
-            tel.finish_query_ok(move span, started, "PREPARE", dialect, 1);
+            if let uncaptured = capture_prepared_span(tel, move span, started, dialect) {
+                tel.finish_query_ok(move uncaptured, started, "PREPARE", dialect, 1);
+            }
             return ok(move st);
         },
         err(e) => {
-            tel.finish_query_err(move span, started, "PREPARE", dialect, &e);
+            tel.finish_query_err(move span, started, "QUERY", dialect, &e);
             return err(move e);
         },
     }
@@ -284,11 +437,16 @@ pub ref struct Traced<E: SqlExecutor> impl SqlExecutor {
     pub tel: &WarpTelemetry;
 }
 
+drop fn Traced(self: &mut Traced<E>) {
+    ACTIVE_TRACED_WRAPPERS.fetch_sub_wrapping_explicit(1, .acq_rel);
+}
+
 /// Wraps `inner` (`Connection` or `PooledConn`) so SQL operations emit spans and metrics.
 pub fn WarpTelemetry.wrap<E: SqlExecutor>(
     self: &Self,
     inner: &mut E
 ): Traced<E> from self, inner {
+    ACTIVE_TRACED_WRAPPERS.fetch_add_wrapping_explicit(1, .acq_rel);
     return Traced<E> { inner: move inner, tel: self };
 }
 
@@ -325,6 +483,10 @@ pub ref struct TracedTx impl SqlExecutor {
     pub tx: Tx;
     /// Telemetry suite receiving query spans and metrics.
     pub tel: &WarpTelemetry;
+}
+
+drop fn TracedTx(self: &mut TracedTx) {
+    ACTIVE_TRACED_WRAPPERS.fetch_sub_wrapping_explicit(1, .acq_rel);
 }
 
 /// Returns the active SQL dialect of this traced transaction.
@@ -373,6 +535,7 @@ pub fn WarpTelemetry.with_tx_opts<R, F: FnOnce(&mut TracedTx): Result<R, SqlErro
             return err(move e);
         },
     };
+    ACTIVE_TRACED_WRAPPERS.fetch_add_wrapping_explicit(1, .acq_rel);
     var traced_tx = TracedTx { tx: move tx, tel: self };
     let out = match f(&mut traced_tx) {
         ok(val) => move val,
