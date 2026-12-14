@@ -1,0 +1,595 @@
+/// Background worker -> UI thread bridge (`TaskBridge`) with `std::context::Context`
+/// cooperative cancellation, progress reporting, scope cancellation, and non-blocking
+/// UI-thread completion draining (`drain_completed()` / `drain_progress()`).
+module tasks;
+
+import error::SeamError;
+import error::SeamErrorKind;
+import std::collection::array_list::ArrayList;
+import std::context::CancelSource;
+import std::context::Canceller;
+import std::context::Context;
+import std::json::typed::Decode;
+import std::json::typed::Encode;
+import std::json::typed::decode;
+import std::json::typed::encode_with;
+import std::json::writer::Format;
+import std::memory::core as memory;
+import std::ops::Eq;
+import std::option;
+import std::string::String;
+import std::string::StringView;
+import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
+import std::thread;
+import std::thread::VoidJoinHandle;
+
+/// Default maximum concurrent active background tasks allowed on a `TaskBridge`.
+pub const DEFAULT_MAX_ACTIVE_TASKS: usize = 64;
+
+/// Default maximum queued progress events buffered before dropping oldest progress updates.
+pub const DEFAULT_MAX_QUEUED_PROGRESS: usize = 1024;
+
+/// Unique background task identifier.
+pub struct TaskId impl Copy, Eq {
+    value: u64;
+}
+
+/// Equality check for `TaskId`.
+pub fn TaskId.Eq.eq(self: &Self, other: &Self): bool {
+    return self.value == other.value;
+}
+
+/// Returns the raw numeric representation of a `TaskId`.
+pub fn TaskId.raw(self: TaskId): u64 => self.value;
+
+/// Terminal status of a completed background task.
+pub enum TaskStatus: u8 impl Eq, Copy {
+    completed = 0,
+    failed = 1,
+    cancelled = 2,
+}
+
+/// Equality check for `TaskStatus`.
+pub fn TaskStatus.Eq.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Progress update emitted by a background worker for UI rendering.
+pub struct TaskProgress {
+    pub id: TaskId;
+    pub scope: String;
+    /// Normalized progress in `[0.0, 1.0]`.
+    pub fraction: f32;
+    pub message: String;
+}
+
+/// Result packet pushed onto the UI completion queue when a background task finishes.
+pub struct TaskCompletion {
+    pub id: TaskId;
+    pub scope: String;
+    pub status: TaskStatus;
+    /// String or JSON-encoded typed result when `status == .completed`.
+    pub value: String?;
+    /// Structured error when `status == .failed` or `.cancelled`.
+    pub error: SeamError?;
+}
+
+/// Decodes a JSON-encoded typed result produced by `TaskBridge.spawn_typed<T>`.
+pub fn TaskCompletion.decode<T: Decode>(self: &Self): T fails SeamError {
+    if (self.status == .cancelled) {
+        if let e = &self.error {
+            return err(SeamError.new(e.kind, e.message.view()));
+        }
+        return err(SeamError.new(.task_cancelled, "task was cancelled"));
+    }
+    if (self.status == .failed) {
+        if let e = &self.error {
+            return err(SeamError.new(e.kind, e.message.view()));
+        }
+        return err(SeamError.new(.task_failed, "task failed"));
+    }
+    if let raw = &self.value {
+        match decode<T>((*raw).view()) {
+            ok(val) => {
+                return ok(move val);
+            },
+            err(e) => {
+                return err(SeamError.new(.task_failed, e.description()));
+            },
+        }
+    }
+    return err(SeamError.new(.task_failed, "task completion has no payload"));
+}
+
+struct ActiveTaskEntry {
+    id: TaskId;
+    scope: String;
+    canceller: Canceller;
+}
+
+struct FinishedJoin {
+    id: TaskId;
+    handle: VoidJoinHandle;
+}
+
+struct WakeHookBox {
+    func: own Fn(): void;
+}
+
+/// SAFETY(sync): `func` is `Share + Transfer` boxed on registration and never mutated.
+WakeHookBox impl unsafe Share, unsafe Transfer;
+
+struct BridgeState {
+    next_id: u64;
+    shutting_down: bool;
+    max_active_tasks: usize;
+    max_queued_progress: usize;
+    active: ArrayList<ActiveTaskEntry>;
+    join_handles: ArrayList<FinishedJoin>;
+    progress_queue: ArrayList<TaskProgress>;
+    completion_queue: ArrayList<TaskCompletion>;
+    wake_hook: AtomicShared<WakeHookBox>?;
+}
+
+/// SAFETY(sync): `BridgeState` is exclusively accessed under `Mutex<BridgeState>`; `wake_hook` is `Share + Transfer`.
+BridgeState impl unsafe Share, unsafe Transfer;
+
+struct BridgeCore {
+    root_cancel: CancelSource;
+    mu: Mutex<BridgeState>;
+}
+
+/// SAFETY(sync): `CancelSource` is thread-safe (`Share + Transfer`) and `mu` synchronizes `BridgeState`.
+BridgeCore impl unsafe Share, unsafe Transfer;
+
+/// Per-task execution context passed into background worker closures.
+pub struct TaskContext {
+    task_id: TaskId;
+    task_scope: String;
+    ctx: Context;
+    core: AtomicShared<BridgeCore>;
+}
+
+/// SAFETY(sync): `TaskContext` holds a `Context` and `AtomicShared<BridgeCore>`, both thread-safe.
+TaskContext impl unsafe Share, unsafe Transfer;
+
+/// Returns the `TaskId` for this running task.
+pub fn TaskContext.id(self: &Self): TaskId {
+    return self.task_id;
+}
+
+/// Returns the scope tag associated with this task (e.g. `"route:/projects/1"`).
+pub fn TaskContext.scope(self: &Self): StringView {
+    return self.task_scope.view();
+}
+
+/// Returns the underlying `std::context::Context` for cancellation-aware stdlib calls.
+pub fn TaskContext.context(self: &Self): &Context {
+    return &self.ctx;
+}
+
+/// Returns `true` if cancellation or deadline expiry has been signalled.
+pub fn TaskContext.is_cancelled(self: &Self): bool {
+    return self.ctx.is_done();
+}
+
+/// Returns `err(SeamErrorKind.task_cancelled)` if the task context is cancelled.
+pub fn TaskContext.check_cancelled(self: &Self): void fails SeamError {
+    if (self.ctx.is_done()) {
+        return err(SeamError.new(.task_cancelled, "background task cancelled"));
+    }
+    return ok();
+}
+
+/// Enqueues a non-blocking progress update for the UI thread (`fraction` clamped to `[0.0, 1.0]`).
+pub fn TaskContext.report_progress(self: &Self, fraction: f32, message: StringView) {
+    var clamped = fraction;
+    if (!(clamped >= 0.0)) {
+        clamped = 0.0;
+    } else if (clamped > 1.0) {
+        clamped = 1.0;
+    }
+    var wake_opt: AtomicShared<WakeHookBox>? = null;
+    {
+        var g = self.core.get().mu.lock();
+        let st = g.get_mut();
+        while (st.progress_queue.len() >= st.max_queued_progress) {
+            discard st.progress_queue.remove(0);
+        }
+        st.progress_queue.push(TaskProgress {
+            id: self.task_id,
+            scope: String.from(self.task_scope.view()),
+            fraction: clamped,
+            message: String.from(message),
+        });
+        if let hook = &st.wake_hook {
+            wake_opt = hook.clone();
+        }
+    }
+    if let hook = move wake_opt {
+        (hook.get().func)();
+    }
+}
+
+/// Coordinator bridging worker threads with a non-blocking UI frame loop.
+pub struct TaskBridge {
+    core: AtomicShared<BridgeCore>;
+}
+
+/// SAFETY(sync): `TaskBridge` wraps `AtomicShared<BridgeCore>`.
+TaskBridge impl unsafe Share, unsafe Transfer;
+
+/// Clones the shared handle to the `TaskBridge`.
+pub fn TaskBridge.clone(self: &Self): TaskBridge {
+    return TaskBridge { core: self.core.clone() };
+}
+
+/// Creates a `TaskBridge` with default concurrency and progress queue bounds.
+pub fn TaskBridge.new(): TaskBridge {
+    return TaskBridge.with_limits(DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_MAX_QUEUED_PROGRESS);
+}
+
+/// Creates a `TaskBridge` with explicit `max_active_tasks` and `max_queued_progress` limits.
+pub fn TaskBridge.with_limits(max_active_tasks: usize, max_queued_progress: usize): TaskBridge {
+    let max_active = if (max_active_tasks == 0) { 1 as usize } else { max_active_tasks };
+    let max_prog = if (max_queued_progress == 0) { 1 as usize } else { max_queued_progress };
+    return TaskBridge {
+        core: AtomicShared.new(
+            BridgeCore {
+                root_cancel: CancelSource.new(),
+                mu: Mutex<BridgeState>.new(
+                    BridgeState {
+                        next_id: 1,
+                        shutting_down: false,
+                        max_active_tasks: max_active,
+                        max_queued_progress: max_prog,
+                        active: ArrayList<ActiveTaskEntry>.new(),
+                        join_handles: ArrayList<FinishedJoin>.new(),
+                        progress_queue: ArrayList<TaskProgress>.new(),
+                        completion_queue: ArrayList<TaskCompletion>.new(),
+                        wake_hook: null,
+                    }
+                ),
+            }
+        ),
+    };
+}
+
+/// Registers an optional UI wakeup callback fired whenever progress or completion arrives.
+/// Note: keep the wake callback fast and non-reentrant with `TaskBridge` methods.
+pub fn TaskBridge.set_wake_hook<F: Fn(): void + Share + Transfer>(self: &Self, hook: F) {
+    let boxed: own Fn(): void = new fn [move hook]() {
+        hook();
+    };
+    var g = self.core.get().mu.lock();
+    g.get_mut().wake_hook = AtomicShared.new(WakeHookBox { func: move boxed });
+}
+
+/// Spawns a background worker task tagged with `scope` returning `Result<String, SeamError>`.
+pub fn TaskBridge.spawn<F: FnOnce(&TaskContext): Result<String, SeamError> + Transfer>(
+    self: &Self,
+    name: StringView,
+    scope: StringView,
+    work: F
+): TaskId fails SeamError {
+    self.reap_finished();
+    var task_id = TaskId { value: 0 };
+    var cancel_src = CancelSource.child_of(&self.core.get().root_cancel.context());
+    let task_ctx_val = cancel_src.context();
+    let canceller = cancel_src.canceller();
+
+    let core_clone = self.core.clone();
+    let scope_owned = String.from(scope);
+
+    var g = self.core.get().mu.lock();
+    let st = g.get_mut();
+    if (st.shutting_down) {
+        return err(SeamError.new(.task_cancelled, "task bridge is shutting down"));
+    }
+    if (st.active.len() >= st.max_active_tasks) {
+        return err(SeamError.new(.limit_exceeded, "max_active_tasks limit reached"));
+    }
+    task_id = TaskId { value: st.next_id };
+    st.next_id += 1;
+    st.active.push(ActiveTaskEntry {
+        id: task_id,
+        scope: String.from(scope),
+        canceller: move canceller,
+    });
+
+    let tctx = TaskContext {
+        task_id: task_id,
+        task_scope: String.from(scope),
+        ctx: move task_ctx_val,
+        core: self.core.clone(),
+    };
+
+    let spawn_res = thread::Builder.new().name(name).start_void(
+        fn [move work, move tctx, move core_clone, move scope_owned, move cancel_src]() {
+            let tid = tctx.task_id;
+            let _keep_src = &cancel_src;
+            let res = work(&tctx);
+            var completion: TaskCompletion = TaskCompletion {
+                id: tid,
+                scope: String.from(scope_owned.view()),
+                status: .completed,
+                value: null,
+                error: null,
+            };
+            match move res {
+                ok(val) => {
+                    if (tctx.is_cancelled()) {
+                        completion.status = .cancelled;
+                        completion.error = SeamError.new(.task_cancelled, "task was cancelled");
+                    } else {
+                        completion.status = .completed;
+                        completion.value = move val;
+                    }
+                },
+                err(e) => {
+                    let status: TaskStatus = if (e.kind == .task_cancelled || tctx.is_cancelled()) {
+                        TaskStatus.cancelled
+                    } else {
+                        TaskStatus.failed
+                    };
+                    completion.status = status;
+                    completion.error = move e;
+                },
+            }
+
+            var wake_opt: AtomicShared<WakeHookBox>? = null;
+            {
+                var g_done = core_clone.get().mu.lock();
+                let st_done = g_done.get_mut();
+                remove_active_by_id(&mut st_done.active, tid);
+                st_done.completion_queue.push(move completion);
+                if let hook = &st_done.wake_hook {
+                    wake_opt = hook.clone();
+                }
+            }
+            if let hook = move wake_opt {
+                (hook.get().func)();
+            }
+        }
+    );
+
+    match move spawn_res {
+        ok(handle) => {
+            st.join_handles.push(FinishedJoin { id: task_id, handle: move handle });
+            return ok(task_id);
+        },
+        err(e) => {
+            remove_active_by_id(&mut st.active, task_id);
+            return err(SeamError.new(.task_failed, e.description()));
+        },
+    }
+}
+
+/// Spawns a typed background worker returning `Result<T, SeamError>` (`T: Encode + Transfer`).
+/// Results are JSON-encoded on the worker thread and can be decoded on the UI thread via
+/// `completion.decode<T>()`.
+pub fn TaskBridge.spawn_typed<
+    T: Encode + Transfer,
+    F: FnOnce(&TaskContext): Result<T, SeamError> + Transfer
+>(
+    self: &Self,
+    name: StringView,
+    scope: StringView,
+    work: F
+): TaskId fails SeamError {
+    return self.spawn(name, scope, fn [move work](tctx: &TaskContext): Result<String, SeamError> {
+        let val = try work(tctx);
+        match encode_with<T>(&val, Format.compact()) {
+            ok(s) => {
+                return ok(move s);
+            },
+            err(e) => {
+                return err(SeamError.new(.task_failed, e.description()));
+            },
+        }
+    });
+}
+
+/// Fluent typed-task spawner bound to payload type `T: Encode + Transfer`
+/// (`bridge.typed<MyResult>().spawn(...)`).
+pub ref struct TypedTaskSpawner<T: Encode + Transfer> {
+    bridge: &TaskBridge;
+}
+
+/// Returns a `TypedTaskSpawner<T>` for ergonomic typed background task spawning.
+pub fn TaskBridge.typed<T: Encode + Transfer>(self: &Self): TypedTaskSpawner<T> from self {
+    return TypedTaskSpawner<T> { bridge: self };
+}
+
+/// Spawns a typed background worker via `TypedTaskSpawner<T>`.
+pub fn TypedTaskSpawner.spawn<F: FnOnce(&TaskContext): Result<T, SeamError> + Transfer>(
+    self: &Self,
+    name: StringView,
+    scope: StringView,
+    work: F
+): TaskId fails SeamError {
+    return self.bridge.spawn_typed<T, F>(name, scope, move work);
+}
+
+/// Non-blocking UI-frame drain returning all queued `TaskProgress` updates since the last drain.
+pub fn TaskBridge.drain_progress(self: &Self): ArrayList<TaskProgress> {
+    var g = self.core.get().mu.lock();
+    return memory::replace(&mut g.get_mut().progress_queue, ArrayList<TaskProgress>.new());
+}
+
+/// Non-blocking UI-frame drain returning all completed `TaskCompletion` results since the last drain
+/// and reaping finished worker thread handles.
+pub fn TaskBridge.drain_completed(self: &Self): ArrayList<TaskCompletion> {
+    var drained = ArrayList<TaskCompletion>.new();
+    var to_join = ArrayList<VoidJoinHandle>.new();
+    {
+        var g = self.core.get().mu.lock();
+        let st = g.get_mut();
+        drained = memory::replace(&mut st.completion_queue, ArrayList<TaskCompletion>.new());
+        take_finished_handles_locked(st, &mut to_join);
+    }
+    while (!to_join.is_empty()) {
+        let h = to_join.pop();
+        if let jh = move h {
+            (move jh).join();
+        }
+    }
+    return move drained;
+}
+
+fn TaskBridge.reap_finished(self: &Self) {
+    var to_join = ArrayList<VoidJoinHandle>.new();
+    {
+        var g = self.core.get().mu.lock();
+        take_finished_handles_locked(g.get_mut(), &mut to_join);
+    }
+    while (!to_join.is_empty()) {
+        if let jh = to_join.pop() {
+            (move jh).join();
+        }
+    }
+}
+
+fn take_finished_handles_locked(st: &mut BridgeState, out: &mut ArrayList<VoidJoinHandle>) {
+    if (st.join_handles.is_empty()) {
+        return;
+    }
+    let all = memory::replace(&mut st.join_handles, ArrayList<FinishedJoin>.new());
+    var keep = ArrayList<FinishedJoin>.new();
+    var it = move all;
+    while (!it.is_empty()) {
+        if let entry = it.pop() {
+            if (is_active_id(&st.active, entry.id)) {
+                keep.push(move entry);
+            } else {
+                out.push(move entry.handle);
+            }
+        }
+    }
+    st.join_handles = move keep;
+}
+
+fn is_active_id(active: &ArrayList<ActiveTaskEntry>, id: TaskId): bool {
+    for (var i: usize = 0; i < active.len(); i += 1) {
+        if (active[i].id == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Cancels a single running task by `TaskId`, returning `true` if the task was active.
+pub fn TaskBridge.cancel(self: &Self, id: TaskId): bool {
+    var canceller_opt: Canceller? = null;
+    {
+        let g = self.core.get().mu.lock();
+        let active = &g.get().active;
+        for (var i: usize = 0; i < active.len(); i += 1) {
+            if (active[i].id == id) {
+                canceller_opt = active[i].canceller.clone();
+                break;
+            }
+        }
+    }
+    if let c = move canceller_opt {
+        c.cancel();
+        return true;
+    }
+    return false;
+}
+
+/// Cancels all active tasks tagged with `scope` (e.g. on route change or panel unmount).
+/// Returns the number of tasks signalled.
+pub fn TaskBridge.cancel_scope(self: &Self, scope: StringView): usize {
+    var to_cancel = ArrayList<Canceller>.new();
+    {
+        let g = self.core.get().mu.lock();
+        let active = &g.get().active;
+        for (var i: usize = 0; i < active.len(); i += 1) {
+            if (active[i].scope.view() == scope) {
+                to_cancel.push(active[i].canceller.clone());
+            }
+        }
+    }
+    for (var i: usize = 0; i < to_cancel.len(); i += 1) {
+        to_cancel[i].cancel();
+    }
+    return to_cancel.len();
+}
+
+/// Signals cancellation for all active tasks without blocking or entering shutdown mode.
+pub fn TaskBridge.cancel_all(self: &Self): usize {
+    var to_cancel = ArrayList<Canceller>.new();
+    {
+        let g = self.core.get().mu.lock();
+        let active = &g.get().active;
+        to_cancel.reserve(active.len());
+        for (var i: usize = 0; i < active.len(); i += 1) {
+            to_cancel.push(active[i].canceller.clone());
+        }
+    }
+    for (var i: usize = 0; i < to_cancel.len(); i += 1) {
+        to_cancel[i].cancel();
+    }
+    return to_cancel.len();
+}
+
+/// Cancels all active tasks, rejects new spawns, and joins all spawned worker threads.
+pub fn TaskBridge.shutdown(self: &Self) {
+    var handles = ArrayList<FinishedJoin>.new();
+    {
+        var g = self.core.get().mu.lock();
+        let st = g.get_mut();
+        st.shutting_down = true;
+        handles = memory::replace(&mut st.join_handles, ArrayList<FinishedJoin>.new());
+    }
+    self.core.get().root_cancel.cancel();
+    while (!handles.is_empty()) {
+        if let item = handles.pop() {
+            (move item.handle).join();
+        }
+    }
+}
+
+/// Waits for all currently spawned worker threads to finish and joins them without marking shutdown.
+pub fn TaskBridge.join_all(self: &Self) {
+    var handles = ArrayList<FinishedJoin>.new();
+    {
+        var g = self.core.get().mu.lock();
+        let st = g.get_mut();
+        handles = memory::replace(&mut st.join_handles, ArrayList<FinishedJoin>.new());
+    }
+    while (!handles.is_empty()) {
+        if let item = handles.pop() {
+            (move item.handle).join();
+        }
+    }
+}
+
+/// Returns the number of currently tracked (unjoined) worker thread handles.
+pub fn TaskBridge.tracked_handle_count(self: &Self): usize {
+    let g = self.core.get().mu.lock();
+    return g.get().join_handles.len();
+}
+
+/// Returns the number of currently active (unfinished) background tasks.
+pub fn TaskBridge.active_count(self: &Self): usize {
+    let g = self.core.get().mu.lock();
+    return g.get().active.len();
+}
+
+/// Returns the number of queued completions awaiting `drain_completed()`.
+pub fn TaskBridge.pending_completions(self: &Self): usize {
+    let g = self.core.get().mu.lock();
+    return g.get().completion_queue.len();
+}
+
+fn remove_active_by_id(active: &mut ArrayList<ActiveTaskEntry>, id: TaskId) {
+    for (var i: usize = 0; i < active.len(); i += 1) {
+        if (active[i].id == id) {
+            discard active.remove(i);
+            return;
+        }
+    }
+}

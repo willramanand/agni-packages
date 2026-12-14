@@ -1,0 +1,488 @@
+/// Toast notification queue (`ToastQueue`) with monotonic TTL expiry and
+/// modal/non-blocking dialog queue (`DialogQueue`) for alerts, confirmations, and prompts.
+module notifications;
+
+import error::SeamError;
+import error::SeamErrorKind;
+import std::collection::array_list::ArrayList;
+import std::memory::core as memory;
+import std::ops::Clone;
+import std::ops::Eq;
+import std::option;
+import std::string::String;
+import std::string::StringView;
+
+/// Default maximum simultaneously visible toasts.
+pub const DEFAULT_MAX_VISIBLE_TOASTS: usize = 4;
+/// Default maximum queued (waiting) toasts.
+pub const DEFAULT_MAX_QUEUED_TOASTS: usize = 32;
+/// Default maximum active + pending dialogs.
+pub const DEFAULT_MAX_PENDING_DIALOGS: usize = 32;
+
+/// Unique toast identifier.
+pub struct ToastId impl Copy, Eq {
+    value: u64;
+}
+
+/// Equality check for `ToastId`.
+pub fn ToastId.Eq.eq(self: &Self, other: &Self): bool {
+    return self.value == other.value;
+}
+
+/// Returns the raw numeric id of a `ToastId`.
+pub fn ToastId.raw(self: ToastId): u64 => self.value;
+
+/// Visual/semantic severity tone for a `Toast`.
+pub enum ToastTone: u8 impl Eq, Copy {
+    info = 0,
+    success = 1,
+    warning = 2,
+    error = 3,
+}
+
+/// Equality check for `ToastTone`.
+pub fn ToastTone.Eq.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// A desktop toast notification with monotonic millisecond TTL tracking.
+pub struct Toast impl Clone {
+    pub id: ToastId;
+    pub tone: ToastTone;
+    pub title: String;
+    pub message: String;
+    pub created_at_ms: u64;
+    /// Duration in milliseconds (`0` = persistent until manually dismissed).
+    pub ttl_ms: u64;
+    /// Monotonic expiry timestamp in milliseconds (`0` if `ttl_ms == 0`).
+    pub expires_at_ms: u64;
+}
+
+/// Clones a `Toast`.
+pub fn Toast.Clone.clone(self: &Self): Toast {
+    return Toast {
+        id: self.id,
+        tone: self.tone,
+        title: String.from(self.title.view()),
+        message: String.from(self.message.view()),
+        created_at_ms: self.created_at_ms,
+        ttl_ms: self.ttl_ms,
+        expires_at_ms: self.expires_at_ms,
+    };
+}
+
+/// Bounded toast queue managing visible toasts, overflow queue, and monotonic TTL expiry.
+pub struct ToastQueue {
+    visible_items: ArrayList<Toast>;
+    queued_items: ArrayList<Toast>;
+    max_visible: usize;
+    max_queued: usize;
+    next_id: u64;
+    dropped_total: usize;
+}
+
+/// Creates a `ToastQueue` with default bounds (`4` visible, `32` queued).
+pub fn ToastQueue.new(): ToastQueue {
+    return ToastQueue.with_limits(DEFAULT_MAX_VISIBLE_TOASTS, DEFAULT_MAX_QUEUED_TOASTS);
+}
+
+/// Creates a `ToastQueue` with explicit `max_visible` and `max_queued` bounds.
+pub fn ToastQueue.with_limits(max_visible: usize, max_queued: usize): ToastQueue {
+    let vis = if (max_visible == 0) { 1 as usize } else { max_visible };
+    return ToastQueue {
+        visible_items: ArrayList<Toast>.new(),
+        queued_items: ArrayList<Toast>.new(),
+        max_visible: vis,
+        max_queued: max_queued,
+        next_id: 1,
+        dropped_total: 0,
+    };
+}
+
+/// Pushes a new toast notification. Places it in `visible` if room exists, otherwise buffers
+/// it in `queued` (dropping the oldest queued toast if `max_queued` is reached).
+pub fn ToastQueue.push(
+    self: &mut Self,
+    tone: ToastTone,
+    title: StringView,
+    message: StringView,
+    now_ms: u64,
+    ttl_ms: u64
+): ToastId {
+    let id = ToastId { value: self.next_id };
+    self.next_id += 1;
+    let exp = compute_expiry(now_ms, ttl_ms);
+    let toast = Toast {
+        id: id,
+        tone: tone,
+        title: String.from(title),
+        message: String.from(message),
+        created_at_ms: now_ms,
+        ttl_ms: ttl_ms,
+        expires_at_ms: exp,
+    };
+    if (self.visible_items.len() < self.max_visible) {
+        self.visible_items.push(move toast);
+    } else if (self.max_queued == 0) {
+        // When no queue is configured, evict oldest visible toast.
+        discard self.visible_items.remove(0);
+        self.dropped_total += 1;
+        self.visible_items.push(move toast);
+    } else {
+        while (self.queued_items.len() >= self.max_queued) {
+            discard self.queued_items.remove(0);
+            self.dropped_total += 1;
+        }
+        self.queued_items.push(move toast);
+    }
+    return id;
+}
+
+/// Dismisses a visible or queued toast by `id`. Promotes the next queued toast if space opens.
+pub fn ToastQueue.dismiss(self: &mut Self, id: ToastId, now_ms: u64): bool {
+    for (var i: usize = 0; i < self.visible_items.len(); i += 1) {
+        if (self.visible_items[i].id == id) {
+            discard self.visible_items.remove(i);
+            self.promote_waiting(now_ms);
+            return true;
+        }
+    }
+    for (var i: usize = 0; i < self.queued_items.len(); i += 1) {
+        if (self.queued_items[i].id == id) {
+            discard self.queued_items.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Clears all visible and queued toasts.
+pub fn ToastQueue.dismiss_all(self: &mut Self) {
+    self.visible_items.clear();
+    self.queued_items.clear();
+}
+
+/// Advances the toast clock to `now_ms`, expiring elapsed visible toasts and promoting queued ones.
+/// Returns the number of expired toasts removed.
+pub fn ToastQueue.tick(self: &mut Self, now_ms: u64): usize {
+    var expired: usize = 0;
+    var i: usize = 0;
+    while (i < self.visible_items.len()) {
+        let t = &self.visible_items[i];
+        if (t.ttl_ms > 0 && now_ms >= t.expires_at_ms) {
+            discard self.visible_items.remove(i);
+            expired += 1;
+        } else {
+            i += 1;
+        }
+    }
+    self.promote_waiting(now_ms);
+    return expired;
+}
+
+/// Returns the currently visible toasts.
+pub fn ToastQueue.visible(self: &Self): Slice<Toast> {
+    return self.visible_items.as_slice();
+}
+
+/// Returns the number of waiting toasts in the overflow queue.
+pub fn ToastQueue.queued_count(self: &Self): usize {
+    return self.queued_items.len();
+}
+
+/// Returns total visible + queued toast count.
+pub fn ToastQueue.total_count(self: &Self): usize {
+    return self.visible_items.len() + self.queued_items.len();
+}
+
+/// Returns total number of toasts dropped due to queue saturation.
+pub fn ToastQueue.dropped_count(self: &Self): usize {
+    return self.dropped_total;
+}
+
+fn ToastQueue.promote_waiting(self: &mut Self, now_ms: u64) {
+    while (self.visible_items.len() < self.max_visible && !self.queued_items.is_empty()) {
+        var next = self.queued_items.remove(0);
+        // Start TTL clock once the toast actually becomes visible.
+        next.created_at_ms = now_ms;
+        next.expires_at_ms = compute_expiry(now_ms, next.ttl_ms);
+        self.visible_items.push(move next);
+    }
+}
+
+fn compute_expiry(now_ms: u64, ttl_ms: u64): u64 {
+    if (ttl_ms == 0) {
+        return 0;
+    }
+    if (now_ms > 18446744073709551615 - ttl_ms) {
+        return 18446744073709551615;
+    }
+    return now_ms + ttl_ms;
+}
+
+// --- Dialog Queue ---
+
+/// Unique dialog request identifier.
+pub struct DialogId impl Copy, Eq {
+    value: u64;
+}
+
+/// Equality check for `DialogId`.
+pub fn DialogId.Eq.eq(self: &Self, other: &Self): bool {
+    return self.value == other.value;
+}
+
+/// Returns the raw numeric id of a `DialogId`.
+pub fn DialogId.raw(self: DialogId): u64 => self.value;
+
+/// Interaction kind for a modal dialog request.
+pub enum DialogKind: u8 impl Eq, Copy {
+    alert = 0,
+    confirm = 1,
+    prompt = 2,
+}
+
+/// Equality check for `DialogKind`.
+pub fn DialogKind.Eq.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Descriptor for an alert, confirmation, or text-prompt dialog.
+pub struct DialogRequest impl Clone {
+    pub id: DialogId;
+    pub kind: DialogKind;
+    pub title: String;
+    pub message: String;
+    pub confirm_label: String;
+    pub cancel_label: String?;
+    pub default_input: String?;
+    pub placeholder: String?;
+}
+
+/// Clones a `DialogRequest`.
+pub fn DialogRequest.Clone.clone(self: &Self): DialogRequest {
+    let cl: String? = if let s = &self.cancel_label { String.from((*s).view()) } else { null };
+    let di: String? = if let s = &self.default_input { String.from((*s).view()) } else { null };
+    let ph: String? = if let s = &self.placeholder { String.from((*s).view()) } else { null };
+    return DialogRequest {
+        id: self.id,
+        kind: self.kind,
+        title: String.from(self.title.view()),
+        message: String.from(self.message.view()),
+        confirm_label: String.from(self.confirm_label.view()),
+        cancel_label: move cl,
+        default_input: move di,
+        placeholder: move ph,
+    };
+}
+
+/// Constructs an informational `alert` dialog request.
+pub fn DialogRequest.alert(title: StringView, message: StringView): DialogRequest {
+    return DialogRequest {
+        id: DialogId { value: 0 },
+        kind: .alert,
+        title: String.from(title),
+        message: String.from(message),
+        confirm_label: String.from("OK"),
+        cancel_label: null,
+        default_input: null,
+        placeholder: null,
+    };
+}
+
+/// Constructs a `confirm` dialog request (`OK` / `Cancel`).
+pub fn DialogRequest.confirm(title: StringView, message: StringView): DialogRequest {
+    return DialogRequest {
+        id: DialogId { value: 0 },
+        kind: .confirm,
+        title: String.from(title),
+        message: String.from(message),
+        confirm_label: String.from("Confirm"),
+        cancel_label: String.from("Cancel"),
+        default_input: null,
+        placeholder: null,
+    };
+}
+
+/// Constructs a `prompt` dialog request with optional `default_input`.
+pub fn DialogRequest.prompt(
+    title: StringView,
+    message: StringView,
+    default_input: StringView?
+): DialogRequest {
+    let def: String? = if let s = default_input { String.from(s) } else { null };
+    return DialogRequest {
+        id: DialogId { value: 0 },
+        kind: .prompt,
+        title: String.from(title),
+        message: String.from(message),
+        confirm_label: String.from("Submit"),
+        cancel_label: String.from("Cancel"),
+        default_input: move def,
+        placeholder: null,
+    };
+}
+
+/// Resolution disposition produced when a dialog completes or is cancelled.
+pub enum DialogDisposition: u8 impl Eq, Copy {
+    acknowledged = 0,
+    confirmed = 1,
+    declined = 2,
+    submitted = 3,
+    cancelled = 4,
+}
+
+/// Equality check for `DialogDisposition`.
+pub fn DialogDisposition.Eq.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Result emitted when an active dialog is resolved or cancelled.
+pub struct DialogResult {
+    pub id: DialogId;
+    pub kind: DialogKind;
+    pub disposition: DialogDisposition;
+    pub accepted: bool;
+    pub input: String?;
+}
+
+/// Bounded FIFO dialog queue ensuring one active dialog at a time.
+pub struct DialogQueue {
+    current: DialogRequest?;
+    pending: ArrayList<DialogRequest>;
+    max_pending: usize;
+    next_id: u64;
+}
+
+/// Creates a `DialogQueue` with default max pending limit (`32`).
+pub fn DialogQueue.new(): DialogQueue {
+    return DialogQueue.with_limit(DEFAULT_MAX_PENDING_DIALOGS);
+}
+
+/// Creates a `DialogQueue` capped at `max_pending` waiting dialogs.
+pub fn DialogQueue.with_limit(max_pending: usize): DialogQueue {
+    let cap = if (max_pending == 0) { 1 as usize } else { max_pending };
+    return DialogQueue {
+        current: null,
+        pending: ArrayList<DialogRequest>.new(),
+        max_pending: cap,
+        next_id: 1,
+    };
+}
+
+/// Enqueues a `DialogRequest`, activating it immediately if no dialog is active.
+pub fn DialogQueue.enqueue(self: &mut Self, var req: DialogRequest): DialogId fails SeamError {
+    if (self.pending.len() >= self.max_pending) {
+        return err(SeamError.new(.limit_exceeded, "dialog queue limit exceeded"));
+    }
+    let id = DialogId { value: self.next_id };
+    self.next_id += 1;
+    req.id = id;
+    if (self.current.is_none()) {
+        self.current = move req;
+    } else {
+        self.pending.push(move req);
+    }
+    return ok(id);
+}
+
+/// Returns a reference to the currently active dialog, if any.
+pub fn DialogQueue.active(self: &Self): &DialogRequest? {
+    if let cur = &self.current {
+        return cur;
+    }
+    return null;
+}
+
+/// Returns the number of queued dialogs waiting behind the active dialog.
+pub fn DialogQueue.pending_count(self: &Self): usize {
+    return self.pending.len();
+}
+
+/// Resolves the active dialog with `accepted` and optional prompt `input`, promoting the next pending dialog.
+pub fn DialogQueue.resolve(
+    self: &mut Self,
+    accepted: bool,
+    input: StringView?
+): DialogResult fails SeamError {
+    let prev = memory::replace(&mut self.current, null);
+    if let cur = move prev {
+        let disp: DialogDisposition = match cur.kind {
+            .alert => DialogDisposition.acknowledged,
+            .confirm => if (accepted) { DialogDisposition.confirmed } else { DialogDisposition.declined },
+            .prompt => if (accepted) { DialogDisposition.submitted } else { DialogDisposition.cancelled },
+        };
+        var out_input: String? = null;
+        if (cur.kind == .prompt && accepted) {
+            if let s = input {
+                out_input = String.from(s);
+            } else if let def = &cur.default_input {
+                out_input = String.from((*def).view());
+            } else {
+                out_input = String.new();
+            }
+        }
+        let final_accepted = if (cur.kind == .alert) { true } else { accepted };
+        self.promote_next();
+        return ok(DialogResult {
+            id: cur.id,
+            kind: cur.kind,
+            disposition: disp,
+            accepted: final_accepted,
+            input: move out_input,
+        });
+    }
+    return err(SeamError.new(.invalid_config, "no active dialog to resolve"));
+}
+
+/// Cancels the currently active dialog and promotes the next pending dialog.
+pub fn DialogQueue.cancel(self: &mut Self): DialogResult fails SeamError {
+    let prev = memory::replace(&mut self.current, null);
+    if let cur = move prev {
+        self.promote_next();
+        return ok(DialogResult {
+            id: cur.id,
+            kind: cur.kind,
+            disposition: .cancelled,
+            accepted: false,
+            input: null,
+        });
+    }
+    return err(SeamError.new(.invalid_config, "no active dialog to cancel"));
+}
+
+/// Cancels a dialog by `id` whether it is active or waiting in `pending`.
+pub fn DialogQueue.cancel_by_id(self: &mut Self, id: DialogId): bool {
+    var active_matches = false;
+    if let cur = &self.current {
+        if ((*cur).id == id) {
+            active_matches = true;
+        }
+    }
+    if (active_matches) {
+        self.current = null;
+        self.promote_next();
+        return true;
+    }
+    for (var i: usize = 0; i < self.pending.len(); i += 1) {
+        if (self.pending[i].id == id) {
+            discard self.pending.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Clears both the active dialog and all pending dialogs.
+pub fn DialogQueue.clear(self: &mut Self) {
+    self.current = null;
+    self.pending.clear();
+}
+
+fn DialogQueue.promote_next(self: &mut Self) {
+    if (!self.pending.is_empty()) {
+        self.current = self.pending.remove(0);
+    } else {
+        self.current = null;
+    }
+}
