@@ -23,6 +23,7 @@ import std::diag::trace::Span;
 import std::diag::trace::SpanKind;
 import std::diag::trace::Tracer;
 import std::diag::value::Tag;
+import std::memory::core as memory;
 import std::meta;
 import std::ops::Eq;
 import std::os::signal;
@@ -122,18 +123,32 @@ pub fn ProbeReport.is_ok(self: &Self): bool {
     return self.status != .unhealthy;
 }
 
+/// SAFETY(sync): Constructed strictly from `F: Fn(&Context): HealthCheckResult + Share + Transfer`
+/// and invoked read-only via `&self.f`.
+struct SharedProbeFn impl unsafe Share, unsafe Transfer {
+    f: own Fn(&Context): HealthCheckResult;
+}
+
+fn SharedProbeFn.new<F: Fn(&Context): HealthCheckResult + Share + Transfer>(func: F): Self {
+    return SharedProbeFn {
+        f: new fn [move func](ctx: &Context): HealthCheckResult {
+            return func(ctx);
+        },
+    };
+}
+
 struct RegisteredProbe {
     name: String;
     kind: HealthKind;
     timeout: Duration;
-    run: AtomicShared<own Fn(&Context): HealthCheckResult>;
+    run: AtomicShared<SharedProbeFn>;
 }
 
 struct ProbeSnap {
     name: String;
     kind: HealthKind;
     timeout: Duration;
-    run: AtomicShared<own Fn(&Context): HealthCheckResult>;
+    run: AtomicShared<SharedProbeFn>;
 }
 
 /// Thread-safe health & readiness probe registry integrated with graceful draining.
@@ -165,13 +180,13 @@ pub fn HealthRegistry.is_draining(self: &Self): bool {
     return self.draining.load_explicit(.acquire);
 }
 
-/// Registers a capturing closure health probe.
-pub fn HealthRegistry.register<ref N: Text>(
+/// Registers a thread-safe capturing closure health probe.
+pub fn HealthRegistry.register<ref N: Text, F: Fn(&Context): HealthCheckResult + Share + Transfer>(
     self: &Self,
     name: N,
     kind: HealthKind,
     timeout: Duration,
-    check: own Fn(&Context): HealthCheckResult
+    check: F
 ) {
     var guard = self.probes.lock();
     guard.get_mut().push(
@@ -179,7 +194,7 @@ pub fn HealthRegistry.register<ref N: Text>(
             name: String.from(name.view()),
             kind: kind,
             timeout: timeout,
-            run: AtomicShared.new(move check),
+            run: AtomicShared.new(SharedProbeFn.new(move check)),
         }
     );
 }
@@ -196,7 +211,7 @@ pub fn HealthRegistry.register_fn<ref N: Text>(
         name.view(),
         kind,
         timeout,
-        new fn [move check](ctx: &Context): HealthCheckResult {
+        fn [move check](ctx: &Context): HealthCheckResult {
             return check(ctx);
         }
     );
@@ -249,7 +264,7 @@ fn run_probes(reg: &HealthRegistry, target: HealthKind): ProbeReport {
         let snap = &todo[j];
         let run_ctx = Context.none().with_timeout(snap.timeout);
         let started = Instant.now();
-        let check_fn = snap.run.get();
+        let check_fn = &snap.run.get().f;
         var res = (*check_fn)(&run_ctx);
         let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
         if (run_ctx.is_done() && res.status != .unhealthy) {
@@ -371,17 +386,23 @@ fn ClosureHostedService.stop(self: &mut Self, ctx: &Context): void fails LoomErr
 
 // --- HostBuilder & Host ---
 
-/// Composable application host builder unifying `ConfigBuilder`, `ServiceCollection`,
+enum HostedEntry {
+    ready { svc: own HostedService },
+    factory { build_fn: own Fn(&ServiceProvider): Result<own HostedService, LoomError> },
+}
+
+/// Composable fluent application host builder unifying `ConfigBuilder`, `ServiceCollection`,
 /// `HealthRegistry`, and `HostedService` lifecycle hooks.
 pub struct HostBuilder {
     app_name: String;
     cfg_builder: ConfigBuilder;
     svc_coll: ServiceCollection;
     health_reg: AtomicShared<HealthRegistry>;
-    hosted: ArrayList<own HostedService>;
+    hosted: ArrayList<HostedEntry>;
     section_binders: ArrayList<fn(&ConfigSnapshot, &mut ServiceCollection): void fails LoomError>;
     shutdown_grace: Duration;
     install_signals: bool;
+    built: bool;
 }
 
 /// Creates a `HostBuilder` named `"loom-app"` with a 5s shutdown grace timeout.
@@ -396,10 +417,11 @@ pub fn HostBuilder.named<ref N: Text>(app_name: N): HostBuilder {
         cfg_builder: ConfigBuilder.new(),
         svc_coll: ServiceCollection.new(),
         health_reg: AtomicShared.new(HealthRegistry.new()),
-        hosted: ArrayList<own HostedService>.new(),
+        hosted: ArrayList<HostedEntry>.new(),
         section_binders: ArrayList<fn(&ConfigSnapshot, &mut ServiceCollection): void fails LoomError>.new(),
         shutdown_grace: Duration.from_secs(5),
         install_signals: true,
+        built: false,
     };
 }
 
@@ -419,23 +441,65 @@ pub fn HostBuilder.health(self: &Self): &HealthRegistry {
 }
 
 /// Sets the maximum time permitted for reverse-order `HostedService.stop` execution.
-pub fn HostBuilder.set_shutdown_timeout(self: &mut Self, timeout: Duration) {
+pub fn HostBuilder.set_shutdown_timeout(self: &mut Self, timeout: Duration): &mut Self {
     self.shutdown_grace = timeout;
+    return move self;
 }
 
 /// Enables or disables automatic OS termination signal handling (`SIGINT` / `SIGTERM`) in `Host.run()`.
-pub fn HostBuilder.set_signal_handlers(self: &mut Self, enabled: bool) {
+pub fn HostBuilder.set_signal_handlers(self: &mut Self, enabled: bool): &mut Self {
     self.install_signals = enabled;
+    return move self;
 }
 
 /// Registers an inline TOML layer.
-pub fn HostBuilder.add_toml_str<ref S: Text, ref L: Text>(self: &mut Self, raw: S, label: L) {
+pub fn HostBuilder.add_toml_str<ref S: Text, ref L: Text>(
+    self: &mut Self,
+    raw: S,
+    label: L
+): &mut Self {
     self.cfg_builder.add_toml_str(raw.view(), label.view());
+    return move self;
+}
+
+/// Registers a required TOML file layer (fails with `.missing_config` if missing).
+pub fn HostBuilder.add_toml_file<ref P: Text>(self: &mut Self, path: P): &mut Self {
+    self.cfg_builder.add_toml_file(path.view());
+    return move self;
+}
+
+/// Registers an optional TOML file layer (missing file is ignored cleanly).
+pub fn HostBuilder.add_optional_toml_file<ref P: Text>(self: &mut Self, path: P): &mut Self {
+    self.cfg_builder.add_optional_toml_file(path.view());
+    return move self;
 }
 
 /// Registers an inline JSON/JSONC layer.
-pub fn HostBuilder.add_json_str<ref S: Text, ref L: Text>(self: &mut Self, raw: S, label: L) {
+pub fn HostBuilder.add_json_str<ref S: Text, ref L: Text>(
+    self: &mut Self,
+    raw: S,
+    label: L
+): &mut Self {
     self.cfg_builder.add_json_str(raw.view(), label.view());
+    return move self;
+}
+
+/// Registers a required JSON/JSONC file layer (fails with `.missing_config` if missing).
+pub fn HostBuilder.add_json_file<ref P: Text>(self: &mut Self, path: P): &mut Self {
+    self.cfg_builder.add_json_file(path.view());
+    return move self;
+}
+
+/// Registers an optional JSON/JSONC file layer (missing file is ignored cleanly).
+pub fn HostBuilder.add_optional_json_file<ref P: Text>(self: &mut Self, path: P): &mut Self {
+    self.cfg_builder.add_optional_json_file(path.view());
+    return move self;
+}
+
+/// Registers process environment variables matching `prefix`.
+pub fn HostBuilder.add_env<ref P: Text>(self: &mut Self, prefix: P): &mut Self {
+    self.cfg_builder.add_env(prefix.view());
+    return move self;
 }
 
 /// Registers deterministic environment key/value pairs matching `prefix`.
@@ -443,8 +507,21 @@ pub fn HostBuilder.add_env_pairs<ref P: Text>(
     self: &mut Self,
     prefix: P,
     pairs: Slice<(String, String)>
-) {
+): &mut Self {
     self.cfg_builder.add_env_pairs(prefix.view(), pairs);
+    return move self;
+}
+
+/// Registers explicit CLI override flags (`--a.b=val`, `--a.b val`, `--flag`, `--no-flag`, `--`).
+pub fn HostBuilder.add_cli_args(self: &mut Self, args: Slice<String>): &mut Self {
+    self.cfg_builder.add_cli_args(args);
+    return move self;
+}
+
+/// Adds process CLI arguments (`std::env::args()`, skipping argv[0]).
+pub fn HostBuilder.add_process_args(self: &mut Self): &mut Self {
+    self.cfg_builder.add_process_args();
+    return move self;
 }
 
 /// Registers an in-memory map layer.
@@ -452,8 +529,9 @@ pub fn HostBuilder.add_map<ref L: Text>(
     self: &mut Self,
     entries: Slice<(String, ConfigValue)>,
     label: L
-) {
+): &mut Self {
     self.cfg_builder.add_map(entries, label.view());
+    return move self;
 }
 
 fn bind_configured_section<T: meta::Record + Owned + Share + Transfer>(
@@ -466,30 +544,71 @@ fn bind_configured_section<T: meta::Record + Owned + Share + Transfer>(
 }
 
 /// Registers typed `@loom::Section` struct `T` for validation at `build()` and singleton/Options injection.
-pub fn HostBuilder.configure<T: meta::Record + Owned + Share + Transfer>(self: &mut Self) {
+pub fn HostBuilder.configure<T: meta::Record + Owned + Share + Transfer>(self: &mut Self): &mut Self {
     self.cfg_builder.register_secrets<T>();
     self.section_binders.push(bind_configured_section<T>);
+    return move self;
 }
 
-/// Registers a boxed `HostedService` implementation (`new MyService { ... }`).
-pub fn HostBuilder.add_hosted(self: &mut Self, service: own HostedService) {
-    self.hosted.push(move service);
+/// Registers a pre-built boxed `HostedService` implementation (`new MyService { ... }`).
+pub fn HostBuilder.add_hosted(self: &mut Self, service: own HostedService): &mut Self {
+    self.hosted.push(HostedEntry.ready { svc: move service });
+    return move self;
+}
+
+/// Registers a fallible `HostedService` factory resolved against `&ServiceProvider` during `HostBuilder.build()`
+/// (with access to `ConfigSnapshot`, `HealthRegistry`, and all configured DI services).
+pub fn HostBuilder.add_hosted_service_with<F: Fn(&ServiceProvider): Result<own HostedService, LoomError> + Share + Transfer>(
+    self: &mut Self,
+    factory: F
+): &mut Self {
+    self.hosted.push(
+        HostedEntry.factory {
+            build_fn: new fn [move factory](sp: &ServiceProvider): Result<own HostedService, LoomError> {
+                return factory(sp);
+            },
+        }
+    );
+    return move self;
+}
+
+/// Registers an infallible `HostedService` factory resolved against `&ServiceProvider` during `HostBuilder.build()`.
+pub fn HostBuilder.add_hosted_with<F: Fn(&ServiceProvider): own HostedService + Share + Transfer>(
+    self: &mut Self,
+    factory: F
+): &mut Self {
+    return self.add_hosted_service_with(
+        fn [move factory](sp: &ServiceProvider): Result<own HostedService, LoomError> {
+            return ok(factory(sp));
+        }
+    );
 }
 
 /// Registers a `HostedService` from paired `on_start` and `on_stop` closures.
-pub fn HostBuilder.add_lifecycle<ref N: Text>(
+pub fn HostBuilder.add_lifecycle<
+    ref N: Text,
+    S: Fn(&ServiceProvider, &Context): void fails LoomError + Share + Transfer,
+    T: Fn(&Context): void fails LoomError + Share + Transfer
+>(
     self: &mut Self,
     name: N,
-    on_start: own Fn(&ServiceProvider, &Context): void fails LoomError,
-    on_stop: own Fn(&Context): void fails LoomError
-) {
+    on_start: S,
+    on_stop: T
+): &mut Self {
     self.hosted.push(
-        new ClosureHostedService {
-            svc_name: String.from(name.view()),
-            on_start: move on_start,
-            on_stop: move on_stop,
+        HostedEntry.ready {
+            svc: new ClosureHostedService {
+                svc_name: String.from(name.view()),
+                on_start: new fn [move on_start](sp: &ServiceProvider, ctx: &Context): void fails LoomError {
+                    return on_start(sp, ctx);
+                },
+                on_stop: new fn [move on_stop](ctx: &Context): void fails LoomError {
+                    return on_stop(ctx);
+                },
+            },
         }
     );
+    return move self;
 }
 
 /// Built, validated application host managing DI singletons, config snapshot, health probes,
@@ -508,9 +627,15 @@ pub struct Host {
 }
 
 /// Validates and merges all config layers, binds `@Section` configs, validates the DI graph,
-/// and constructs all DI singletons before returning `Host`.
-/// @fails LoomError on config parse/bind/validation errors or DI graph/factory errors.
-pub fn HostBuilder.build(var self: Self): Host fails LoomError {
+/// constructs all DI singletons (including `ConfigSnapshot` and `HealthRegistry`), and constructs
+/// DI-backed hosted services before returning `Host`.
+/// @fails LoomError on duplicate `build()`, config parse/bind/validation errors, DI errors, or hosted factory errors.
+pub fn HostBuilder.build(self: &mut Self): Host fails LoomError {
+    if (self.built) {
+        return err(LoomError.at(.already_running, self.app_name.view(), "HostBuilder.build has already been called"));
+    }
+    self.built = true;
+
     let snap = try self.cfg_builder.build();
     var i: usize = 0;
     while (i < self.section_binders.len()) {
@@ -521,16 +646,40 @@ pub fn HostBuilder.build(var self: Self): Host fails LoomError {
     if (!self.svc_coll.has<ConfigSnapshot>()) {
         self.svc_coll.add_singleton<ConfigSnapshot>(snap.clone());
     }
-    let sp = try (move self.svc_coll).build();
+    if (!self.svc_coll.has<HealthRegistry>()) {
+        self.svc_coll.add_shared<HealthRegistry>(self.health_reg.clone());
+    }
+
+    let moved_coll = memory::replace(&mut self.svc_coll, ServiceCollection.new());
+    let sp = try (move moved_coll).build();
+
+    var entries = memory::replace(&mut self.hosted, ArrayList<HostedEntry>.new());
+    var reversed = ArrayList<HostedEntry>.with_capacity(entries.len());
+    while let item = entries.pop() {
+        reversed.push(move item);
+    }
+    var resolved_hosted = ArrayList<own HostedService>.with_capacity(reversed.len());
+    while let entry = reversed.pop() {
+        match move entry {
+            .ready { svc } => {
+                resolved_hosted.push(move svc);
+            },
+            .factory { build_fn } => {
+                let f = &build_fn;
+                resolved_hosted.push(try (*f)(&sp));
+            },
+        }
+    }
+
     let tel = HostTelemetry.new(self.app_name.view());
     return ok(
         Host {
-            app_name: move self.app_name,
+            app_name: String.from(self.app_name.view()),
             cfg_snapshot: move snap,
             svc_provider: move sp,
-            health_reg: move self.health_reg,
+            health_reg: self.health_reg.clone(),
             tel: move tel,
-            hosted: move self.hosted,
+            hosted: move resolved_hosted,
             started_count: 0,
             running: false,
             shutdown_grace: self.shutdown_grace,
@@ -816,4 +965,5 @@ test "health registry draining and host build" {
         },
     };
     assert(h.services().has<ConfigSnapshot>(), "ConfigSnapshot must be auto-registered");
+    assert(h.services().has<HealthRegistry>(), "HealthRegistry must be auto-registered");
 }

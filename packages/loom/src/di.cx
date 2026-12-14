@@ -8,9 +8,12 @@ import error::LoomError;
 import error::LoomErrorKind;
 import std::any::Any;
 import std::any::TransferAny;
+import std::collection::Map;
+import std::collection::SmallList;
 import std::collection::array_list::ArrayList;
 import std::memory::core as memory;
 import std::meta;
+import std::ops::Eq;
 import std::reflect;
 import std::reflect::TypeId;
 import std::string;
@@ -18,6 +21,7 @@ import std::string::String;
 import std::string::StringView;
 import std::sync::arc;
 import std::sync::arc::AtomicShared;
+import std::sync::once::Once;
 
 // --- Public Annotations, Lifetimes & Options ---
 
@@ -30,7 +34,7 @@ pub struct Inject impl Copy {}
 pub struct InjectOptional impl Copy {}
 
 /// Service instance lifetime managed by `ServiceProvider` and `ServiceScope`.
-pub enum Lifetime: u8 impl Copy {
+pub enum Lifetime: u8 impl Eq, Copy {
     /// One thread-safe shared instance built on `ServiceCollection.build()`.
     singleton = 0,
     /// One instance per `ServiceScope`, destroyed in reverse creation order when the scope drops.
@@ -102,28 +106,28 @@ pub interface InjectField {
     ): Self fails LoomError {
         let _c = consumer;
         let _f = field;
-        return scope.resolve<Self>();
+        return scope.create<Self>();
     }
 }
 
-arc::AtomicShared<T: InjectField> impl InjectField;
+arc::AtomicShared<T: Owned> impl InjectField;
 
-pub fn arc::AtomicShared<T: InjectField>.inject_dep_type_id(): TypeId {
+pub fn arc::AtomicShared<T: Owned>.inject_dep_type_id(): TypeId {
     return reflect::type_id<T>();
 }
 
-pub fn arc::AtomicShared<T: InjectField>.inject_dep_type_name(): StringView {
+pub fn arc::AtomicShared<T: Owned>.inject_dep_type_name(): StringView {
     return reflect::type_name<T>();
 }
 
-pub fn arc::AtomicShared<T: InjectField>.inject_resolve(
+pub fn arc::AtomicShared<T: Owned>.inject_resolve(
     scope: &mut ServiceScope,
     consumer: StringView,
     field: StringView
 ): Self fails LoomError {
     let _c = consumer;
     let _f = field;
-    return scope.resolve_shared<T>();
+    return scope.shared<T>();
 }
 
 pub fn Options<T>.inject_dep_type_id(): TypeId {
@@ -141,8 +145,8 @@ pub fn Options<T>.inject_resolve(
 ): Self fails LoomError {
     let _c = consumer;
     let _f = field;
-    let shared = try scope.resolve_shared<T>();
-    return ok(Options.new(move shared));
+    let handle = try scope.shared<T>();
+    return ok(Options.new(move handle));
 }
 
 Option<T: InjectField> impl InjectField;
@@ -247,10 +251,7 @@ type BytePtr = u8*;
 type TypedFieldPtr<T> = T*;
 
 fn push_err_path(prefix: StringView, suffix: StringView): String {
-    var out = String.from(prefix);
-    out.push_str(".");
-    out.push_str(suffix);
-    return move out;
+    return String.format($"{prefix}.{suffix}");
 }
 
 /// Constructs struct `T` by resolving every `@Inject` / `@InjectOptional` field from `scope`.
@@ -276,7 +277,14 @@ pub fn construct_autowired<T: meta::Record>(scope: &mut ServiceScope): T fails L
 
     const for <F: InjectField>(f in meta::fields<T>()) {
         if (failure == null) {
-            if (f.has<Inject>()) {
+            if (f.has<Inject>() && f.has<InjectOptional>()) {
+                let path = push_err_path(consumer, f.name());
+                failure = LoomError.at(
+                    .invalid_argument,
+                    path.view(),
+                    "field cannot carry both @loom::Inject and @loom::InjectOptional"
+                );
+            } else if (f.has<Inject>()) {
                 match F.inject_resolve(scope, consumer, f.name()) {
                     ok(val) => {
                         /// SAFETY(alloc): `slot` reserves aligned uninitialized storage for `T`; `f.offset()` points within `slot`.
@@ -348,29 +356,103 @@ pub fn construct_autowired<T: meta::Record>(scope: &mut ServiceScope): T fails L
 
 // --- Internal Descriptor & Validation Types ---
 
+type TransientSlotPtr<linear T: Owned> = T*;
+
+/// SAFETY(sync): Constructed strictly from `F: Fn(&ServiceProvider): Result<TransferAny, LoomError> + Share + Transfer`
+/// and invoked read-only via `&self.f`.
+struct SharedSingletonFactory impl unsafe Share, unsafe Transfer {
+    f: own Fn(&ServiceProvider): Result<TransferAny, LoomError>;
+}
+
+fn SharedSingletonFactory.new<F: Fn(&ServiceProvider): Result<TransferAny, LoomError> + Share + Transfer>(
+    func: F
+): Self {
+    return SharedSingletonFactory {
+        f: new fn [move func](sp: &ServiceProvider): Result<TransferAny, LoomError> {
+            return func(sp);
+        },
+    };
+}
+
+/// SAFETY(sync): Constructed strictly from `F: Fn(&mut ServiceScope): Result<Any, LoomError> + Share + Transfer`
+/// and invoked read-only via `&self.f`.
+struct SharedScopedFactory impl unsafe Share, unsafe Transfer {
+    f: own Fn(&mut ServiceScope): Result<Any, LoomError>;
+}
+
+fn SharedScopedFactory.new<F: Fn(&mut ServiceScope): Result<Any, LoomError> + Share + Transfer>(
+    func: F
+): Self {
+    return SharedScopedFactory {
+        f: new fn [move func](scope: &mut ServiceScope): Result<Any, LoomError> {
+            return func(scope);
+        },
+    };
+}
+
+/// SAFETY(sync): Constructed strictly from `F: Fn(&mut ServiceScope, u8*): void fails LoomError + Share + Transfer`
+/// and invoked read-only via `&self.f`.
+struct SharedTransientFactory impl unsafe Share, unsafe Transfer {
+    f: own Fn(&mut ServiceScope, u8*): void fails LoomError;
+}
+
+fn SharedTransientFactory.new<F: Fn(&mut ServiceScope, u8*): void fails LoomError + Share + Transfer>(
+    func: F
+): Self {
+    return SharedTransientFactory {
+        f: new fn [move func](scope: &mut ServiceScope, out_ptr: u8*): void fails LoomError {
+            return func(scope, out_ptr);
+        },
+    };
+}
+
+/// SAFETY(sync): `Once<TransferAny>` guarantees thread-safe acquire reads after single-threaded `set()` in
+/// `ServiceCollection.build()`, and `TransferAny` is `Share + Transfer`.
+struct SingletonOnceSlot impl unsafe Share {
+    once: Once<TransferAny>;
+}
+
+fn SingletonOnceSlot.new(): Self {
+    return SingletonOnceSlot { once: Once<TransferAny>.new() };
+}
+
+fn SingletonOnceSlot.ready(val: TransferAny): Self {
+    let slot = SingletonOnceSlot { once: Once<TransferAny>.new() };
+    let _prev = slot.once.set(move val);
+    return move slot;
+}
+
+fn type_name_of<T>(): String {
+    return String.from(reflect::type_name<T>());
+}
+
+fn inject_dep_name_of<F: InjectField>(): String {
+    return String.from(F.inject_dep_type_name());
+}
+
 struct DepEdge {
     target: TypeId;
-    target_name: String;
+    target_name: fn(): String;
     field_name: String;
     required: bool;
 }
 
 enum RegFactory {
-    singleton_ready { instance: AtomicShared<TransferAny> },
-    singleton_lazy { build_fn: own Fn(&ServiceProvider): Result<TransferAny, LoomError> },
-    scoped { build_fn: own Fn(&mut ServiceScope): Result<Any, LoomError> },
-    transient { build_fn: own Fn(&mut ServiceScope): Result<Any, LoomError> },
+    singleton_ready { instance: TransferAny },
+    singleton_lazy { build_fn: SharedSingletonFactory },
+    scoped { build_fn: SharedScopedFactory },
+    transient { build_fn: SharedTransientFactory },
 }
 
 struct PendingEdge {
     consumer: TypeId;
-    consumer_name: String;
+    consumer_name: fn(): String;
     dep: DepEdge;
 }
 
 struct ServiceDescriptor {
     id: TypeId;
-    name: String;
+    name: fn(): String;
     lifetime: Lifetime;
     deps: ArrayList<DepEdge>;
     factory: RegFactory;
@@ -379,6 +461,7 @@ struct ServiceDescriptor {
 /// Service registration builder supporting `singleton`, `scoped`, and `transient` lifetimes.
 pub struct ServiceCollection {
     entries: ArrayList<ServiceDescriptor>;
+    index: Map<TypeId, usize>;
     extra_deps: ArrayList<PendingEdge>;
     duplicate_err: LoomError?;
 }
@@ -387,18 +470,15 @@ pub struct ServiceCollection {
 pub fn ServiceCollection.new(): ServiceCollection {
     return ServiceCollection {
         entries: ArrayList<ServiceDescriptor>.new(),
+        index: Map<TypeId, usize>.new(),
         extra_deps: ArrayList<PendingEdge>.new(),
         duplicate_err: null,
     };
 }
 
 fn ServiceCollection.find_index(self: &Self, id: TypeId): usize? {
-    var i: usize = 0;
-    while (i < self.entries.len()) {
-        if (self.entries[i].id == id) {
-            return i;
-        }
-        i += 1;
+    if let p = self.index.get(&id) {
+        return *p;
     }
     return null;
 }
@@ -409,17 +489,22 @@ pub fn ServiceCollection.has<T>(self: &Self): bool {
 }
 
 fn ServiceCollection.push_descriptor(self: &mut Self, desc: ServiceDescriptor) {
-    if (self.find_index(desc.id) != null) {
+    let tid = desc.id;
+    let tname_fn = desc.name;
+    if (self.find_index(tid) != null) {
         if (self.duplicate_err == null) {
+            let tn = tname_fn();
             self.duplicate_err = LoomError.at(
                 .duplicate_service,
-                desc.name.view(),
+                tn.view(),
                 "service type already registered in ServiceCollection"
             );
         }
         return;
     }
+    let idx = self.entries.len();
     self.entries.push(move desc);
+    self.index.insert(tid, idx);
 }
 
 /// Registers a pre-built singleton value `T` wrapped in an `AtomicShared<T>` inside `TransferAny`.
@@ -439,32 +524,50 @@ pub fn ServiceCollection.add_shared<T: Share + Transfer>(
     self.push_descriptor(
         ServiceDescriptor {
             id: reflect::type_id<T>(),
-            name: String.from(reflect::type_name<T>()),
+            name: type_name_of<T>,
             lifetime: .singleton,
             deps: ArrayList<DepEdge>.new(),
-            factory: RegFactory.singleton_ready { instance: AtomicShared.new(move boxed) },
+            factory: RegFactory.singleton_ready { instance: move boxed },
         }
     );
 }
 
-/// Registers a lazy singleton factory closure executed in topological dependency order on `build()`.
-pub fn ServiceCollection.add_singleton_factory<T: Owned + Share + Transfer>(
+/// Registers a thread-safe lazy singleton factory executed in topological dependency order on `build()`.
+pub fn ServiceCollection.add_singleton_factory<
+    T: Owned + Share + Transfer,
+    F: Fn(&ServiceProvider): Result<T, LoomError> + Share + Transfer
+>(
     self: &mut Self,
-    factory: own Fn(&ServiceProvider): Result<T, LoomError>
+    factory: F
 ) {
+    let wrapped = SharedSingletonFactory.new(
+        fn [move factory](sp: &ServiceProvider): Result<TransferAny, LoomError> {
+            let built = try factory(sp);
+            return ok(TransferAny.new<AtomicShared<T>>(AtomicShared.new(move built)));
+        }
+    );
     self.push_descriptor(
         ServiceDescriptor {
             id: reflect::type_id<T>(),
-            name: String.from(reflect::type_name<T>()),
+            name: type_name_of<T>,
             lifetime: .singleton,
             deps: ArrayList<DepEdge>.new(),
-            factory: RegFactory.singleton_lazy {
-                build_fn: new fn [move factory](sp: &ServiceProvider): Result<TransferAny, LoomError> {
-                    let f = &factory;
-                    let built = try (*f)(sp);
-                    return ok(TransferAny.new<AtomicShared<T>>(AtomicShared.new(move built)));
-                },
-            },
+            factory: RegFactory.singleton_lazy { build_fn: move wrapped },
+        }
+    );
+}
+
+/// Registers an infallible thread-safe singleton factory built eagerly on `build()`.
+pub fn ServiceCollection.add_singleton_with<
+    T: Owned + Share + Transfer,
+    F: Fn(&ServiceProvider): T + Share + Transfer
+>(
+    self: &mut Self,
+    factory: F
+) {
+    self.add_singleton_factory(
+        fn [move factory](sp: &ServiceProvider): Result<T, LoomError> {
+            return ok(factory(sp));
         }
     );
 }
@@ -474,31 +577,50 @@ pub fn ServiceCollection.add_singleton_fn<T: Owned + Share + Transfer>(
     self: &mut Self,
     factory: fn(&ServiceProvider): Result<T, LoomError>
 ) {
-    self.add_singleton_factory<T>(
-        new fn [move factory](sp: &ServiceProvider): Result<T, LoomError> {
+    self.add_singleton_factory(
+        fn [move factory](sp: &ServiceProvider): Result<T, LoomError> {
             return factory(sp);
         }
     );
 }
 
-/// Registers a scoped factory invoked at most once per `ServiceScope`; instance drops in LIFO order.
-pub fn ServiceCollection.add_scoped<T: Owned>(
+/// Registers a thread-safe fallible scoped factory invoked at most once per `ServiceScope`;
+/// instance drops in LIFO order when the scope drops.
+pub fn ServiceCollection.add_scoped<
+    T: Owned,
+    F: Fn(&mut ServiceScope): Result<T, LoomError> + Share + Transfer
+>(
     self: &mut Self,
-    factory: own Fn(&mut ServiceScope): Result<T, LoomError>
+    factory: F
 ) {
+    let wrapped = SharedScopedFactory.new(
+        fn [move factory](scope: &mut ServiceScope): Result<Any, LoomError> {
+            let built = try factory(scope);
+            return ok(Any.new<AtomicShared<T>>(AtomicShared.new(move built)));
+        }
+    );
     self.push_descriptor(
         ServiceDescriptor {
             id: reflect::type_id<T>(),
-            name: String.from(reflect::type_name<T>()),
+            name: type_name_of<T>,
             lifetime: .scoped,
             deps: ArrayList<DepEdge>.new(),
-            factory: RegFactory.scoped {
-                build_fn: new fn [move factory](scope: &mut ServiceScope): Result<Any, LoomError> {
-                    let f = &factory;
-                    let built = try (*f)(scope);
-                    return ok(Any.new<T>(move built));
-                },
-            },
+            factory: RegFactory.scoped { build_fn: move wrapped },
+        }
+    );
+}
+
+/// Registers an infallible thread-safe scoped factory invoked at most once per `ServiceScope`.
+pub fn ServiceCollection.add_scoped_with<
+    T: Owned,
+    F: Fn(&mut ServiceScope): T + Share + Transfer
+>(
+    self: &mut Self,
+    factory: F
+) {
+    self.add_scoped(
+        fn [move factory](scope: &mut ServiceScope): Result<T, LoomError> {
+            return ok(factory(scope));
         }
     );
 }
@@ -508,31 +630,53 @@ pub fn ServiceCollection.add_scoped_fn<T: Owned>(
     self: &mut Self,
     factory: fn(&mut ServiceScope): Result<T, LoomError>
 ) {
-    self.add_scoped<T>(
-        new fn [move factory](scope: &mut ServiceScope): Result<T, LoomError> {
+    self.add_scoped(
+        fn [move factory](scope: &mut ServiceScope): Result<T, LoomError> {
             return factory(scope);
         }
     );
 }
 
-/// Registers a transient factory invoked fresh on every `resolve<T>()` call.
-pub fn ServiceCollection.add_transient<T: Owned>(
+/// Registers a thread-safe fallible transient factory constructed directly into caller storage with zero heap boxing.
+pub fn ServiceCollection.add_transient<
+    T: Owned,
+    F: Fn(&mut ServiceScope): Result<T, LoomError> + Share + Transfer
+>(
     self: &mut Self,
-    factory: own Fn(&mut ServiceScope): Result<T, LoomError>
+    factory: F
 ) {
+    let wrapped = SharedTransientFactory.new(
+        fn [move factory](scope: &mut ServiceScope, out_ptr: u8*): void fails LoomError {
+            let built = try factory(scope);
+            /// SAFETY(raw-rw): Caller verified `TypeId<T>` match and provided aligned uninitialized `Uninit<T>*`.
+            unsafe {
+                memory::transmute<TransientSlotPtr<T>>(out_ptr).write(move built);
+            }
+            return ok();
+        }
+    );
     self.push_descriptor(
         ServiceDescriptor {
             id: reflect::type_id<T>(),
-            name: String.from(reflect::type_name<T>()),
+            name: type_name_of<T>,
             lifetime: .transient,
             deps: ArrayList<DepEdge>.new(),
-            factory: RegFactory.transient {
-                build_fn: new fn [move factory](scope: &mut ServiceScope): Result<Any, LoomError> {
-                    let f = &factory;
-                    let built = try (*f)(scope);
-                    return ok(Any.new<T>(move built));
-                },
-            },
+            factory: RegFactory.transient { build_fn: move wrapped },
+        }
+    );
+}
+
+/// Registers an infallible thread-safe transient factory constructed directly with zero heap boxing.
+pub fn ServiceCollection.add_transient_with<
+    T: Owned,
+    F: Fn(&mut ServiceScope): T + Share + Transfer
+>(
+    self: &mut Self,
+    factory: F
+) {
+    self.add_transient(
+        fn [move factory](scope: &mut ServiceScope): Result<T, LoomError> {
+            return ok(factory(scope));
         }
     );
 }
@@ -542,8 +686,8 @@ pub fn ServiceCollection.add_transient_fn<T: Owned>(
     self: &mut Self,
     factory: fn(&mut ServiceScope): Result<T, LoomError>
 ) {
-    self.add_transient<T>(
-        new fn [move factory](scope: &mut ServiceScope): Result<T, LoomError> {
+    self.add_transient(
+        fn [move factory](scope: &mut ServiceScope): Result<T, LoomError> {
             return factory(scope);
         }
     );
@@ -554,10 +698,10 @@ pub fn ServiceCollection.add_dep<Consumer, Dep>(self: &mut Self, required: bool)
     self.extra_deps.push(
         PendingEdge {
             consumer: reflect::type_id<Consumer>(),
-            consumer_name: String.from(reflect::type_name<Consumer>()),
+            consumer_name: type_name_of<Consumer>,
             dep: DepEdge {
                 target: reflect::type_id<Dep>(),
-                target_name: String.from(reflect::type_name<Dep>()),
+                target_name: type_name_of<Dep>,
                 field_name: String.from("<explicit>"),
                 required: required,
             },
@@ -571,7 +715,7 @@ fn collect_autowire_deps<T: meta::Record>(deps: &mut ArrayList<DepEdge>) {
             deps.push(
                 DepEdge {
                     target: F.inject_dep_type_id(),
-                    target_name: String.from(F.inject_dep_type_name()),
+                    target_name: inject_dep_name_of<F>,
                     field_name: String.from(f.name()),
                     required: !F.inject_is_optional(),
                 }
@@ -588,9 +732,21 @@ fn autowire_singleton_fn<T: meta::Record + Owned + Share + Transfer>(
     return ok(TransferAny.new<AtomicShared<T>>(AtomicShared.new(move built)));
 }
 
-fn autowire_any_fn<T: meta::Record + Owned>(scope: &mut ServiceScope): Result<Any, LoomError> {
+fn autowire_scoped_fn<T: meta::Record + Owned>(scope: &mut ServiceScope): Result<Any, LoomError> {
     let built = try construct_autowired<T>(scope);
-    return ok(Any.new<T>(move built));
+    return ok(Any.new<AtomicShared<T>>(AtomicShared.new(move built)));
+}
+
+fn autowire_transient_fn<T: meta::Record + Owned>(
+    scope: &mut ServiceScope,
+    out_ptr: u8*
+): void fails LoomError {
+    let built = try construct_autowired<T>(scope);
+    /// SAFETY(raw-rw): Caller verified `TypeId<T>` match and provided aligned uninitialized `Uninit<T>*`.
+    unsafe {
+        memory::transmute<TransientSlotPtr<T>>(out_ptr).write(move built);
+    }
+    return ok();
 }
 
 /// Registers `T` as an auto-wired singleton constructed via `construct_autowired<T>`.
@@ -603,53 +759,59 @@ pub fn ServiceCollection.add_autowired_singleton<T: meta::Record + Owned + Share
     self.push_descriptor(
         ServiceDescriptor {
             id: reflect::type_id<T>(),
-            name: String.from(reflect::type_name<T>()),
+            name: type_name_of<T>,
             lifetime: .singleton,
             deps: move deps,
             factory: RegFactory.singleton_lazy {
-                build_fn: new fn [move f](sp: &ServiceProvider): Result<TransferAny, LoomError> {
-                    return f(sp);
-                },
+                build_fn: SharedSingletonFactory.new(
+                    fn [move f](sp: &ServiceProvider): Result<TransferAny, LoomError> {
+                        return f(sp);
+                    }
+                ),
             },
         }
     );
 }
 
-/// Registers `T` as an auto-wired scoped service constructed once per `ServiceScope`.
+/// Registers `T` as an auto-wired scoped service constructed once per `ServiceScope` and shareable via `AtomicShared<T>`.
 pub fn ServiceCollection.add_autowired_scoped<T: meta::Record + Owned>(self: &mut Self) {
     var deps = ArrayList<DepEdge>.new();
     collect_autowire_deps<T>(&mut deps);
-    let f: fn(&mut ServiceScope): Result<Any, LoomError> = autowire_any_fn<T>;
+    let f: fn(&mut ServiceScope): Result<Any, LoomError> = autowire_scoped_fn<T>;
     self.push_descriptor(
         ServiceDescriptor {
             id: reflect::type_id<T>(),
-            name: String.from(reflect::type_name<T>()),
+            name: type_name_of<T>,
             lifetime: .scoped,
             deps: move deps,
             factory: RegFactory.scoped {
-                build_fn: new fn [move f](scope: &mut ServiceScope): Result<Any, LoomError> {
-                    return f(scope);
-                },
+                build_fn: SharedScopedFactory.new(
+                    fn [move f](scope: &mut ServiceScope): Result<Any, LoomError> {
+                        return f(scope);
+                    }
+                ),
             },
         }
     );
 }
 
-/// Registers `T` as an auto-wired transient service constructed fresh on each `resolve<T>()`.
+/// Registers `T` as an auto-wired transient service constructed fresh on each `create<T>()` with zero heap boxing.
 pub fn ServiceCollection.add_autowired_transient<T: meta::Record + Owned>(self: &mut Self) {
     var deps = ArrayList<DepEdge>.new();
     collect_autowire_deps<T>(&mut deps);
-    let f: fn(&mut ServiceScope): Result<Any, LoomError> = autowire_any_fn<T>;
+    let f: fn(&mut ServiceScope, u8*): void fails LoomError = autowire_transient_fn<T>;
     self.push_descriptor(
         ServiceDescriptor {
             id: reflect::type_id<T>(),
-            name: String.from(reflect::type_name<T>()),
+            name: type_name_of<T>,
             lifetime: .transient,
             deps: move deps,
             factory: RegFactory.transient {
-                build_fn: new fn [move f](scope: &mut ServiceScope): Result<Any, LoomError> {
-                    return f(scope);
-                },
+                build_fn: SharedTransientFactory.new(
+                    fn [move f](scope: &mut ServiceScope, out_ptr: u8*): void fails LoomError {
+                        return f(scope, out_ptr);
+                    }
+                ),
             },
         }
     );
@@ -659,34 +821,27 @@ pub fn ServiceCollection.add_autowired_transient<T: meta::Record + Owned>(self: 
 
 fn attach_extra_deps(
     entries: &mut ArrayList<ServiceDescriptor>,
+    index: &Map<TypeId, usize>,
     extra: ArrayList<PendingEdge>
 ) fails LoomError {
     var i: usize = 0;
     while (i < extra.len()) {
         let edge = &extra[i];
-        var found: usize? = null;
-        var j: usize = 0;
-        while (j < entries.len()) {
-            if (entries[j].id == edge.consumer) {
-                found = j;
-                break;
-            }
-            j += 1;
-        }
-        if let idx = found {
-            entries[idx].deps.push(
+        if let found = index.get(&edge.consumer) {
+            entries[*found].deps.push(
                 DepEdge {
                     target: edge.dep.target,
-                    target_name: String.from(edge.dep.target_name.view()),
-                    field_name: String.from(edge.dep.field_name.view()),
+                    target_name: edge.dep.target_name,
+                    field_name: edge.dep.field_name.clone(),
                     required: edge.dep.required,
                 }
             );
         } else {
+            let cname = (edge.consumer_name)();
             return err(
                 LoomError.at(
                     .missing_service,
-                    edge.consumer_name.view(),
+                    cname.view(),
                     "dependency declared for unregistered consumer service"
                 )
             );
@@ -696,19 +851,9 @@ fn attach_extra_deps(
     return ok();
 }
 
-fn find_id_index(entries: &ArrayList<ServiceDescriptor>, id: TypeId): usize? {
-    var i: usize = 0;
-    while (i < entries.len()) {
-        if (entries[i].id == id) {
-            return i;
-        }
-        i += 1;
-    }
-    return null;
-}
-
 fn dfs_validate(
     entries: &ArrayList<ServiceDescriptor>,
+    index: &Map<TypeId, usize>,
     node: usize,
     color: &mut ArrayList<u8>,
     stack: &mut ArrayList<usize>,
@@ -725,11 +870,13 @@ fn dfs_validate(
             if (k > 0) {
                 cycle.push_str(" -> ");
             }
-            cycle.push_str(entries[stack[k]].name.view());
+            let sn = (entries[stack[k]].name)();
+            cycle.push_str(sn.view());
             k += 1;
         }
         cycle.push_str(" -> ");
-        cycle.push_str(entries[node].name.view());
+        let nn = (entries[node].name)();
+        cycle.push_str(nn.view());
         return err(
             LoomError.at(
                 .circular_dependency,
@@ -745,12 +892,13 @@ fn dfs_validate(
     var i: usize = 0;
     while (i < deps.len()) {
         let dep = &deps[i];
-        if let target_idx = find_id_index(entries, dep.target) {
-            try dfs_validate(entries, target_idx, color, stack, topo_order);
+        if let target_idx = index.get(&dep.target) {
+            try dfs_validate(entries, index, *target_idx, color, stack, topo_order);
         } else if (dep.required) {
-            let p = push_err_path(entries[node].name.view(), dep.field_name.view());
-            var detail = String.from("missing required dependency ");
-            detail.push_str(dep.target_name.view());
+            let nfn = (entries[node].name)();
+            let p = push_err_path(nfn.view(), dep.field_name.view());
+            let tfn = (dep.target_name)();
+            let detail = String.format($"missing required dependency {tfn}");
             return err(LoomError.at(.missing_service, p.view(), detail.view()));
         }
         i += 1;
@@ -763,6 +911,7 @@ fn dfs_validate(
 
 fn reaches_scoped(
     entries: &ArrayList<ServiceDescriptor>,
+    index: &Map<TypeId, usize>,
     node: usize,
     visited: &mut ArrayList<bool>
 ): usize? {
@@ -773,11 +922,12 @@ fn reaches_scoped(
     let deps = &entries[node].deps;
     var i: usize = 0;
     while (i < deps.len()) {
-        if let target_idx = find_id_index(entries, deps[i].target) {
+        if let target_ptr = index.get(&deps[i].target) {
+            let target_idx = *target_ptr;
             if (entries[target_idx].lifetime == .scoped) {
                 return target_idx;
             }
-            if let hit = reaches_scoped(entries, target_idx, visited) {
+            if let hit = reaches_scoped(entries, index, target_idx, visited) {
                 return hit;
             }
         }
@@ -786,7 +936,10 @@ fn reaches_scoped(
     return null;
 }
 
-fn check_captive_deps(entries: &ArrayList<ServiceDescriptor>) fails LoomError {
+fn check_captive_deps(
+    entries: &ArrayList<ServiceDescriptor>,
+    index: &Map<TypeId, usize>
+) fails LoomError {
     var i: usize = 0;
     while (i < entries.len()) {
         if (entries[i].lifetime == .singleton) {
@@ -796,10 +949,10 @@ fn check_captive_deps(entries: &ArrayList<ServiceDescriptor>) fails LoomError {
                 visited.push(false);
                 k += 1;
             }
-            if let scoped_idx = reaches_scoped(entries, i, &mut visited) {
-                var path = String.from(entries[i].name.view());
-                path.push_str(" -> ");
-                path.push_str(entries[scoped_idx].name.view());
+            if let scoped_idx = reaches_scoped(entries, index, i, &mut visited) {
+                let sfn = (entries[i].name)();
+                let dfn = (entries[scoped_idx].name)();
+                let path = String.format($"{sfn} -> {dfn}");
                 return err(
                     LoomError.at(
                         .captive_dependency,
@@ -817,39 +970,71 @@ fn check_captive_deps(entries: &ArrayList<ServiceDescriptor>) fails LoomError {
 // --- Built Container (`ServiceProvider`) & Request/Task Scope (`ServiceScope`) ---
 
 enum ProviderSlotKind {
-    singleton { instance: AtomicShared<TransferAny> },
-    scoped { build_fn: AtomicShared<own Fn(&mut ServiceScope): Result<Any, LoomError>> },
-    transient { build_fn: AtomicShared<own Fn(&mut ServiceScope): Result<Any, LoomError>> },
+    singleton { slot: SingletonOnceSlot },
+    scoped { build_fn: AtomicShared<SharedScopedFactory> },
+    transient { build_fn: AtomicShared<SharedTransientFactory> },
 }
 
 struct ProviderEntry {
     id: TypeId;
-    name: String;
     lifetime: Lifetime;
     kind: ProviderSlotKind;
 }
 
 struct LazySingletonInit {
     entry_idx: usize;
-    build_fn: own Fn(&ServiceProvider): Result<TransferAny, LoomError>;
+    build_fn: SharedSingletonFactory;
 }
 
-/// Thread-safe built DI service provider validated at startup.
-pub struct ServiceProvider {
+struct ProviderInner {
     entries: ArrayList<ProviderEntry>;
+    index: Map<TypeId, usize>;
 }
 
-fn placeholder_transfer_any(): AtomicShared<TransferAny> {
-    return AtomicShared.new(TransferAny.new<u8>(0));
+/// Thread-safe, lock-free built DI service provider validated at startup (`O(1)` clone and `O(1)` lookup).
+pub struct ServiceProvider {
+    inner: AtomicShared<ProviderInner>;
 }
 
-/// Validates the dependency graph and builds all singleton services in topological order.
+fn singleton_borrow<T>(slot: &SingletonOnceSlot, name: StringView): &T fails LoomError {
+    if let tany = slot.once.get() {
+        if let shared = tany.downcast_ref<AtomicShared<T>>() {
+            return ok(shared.get());
+        }
+        return err(LoomError.at(.type_mismatch, name, "singleton payload type mismatch"));
+    }
+    return err(
+        LoomError.at(
+            .missing_service,
+            name,
+            "singleton not yet initialized (declare add_dep or register dependency earlier)"
+        )
+    );
+}
+
+fn singleton_shared<T>(slot: &SingletonOnceSlot, name: StringView): AtomicShared<T> fails LoomError {
+    if let tany = slot.once.get() {
+        if let shared = tany.downcast_ref<AtomicShared<T>>() {
+            return ok(shared.clone());
+        }
+        return err(LoomError.at(.type_mismatch, name, "singleton payload type mismatch"));
+    }
+    return err(
+        LoomError.at(
+            .missing_service,
+            name,
+            "singleton not yet initialized (declare add_dep or register dependency earlier)"
+        )
+    );
+}
+
+/// Validates the dependency graph and builds all singleton services eagerly in topological order.
 /// @fails LoomError on duplicate registration, missing dependency, cycle, captive dependency, or factory error.
 pub fn ServiceCollection.build(var self: Self): ServiceProvider fails LoomError {
     if let dup = move self.duplicate_err {
         return err(move dup);
     }
-    try attach_extra_deps(&mut self.entries, move self.extra_deps);
+    try attach_extra_deps(&mut self.entries, &self.index, move self.extra_deps);
 
     let n = self.entries.len();
     var color = ArrayList<u8>.with_capacity(n);
@@ -863,11 +1048,11 @@ pub fn ServiceCollection.build(var self: Self): ServiceProvider fails LoomError 
     i = 0;
     while (i < n) {
         if (color[i] == 0) {
-            try dfs_validate(&self.entries, i, &mut color, &mut stack, &mut topo_order);
+            try dfs_validate(&self.entries, &self.index, i, &mut color, &mut stack, &mut topo_order);
         }
         i += 1;
     }
-    try check_captive_deps(&self.entries);
+    try check_captive_deps(&self.entries, &self.index);
 
     var provider_entries = ArrayList<ProviderEntry>.with_capacity(n);
     var lazy_inits = ArrayList<LazySingletonInit>.new();
@@ -877,15 +1062,14 @@ pub fn ServiceCollection.build(var self: Self): ServiceProvider fails LoomError 
         let desc = &mut self.entries[i];
         match memory::replace(
             &mut desc.factory,
-            RegFactory.singleton_ready { instance: placeholder_transfer_any() }
+            RegFactory.singleton_ready { instance: TransferAny.new<u8>(0) }
         ) {
             .singleton_ready { instance } => {
                 provider_entries.push(
                     ProviderEntry {
                         id: desc.id,
-                        name: String.from(desc.name.view()),
                         lifetime: .singleton,
-                        kind: ProviderSlotKind.singleton { instance: move instance },
+                        kind: ProviderSlotKind.singleton { slot: SingletonOnceSlot.ready(move instance) },
                     }
                 );
             },
@@ -894,9 +1078,8 @@ pub fn ServiceCollection.build(var self: Self): ServiceProvider fails LoomError 
                 provider_entries.push(
                     ProviderEntry {
                         id: desc.id,
-                        name: String.from(desc.name.view()),
                         lifetime: .singleton,
-                        kind: ProviderSlotKind.singleton { instance: placeholder_transfer_any() },
+                        kind: ProviderSlotKind.singleton { slot: SingletonOnceSlot.new() },
                     }
                 );
             },
@@ -904,7 +1087,6 @@ pub fn ServiceCollection.build(var self: Self): ServiceProvider fails LoomError 
                 provider_entries.push(
                     ProviderEntry {
                         id: desc.id,
-                        name: String.from(desc.name.view()),
                         lifetime: .scoped,
                         kind: ProviderSlotKind.scoped { build_fn: AtomicShared.new(move build_fn) },
                     }
@@ -914,7 +1096,6 @@ pub fn ServiceCollection.build(var self: Self): ServiceProvider fails LoomError 
                 provider_entries.push(
                     ProviderEntry {
                         id: desc.id,
-                        name: String.from(desc.name.view()),
                         lifetime: .transient,
                         kind: ProviderSlotKind.transient { build_fn: AtomicShared.new(move build_fn) },
                     }
@@ -924,7 +1105,11 @@ pub fn ServiceCollection.build(var self: Self): ServiceProvider fails LoomError 
         i += 1;
     }
 
-    var sp = ServiceProvider { entries: move provider_entries };
+    let sp = ServiceProvider {
+        inner: AtomicShared.new(
+            ProviderInner { entries: move provider_entries, index: move self.index }
+        ),
+    };
 
     // Initialize lazy singletons strictly in topological leaf-first order.
     var t: usize = 0;
@@ -933,11 +1118,14 @@ pub fn ServiceCollection.build(var self: Self): ServiceProvider fails LoomError 
         var j: usize = 0;
         while (j < lazy_inits.len()) {
             if (lazy_inits[j].entry_idx == idx) {
-                let fn_ref = &lazy_inits[j].build_fn;
+                let fn_ref = &lazy_inits[j].build_fn.f;
                 let built = try (*fn_ref)(&sp);
-                sp.entries[idx].kind = ProviderSlotKind.singleton {
-                    instance: AtomicShared.new(move built),
-                };
+                match &sp.inner.get().entries[idx].kind {
+                    .singleton { slot } => {
+                        let _prev = slot.once.set(move built);
+                    },
+                    _ => {},
+                }
                 break;
             }
             j += 1;
@@ -949,24 +1137,21 @@ pub fn ServiceCollection.build(var self: Self): ServiceProvider fails LoomError 
 }
 
 fn ServiceProvider.find_entry(self: &Self, id: TypeId): &ProviderEntry? {
-    var i: usize = 0;
-    while (i < self.entries.len()) {
-        if (self.entries[i].id == id) {
-            return &self.entries[i];
-        }
-        i += 1;
+    let inner = self.inner.get();
+    if let idx = inner.index.get(&id) {
+        return &inner.entries[*idx];
     }
     return null;
 }
 
 /// True when `id` is registered in this `ServiceProvider`.
 pub fn ServiceProvider.has_id(self: &Self, id: TypeId): bool {
-    return self.find_entry(id) != null;
+    return self.inner.get().index.get(&id) != null;
 }
 
 /// True when `T` is registered in this `ServiceProvider`.
 pub fn ServiceProvider.has<T>(self: &Self): bool {
-    return self.find_entry(reflect::type_id<T>()) != null;
+    return self.has_id(reflect::type_id<T>());
 }
 
 /// Returns the registered `Lifetime` of `T`, or `null` if unregistered.
@@ -977,61 +1162,49 @@ pub fn ServiceProvider.lifetime_of<T>(self: &Self): Lifetime? {
     return null;
 }
 
-/// Clones this `ServiceProvider` handle (shares all singleton `AtomicShared` instances and scoped/transient factories).
+/// Clones this `ServiceProvider` handle in `O(1)` via atomic handle sharing (zero descriptor/string cloning).
 pub fn ServiceProvider.clone(self: &Self): ServiceProvider {
-    var out = ArrayList<ProviderEntry>.with_capacity(self.entries.len());
-    var i: usize = 0;
-    while (i < self.entries.len()) {
-        let src = &self.entries[i];
-        let kind = match &src.kind {
-            .singleton { instance } => ProviderSlotKind.singleton { instance: instance.clone() },
-            .scoped { build_fn } => ProviderSlotKind.scoped { build_fn: build_fn.clone() },
-            .transient { build_fn } => ProviderSlotKind.transient { build_fn: build_fn.clone() },
-        };
-        out.push(
-            ProviderEntry {
-                id: src.id,
-                name: String.from(src.name.view()),
-                lifetime: src.lifetime,
-                kind: move kind,
-            }
-        );
-        i += 1;
-    }
-    return ServiceProvider { entries: move out };
+    return ServiceProvider { inner: self.inner.clone() };
 }
 
-/// Borrows a singleton `&T` without cloning; returns `null` when `T` is unregistered.
+/// Borrows a singleton `&T`, returning `null` when `T` is unregistered.
 /// @fails LoomError with `type_mismatch` if `T` is scoped or transient instead of singleton.
-pub fn ServiceProvider.try_borrow<T>(self: &Self): (&T)? fails LoomError {
+pub fn ServiceProvider.try_get<T>(self: &Self): (&T)? fails LoomError {
     let entry = if let e = self.find_entry(reflect::type_id<T>()) {
         e
     } else {
         return ok(null);
     };
+    let ename = reflect::type_name<T>();
     match &entry.kind {
-        .singleton { instance } => {
-            if let shared = instance.get().downcast_ref<AtomicShared<T>>() {
-                return ok(shared.get());
-            }
-            return err(LoomError.at(.type_mismatch, entry.name.view(), "singleton payload type mismatch"));
+        .singleton { slot } => {
+            return ok(try singleton_borrow<T>(slot, ename));
         },
-        _ => {
+        .scoped { build_fn: _ } => {
             return err(
                 LoomError.at(
                     .type_mismatch,
-                    entry.name.view(),
-                    "cannot borrow non-singleton service directly from ServiceProvider; open a ServiceScope"
+                    ename,
+                    "cannot get<T> scoped service from ServiceProvider; open a ServiceScope and call scope.get<T>()"
+                )
+            );
+        },
+        .transient { build_fn: _ } => {
+            return err(
+                LoomError.at(
+                    .type_mismatch,
+                    ename,
+                    "cannot borrow transient service via get<T>(); call create<T>()"
                 )
             );
         },
     }
 }
 
-/// Borrows a singleton `&T` directly from `ServiceProvider`.
+/// Borrows a singleton `&T` from `ServiceProvider`.
 /// @fails LoomError with `missing_service` if unregistered or `type_mismatch` if not singleton.
-pub fn ServiceProvider.borrow<T>(self: &Self): &T fails LoomError {
-    if let ref_val = try self.try_borrow<T>() {
+pub fn ServiceProvider.get<T>(self: &Self): &T fails LoomError {
+    if let ref_val = try self.try_get<T>() {
         return ok(ref_val);
     }
     return err(LoomError.at(.missing_service, reflect::type_name<T>(), "service is not registered"));
@@ -1039,25 +1212,32 @@ pub fn ServiceProvider.borrow<T>(self: &Self): &T fails LoomError {
 
 /// Resolves a cloned `AtomicShared<T>` singleton handle; returns `null` when `T` is unregistered.
 /// @fails LoomError with `type_mismatch` if `T` is not a singleton.
-pub fn ServiceProvider.try_resolve_shared<T>(self: &Self): AtomicShared<T>? fails LoomError {
+pub fn ServiceProvider.try_shared<T>(self: &Self): AtomicShared<T>? fails LoomError {
     let entry = if let e = self.find_entry(reflect::type_id<T>()) {
         e
     } else {
         return ok(null);
     };
+    let ename = reflect::type_name<T>();
     match &entry.kind {
-        .singleton { instance } => {
-            if let shared = instance.get().downcast_ref<AtomicShared<T>>() {
-                return ok(shared.clone());
-            }
-            return err(LoomError.at(.type_mismatch, entry.name.view(), "singleton payload type mismatch"));
+        .singleton { slot } => {
+            return ok(try singleton_shared<T>(slot, ename));
         },
-        _ => {
+        .scoped { build_fn: _ } => {
             return err(
                 LoomError.at(
                     .type_mismatch,
-                    entry.name.view(),
-                    "resolve_shared<T> only supports singleton services"
+                    ename,
+                    "cannot call ServiceProvider.shared<T>() on scoped service; call scope.shared<T>()"
+                )
+            );
+        },
+        .transient { build_fn: _ } => {
+            return err(
+                LoomError.at(
+                    .type_mismatch,
+                    ename,
+                    "transient service has no shared<T>() handle; call create<T>()"
                 )
             );
         },
@@ -1066,34 +1246,34 @@ pub fn ServiceProvider.try_resolve_shared<T>(self: &Self): AtomicShared<T>? fail
 
 /// Resolves a cloned `AtomicShared<T>` handle to a singleton `T`.
 /// @fails LoomError with `missing_service` if unregistered or `type_mismatch` if not singleton.
-pub fn ServiceProvider.resolve_shared<T>(self: &Self): AtomicShared<T> fails LoomError {
-    if let sp = try self.try_resolve_shared<T>() {
+pub fn ServiceProvider.shared<T>(self: &Self): AtomicShared<T> fails LoomError {
+    if let sp = try self.try_shared<T>() {
         return ok(move sp);
     }
     return err(LoomError.at(.missing_service, reflect::type_name<T>(), "service is not registered"));
 }
 
-/// Opens a new `ServiceScope` whose scoped instances are dropped in LIFO reverse creation order.
+/// Opens a new mutex-free `ServiceScope` whose scoped instances drop in LIFO reverse creation order.
 pub fn ServiceProvider.create_scope(self: &Self): ServiceScope {
     return ServiceScope {
         sp: self,
         scoped_slots: ArrayList<ScopedSlot>.new(),
-        resolving: ArrayList<TypeId>.new(),
+        resolving: SmallList<TypeId, 8>.new(),
     };
 }
 
-/// Resolves a transient service `T` through a short-lived temporary scope; returns `null` if unregistered.
+/// Constructs a transient `T` through a short-lived temporary scope; returns `null` when unregistered.
 /// @fails LoomError on cycle, lifetime mismatch, or factory error.
-pub fn ServiceProvider.try_resolve<T: Owned>(self: &Self): T? fails LoomError {
+pub fn ServiceProvider.try_create<T: Owned>(self: &Self): T? fails LoomError {
     var scope = self.create_scope();
-    return scope.try_resolve<T>();
+    return scope.try_create<T>();
 }
 
-/// Resolves an owned transient service `T` through a short-lived temporary scope.
+/// Constructs an owned transient `T` through a short-lived temporary scope (zero container heap allocs).
 /// @fails LoomError on missing service, cycle, lifetime mismatch, or factory error.
-pub fn ServiceProvider.resolve<T: Owned>(self: &Self): T fails LoomError {
+pub fn ServiceProvider.create<T: Owned>(self: &Self): T fails LoomError {
     var scope = self.create_scope();
-    return scope.resolve<T>();
+    return scope.create<T>();
 }
 
 struct ScopedSlot {
@@ -1101,11 +1281,11 @@ struct ScopedSlot {
     instance: Any;
 }
 
-/// Scoped DI lifetime handle (`ServiceProvider.create_scope()`); drops scoped instances in LIFO order.
+/// Scoped DI lifetime handle (`ServiceProvider.create_scope()`); mutex-free and drops scoped instances in LIFO order.
 pub ref struct ServiceScope {
     sp: &ServiceProvider;
     scoped_slots: ArrayList<ScopedSlot>;
-    resolving: ArrayList<TypeId>;
+    resolving: SmallList<TypeId, 8>;
 }
 
 drop fn ServiceScope(self: &mut ServiceScope) {
@@ -1118,18 +1298,6 @@ drop fn ServiceScope(self: &mut ServiceScope) {
 /// Borrows the backing `ServiceProvider`.
 pub fn ServiceScope.provider(self: &Self): &ServiceProvider {
     return self.sp;
-}
-
-/// Resolves a singleton `AtomicShared<T>` from the backing provider.
-/// @fails LoomError on missing or non-singleton service.
-pub fn ServiceScope.resolve_shared<T>(self: &Self): AtomicShared<T> fails LoomError {
-    return self.sp.resolve_shared<T>();
-}
-
-/// Borrows a singleton `&T` from the backing provider.
-/// @fails LoomError on missing or non-singleton service.
-pub fn ServiceScope.borrow_singleton<T>(self: &Self): &T fails LoomError {
-    return self.sp.borrow<T>();
 }
 
 fn ServiceScope.push_resolving(self: &mut Self, id: TypeId, name: StringView) fails LoomError {
@@ -1161,118 +1329,201 @@ fn ServiceScope.find_scoped_idx(self: &Self, id: TypeId): usize? {
     return null;
 }
 
-fn find_scope_factory(
-    sp: &ServiceProvider,
+fn ServiceScope.ensure_scoped_slot(
+    self: &mut Self,
     tid: TypeId,
-    want_scoped: bool,
-    type_name: StringView
-): (String, AtomicShared<own Fn(&mut ServiceScope): Result<Any, LoomError>>)? fails LoomError {
-    let entry = if let e = sp.find_entry(tid) {
-        e
-    } else {
-        return ok(null);
-    };
-    let ename = String.from(entry.name.view());
-    match &entry.kind {
-        .scoped { build_fn } => {
-            if (want_scoped) {
-                return ok((move ename, build_fn.clone()));
-            }
-            return err(
-                LoomError.at(
-                    .type_mismatch,
-                    ename.view(),
-                    "cannot move owned scoped service out via resolve<T>; use scoped_ref<T>() or scoped_mut<T>()"
-                )
-            );
-        },
-        .transient { build_fn } => {
-            if (!want_scoped) {
-                return ok((move ename, build_fn.clone()));
-            }
-            return err(
-                LoomError.at(
-                    .type_mismatch,
-                    ename.view(),
-                    "scoped_mut<T> requires a scoped registration"
-                )
-            );
-        },
-        .singleton { instance: _ } => {
-            let msg = if (want_scoped) {
-                "scoped_mut<T> requires a scoped registration"
-            } else {
-                "cannot take owned copy of singleton via resolve<T>; use borrow<T>() or resolve_shared<T>()"
-            };
-            return err(LoomError.at(.type_mismatch, type_name, msg));
-        },
-    }
-}
-
-/// Lazily builds (once per scope) and mutably borrows a scoped instance `&mut T`.
-/// @fails LoomError on missing service, wrong lifetime, cycle, or factory failure.
-pub fn ServiceScope.scoped_mut<T: Owned>(self: &mut Self): &mut T fails LoomError {
-    let tid = reflect::type_id<T>();
+    name: StringView,
+    build_fn: AtomicShared<SharedScopedFactory>
+): usize fails LoomError {
     if let existing_idx = self.find_scoped_idx(tid) {
-        if let m = self.scoped_slots[existing_idx].instance.downcast_mut<T>() {
-            return ok(m);
-        }
-        return err(LoomError.at(.type_mismatch, reflect::type_name<T>(), "scoped slot type mismatch"));
+        return ok(existing_idx);
     }
-
-    let found = try find_scope_factory(self.sp, tid, true, reflect::type_name<T>());
-    let (ename, build_fn) = if let p = move found {
-        move p
-    } else {
-        return err(LoomError.at(.missing_service, reflect::type_name<T>(), "scoped service not registered"));
-    };
-
-    try self.push_resolving(tid, ename.view());
-    let built_res = (*build_fn.get())(self);
+    try self.push_resolving(tid, name);
+    let built_fn_ref = &build_fn.get().f;
+    let built_res = (*built_fn_ref)(self);
     self.resolving.pop();
 
     let boxed = try move built_res;
     let new_idx = self.scoped_slots.len();
     self.scoped_slots.push(ScopedSlot { id: tid, instance: move boxed });
-    if let m = self.scoped_slots[new_idx].instance.downcast_mut<T>() {
-        return ok(m);
-    }
-    return err(LoomError.at(.type_mismatch, ename.view(), "scoped slot type mismatch"));
+    return ok(new_idx);
 }
 
-/// Lazily builds (once per scope) and borrows a scoped instance `&T`.
-/// @fails LoomError on missing service, wrong lifetime, cycle, or factory failure.
-pub fn ServiceScope.scoped_ref<T: Owned>(self: &mut Self): &T fails LoomError {
-    let m = try self.scoped_mut<T>();
-    return ok(m);
-}
-
-/// Resolves a transient `T` (returning `null` when unregistered).
-/// @fails LoomError on cycle, lifetime mismatch, or factory failure.
-pub fn ServiceScope.try_resolve<T: Owned>(self: &mut Self): T? fails LoomError {
+/// Borrows `&T` for a singleton OR scoped service (building scoped once per scope),
+/// returning `null` when `T` is unregistered.
+/// @fails LoomError with `type_mismatch` on transient service, cycle, or factory failure.
+pub fn ServiceScope.try_get<T: Owned>(self: &mut Self): (&T)? fails LoomError {
     let tid = reflect::type_id<T>();
-    let found = try find_scope_factory(self.sp, tid, false, reflect::type_name<T>());
-    let (ename, build_fn) = if let p = move found {
-        move p
+    if let existing_idx = self.find_scoped_idx(tid) {
+        if let sh = self.scoped_slots[existing_idx].instance.downcast_ref<AtomicShared<T>>() {
+            return ok(sh.get());
+        }
+        return err(LoomError.at(.type_mismatch, reflect::type_name<T>(), "scoped slot type mismatch"));
+    }
+
+    let entry = if let e = self.sp.find_entry(tid) {
+        e
     } else {
         return ok(null);
     };
-
-    try self.push_resolving(tid, ename.view());
-    let built_res = (*build_fn.get())(self);
-    self.resolving.pop();
-
-    let boxed = try move built_res;
-    if let val = (move boxed).downcast<T>() {
-        return ok(move val);
+    let ename = reflect::type_name<T>();
+    var scoped_fn: AtomicShared<SharedScopedFactory>? = null;
+    match &entry.kind {
+        .singleton { slot } => {
+            return ok(try singleton_borrow<T>(slot, ename));
+        },
+        .scoped { build_fn } => {
+            scoped_fn = build_fn.clone();
+        },
+        .transient { build_fn: _ } => {
+            return err(
+                LoomError.at(
+                    .type_mismatch,
+                    ename,
+                    "cannot borrow transient service via get<T>(); call create<T>()"
+                )
+            );
+        },
     }
-    return err(LoomError.at(.type_mismatch, ename.view(), "transient payload type mismatch"));
+
+    if let bf = move scoped_fn {
+        let idx = try self.ensure_scoped_slot(tid, ename, move bf);
+        if let sh = self.scoped_slots[idx].instance.downcast_ref<AtomicShared<T>>() {
+            return ok(sh.get());
+        }
+    }
+    return err(LoomError.at(.type_mismatch, ename, "scoped slot type mismatch"));
 }
 
-/// Resolves a fresh owned transient `T` from this scope.
+/// Borrows `&T` for a singleton or scoped service inside this scope.
+/// @fails LoomError on missing service, transient type mismatch, cycle, or factory failure.
+pub fn ServiceScope.get<T: Owned>(self: &mut Self): &T fails LoomError {
+    if let r = try self.try_get<T>() {
+        return ok(r);
+    }
+    return err(LoomError.at(.missing_service, reflect::type_name<T>(), "service is not registered"));
+}
+
+/// Resolves an `AtomicShared<T>` handle for a singleton OR scoped service,
+/// returning `null` when `T` is unregistered.
+/// @fails LoomError on transient service, cycle, or factory failure.
+pub fn ServiceScope.try_shared<T: Owned>(self: &mut Self): AtomicShared<T>? fails LoomError {
+    let tid = reflect::type_id<T>();
+    if let existing_idx = self.find_scoped_idx(tid) {
+        if let sh = self.scoped_slots[existing_idx].instance.downcast_ref<AtomicShared<T>>() {
+            return ok(sh.clone());
+        }
+        return err(LoomError.at(.type_mismatch, reflect::type_name<T>(), "scoped slot type mismatch"));
+    }
+
+    let entry = if let e = self.sp.find_entry(tid) {
+        e
+    } else {
+        return ok(null);
+    };
+    let ename = reflect::type_name<T>();
+    var scoped_fn: AtomicShared<SharedScopedFactory>? = null;
+    match &entry.kind {
+        .singleton { slot } => {
+            return ok(try singleton_shared<T>(slot, ename));
+        },
+        .scoped { build_fn } => {
+            scoped_fn = build_fn.clone();
+        },
+        .transient { build_fn: _ } => {
+            return err(
+                LoomError.at(
+                    .type_mismatch,
+                    ename,
+                    "transient service has no shared<T>() handle; call create<T>()"
+                )
+            );
+        },
+    }
+
+    if let bf = move scoped_fn {
+        let idx = try self.ensure_scoped_slot(tid, ename, move bf);
+        if let sh = self.scoped_slots[idx].instance.downcast_ref<AtomicShared<T>>() {
+            return ok(sh.clone());
+        }
+    }
+    return err(LoomError.at(.type_mismatch, ename, "scoped slot type mismatch"));
+}
+
+/// Resolves a cloned `AtomicShared<T>` handle for a singleton or scoped service inside this scope.
+/// @fails LoomError on missing service, transient type mismatch, cycle, or factory failure.
+pub fn ServiceScope.shared<T: Owned>(self: &mut Self): AtomicShared<T> fails LoomError {
+    if let h = try self.try_shared<T>() {
+        return ok(move h);
+    }
+    return err(LoomError.at(.missing_service, reflect::type_name<T>(), "service is not registered"));
+}
+
+/// Constructs a transient `T` (zero container heap allocations); returns `null` when unregistered.
+/// @fails LoomError on cycle, lifetime mismatch, or factory failure.
+pub fn ServiceScope.try_create<T: Owned>(self: &mut Self): T? fails LoomError {
+    let tid = reflect::type_id<T>();
+    let ename = reflect::type_name<T>();
+    var transient_fn: AtomicShared<SharedTransientFactory>? = null;
+    {
+        let entry = if let e = self.sp.find_entry(tid) {
+            e
+        } else {
+            return ok(null);
+        };
+        match &entry.kind {
+            .transient { build_fn } => {
+                transient_fn = build_fn.clone();
+            },
+            .scoped { build_fn: _ } => {
+                return err(
+                    LoomError.at(
+                        .type_mismatch,
+                        ename,
+                        "cannot move scoped service by value via create<T>(); use scope.get<T>() or inject AtomicShared<T>"
+                    )
+                );
+            },
+            .singleton { slot: _ } => {
+                return err(
+                    LoomError.at(
+                        .type_mismatch,
+                        ename,
+                        "cannot move singleton via create<T>(); use get<T>() or shared<T>()"
+                    )
+                );
+            },
+        }
+    }
+
+    if let bf = move transient_fn {
+        try self.push_resolving(tid, ename);
+        var out_slot = memory::Uninit<T>.new();
+        var raw_opt: u8*? = null;
+        /// SAFETY(raw-rw): `out_slot` lives on stack for duration of factory invocation; written only on `ok()`.
+        unsafe {
+            raw_opt = memory::transmute<u8*>(out_slot.as_mut_ptr());
+        }
+        let tf = &bf.get().f;
+        let res = if let rp = raw_opt {
+            (*tf)(self, rp)
+        } else {
+            err(LoomError.at(.type_mismatch, ename, "null stack slot"))
+        };
+        self.resolving.pop();
+        try move res;
+        /// SAFETY(init): Factory succeeded (`ok()`) after writing initialized `T` directly into `out_slot`.
+        unsafe {
+            return ok(out_slot.assume_init());
+        }
+    }
+    return ok(null);
+}
+
+/// Constructs a fresh owned transient `T` from this scope.
 /// @fails LoomError on missing service, cycle, lifetime mismatch, or factory failure.
-pub fn ServiceScope.resolve<T: Owned>(self: &mut Self): T fails LoomError {
-    if let item = try self.try_resolve<T>() {
+pub fn ServiceScope.create<T: Owned>(self: &mut Self): T fails LoomError {
+    if let item = try self.try_create<T>() {
         return ok(move item);
     }
     return err(LoomError.at(.missing_service, reflect::type_name<T>(), "transient service not registered"));
@@ -1282,12 +1533,10 @@ struct DiTestDbConfig {
     pub dsn: String;
 }
 
-test "di singleton borrow, scoped LIFO, transient fresh, and graph validation" {
+test "di singleton get/shared, scoped get/shared LIFO, transient create, and graph validation" {
     var sc = ServiceCollection.new();
     sc.add_singleton<DiTestDbConfig>(DiTestDbConfig { dsn: String.from("sqlite://mem") });
-    sc.add_transient_fn<i64>(fn(_scope: &mut ServiceScope): Result<i64, LoomError> {
-        return ok(42);
-    });
+    sc.add_transient_with(fn(_scope: &mut ServiceScope): i64 { return 42; });
     let sp = match (move sc).build() {
         ok(p) => move p,
         err(e) => {
@@ -1296,29 +1545,29 @@ test "di singleton borrow, scoped LIFO, transient fresh, and graph validation" {
             return;
         },
     };
-    let borrowed = match sp.borrow<DiTestDbConfig>() {
+    let borrowed = match sp.get<DiTestDbConfig>() {
         ok(c) => c,
         err(e) => {
             let msg = e.description();
-            assert(msg.is_empty() && false, "borrow DiTestDbConfig failed");
+            assert(msg.is_empty() && false, "get DiTestDbConfig failed");
             return;
         },
     };
     assert(borrowed.dsn == "sqlite://mem", "singleton dsn mismatch");
-    let shared = match sp.resolve_shared<DiTestDbConfig>() {
+    let shared = match sp.shared<DiTestDbConfig>() {
         ok(s) => move s,
         err(e) => {
             let msg = e.description();
-            assert(msg.is_empty() && false, "resolve_shared failed");
+            assert(msg.is_empty() && false, "shared failed");
             return;
         },
     };
     assert(shared.get().dsn == "sqlite://mem", "shared dsn mismatch");
-    let t_val = match sp.resolve<i64>() {
+    let t_val = match sp.create<i64>() {
         ok(v) => v,
         err(e) => {
             let msg = e.description();
-            assert(msg.is_empty() && false, "resolve transient i64 failed");
+            assert(msg.is_empty() && false, "create transient i64 failed");
             return;
         },
     };
