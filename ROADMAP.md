@@ -614,6 +614,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 | cord | CLI framework (subcommands, `@meta` parsing, completions) + TUI widgets on `std::term` | shipped (`packages/cord`) |
 | yaml | YAML 1.2 Core Schema parser/emitter + `@serial::*` typed `decode<T>`/`encode<T>` | shipped (`packages/yaml`) |
 | skein | auto-escaped HTML + text templating (inheritance, partials, filters) | shipped (`packages/skein`) |
+| seam | cross-platform desktop app framework for Windows & Linux on `veyl` + `rhift` | shipped (`packages/seam`) |
 | shuttle | gRPC + protobuf: `protoc` plugin / `meta` codegen, h2 transport | — |
 | clients (remaining) | nats, kafka, amqp — one pkg each | — |
 | i18n | locale data (CLDR), number / date / plural formatting, message catalogs | — |

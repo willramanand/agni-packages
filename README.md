@@ -34,6 +34,7 @@ First-party libraries and frameworks for the **Clynx** programming language (`cl
 | **cord** | [`packages/cord/README.md`](packages/cord/README.md) | CLI framework (subcommands, `@meta` typed arg parsing, auto-help, bash/zsh/fish/PowerShell completions) and `std::term` TUI widgets. |
 | **yaml** | [`packages/yaml/README.md`](packages/yaml/README.md) | YAML 1.2 Core Schema parser, emitter, DOM `Value`, multi-document streams, anchors/aliases, and `@serial::*` typed `decode<T>`/`encode<T>`. |
 | **skein** | [`packages/skein/README.md`](packages/skein/README.md) | Auto-escaped HTML and text template engine with inheritance (`extends`/`block`/`super()`), partials, filters, `std::meta` struct binding, and render limits. |
+| **seam** | [`packages/seam/README.md`](packages/seam/README.md) | Cross-platform desktop application framework for Windows (D3D12/Vulkan) and Linux (Vulkan) built on `veyl` and `rhift` (unified `SeamApp`, routing, reactive state/undo, command palette, crash-safe settings, background task bridge, interactive UIX shell, headless testing). |
 
 ## Quickstart
 
