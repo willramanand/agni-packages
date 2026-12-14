@@ -434,7 +434,7 @@ precede borrowing children. L10.7 needs L10.6a, L10.6b and L10.6c. L10.8 needs L
       u8 ASCII imports, long-line formatting and lockfile line endings. Verify repeatability.
 - [x] L8.2 Measure redundant `discard` use before adding a lint. Test silenced names.
 - [x] L8.3 Round-trip pointer type arguments through fmt-cx twice without drift.
-- [ ] L11.4 Validate the agent pack on clynx-packages, veyl, rhift and vortex-crux in order. Build and test each.
+- [x] L11.4 Validate the agent pack on clynx-packages, veyl, rhift and vortex-crux in order. Build and test each. (clynx-packages `c67bdf34`, cairn `108e786aa`)
       Repair guide and fix-it gaps before continuing. Include ProjectThoth only if requested.
       Then inventory and migrate all Clynx packages before resuming framework or library work under Order.
 
@@ -458,7 +458,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
       - `clynx add weft --git URL --tag T` / `--branch` / `--rev`.
       - Docs + manual §10 rewritten; tests incl. moved-tag, offline, monorepo member, private ssh.
       Registry (G0.2) reuses the same resolver later.
-- [ ] G0.2 Registry service + `clynx publish` (index, checksums, yank). **Hosting decided (user 2026-12-08): Cloudflare
+- [x] G0.2 Registry service + `clynx publish` (index, checksums, yank) — live at `https://pkg.willram.dev` (`cairn` `108e786aa`). **Hosting decided (user 2026-12-08): Cloudflare
       — Worker (API, TypeScript) + R2 (immutable package archives, content-addressed, served via custom domain / CDN,
       Worker off the download path) + D1 (SQLite: packages, versions, checksums, owners, yanks, hashed API tokens).**
       Sparse index (Cargo-style, one file per package) generated into R2 on publish. Auth: GitHub OAuth → scoped
@@ -468,7 +468,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
       decided in design). Registry URL configurable in clynx (default registry = config value, not hardcoded) →
       later move to own domain = config change + redirect. Needs from user at build time: `wrangler login`
       (interactive); deploy = confirm first. Design doc before build.
-- [ ] G0.3 Automatic C header interop (`@import_c("header.h")` / `import c "header.h" as alias`) (user 2026-12-13):
+- [x] G0.3 Automatic C header interop (`@import_c("header.h")` / `import c "header.h" as alias`) (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (user 2026-12-13):
       Parse C headers via libclang (or bundled clang AST dump) into deterministic cached Clynx `extern "C"` modules
       (`.clynx/cimport/<hash>.cx`), configured via `clynx.toml` `[c-interop]` (`include_dirs`, `defines`, `libs`,
       `pkg_config`). Tier 1 covers functions, structs, unions, enums, typedefs, and simple `#define` constants;
@@ -491,10 +491,10 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 - [ ] G0.11 → moved to L7.4 (language + compiler phase).
 - [ ] G0.12 → moved to L8.3 (language + compiler phase).
 - [ ] G0.13 → moved to L0.2 (language + compiler phase).
-- [ ] G0.14 `Duration` ops (found A0 verify): `saturating_add`, `min` / `max`, integer divide / multiply → weft
+- [x] G0.14 `Duration` ops (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (found A0 verify): `saturating_add`, `min` / `max`, integer divide / multiply → weft
       watchdog + service `duration_ms_u32` hand-roll today. Sweep both repos after.
 - [ ] G0.15 → moved to L-OWN.4 (formerly L3.2).
-- [ ] G0.16 ASCII / slice std gaps (G0.10 sweep kept private copies for these): `Slice<u8>` ASCII-icase eq,
+- [x] G0.16 ASCII / slice std gaps (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (G0.10 sweep kept private copies for these): `Slice<u8>` ASCII-icase eq,
       `contains_ignore_ascii_case`, `Slice.contains` / `ArrayList.contains`, `String.push_byte`, public
       `ascii::hex_value(u8): u8?`, u8 `is_ascii_upper` / `is_ascii_lower`; OWS trim (space / tab only, RFC 9110)
       beside `trim_ascii`. Then delete the kept copies (cairn std ~11 `hex_val` copies, weft / syn keeps).
@@ -526,10 +526,10 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 - [x] G2.3 `std::encoding::toml` (the manifest format; typed decode like `json::typed`). (`5646664c9`)
 - [x] G2.4 `std::encoding::{base32, pem}`; html / xml escape primitives. (`17719fe2d`)
 - [x] G2.5 `std::archive::{tar, zip}` (reader / writer, zip-slip + bomb bounds, uses compress). (`836d7249b`)
-- [ ] G2.6 `std::encoding::escape::escape_js_string` (found weft M3 S4): JS string-literal escape safe inside an inline
+- [x] G2.6 `std::encoding::escape::escape_js_string` (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (found weft M3 S4): JS string-literal escape safe inside an inline
       HTML `<script>` (`\`, quotes, `<` `>` `&`, C0 + DEL, U+2028 / U+2029 -> `\uXXXX`; UTF-8 kept). weft carries
       `openapi::js_string_escape` until then; swap it for the std call + drop the local copy.
-- [ ] G2.7 Data-format pass — design done: cairn `docs/architecture/data-formats.md` (10 steps phase a, §10;
+- [x] G2.7 Data-format pass (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) — design done: cairn `docs/architecture/data-formats.md` (10 steps phase a, §10;
       follow-ups phase b, §13). Step 2 (P1 compiler: deferred `static_assert` + generic const fn) in progress.
       (user 2026-12-11: json top-level, toml / xml / csv under `encoding` = history accident —
       json landed 11-28, `encoding` made 12-06 for byte codecs, later formats copied it). Design doc first (cairn
@@ -555,14 +555,14 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 - [x] G3.2 `std::http::websocket` (RFC 6455 client + server upgrade on `std::http::server` Exchange; RFC 8441 over h2). (`d546cf216`)
 - [x] G3.3 `std::net::dns`: resolver for SRV / TXT / MX / CAA, system config, timeouts (beyond `resolve_host`). (`e8d6495a0`)
 - [x] G3.4 `std::net::smtp` client (STARTTLS, AUTH) + MIME message builder. (`9c636dbd9`) L5.7 moves SMTP to a package.
-- [ ] G3.5 WebSocket graceful close after cancel (found weft M3 S3): H1 read-timeout / cancel kills socket; needs
+- [x] G3.5 WebSocket graceful close after cancel (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (found weft M3 S3): H1 read-timeout / cancel kills socket; needs
       half-close + cancel-safe reads (G5.1). On HTTP/1.1 (TCP + TLS) a cancelled read fires
       `stream_abort_hook` (`std/net/tcp.cx`: `CancelIoEx` + `shutdown(SD_BOTH)` / `SHUT_RDWR`) → write half gone, server
       can't send Close(1001) on shutdown; peer sees EOF. H2 upgraded streams only wake waiters → fine. Fix: keep the
       write half of an upgraded stream open after a cancelled read, or std server sends Close(1001) itself. Then flip
       `STD_H1_CANCEL_KEEPS_WRITE_HALF` in `packages/weft/tests/m3_ws.cx`. Blocks weft todo_api server-push feed (pull
       until then).
-- [ ] G3.6 `std::http::message::Request` exposes scheme / is-secure (found weft M3 S3): std drops `:scheme` and has no
+- [x] G3.6 `std::http::message::Request` exposes scheme / is-secure (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (found weft M3 S3): std drops `:scheme` and has no
       TLS flag, so weft's WS same-origin check can't tell `http` from `https` per request (falls back to
       "every listener TLS" → https/wss Origins only). Per-request flag → exact RFC 6454 tuple compare, mixed hosts too.
 
@@ -574,7 +574,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 
 - [x] G5.0 Async std snapshots shipped in snapshot format v4. See L4.6 for the SQL follow-up.
 - [ ] G5.A → moved to L10 (language + compiler phase).
-- [ ] G5.1 `std::http` server rework → ONE async-native server (user 2026-12-11: no consumers yet → replace, never two
+- [x] G5.1 `std::http` server rework (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) → ONE async-native server (user 2026-12-11: no consumers yet → replace, never two
       impls). Design doc first (cairn `docs/architecture/http-async-server.md`). Every transport (h1 plain + TLS, h2,
       h3, websocket) runs on per-core shards: one `LocalExecutor` per shard over its reactor (futures need no `Send`).
       One handler interface (async); a plain fn handler = ready future. Blocking work → `task::spawn_blocking`; the
