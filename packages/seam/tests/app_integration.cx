@@ -1,13 +1,20 @@
 module main;
 
 import seam;
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::collection::hash_map::Map;
 import std::env;
 import std::fs;
+import std::io;
+import std::io::stream::Write;
 import std::path::PathView;
 import std::string::String;
 import std::string::StringView;
-import std::atomic::Atomic;
 import std::sync::arc::AtomicShared;
+import std::thread;
+import std::time::Duration;
+import veyl;
 
 struct AppConfigService {
     pub max_notes: u32;
@@ -83,7 +90,7 @@ fn demo_uix(header_text: StringView): String {
     return move s;
 }
 
-fn main() {
+fn test_wave2_app_integration() {
     // Verify traversal-only app_id is rejected up front by AppBuilder.
     match seam::AppBuilder.new("..", "Bad").in_memory_settings().open_headless() {
         ok(app) => {
@@ -295,4 +302,336 @@ fn main() {
     };
 
     discard fs::remove_file(PathView.new(spath.view()));
+}
+
+fn a11y_has(snap: &veyl::A11ySnapshot, needle: StringView): bool {
+    for (var i: usize = 0; i < snap.nodes.len(); i += 1) {
+        if (snap.nodes[i].name.view().contains(needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn temp_file_in_dir(filename: StringView): String {
+    var base = String.new();
+    match env::var_str("TEMP") {
+        ok(v) => {
+            if let s = move v {
+                if (!s.is_empty()) { base = move s; }
+            }
+        },
+        err(_) => {},
+    };
+    if (base.is_empty()) {
+        match env::var_str("TMPDIR") {
+            ok(v) => {
+                if let s = move v {
+                    if (!s.is_empty()) { base = move s; }
+                }
+            },
+            err(_) => {},
+        };
+    }
+    if (base.is_empty()) {
+        base = String.from("/tmp");
+    }
+    let bs = base.view().bytes();
+    if (bs[bs.len() - 1] != b'/' && bs[bs.len() - 1] != b'\\') {
+        base.push('/');
+    }
+    base.push_str(filename);
+    return move base;
+}
+
+fn test_wave3b_unified_runtime() fails seam::SeamError {
+    // 1. open_headless() defaults to in-memory settings without `.in_memory_settings()`.
+    {
+        var app_def = try seam::AppBuilder.new("dev.clynx.headless.def", "Headless Default")
+            .open_headless();
+        try app_def.settings.set_string("ephemeral", "ok");
+        try app_def.settings.flush();
+        try (move app_def).shutdown();
+    }
+
+    // 2. Shell auto-re-render, shell events (`seam_nav`, `seam_dialog_confirm`, `seam_palette_run`,
+    //    `seam_theme_toggle`), KeyChord CommandAction execution, route-change task cancel_scope,
+    //    HotReloadReport error surfacing, and on_close_requested veto.
+    let hr_path = temp_file_in_dir("seam_wave3b_hot_reload_err.uix");
+    discard fs::write_atomic(
+        hr_path.view(),
+        "@ui 1\n@component seam.WatchTest\n<column><text>Watch</text></column>\n".bytes(),
+    );
+
+    let allow_close = AtomicShared.new(Atomic<bool>.new(false));
+    let allow_close_hook = allow_close.clone();
+    let ping_hits = AtomicShared.new(Atomic<u64>.new(0));
+    let ping_hits_cmd = ping_hits.clone();
+
+    var shell = seam::AppShellSpec.new("Wave3B App", "/notes", "Notes");
+    shell.add_nav(seam::NavItem.new("notes", "Notes", "/notes", null));
+    shell.add_nav(seam::NavItem.new("settings", "Settings", "/settings", null));
+
+    let builder = seam::AppBuilder.new("dev.clynx.wave3b", "Wave3B App")
+        .window(800, 600)
+        .theme(seam::SeamTheme.with_system_dark(.clynx, .dark, true))
+        .shell(move shell)
+        .route_view(
+            "/notes",
+            "Notes View",
+            fn(_r: &seam::RouteMatch): String {
+                return String.from("<column><text id=\"notes-heading\">Notes Body</text></column>");
+            },
+        )
+        .route_view(
+            "/settings",
+            "Settings View",
+            fn(_r: &seam::RouteMatch): String {
+                return String.from("<column><text id=\"settings-heading\">Settings Body</text></column>");
+            },
+        )
+        .command_intent(
+            seam::CommandSpec.new("cmd.ping", "Ping Action", "App", seam::KeyChord.primary('P')),
+            fn [move ping_hits_cmd](): seam::CommandAction {
+                discard ping_hits_cmd.get().fetch_add_wrapping_explicit(1, .seq_cst);
+                return seam::CommandAction.custom_event("pinged", "ctrl-p");
+            },
+        )
+        .command_intent(
+            seam::CommandSpec.new("cmd.go_notes", "Go Notes", "Nav", seam::KeyChord.primary('G')),
+            fn(): seam::CommandAction => seam::CommandAction.navigate_to("/notes"),
+        )
+        .command_actions(
+            seam::CommandSpec.new("cmd.multi", "Multi Action", "App", seam::KeyChord.primary('M')),
+            fn(): ArrayList<seam::CommandAction> {
+                var list = ArrayList<seam::CommandAction>.new();
+                list.push(seam::CommandAction.navigate_to("/settings"));
+                list.push(seam::CommandAction.notify_toast(.info, "Multi", "Batch ran", 1000));
+                return move list;
+            },
+        )
+        .on_close_requested(fn [move allow_close_hook](): bool {
+            return allow_close_hook.get().load_explicit(.seq_cst);
+        });
+
+    var h = try seam::SeamTestHarness.open(move builder);
+    discard try h.advance_and_step(16);
+    // Initial route `/notes` auto-mounted with route_view content and window title updated.
+    assert(a11y_has(h.a11y_snapshot(), "Notes Body"), "startup route_view rendered");
+    assert(sv_eq(h.app.host.config().title.view(), "Notes View"), "startup RouteMeta.title applied");
+
+    // 2a. Route-scoped task cancellation on navigate() + seam_nav click event dispatch.
+    let _tid = try h.app.spawn_task(
+        "route-worker",
+        "route:/notes",
+        fn(ctx: &seam::TaskContext): Result<String, seam::SeamError> {
+            while (!ctx.is_cancelled()) {
+                thread::sleep(Duration.from_millis(2));
+            }
+            return err(seam::SeamError.new(.task_cancelled, "cancelled by route change"));
+        },
+    );
+    // Click sidebar `#nav-settings` -> emits `seam_nav("/settings")` -> step() navigates, cancels `"route:/notes"`, re-renders shell!
+    assert(h.click_node("nav-settings"), "click nav-settings");
+    discard try h.advance_and_step(16);
+    if let cur = h.app.current_route() {
+        assert(sv_eq(cur.path.view(), "/settings"), "seam_nav navigated to /settings");
+    } else {
+        assert(false, "missing route after seam_nav");
+    }
+    assert(sv_eq(h.app.host.config().title.view(), "Settings View"), "title updated on seam_nav");
+    assert(a11y_has(h.a11y_snapshot(), "Settings Body"), "AppShellSpec auto-re-rendered route_view");
+
+    let cancelled_done = try h.wait_for_completions(1, 2000);
+    assert(cancelled_done.len() == 1 && cancelled_done[0].status == .cancelled, "route change cancelled previous route scope task");
+
+    // 2b. KeyChord -> CommandAction execution (`Ctrl+G` -> navigate back to `/notes`; `Ctrl+P` -> custom action;
+    //     `Ctrl+M` -> multi-action batch applying navigate + notify).
+    let mods_ctrl = seam::Modifiers.primary().to_veyl();
+    h.app.dispatch_event(&seam::SeamInputEvent.key_down { key: b'M' as u32, mods: mods_ctrl });
+    discard try h.advance_and_step(16);
+    if let cur_m = h.app.current_route() {
+        assert(sv_eq(cur_m.path.view(), "/settings"), "Ctrl+M first action navigated to /settings");
+    } else {
+        assert(false, "missing route after Ctrl+M");
+    }
+    assert(a11y_has(h.a11y_snapshot(), "Batch ran"), "Ctrl+M second action notified toast into shell");
+
+    h.app.dispatch_event(&seam::SeamInputEvent.key_down { key: b'G' as u32, mods: mods_ctrl });
+    h.app.dispatch_event(&seam::SeamInputEvent.key_down { key: b'P' as u32, mods: mods_ctrl });
+    discard try h.advance_and_step(16);
+    assert(ping_hits.get().load_explicit(.seq_cst) == 1, "Ctrl+P ran via KeyChord");
+    let c_acts = h.take_custom_actions();
+    assert(c_acts.len() == 1 && sv_eq(c_acts[0].name.view(), "pinged"), "CommandAction.custom buffered");
+    assert(a11y_has(h.a11y_snapshot(), "Notes Body"), "Ctrl+G CommandAction.navigate re-rendered /notes");
+
+    // 2c. Standalone custom UI event emission -> buffered via take_custom_events() and not leaked.
+    {
+        var ev_h = try seam::SeamTestHarness.open(
+            seam::AppBuilder.new("dev.clynx.customev", "Custom Ev")
+                .initial_uix(
+                    "@ui 1\n@component seam.CustomEvTest\n"
+                    + "@event custom_ping(string msg)\n"
+                    + "<column class=\"r\"><button id=\"ping-btn\" class=\"btn\" on:click=\"emit custom_ping(\"hi\")\"><text>Ping</text></button></column>\n"
+                    + "<style>.r { width: 320px; height: 240px; } .btn { width: 120px; height: 40px; }</style>\n",
+                ),
+        );
+        discard try ev_h.advance_and_step(16);
+        assert(ev_h.click_node("ping-btn"), "click ping-btn");
+        discard try ev_h.advance_and_step(16);
+        let cevs = ev_h.take_custom_events();
+        assert(cevs.len() == 1 && sv_eq(cevs[0].name.view(), "custom_ping"), "custom_ping buffered in take_custom_events");
+        assert(ev_h.app.host.drain_events().is_empty(), "step_frame drained host pending_events cleanly");
+        try (move ev_h).shutdown();
+    }
+
+    // 2d. Toast notify() auto-re-renders shell; Dialog confirm() + click `#seam-dialog-confirm` resolves via `seam_dialog_confirm`.
+    discard h.notify(.info, "Sync", "Background sync ready", 1000);
+    discard try h.advance_and_step(16);
+    assert(a11y_has(h.a11y_snapshot(), "Background sync ready"), "notify() auto-rendered toast into shell");
+
+    discard try h.confirm("Confirm Wipe", "Proceed with reset?");
+    discard try h.advance_and_step(16);
+    assert(a11y_has(h.a11y_snapshot(), "Confirm Wipe"), "confirm() auto-rendered dialog into shell");
+    assert(h.click_node("seam-dialog-confirm"), "click seam-dialog-confirm");
+    discard try h.advance_and_step(16);
+    assert(h.active_dialog() == null, "seam_dialog_confirm resolved active dialog");
+    let d_res = h.app.take_dialog_results();
+    assert(d_res.len() == 1 && d_res[0].disposition == .confirmed, "dialog result recorded");
+
+    // 2e. toggle_palette() auto-re-renders palette & clicking `#palette-cmd-cmd-go_notes` emits `seam_palette_run`.
+    h.toggle_palette();
+    assert(h.app.palette_open(), "toggle_palette opened palette");
+    discard try h.advance_and_step(16);
+    assert(a11y_has(h.a11y_snapshot(), "Ping Action"), "palette items rendered");
+    assert(h.click_node("palette-cmd-cmd-go_notes"), "click palette command");
+    discard try h.advance_and_step(16);
+    assert(!h.app.palette_open(), "seam_palette_run closed palette");
+
+    // 2f. Clicking `#seam-theme-toggle` emits `seam_theme_toggle` -> flips dark -> light!
+    assert(h.app.theme().is_dark(), "theme starts dark");
+    assert(h.click_node("seam-theme-toggle"), "click seam-theme-toggle");
+    discard try h.advance_and_step(16);
+    assert(!h.app.theme().is_dark(), "seam_theme_toggle switched theme to light");
+
+    // 2g. HotReloadReport error surfacing on invalid UIX.
+    let bad_hr = h.app.hot_reload_uix("@ui 1\n<broken");
+    assert(!bad_hr.ok, "invalid UIX hot reload should fail");
+    assert(h.app.last_hot_reload_error() != null, "last_hot_reload_error populated");
+    assert(h.visible_toasts().len() >= 1, "hot reload failure pushed error toast");
+
+    // 2h. on_close_requested veto hook.
+    h.app.request_close();
+    discard try h.advance_and_step(16);
+    assert(!h.app.close_requested(), "on_close_requested returning false vetoed close");
+    allow_close.get().store_explicit(true, .seq_cst);
+    h.app.request_close();
+    discard try h.advance_and_step(16);
+    assert(h.app.close_requested(), "close allowed once veto hook returns true");
+
+    try (move h).shutdown();
+
+    // 2i. UixFileWatcher error surfacing + settings_options migration integration.
+    let watched_app_settings = temp_file_in_dir("seam_wave3b_migrated_settings.json");
+    discard fs::remove_file(PathView.new(watched_app_settings.view()));
+    {
+        let seed = try seam::SettingsStore.open(watched_app_settings.view(), 1);
+        try seed.set_string("legacy", "v1_val");
+    }
+    var mig_opts = seam::SettingsOptions.file(watched_app_settings.view(), 2);
+    var app_watch = try seam::AppBuilder.new("dev.clynx.watch", "Watch App")
+        .settings_options(
+            move mig_opts,
+            fn(from_v: u32, to_v: u32, entries: &mut Map<String, String>): void fails seam::SeamError {
+                assert(from_v == 1 && to_v == 2, "settings_options migrator versions");
+                discard entries.insert(String.from("migrated"), String.from("\"yes\""));
+                return ok();
+            },
+        )
+        .hot_reload_uix(hr_path.view())
+        .open_headless();
+    if let mig_flag = try app_watch.settings.get_string("migrated") {
+        assert(sv_eq(mig_flag.view(), "yes"), "settings_options migrator ran");
+    } else {
+        assert(false, "migrated key missing");
+    }
+    thread::sleep(Duration.from_millis(25));
+    match fs::write_atomic(hr_path.view(), "@ui 1\n<broken".bytes()) {
+        ok() => {},
+        err(_) => { assert(false, "write broken uix failed"); },
+    };
+    discard try app_watch.step_frame(16);
+    assert(app_watch.last_hot_reload_error() != null, "UixFileWatcher error recorded on last_hot_reload_error");
+    assert(app_watch.toasts.visible().len() >= 1, "UixFileWatcher error pushed error toast");
+    try (move app_watch).shutdown();
+    discard fs::remove_file(PathView.new(watched_app_settings.view()));
+    discard fs::remove_file(PathView.new(hr_path.view()));
+
+    // Verify in-memory `SettingsOptions` preserves custom `max_bytes` instead of falling back to default `in_memory`.
+    var mem_opts = seam::SettingsOptions.in_memory(1);
+    mem_opts.max_bytes = 64;
+    var app_mem_opts = try seam::AppBuilder.new("dev.clynx.memopts", "MemOpts")
+        .settings_options(move mem_opts, null)
+        .open_headless();
+    match app_mem_opts.settings.set_string("huge", "012345678901234567890123456789012345678901234567890123456789") {
+        ok() => { assert(false, "expected SettingsOptions.max_bytes limit_exceeded"); },
+        err(e) => { assert(e.kind == .limit_exceeded, "SettingsOptions(path=null) respected custom max_bytes"); },
+    };
+    try (move app_mem_opts).shutdown();
+
+    // 3. Bounded `last_completions` + `last_progress` drop counters + headless `run_with` lifecycle.
+    var app_cap = try seam::AppBuilder.new("dev.clynx.cap", "Cap Test")
+        .backend(.headless)
+        .in_memory_settings()
+        .open_headless();
+
+    let flood_n: usize = 1050;
+    for (var i: usize = 0; i < flood_n; i += 1) {
+        let _id = try app_cap.spawn_task(
+            "quick",
+            "cap",
+            fn(_ctx: &seam::TaskContext): Result<String, seam::SeamError> {
+                return ok(String.from("done"));
+            },
+        );
+        // Drain every 32 spawns to respect DEFAULT_MAX_ACTIVE_TASKS (64), WITHOUT draining `app_cap.take_task_completions()`!
+        if ((i % 32) == 31) {
+            app_cap.tasks.join_all();
+            discard try app_cap.step_frame((i as u64) + 1);
+        }
+    }
+    app_cap.tasks.join_all();
+    discard try app_cap.step_frame(2000);
+    assert(app_cap.dropped_completion_count() >= (flood_n - seam::DEFAULT_MAX_APP_COMPLETIONS) as u64, "dropped_completion_count tracked overflow");
+    let drained_caps = app_cap.take_task_completions();
+    assert(drained_caps.len() == seam::DEFAULT_MAX_APP_COMPLETIONS, "last_completions capped at DEFAULT_MAX_APP_COMPLETIONS");
+
+    // Verify `run_with` executes frames and shuts down cleanly when `on_frame` closes.
+    let frames_seen = AtomicShared.new(Atomic<u32>.new(0));
+    let frames_seen_cb = frames_seen.clone();
+    try (move app_cap).run_with(
+        fn [move frames_seen_cb](app: &mut seam::SeamApp, _now: u64) {
+            let n = frames_seen_cb.get().fetch_add_wrapping_explicit(1, .seq_cst) + 1;
+            if (n >= 2) {
+                app.request_close();
+            }
+        },
+        fn(_app: &mut seam::SeamApp, _ev: &veyl::UiEmittedEvent) {},
+    );
+    assert(frames_seen.get().load_explicit(.seq_cst) == 2, "run_with ran 2 frames and shut down cleanly");
+
+    return ok();
+}
+
+fn main() {
+    test_wave2_app_integration();
+    match test_wave3b_unified_runtime() {
+        ok() => {},
+        err(e) => {
+            discard io::stderr().write_str("WAVE3B_ERR: ");
+            discard io::stderr().write_str(e.message.view());
+            discard io::stderr().write_str("\n");
+            assert(false, "test_wave3b_unified_runtime failed");
+        },
+    };
 }
