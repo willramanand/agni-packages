@@ -97,3 +97,7 @@ Manual (user, from `samples/todo_api`, `clynx run`):
 - [ ] D14 Async handlers on std async http (repo ROADMAP G5.1; no `block_on` stopgap, user 2026-12-11): `async fn`
       actions + filters + ws handlers on the single reworked std server (plain fn = ready future); Context through
       every await; port weft router / host / testkit off the old sync API. Starts after M3 + A.
+- [ ] D15 Native TypeScript + Zod client codegen (`weft::openapi` / `weft::codegen`): emit typed TS interfaces,
+      Zod v4 schemas, and path/method/request/response bindings directly from `OpenApiDoc` / Clynx `@jtyped`
+      reflection (deterministic output, honors `@jtyped::Rename`, `Option<T>`, `int64` safe bounds, `x-*`
+      extensions) so Clynx+TS apps avoid frontend/backend contract drift without Node OpenAPI codegen deps.
