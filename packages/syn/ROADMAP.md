@@ -11,8 +11,8 @@ reviewer effort high for those steps.
     `regular_only` on a FIFO returns `invalid_input` without blocking (1 s watchdog), on a dir `is_a_directory`;
     `final_path` of a file opened through a relative symlink = target's canonical path, equals `fs::canonical` form
     on Windows; `metadata` size/kind match `fs::metadata`; std tests green on windows-x64 + linux-x64
-- [x] S0 (2026-12-08) Package skeleton: `clynx.toml`, `src/lib.cx`, `README.md`, CI `clynx check` for all 6 target profiles (§7)
-  - accept: `clynx check --target {windows,linux,macos}-{x64,arm64}` clean; empty test passes
+- [x] S0 (2026-12-08) Package skeleton: `agni.toml`, `src/lib.agni`, `README.md`, CI `agni check` for all 6 target profiles (§7)
+  - accept: `agni check --target {windows,linux,macos}-{x64,arm64}` clean; empty test passes
 - [x] S1 (2026-12-08) `SecretBytes` on `memory::secure_zero` (§4.4, §4.5)
   - accept: not `Copy` (compile-fail test, E0102/E0205); `$"{s}"` prints `SecretBytes(redacted)`; `meta::fields`
     from another module sees 0 fields; `strip_final_newline` wipes removed bytes; embedded `0x00` survives
@@ -30,7 +30,7 @@ reviewer effort high for those steps.
     value readable; `get` missing → `null`; `remove` missing → `ok(false)`; `CredRead` buffer wiped before `CredFree`
   - accept: run under a service with no logon session (`ERROR_NO_SUCH_LOGON_SESSION`) → `unavailable`, no hang
     — **manual, open**: needs elevation (S4U task / service); mapping unit-tested, live run pending (§14 S4)
-  - [x] follow-up (2026-12-13): moved the replace test (`credman.cx` inline) back to `std::thread::scope`
+  - [x] follow-up (2026-12-13): moved the replace test (`credman.agni` inline) back to `std::thread::scope`
 - [x] S5 (2026-12-08) `DirectorySource` (portable, on SP): leaf grammar, `regular_only` open, `final_path` containment, bounded read (§5.4, §6.5)
   - accept (linux-x64 + windows-x64): exact bytes (embedded NUL, no trailing newline, CRLF kept); `get` missing →
     `null`, `require` → `missing`; > cap → `too_large`; FIFO / dir → `untrusted`, no hang; absolute symlink out of
@@ -39,17 +39,17 @@ reviewer effort high for those steps.
     `..data` / `.x` / `a/b` as lookup names → `invalid_name`; `strip_final_newline` on `"tok\r\n"` → `"tok"`
   - accept (windows-x64): `get("CON")` / `get("nul.txt")` / `get("token.")` → `invalid_name` at once, never block
     (no open of the console / NUL device)
-- [x] S6 (2026-12-13) Windows directory ACL check: dir with inheritance off + explicit read grant vs read denial -> `access_denied` (`tests/directory.cx` `windows_acl`)
+- [x] S6 (2026-12-13) Windows directory ACL check: dir with inheritance off + explicit read grant vs read denial -> `access_denied` (`tests/directory.agni` `windows_acl`)
   - manual, open: virtual `NT SERVICE\<svc>` service run under elevated service install
-- [x] S7 (2026-12-13) Examples + headless start + `std::context` / `std::diag`: `examples/launcher`, `examples/cli`, `examples/server`, `tests/headless.cx` (§3)
+- [x] S7 (2026-12-13) Examples + headless start + `std::context` / `std::diag`: `examples/launcher`, `examples/cli`, `examples/server`, `tests/headless.agni` (§3)
   - accept: `examples/{launcher,cli,server}` build on `windows-x64`/`linux-x64`; `server` `--credentials-dir` with missing required token exits non-zero with one stderr line naming `registration-token` < 1s (`tools/check.py`); manual external VM/kind cluster checks open
-- [x] S8 (2026-12-13) Sign-off v0.1 (`clynx test` windows-x64 + `clynx check` all 6 profiles)
+- [x] S8 (2026-12-13) Sign-off v0.1 (`agni test` windows-x64 + `agni check` all 6 profiles)
 
 - [ ] SP-L POSIX run of std primitives. Linux done 2026-12-08 (WSL, throwaway cruxc + 2 local compiler patches,
   see weft ROADMAP F2). macOS left (F_GETPATH, stat layout): required before M3.
 
 ## M2 — Linux Secret Service
-- [x] S9 (2026-12-13) `libsecret` backend (`src/backend/linux/libsecret.cx`) via `std::dylib` (`libsecret-1.so.0`, `libglib-2.0.so.0`, `libgobject-2.0.so.0`) (§6.4)
+- [x] S9 (2026-12-13) `libsecret` backend (`src/backend/linux/libsecret.agni`) via `std::dylib` (`libsecret-1.so.0`, `libglib-2.0.so.0`, `libgobject-2.0.so.0`) (§6.4)
   - accept: library absent → `unavailable` at `open`; no session bus → `unavailable`; binary-safe via `secret_value_new` / `secret_value_get`; single-call replace via `secret_service_store_sync`; GLib/DBus/GIO error mapping unit-tested
 - [x] S10 (2026-12-13) Interaction policy on Linux: preflighted lock state (`secret_collection_for_alias_sync` + `secret_collection_get_locked` / `secret_item_get_locked`) so `.never` returns `locked` without prompting (`SECRET_SEARCH_NONE`); `.allow` unlocks via `secret_service_unlock_sync` (`canceled` if dismissed)
   - manual, open: live desktop GNOME / KWallet container run with `dbus-monitor` + `gnome-keyring-daemon --unlock`
@@ -68,4 +68,4 @@ reviewer effort high for those steps.
   - accept: two processes racing first start → both end with the same key; crash mid-create → next start sees
     no key or a complete key; `must_exist` + missing key → `missing`, never regenerates
 - [ ] S16 Key enumeration (`Store.keys()`), if a caller needs account pickers
-- [x] S17 std S-P7 (`SecretBytes`/`SecretString` in `std::memory::secret`) → Syn re-exports both in `src/lib.cx`
+- [x] S17 std S-P7 (`SecretBytes`/`SecretString` in `std::memory::secret`) → Syn re-exports both in `src/lib.agni`

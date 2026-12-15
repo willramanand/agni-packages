@@ -1,15 +1,15 @@
 """Generate and verify Rhift C/COM bindings via `crux bind-c`.
 
 Targets:
-  - D3D12 + DXGI (COM, windows-x64): bindings/d3d12/src/d3d12.cx (+ .bind-c.toml)
+  - D3D12 + DXGI (COM, windows-x64): bindings/d3d12/src/d3d12.agni (+ .bind-c.toml)
     DXGI is bound in the same COM module so DXGI_FORMAT / LUID / IUnknown share
     nominal type identity with D3D12 interfaces.
-  - Vulkan Windows (windows-x64, Win32 surface): bindings/vulkan/src/win32.cx (+ .bind-c.toml)
-  - Vulkan Linux (linux-x64, xcb surface): bindings/vulkan/src/linux.cx (+ .bind-c.toml)
+  - Vulkan Windows (windows-x64, Win32 surface): bindings/vulkan/src/win32.agni (+ .bind-c.toml)
+  - Vulkan Linux (linux-x64, xcb surface): bindings/vulkan/src/linux.agni (+ .bind-c.toml)
 
 Modes:
   --generate       Generate bindings for the current OS and update bindings/bindings.lock.json.
-  --check          Regenerate into an isolated scratch dir, assert byte-identical .cx outputs
+  --check          Regenerate into an isolated scratch dir, assert byte-identical .agni outputs
                    and manifest items/inputs, verify lockfile hashes, clang layout parity, and
                    D-C360/D-C362/D-C363 COM safety invariants.
   --verify-layout  Fast gate check: verify all lockfile hashes, check 100% struct/union layout
@@ -50,11 +50,11 @@ VULKAN_SDK_ROOT_LINUX = Path(
 
 TRACKED_LOCK_FILES = (
     "bindings/com-overlay.toml",
-    "bindings/d3d12/src/d3d12.cx",
+    "bindings/d3d12/src/d3d12.agni",
     "bindings/d3d12/src/d3d12.bind-c.toml",
-    "bindings/vulkan/src/win32.cx",
+    "bindings/vulkan/src/win32.agni",
     "bindings/vulkan/src/win32.bind-c.toml",
-    "bindings/vulkan/src/linux.cx",
+    "bindings/vulkan/src/linux.agni",
     "bindings/vulkan/src/linux.bind-c.toml",
 )
 
@@ -683,8 +683,8 @@ def verify_layout_parity(cruxc: Path, cx_path: Path, module: str, target: str, w
     app = work / f"layout-{module}-{target}"
     shutil.rmtree(app, ignore_errors=True)
     app.mkdir(parents=True)
-    shutil.copyfile(cx_path, app / f"{module}.cx")
-    (app / "main.cx").write_text(
+    shutil.copyfile(cx_path, app / f"{module}.agni")
+    (app / "main.agni").write_text(
         f"module layout_check;\nimport {module};\nfn main(): i32 {{ return 0; }}\n",
         encoding="utf-8",
     )
@@ -694,7 +694,7 @@ def verify_layout_parity(cruxc: Path, cx_path: Path, module: str, target: str, w
         [
             str(cruxc),
             "check",
-            str(app / "main.cx"),
+            str(app / "main.agni"),
             "--target",
             target,
             "--emit-layout",
@@ -833,9 +833,9 @@ def main() -> int:
         cleanup = True
 
     try:
-        d3d12_cx = BINDINGS / "d3d12" / "src" / "d3d12.cx"
-        vk_win_cx = BINDINGS / "vulkan" / "src" / "win32.cx"
-        vk_lin_cx = BINDINGS / "vulkan" / "src" / "linux.cx"
+        d3d12_cx = BINDINGS / "d3d12" / "src" / "d3d12.agni"
+        vk_win_cx = BINDINGS / "vulkan" / "src" / "win32.agni"
+        vk_lin_cx = BINDINGS / "vulkan" / "src" / "linux.agni"
 
         if args.generate:
             if WINDOWS:
@@ -872,11 +872,11 @@ def main() -> int:
                 raise SystemExit(f"lock verification failed: {err}") from err
             regen = work / "regen"
             if WINDOWS:
-                r_d3d = regen / "d3d12.cx"
-                r_vk = regen / "win32.cx"
+                r_d3d = regen / "d3d12.agni"
+                r_vk = regen / "win32.agni"
                 gen_d3d12(crux, work, r_d3d)
                 gen_vulkan_win32(crux, work, r_vk)
-                for label, checked_in, fresh in (("d3d12.cx", d3d12_cx, r_d3d), ("win32.cx", vk_win_cx, r_vk)):
+                for label, checked_in, fresh in (("d3d12.agni", d3d12_cx, r_d3d), ("win32.agni", vk_win_cx, r_vk)):
                     if checked_in.read_bytes() != fresh.read_bytes():
                         raise SystemExit(f"regen NOT byte-identical for {label}")
                     print(f"[regen] {label} byte-identical")
@@ -891,11 +891,11 @@ def main() -> int:
                 verify_layout_parity(cruxc, d3d12_cx, "d3d12", "windows-x64", work)
                 verify_layout_parity(cruxc, vk_win_cx, "win32", "windows-x64", work)
             else:
-                r_vk = regen / "linux.cx"
+                r_vk = regen / "linux.agni"
                 gen_vulkan_linux(crux, work, r_vk)
                 if vk_lin_cx.read_bytes() != r_vk.read_bytes():
-                    raise SystemExit("regen NOT byte-identical for linux.cx")
-                print("[regen] linux.cx byte-identical")
+                    raise SystemExit("regen NOT byte-identical for linux.agni")
+                print("[regen] linux.agni byte-identical")
                 if vk_lin_cx.with_suffix(".bind-c.toml").read_bytes() != r_vk.with_suffix(".bind-c.toml").read_bytes():
                     raise SystemExit("regen manifest mismatch for linux.bind-c.toml")
                 print("[regen] linux.bind-c.toml byte-identical")

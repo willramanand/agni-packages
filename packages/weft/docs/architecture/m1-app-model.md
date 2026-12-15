@@ -7,18 +7,18 @@ Scope: `packages/weft` — `weft::di` (D2), `weft::config` (D3), `weft::host` (D
 
 ## 1. Module Layout & Integration Overview
 
-M1 adds three modules under `packages/weft/src/` and re-exports public types through `packages/weft/src/lib.cx` without breaking standalone `weft::App` usage:
+M1 adds three modules under `packages/weft/src/` and re-exports public types through `packages/weft/src/lib.agni` without breaking standalone `weft::App` usage:
 
 | Module | File | Responsibility |
 | --- | --- | --- |
-| `weft::di` | `packages/weft/src/di.cx` | Service lifetimes (`singleton`, `scoped`, `transient`), `ServiceCollection`, `ServiceProvider`, `ServiceScope`, `@weft::Inject`, startup graph validation |
-| `weft::config` | `packages/weft/src/config.cx` | Layered `ConfigBuilder` (TOML, JSON/JSONC, env `APP__`, CLI `--k=v`, programmatic overrides), deep merge, `@weft::Section` typed binding + validation, secret redaction |
-| `weft::host` | `packages/weft/src/host.cx` | `HostBuilder`, `Host`, D7 eager validation & bind-before-listen pipeline, `on_start`/`on_stop` lifecycle hooks, `host.run(&ctx)`, `host.run_until_signal()` |
-| `weft::router` | `packages/weft/src/router.cx` | Additive `ConfigErrorKind` variants; `RequestContext` DI scope helpers (`service<T>`, `try_service<T>`, `shared_service<T>`, `create_service<T>`) |
-| `weft::controller` | `packages/weft/src/controller.cx` | Shared `bind_input` / `decode_and_validate_json` / route helpers reused by `Host` for DI-wired singleton and per-request scoped controllers |
-| `weft::lib` | `packages/weft/src/lib.cx` | Facade `pub import` re-exports (`Host`, `HostBuilder`, `ServiceCollection`, `ServiceProvider`, `ServiceScope`, `Lifetime`, `Inject`, `ConfigBuilder`, `ConfigSnapshot`, `ConfigBind`, `Options`, `Section`, `Key`, `Secret`, `DenyUnknown`, ...) |
+| `weft::di` | `packages/weft/src/di.agni` | Service lifetimes (`singleton`, `scoped`, `transient`), `ServiceCollection`, `ServiceProvider`, `ServiceScope`, `@weft::Inject`, startup graph validation |
+| `weft::config` | `packages/weft/src/config.agni` | Layered `ConfigBuilder` (TOML, JSON/JSONC, env `APP__`, CLI `--k=v`, programmatic overrides), deep merge, `@weft::Section` typed binding + validation, secret redaction |
+| `weft::host` | `packages/weft/src/host.agni` | `HostBuilder`, `Host`, D7 eager validation & bind-before-listen pipeline, `on_start`/`on_stop` lifecycle hooks, `host.run(&ctx)`, `host.run_until_signal()` |
+| `weft::router` | `packages/weft/src/router.agni` | Additive `ConfigErrorKind` variants; `RequestContext` DI scope helpers (`service<T>`, `try_service<T>`, `shared_service<T>`, `create_service<T>`) |
+| `weft::controller` | `packages/weft/src/controller.agni` | Shared `bind_input` / `decode_and_validate_json` / route helpers reused by `Host` for DI-wired singleton and per-request scoped controllers |
+| `weft::lib` | `packages/weft/src/lib.agni` | Facade `pub import` re-exports (`Host`, `HostBuilder`, `ServiceCollection`, `ServiceProvider`, `ServiceScope`, `Lifetime`, `Inject`, `ConfigBuilder`, `ConfigSnapshot`, `ConfigBind`, `Options`, `Section`, `Key`, `Secret`, `DenyUnknown`, ...) |
 
-### 1.1 Additive `ConfigErrorKind` Variants (`router.cx`)
+### 1.1 Additive `ConfigErrorKind` Variants (`router.agni`)
 
 Existing variants (`invalid_route`, `duplicate_path_param`, `multiple_body_binders`, `unknown_path_param`, `missing_path_binding`, `policy_violation`) stay unchanged. M1 appends:
 
@@ -44,7 +44,7 @@ Plain `weft::App` retains all existing constructors, routing, middleware, polici
 
 ### 2.1 Core Types & Lifetimes
 
-```clynx
+```agni
 pub enum Lifetime: u8 impl fmt::Describe {
     singleton = 0,
     scoped,
@@ -58,9 +58,9 @@ pub enum Lifetime: u8 impl fmt::Describe {
 | `ServiceProvider` | `impl unsafe Share, unsafe Transfer` (wraps `AtomicShared<ProviderInner>`) | Immutable validated root container holding eagerly constructed singletons and scoped/transient factories |
 | `ServiceScope` | Single-request handle (`ref struct` or request-local struct inside `RequestContext`) | Holds root `ServiceProvider` clone + lazily created per-request scoped service slots; dropped at end of request |
 
-### 2.2 Ownership & Non-`Copy` Storage Model in Clynx
+### 2.2 Ownership & Non-`Copy` Storage Model in Agni
 
-Clynx has no `Clone` interface and structs containing `String`, `ArrayList`, `Mutex`, or sockets are non-`Copy`. DI solves sharing cleanly with `std::sync::AtomicShared<T>`:
+Agni has no `Clone` interface and structs containing `String`, `ArrayList`, `Mutex`, or sockets are non-`Copy`. DI solves sharing cleanly with `std::sync::AtomicShared<T>`:
 
 1. **Canonical Singleton & Scoped Entries (`T`)**:
    - `add_singleton<T: Share + Transfer>(...)` and `add_scoped<T>(...)` store resolved instances inside `AtomicShared<T>`.
@@ -75,7 +75,7 @@ Clynx has no `Clone` interface and structs containing `String`, `ArrayList`, `Mu
 
 ### 2.3 Annotations, `InjectField`, & Auto-Wiring (`@weft::Inject`)
 
-```clynx
+```agni
 /// Marks a struct field to be auto-wired by `weft::di`.
 @meta::annotation("field")
 pub struct Inject {}
@@ -188,7 +188,7 @@ Executed in five deterministic passes before any socket is bound:
 
 TOML (`std::encoding::toml::Value`) and JSON (`std::json::Value`) normalize into a unified `ConfigValue` tree:
 
-```clynx
+```agni
 pub enum ConfigValue {
     null_val,
     bool_val { pub value: bool },
@@ -242,7 +242,7 @@ Lowest to highest priority:
 
 ### 3.3 Typed Binding Annotations & `ConfigBind`
 
-```clynx
+```agni
 /// Binds a config struct from a named configuration section (`"server"`, `"db.primary"`, `""` for root).
 @meta::annotation("struct")
 pub ref struct Section { pub name: StringView; }
@@ -268,7 +268,7 @@ pub struct DenyUnknown {}
 
 **`ConfigBind` Interface (auto-derived default for any `meta::Record`)**:
 
-```clynx
+```agni
 pub interface ConfigBind {
     fn default_config(): Self {
         return default_config_record<Self>();
@@ -310,7 +310,7 @@ Built-in `impl ConfigBind` covers:
 
 ### 4.1 `HostBuilder` & `Host` API
 
-```clynx
+```agni
 pub type StartHookFn = own Fn(&ServiceProvider, &Context): Result<void, ConfigError>;
 pub type StopHookFn  = own Fn(&ServiceProvider, &Context): void;
 
@@ -400,12 +400,12 @@ pub struct LifecycleHook {
 - Creates local `let src = CancelSource.new(); let ctx = src.context();`.
 - Installs OS signal listener via `let sig_guard = std::os::signal::cancel_on(&[Signal.interrupt, Signal.terminate], src.canceller());` (falling back or reporting `host_lifecycle` `ConfigError` on watcher creation error).
 - Calls `let run_res = self.run(&ctx);`.
-- **Crucial lifetime invariant** (`std/os/signal.cx` L390): `SignalCancel` joins its watcher thread inside `drop fn SignalCancel`. Because `sig_guard` lives in `run_until_signal()`'s stack frame *outside* `on_stop` hooks and `run()`, `sig_guard` is never dropped inside a hook of its own scope, preventing deadlock.
+- **Crucial lifetime invariant** (`std/os/signal.agni` L390): `SignalCancel` joins its watcher thread inside `drop fn SignalCancel`. Because `sig_guard` lives in `run_until_signal()`'s stack frame *outside* `on_stop` hooks and `run()`, `sig_guard` is never dropped inside a hook of its own scope, preventing deadlock.
 
 **Windows Service Compatibility (`std::os::windows::service`):**
 `Host.run(&ctx)` accepts any `&Context`, matching `run_service_or_console` directly with zero Windows-specific dependencies in `weft`:
 
-```clynx
+```agni
 let exit_code = windows::service::run_service_or_console("MyApiSvc", is_console, fn(svc_ctx: &Context): i32 {
     match host.run(svc_ctx) {
         ok() => return 0,
@@ -416,21 +416,21 @@ let exit_code = windows::service::run_service_or_console("MyApiSvc", is_console,
 
 ---
 
-## 5. Clynx Language Constraints Check
+## 5. Agni Language Constraints Check
 
-Every design element above has been audited against Clynx compiler semantics in `C:\repos\cairn\stdlib\std\...` and `tests\test_compiler.py`:
+Every design element above has been audited against Agni compiler semantics in `C:\repos\cairn\stdlib\std\...` and `tests\test_compiler.py`:
 
-| # | Mechanism Used | Clynx Constraint | Design Solution & Verification |
+| # | Mechanism Used | Agni Constraint | Design Solution & Verification |
 | --- | --- | --- | --- |
 | 1 | `@Inject` field reflection over mixed types | `const for` over fields must satisfy trait bounds when calling trait methods (`InjectField`) | `InjectField` trait bounds (`const for <F: InjectField>(f in meta::fields<T>())`) + explicit `f.has<Inject>()` / `f.has<InjectOptional>()` and `static_assert(!meta::has_hidden<T>(), ...)`; `Option<T: InjectField>` builds `Option` safely with zero UB type punning. |
 | 2 | Partial initialization rollback in `build_injected<T>` | Returning early from `Uninit<T>` mid-`const for` leaves uninitialized fields unless tracked; calling `assume_init` on half-filled `Uninit<T>` is UB | Track bitmask `FieldMask` indexed by `f.index()`. On dependency lookup error, loop `const for <G: InjectField>(g in meta::fields<T>())` dropping initialized offsets (`let _ = gp.read();`) before returning `err(...)`. |
 | 3 | Non-`Copy` singletons & services | Stdlib has **no `Clone` trait**; `String`, pools, and sockets are linear/movable, not `Copy` | Store singletons/scoped entries as `AtomicShared<T>`, auto-register `AtomicShared<T>` handle alias (`clone()`), and expose borrowed `ctx.service<T>(): &T from self` (`RequestContext`). |
 | 4 | Borrowing `&T` from `ServiceScope` | `ctx.service<T>(self: &Self): &T from self` borrows from `ServiceScope`; appending to `ArrayList<T>` directly would invalidate prior `&T` pointers on reallocation | Heap-box each scoped instance (`AtomicShared<T>` / `ExtBoxPtr`) inside `ServiceScope`; `ArrayList` only stores boxed handles/pointers, so heap addresses of `T` remain pinned until `RequestContext` drops. |
-| 5 | Middleware & hook closures | Clynx has no owned trait objects; thread-shared callbacks must be `own Fn(...)` constructed from `+ Share + Transfer` closures | Every stored hook (`StartHookFn`, `StopHookFn`, DI factories) takes generic `F: Fn(...) + Share + Transfer` at call site and boxes via `new fn [move f](...)` once. `ServiceReg` and `RequestContext` (`ref struct`) stay local/borrowed (`from self`). |
+| 5 | Middleware & hook closures | Agni has no owned trait objects; thread-shared callbacks must be `own Fn(...)` constructed from `+ Share + Transfer` closures | Every stored hook (`StartHookFn`, `StopHookFn`, DI factories) takes generic `F: Fn(...) + Share + Transfer` at call site and boxes via `new fn [move f](...)` once. `ServiceReg` and `RequestContext` (`ref struct`) stay local/borrowed (`from self`). |
 | 6 | Annotation struct kinds | String-carrying annotations require `ref struct` (`StringView`); marker annotations use empty `struct` (`@Inject` without `{}`) | `@Section { name }`, `@Key { name }`, `@DefaultStr { value }` are `pub ref struct`; `@Inject`, `@InjectOptional`, `@Secret`, `@DenyUnknown`, `@Required` are zero-field `pub struct`. |
 | 7 | `ConfigBind` generic derivation | `@weft::Section` structs contain nested user structs + std primitives + `Duration` + `Option<T>` + `ArrayList<T>` | `ConfigBind` trait defines default methods delegating to `default_config_record<Self>()` and `bind_config_record<Self>(val, path)` using `const for <F: ConfigBind>(f in meta::fields<T>())`. User structs add a 1-line `MyCfg impl ConfigBind;` (identical to `controller::Bindable`). |
 | 8 | Host middleware ordering | `Host` needs per-request `ServiceScope` active during user-added global middlewares & Stage 1 policies | Maintain `di_middleware: MiddlewareFn?` (or prepend slot inside `App` via `pub(weft)` helper `app.prepend_middleware(...)` / `Host` middleware list ordering) so `ServiceScope` wraps user middlewares too. |
-| 9 | Signal watcher drop rule | Dropping `std::os::signal::SignalCancel` joins its watcher thread (`signal.cx` L390 — never drop inside own hook) | `SignalCancel` lives in `Host.run_until_signal()` stack frame outside `run()` and `on_stop` hooks; dropped cleanly after `run()` completes. |
+| 9 | Signal watcher drop rule | Dropping `std::os::signal::SignalCancel` joins its watcher thread (`signal.agni` L390 — never drop inside own hook) | `SignalCancel` lives in `Host.run_until_signal()` stack frame outside `run()` and `on_stop` hooks; dropped cleanly after `run()` completes. |
 
 ---
 
@@ -477,4 +477,4 @@ Implementation (Phase B) will add deterministic unit, integration, and compile-f
   - Cancelling `Context` triggers graceful drain up to `drain_timeout`, completes an active slow request before shutting down, then runs reverse `on_stop` hooks.
   - Standalone `Host.run_until_signal()` build check across all 6 target triples (`windows-x64`, `windows-arm64`, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64`).
 - **6-Target CI Gate**:
-  - `python tools/check.py --clynx C:\repos\cairn\build\crux.exe` exits `0` (`[weft] PASS`).
+  - `python tools/check.py --agni C:\repos\cairn\build\crux.exe` exits `0` (`[weft] PASS`).

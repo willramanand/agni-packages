@@ -1,10 +1,10 @@
 # s3
 
-Pure-Clynx S3, Cloudflare R2, and MinIO object storage client with AWS Signature Version 4 (`AWS4-HMAC-SHA256`), presigned URLs, multipart uploads, exponential-backoff retries, `std::context` cancellation, and `std::diag` instrumentation.
+Pure-Agni S3, Cloudflare R2, and MinIO object storage client with AWS Signature Version 4 (`AWS4-HMAC-SHA256`), presigned URLs, multipart uploads, exponential-backoff retries, `std::context` cancellation, and `std::diag` instrumentation.
 
 ## Installation
 
-Add `s3` to your `clynx.toml`:
+Add `s3` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -15,14 +15,14 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-s3 = { path = "../clynx-packages/packages/s3" }
+s3 = { path = "../agni-packages/packages/s3" }
 ```
 
 ## Quick Start
 
 ### AWS S3, Cloudflare R2, and MinIO
 
-```clynx
+```agni
 module main;
 
 import std::string::String;
@@ -60,13 +60,13 @@ fn main() fails s3::S3Error {
 
 Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL` / `S3_ENDPOINT_URL`, and `S3_FORCE_PATH_STYLE`:
 
-```clynx
+```agni
 let client = try s3::S3Client.from_env();
 ```
 
 ### Byte Ranges, Metadata, Listing, and Batch Delete
 
-```clynx
+```agni
 // Upload with custom x-amz-meta-* metadata and conditional If-None-Match
 let put_opts = s3::PutObjectOptions.new()
     .with_content_type("application/json")
@@ -95,7 +95,7 @@ discard move deleted;
 
 ### Multipart Uploads & Presigned URLs
 
-```clynx
+```agni
 // Automatic chunked multipart upload (aborts automatically if any part fails)
 let res = try client.put_multipart(
     "assets",

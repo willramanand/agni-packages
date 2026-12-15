@@ -14,15 +14,15 @@ Open follow-ups: ROADMAP "M3 follow-ups", "A2 follow-ups" (+ std rows G0.6, G2.6
 
 Key paths:
 - Designs: `docs/architecture/weft.md` (M0), `m2-mvc-ergonomics.md`, `m3-platform.md` (§8 impl notes)
-- Gate: `python tools/check.py --clynx C:/repos/cairn/build-release/clynx` (tests run unless `--no-test`)
-- Sample: `samples/todo_api` (`clynx run` / `clynx test` there)
+- Gate: `python tools/check.py --agni C:/repos/cairn/build-release/agni` (tests run unless `--no-test`)
+- Sample: `samples/todo_api` (`agni run` / `agni test` there)
 - cairn std http: `C:/repos/cairn/stdlib/std/http/`; cairn main: never touch, worktrees only.
 
 Gotchas:
-- `clynx check --test` does not compile `tests/*.cx`; `clynx test` does.
+- `agni check --test` does not compile `tests/*.agni`; `agni test` does.
 - Known runner timing flakes (pass alone): ws_cancel, ws_tls_h2, https_hardening, m3_ops hung-check, h1_shards.
-- `clynx test` fail-fast, alphabetical: a flake stops later tests/*.cx rebuilding -> stale exes.
-- No std-path override in clynx (stdlib baked in at build): test against a cairn branch with that worktree's
-  own `build-release/clynx.exe` + `CRUX_INTERNAL_VENDOR_ROOT=C:/repos/cairn/build-release/vendor-stage`.
+- `agni test` fail-fast, alphabetical: a flake stops later tests/*.agni rebuilding -> stale exes.
+- No std-path override in agni (stdlib baked in at build): test against a cairn branch with that worktree's
+  own `build-release/agni.exe` + `CRUX_INTERNAL_VENDOR_ROOT=C:/repos/cairn/build-release/vendor-stage`.
 
-Decisions: name `weft`, annotations `@weft::X`, manifest `clynx.toml`. New designs additive.
+Decisions: name `weft`, annotations `@weft::X`, manifest `agni.toml`. New designs additive.

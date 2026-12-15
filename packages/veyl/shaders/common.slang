@@ -1,4 +1,4 @@
-// Shared Slang structs, SDFs, and analytic shadow helpers matching src/render/backend.cx.
+// Shared Slang structs, SDFs, and analytic shadow helpers matching src/render/backend.agni.
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 #pragma once

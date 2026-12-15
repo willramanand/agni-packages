@@ -1,12 +1,12 @@
 # tally
 
-OpenTelemetry (OTLP/HTTP JSON) and Prometheus (`0.0.4`) exporter for `std::diag` metrics and distributed tracing in Clynx.
+OpenTelemetry (OTLP/HTTP JSON) and Prometheus (`0.0.4`) exporter for `std::diag` metrics and distributed tracing in Agni.
 
 `tally` implements `std::diag::MetricListener` and `std::diag::TraceListener` to capture counters, gauges, histograms, and spans with zero global thread-local state, bounded cardinality/buffer limits, and RAII listener lifecycles (`CollectorGuard` / `Telemetry`).
 
 ## Installation
 
-Add `tally` to your `clynx.toml`:
+Add `tally` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -17,14 +17,14 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-tally = { path = "../clynx-packages/packages/tally" }
+tally = { path = "../agni-packages/packages/tally" }
 ```
 
 ## Quick Start
 
 ### Zero-Friction Setup (`tally::Builder`)
 
-```clynx
+```agni
 module main;
 
 import std::diag::metric::Meter;
@@ -70,7 +70,7 @@ fn main() fails tally::TallyError {
 
 ### Prometheus Scrape Endpoint (`PrometheusExporter`)
 
-```clynx
+```agni
 module main;
 
 import std::context::Context;
@@ -102,7 +102,7 @@ fn main() {
 
 ### Standalone OTLP/HTTP JSON Exporter (`OtlpExporter`)
 
-```clynx
+```agni
 module main;
 
 import std::time::duration::Duration;

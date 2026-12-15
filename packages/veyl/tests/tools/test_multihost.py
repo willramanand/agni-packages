@@ -47,7 +47,7 @@ class MultiHostGateTest(unittest.TestCase):
         cls._env = _vcvars64_env()
 
         # 1. Build real Veyl engine objects once with C entry shim calling veyl_host_entry()
-        shim = cls._work / "veyl_host_shim.cx"
+        shim = cls._work / "veyl_host_shim.agni"
         shim.write_text(
             "module veyl_host_shim;\n\n"
             "import abi::runtime::veyl_get_api;\n\n"
@@ -85,7 +85,7 @@ class MultiHostGateTest(unittest.TestCase):
 
         # 3. Generate real validated demo_counter.uib using BundleWriter
         cls._uib_path = cls._work / "demo_counter.uib"
-        uib_emit = cls._work / "emit_uib.cx"
+        uib_emit = cls._work / "emit_uib.agni"
         uib_str = str(cls._uib_path).replace("\\", "/")
         uib_emit.write_text(
             "module emit_uib;\n\n"
@@ -236,7 +236,7 @@ class MultiHostGateTest(unittest.TestCase):
         real_meta.write_text(json.dumps(meta_obj), encoding="utf-8")
 
         # 3. Emit C11, C++17, Crux veneers matching real demo_counter.uib hash
-        for lang, ext in (("c", "demo_counter.veyl.h"), ("cpp", "demo_counter.veyl.hpp"), ("crux", "demo_counter.cx")):
+        for lang, ext in (("c", "demo_counter.veyl.h"), ("cpp", "demo_counter.veyl.hpp"), ("crux", "demo_counter.agni")):
             r = subprocess.run(
                 [PYTHON, str(GEN_PY), "--meta", str(real_meta), "--lang", lang, "--out", str(cls._gen_dir / ext)],
                 capture_output=True,
@@ -255,7 +255,7 @@ class MultiHostGateTest(unittest.TestCase):
             [
                 CRUXC,
                 "check",
-                str(REPO_ROOT / "src" / "abi" / "runtime.cx"),
+                str(REPO_ROOT / "src" / "abi" / "runtime.agni"),
                 "--module-root",
                 str(REPO_ROOT / "src"),
                 "--cache-root",
@@ -368,11 +368,11 @@ class MultiHostGateTest(unittest.TestCase):
         host_obj_dir = self._work / "crux_host_obj"
         host_mod_dir.mkdir(exist_ok=True)
         host_obj_dir.mkdir(exist_ok=True)
-        shutil.copyfile(REPO_ROOT / "bindings" / "crux" / "veyl.cx", host_mod_dir / "veyl.cx")
-        shutil.copyfile(self._gen_dir / "demo_counter.cx", host_mod_dir / "demo_counter.cx")
+        shutil.copyfile(REPO_ROOT / "bindings" / "crux" / "veyl.agni", host_mod_dir / "veyl.agni")
+        shutil.copyfile(self._gen_dir / "demo_counter.agni", host_mod_dir / "demo_counter.agni")
 
         uib_str = str(self._uib_path).replace("\\", "/")
-        host_cx = host_mod_dir / "crux_host_entry.cx"
+        host_cx = host_mod_dir / "crux_host_entry.agni"
         host_cx.write_text(
             "module crux_host_entry;\n\n"
             "import demo_counter::Counter;\n"
@@ -420,7 +420,7 @@ class MultiHostGateTest(unittest.TestCase):
             encoding="utf-8",
         )
         # Emit object for external Crux host (also needs a dummy main in source for cruxc build, stripped via cgu-only link, or omit main? cruxc build requires fn main; emit cgu objs!)
-        host_with_main = host_mod_dir / "crux_host_bin.cx"
+        host_with_main = host_mod_dir / "crux_host_bin.agni"
         host_with_main.write_text(
             "module crux_host_bin;\n\n"
             "import crux_host_entry::veyl_host_entry;\n\n"

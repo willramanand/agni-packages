@@ -1,6 +1,6 @@
 # warp
 
-Typed SQL toolkit, micro-ORM, dialect-aware query builder, transactions, migrations, and telemetry for Clynx.
+Typed SQL toolkit, micro-ORM, dialect-aware query builder, transactions, migrations, and telemetry for Agni.
 
 ## Capabilities
 
@@ -12,7 +12,7 @@ Typed SQL toolkit, micro-ORM, dialect-aware query builder, transactions, migrati
 
 ## Quickstart
 
-Add `warp` and a SQL driver (such as `sql_sqlite`) to `clynx.toml`:
+Add `warp` and a SQL driver (such as `sql_sqlite`) to `agni.toml`:
 
 ```toml
 [dependencies]
@@ -24,7 +24,7 @@ sql_sqlite = { path = "../sql-sqlite" }
 
 ### Model & `Repo<T>`
 
-```cx
+```agni
 import sql_sqlite;
 import std::sql::error::SqlError;
 import std::string::String;
@@ -68,7 +68,7 @@ fn demo() fails SqlError {
 
 Field names resolve against either the struct field name or its `@Column` override; unknown fields are caught at `.to_sql(...)` / execution time.
 
-```cx
+```agni
 import std::sql::conn::Connection;
 import std::sql::error::SqlError;
 import warp;
@@ -110,7 +110,7 @@ fn query_and_mutate(conn: &mut Connection) fails SqlError {
 
 ### Transactions (`with_tx`)
 
-```cx
+```agni
 import std::sql::conn::Connection;
 import std::sql::conn::Tx;
 import std::sql::error::SqlError;
@@ -135,7 +135,7 @@ Use `warp::with_tx_iso(conn, .serializable, ...)` or `warp::with_tx_opts(conn, &
 
 ### Schema Migrations (`Migrator`)
 
-```cx
+```agni
 import std::sql::conn::Connection;
 import std::sql::error::SqlError;
 import warp;
@@ -180,7 +180,7 @@ fn run_migrations(conn: &mut Connection) fails SqlError {
 
 ### Tracing & Metrics (`WarpTelemetry` & `Traced<E>`)
 
-```cx
+```agni
 import std::sql::conn::Connection;
 import std::sql::error::SqlError;
 import warp;

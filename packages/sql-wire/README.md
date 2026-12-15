@@ -1,12 +1,12 @@
 # sql-wire
 
-Pure-Clynx wire-protocol SQL drivers for **PostgreSQL**, **MySQL**, and **Microsoft SQL Server (TDS)** — supporting both synchronous (`std::sql::conn::Connection` / `Pool`) and asynchronous (`AsyncPgConn`, `AsyncMySqlConn`, `AsyncTdsConn`) execution with TLS, authentication, and URL-based routing.
+Pure-Agni wire-protocol SQL drivers for **PostgreSQL**, **MySQL**, and **Microsoft SQL Server (TDS)** — supporting both synchronous (`std::sql::conn::Connection` / `Pool`) and asynchronous (`AsyncPgConn`, `AsyncMySqlConn`, `AsyncTdsConn`) execution with TLS, authentication, and URL-based routing.
 
 Use `sql-wire` when connecting to network SQL servers without installing native client libraries (`libpq`, `libmysqlclient`, or ODBC drivers).
 
 ## Installation
 
-Add `sql-wire` to your `clynx.toml`:
+Add `sql-wire` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -17,16 +17,16 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-sql-wire = { path = "../clynx-packages/packages/sql-wire" }
+sql-wire = { path = "../agni-packages/packages/sql-wire" }
 ```
 
-Import as `sql_wire` in Clynx source files.
+Import as `sql_wire` in Agni source files.
 
 ## Quick Start
 
 ### Connect by URL (PostgreSQL, MySQL, SQL Server)
 
-```clynx
+```agni
 module main;
 
 import sql_wire;
@@ -51,7 +51,7 @@ fn connect_examples() fails SqlError {
 
 ### Parse & Validate Driver Configs
 
-```clynx
+```agni
 module main;
 
 import sql_wire;

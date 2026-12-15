@@ -1,12 +1,12 @@
 # smtp
 
-Cancellable pure-Clynx SMTP/SMTPS client (RFC 5321, RFC 3207 `STARTTLS`, RFC 4954 `AUTH`, RFC 6152 `8BITMIME`, RFC 6531 `SMTPUTF8`, RFC 1870 `SIZE`) and RFC 5322 / MIME message builder with attachments and inline assets.
+Cancellable pure-Agni SMTP/SMTPS client (RFC 5321, RFC 3207 `STARTTLS`, RFC 4954 `AUTH`, RFC 6152 `8BITMIME`, RFC 6531 `SMTPUTF8`, RFC 1870 `SIZE`) and RFC 5322 / MIME message builder with attachments and inline assets.
 
 Use `smtp` for sending transactional emails, alerts, or MIME messages with full `Context` cancellation, TLS enforcement, and structured `SmtpError` diagnostics.
 
 ## Installation
 
-Add `smtp` to your `clynx.toml`:
+Add `smtp` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -17,14 +17,14 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-smtp = { path = "../clynx-packages/packages/smtp" }
+smtp = { path = "../agni-packages/packages/smtp" }
 ```
 
 ## Quick Start
 
 ### Build a MIME Message & Send via `smtp::send`
 
-```clynx
+```agni
 module main;
 
 import smtp;
@@ -53,7 +53,7 @@ fn send_welcome(ctx: &Context) fails smtp::SmtpError {
 
 ### Reuse a Persistent Session (`SmtpClient`)
 
-```clynx
+```agni
 import smtp;
 import std::context::Context;
 

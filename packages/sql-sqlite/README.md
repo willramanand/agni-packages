@@ -1,12 +1,12 @@
 # sql-sqlite
 
-Embedded SQLite 3.54.1 database driver for Clynx, implementing the `std::sql` connection, statement, cursor, transaction, and pooling contracts with a vendored SQLite build.
+Embedded SQLite 3.54.1 database driver for Agni, implementing the `std::sql` connection, statement, cursor, transaction, and pooling contracts with a vendored SQLite build.
 
 Use `sql-sqlite` for local/embedded persistence, single-binary apps, edge/desktop storage, or fast in-memory SQL test databases.
 
 ## Installation
 
-Add `sql-sqlite` to your `clynx.toml`:
+Add `sql-sqlite` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -17,16 +17,16 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-sql-sqlite = { path = "../clynx-packages/packages/sql-sqlite" }
+sql-sqlite = { path = "../agni-packages/packages/sql-sqlite" }
 ```
 
-Import as `sql_sqlite` in Clynx source files.
+Import as `sql_sqlite` in Agni source files.
 
 ## Quick Start
 
 ### Direct `SqliteConn` (in-memory or file)
 
-```clynx
+```agni
 module main;
 
 import sql_sqlite;
@@ -65,7 +65,7 @@ fn run() fails SqlError {
 
 ### `std::sql::Connection` & Connection Pool with WAL
 
-```clynx
+```agni
 import sql_sqlite;
 import std::sql::error::SqlError;
 import std::sql::pool::PoolConfig;

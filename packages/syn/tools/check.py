@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Syn CI gate (ROADMAP S0 + S1).
 
-1. `clynx check --target T` (with and without `--test`) for all six target profiles.
-2. Compile-fail fixtures `tests/reject/*.cx`: each must fail with exactly the code named on
+1. `agni check --target T` (with and without `--test`) for all six target profiles.
+2. Compile-fail fixtures `tests/reject/*.agni`: each must fail with exactly the code named on
    line 1 (`// expect-error: E####`). A control program using the same plan must compile, so a
    broken plan cannot pass as "rejected".
-3. `clynx test` (host target) unless `--no-test`.
+3. `agni test` (host target) unless `--no-test`.
 
-Usage: python tools/check.py [--clynx PATH] [--no-test]
-  clynx: --clynx, else $CLYNX, else `clynx` on PATH. clynxc is taken from the same directory.
+Usage: python tools/check.py [--agni PATH] [--no-test]
+  agni: --agni, else $AGNI, else `agni` on PATH. agnic is taken from the same directory.
 """
 import argparse
 import os
@@ -51,7 +51,7 @@ def plan(syn_root: Path, fixture_dir: Path) -> str:
         'version = "0.1.0"',
         f'root = "{toml_escape(str(fixture_dir.resolve()))}"',
         'source_root = "."',
-        'entry = "main.cx"',
+        'entry = "main.agni"',
         'dependencies = { syn = "syn" }',
         "",
         "[[packages]]",
@@ -60,30 +60,30 @@ def plan(syn_root: Path, fixture_dir: Path) -> str:
         'version = "0.1.0"',
         f'root = "{toml_escape(str(syn_root.resolve()))}"',
         'source_root = "src"',
-        'entry = "src/lib.cx"',
+        'entry = "src/lib.agni"',
         "",
     ])
 
 
-def check_source(clynxc: str, syn_root: Path, text: str) -> tuple[int, str]:
+def check_source(agnic: str, syn_root: Path, text: str) -> tuple[int, str]:
     with tempfile.TemporaryDirectory(prefix="syn-reject-") as td:
         tdp = Path(td)
-        (tdp / "main.cx").write_text(text, encoding="utf-8")
+        (tdp / "main.agni").write_text(text, encoding="utf-8")
         (tdp / "plan.toml").write_text(plan(syn_root, tdp), encoding="utf-8")
         proc = subprocess.run(
-            [clynxc, "check", "--color=never", "--source-plan", str(tdp / "plan.toml"), str(tdp / "main.cx")],
+            [agnic, "check", "--color=never", "--source-plan", str(tdp / "plan.toml"), str(tdp / "main.agni")],
             capture_output=True, text=True)
         return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
 
 
-def run_reject(clynxc: str, syn_root: Path, fx: Path) -> tuple[bool, str]:
+def run_reject(agnic: str, syn_root: Path, fx: Path) -> tuple[bool, str]:
     text = fx.read_text(encoding="utf-8")
     first = text.splitlines()[0].strip() if text else ""
     m = EXPECT_RE.match(first)
     if not m:
         return False, f"{fx.name}: missing '// expect-error: E####' on line 1"
     want = m.group(1)
-    code, out = check_source(clynxc, syn_root, text)
+    code, out = check_source(agnic, syn_root, text)
     got = set(DIAG_ERR_RE.findall(out))
     if code == 0:
         return False, f"{fx.name}: compiled, expected {want}"
@@ -94,21 +94,21 @@ def run_reject(clynxc: str, syn_root: Path, fx: Path) -> tuple[bool, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--clynx", default=os.environ.get("CLYNX") or shutil.which("clynx"))
+    ap.add_argument("--agni", default=os.environ.get("AGNI") or shutil.which("agni"))
     ap.add_argument("--no-test", action="store_true")
     args = ap.parse_args()
-    if not args.clynx:
-        print("clynx not found: pass --clynx or set CLYNX", file=sys.stderr)
+    if not args.agni:
+        print("agni not found: pass --agni or set AGNI", file=sys.stderr)
         return 2
-    clynx = str(Path(args.clynx).resolve())
-    exe = ".exe" if clynx.lower().endswith(".exe") else ""
-    clynxc = str(Path(clynx).with_name("clynxc" + exe))
+    agni = str(Path(args.agni).resolve())
+    exe = ".exe" if agni.lower().endswith(".exe") else ""
+    agnic = str(Path(agni).with_name("agnic" + exe))
     syn_root = Path(__file__).resolve().parent.parent
     failed = 0
 
     for t in TARGETS:
         for extra in ([], ["--test"]):
-            p = subprocess.run([clynx, "check", "--target", t, "--color=never", *extra], cwd=syn_root,
+            p = subprocess.run([agni, "check", "--target", t, "--color=never", *extra], cwd=syn_root,
                                capture_output=True, text=True)
             ok = p.returncode == 0
             failed += 0 if ok else 1
@@ -116,30 +116,30 @@ def main() -> int:
             if not ok:
                 print(p.stdout + p.stderr)
 
-    fixtures = sorted((syn_root / "tests" / "reject").glob("*.cx"))
+    fixtures = sorted((syn_root / "tests" / "reject").glob("*.agni"))
     if fixtures:
-        code, out = check_source(clynxc, syn_root, CONTROL)
+        code, out = check_source(agnic, syn_root, CONTROL)
         if code != 0:
             print(f"[reject] FAIL control program does not compile:\n{out}")
             failed += 1
         else:
             print("[reject] ok   control compiles")
     with ThreadPoolExecutor(max_workers=max(1, min(len(fixtures), os.cpu_count() or 4))) as pool:
-        results = list(pool.map(lambda fx: run_reject(clynxc, syn_root, fx), fixtures))
+        results = list(pool.map(lambda fx: run_reject(agnic, syn_root, fx), fixtures))
     for ok, msg in results:
         failed += 0 if ok else 1
         print(f"[reject] {'ok  ' if ok else 'FAIL'} {msg}")
 
     if not args.no_test:
-        p = subprocess.run([clynx, "test", "--color=never"], cwd=syn_root)
+        p = subprocess.run([agni, "test", "--color=never"], cwd=syn_root)
         ok = p.returncode == 0
         failed += 0 if ok else 1
-        print(f"[test]   {'ok  ' if ok else 'FAIL'} clynx test")
+        print(f"[test]   {'ok  ' if ok else 'FAIL'} agni test")
 
     for ex in ("launcher", "cli", "server"):
         ex_dir = syn_root / "examples" / ex
         for t in ("windows-x64", "linux-x64"):
-            p = subprocess.run([clynx, "check", "--target", t, "--color=never"], cwd=ex_dir,
+            p = subprocess.run([agni, "check", "--target", t, "--color=never"], cwd=ex_dir,
                                capture_output=True, text=True)
             ok = p.returncode == 0
             failed += 0 if ok else 1
@@ -150,7 +150,7 @@ def main() -> int:
     if not args.no_test:
         for ex in ("launcher", "cli"):
             ex_dir = syn_root / "examples" / ex
-            p = subprocess.run([clynx, "run", "--color=never"], cwd=ex_dir, capture_output=True, text=True)
+            p = subprocess.run([agni, "run", "--color=never"], cwd=ex_dir, capture_output=True, text=True)
             ok = p.returncode == 0
             failed += 0 if ok else 1
             print(f"[example-run] {'ok  ' if ok else 'FAIL'} examples/{ex}")
@@ -158,13 +158,13 @@ def main() -> int:
                 print(p.stdout + p.stderr)
 
         srv_dir = syn_root / "examples" / "server"
-        bp = subprocess.run([clynx, "build", "--color=never"], cwd=srv_dir, capture_output=True, text=True)
+        bp = subprocess.run([agni, "build", "--color=never"], cwd=srv_dir, capture_output=True, text=True)
         if bp.returncode != 0:
             failed += 1
             print(f"[example-build] FAIL examples/server\n{bp.stdout}{bp.stderr}")
         else:
             exe_name = "syn_server_example" + (".exe" if os.name == "nt" else "")
-            srv_exe = srv_dir / ".clynx" / "build" / "dev" / exe_name
+            srv_exe = srv_dir / ".agni" / "build" / "dev" / exe_name
             with tempfile.TemporaryDirectory(prefix="syn-srv-") as td:
                 tdp = Path(td)
                 p_miss = subprocess.run(

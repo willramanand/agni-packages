@@ -1,8 +1,8 @@
 # veyl
 
-Independent native desktop and embedded UI engine + language-agnostic UI framework written in **Clynx** and rendered on GPU via **Rhift** (Direct3D 12 + Vulkan 1.3).
+Independent native desktop and embedded UI engine + language-agnostic UI framework written in **Agni** and rendered on GPU via **Rhift** (Direct3D 12 + Vulkan 1.3).
 
-Use `veyl` to build hardware-accelerated desktop applications, embedded engine UIs (`EmbeddedHost<B>`), or multi-language UI hosts (C11, C++17, Clynx, C#) authored in declarative `.uix` markup with compile-time reactivity, Flexbox/Grid layout, native text shaping, and OS accessibility (Windows UIA & Linux AT-SPI2).
+Use `veyl` to build hardware-accelerated desktop applications, embedded engine UIs (`EmbeddedHost<B>`), or multi-language UI hosts (C11, C++17, Agni, C#) authored in declarative `.uix` markup with compile-time reactivity, Flexbox/Grid layout, native text shaping, and OS accessibility (Windows UIA & Linux AT-SPI2).
 
 ## Architecture Overview
 
@@ -11,7 +11,7 @@ Use `veyl` to build hardware-accelerated desktop applications, embedded engine U
 
 ## Installation
 
-Add `veyl` (and `rhift` when opening a GPU host directly) to your `clynx.toml`:
+Add `veyl` (and `rhift` when opening a GPU host directly) to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -23,15 +23,15 @@ Or reference local checkouts:
 
 ```toml
 [dependencies]
-veyl = { path = "../clynx-packages/packages/veyl" }
-rhift = { path = "../clynx-packages/packages/rhift" }
+veyl = { path = "../agni-packages/packages/veyl" }
+rhift = { path = "../agni-packages/packages/rhift" }
 ```
 
 ## Quick Start
 
 ### Compile & Mount a `.uix` Component in a Native Window (Windows D3D12)
 
-```clynx
+```agni
 module main;
 
 import rhift::DebugLevel;
@@ -99,13 +99,13 @@ fn run_window(): i32 {
 ### Build & Verify
 
 ```powershell
-# Run the Clynx test suite (Windows Debug & Release)
+# Run the Agni test suite (Windows Debug & Release)
 pwsh -File tools/check.ps1
 pwsh -File tools/check.ps1 -Release
 
 # Run the live interactive design-system showcase
-clynx build --offline --release --manifest-path tools/veyl-showcase/clynx.toml
-.\tools\veyl-showcase\.clynx\build\release\veyl_showcase.exe
+agni build --offline --release --manifest-path tools/veyl-showcase/agni.toml
+.\tools\veyl-showcase\.agni\build\release\veyl_showcase.exe
 # Flags: --mode <lumen-light|lumen-dark|ember|material-light|fluent-dark|...>, --vulkan, --warp, --smoke
 
 # Linux (WSL / XCB + Wayland + Vulkan 1.3 + AT-SPI2)

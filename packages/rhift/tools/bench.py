@@ -577,15 +577,15 @@ fn main(): i32 {
 def write_pkg(pkg_dir: Path, name: str, main_src: str) -> Path:
     src_dir = pkg_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
-    manifest = pkg_dir / "clynx.toml"
+    manifest = pkg_dir / "agni.toml"
     manifest.write_text(
-        f'[package]\nname = "{name}"\nversion = "0.1.0"\nentry = "src/main.cx"\n\n'
+        f'[package]\nname = "{name}"\nversion = "0.1.0"\nentry = "src/main.agni"\n\n'
         f'[dependencies]\n'
         f'rhift = {{ path = "{toml_path(REPO_ROOT)}", version = "0.1.0" }}\n'
         f'rhift_shaders = {{ path = "{toml_path(REPO_ROOT / "shaders")}", version = "0.1.0" }}\n',
         encoding="utf-8",
     )
-    (src_dir / "main.cx").write_text(main_src, encoding="utf-8")
+    (src_dir / "main.agni").write_text(main_src, encoding="utf-8")
     return manifest
 
 
@@ -602,7 +602,7 @@ def run_build(crux_bin: Path, manifest: Path) -> tuple[float, Path]:
         sys.stderr.write(f"[bench] build failed for {manifest}:\n{proc.stdout}\n{proc.stderr}\n")
         raise RuntimeError(f"crux build failed ({proc.returncode})")
     exe_name = manifest.parent.name + (".exe" if platform.system() == "Windows" else "")
-    exe = manifest.parent / ".clynx" / "build" / "release" / exe_name
+    exe = manifest.parent / ".agni" / "build" / "release" / exe_name
     if not exe.is_file():
         raise RuntimeError(f"expected output binary missing: {exe}")
     return elapsed, exe
@@ -696,21 +696,21 @@ def run_s3_bench(crux_bin: Path) -> dict[str, object]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Rhift CPU recording & S3 monomorphization benchmarks")
-    ap.add_argument("--clynx", "--crux", dest="clynx", type=Path, default=default_crux_bin(), help="Path to clynx CLI binary")
+    ap.add_argument("--agni", "--crux", dest="agni", type=Path, default=default_crux_bin(), help="Path to agni CLI binary")
     ap.add_argument("--skip-cpu", action="store_true", help="Skip CPU draw microbenchmark")
     ap.add_argument("--skip-s3", action="store_true", help="Skip S3 compile-time/binary-size benchmark")
     ap.add_argument("--json", type=Path, default=None, help="Optional JSON output file")
     args = ap.parse_args()
 
-    if not args.clynx.is_file():
-        sys.stderr.write(f"[bench] crux binary not found: {args.clynx}\n")
+    if not args.agni.is_file():
+        sys.stderr.write(f"[bench] crux binary not found: {args.agni}\n")
         return 1
 
     out: dict[str, object] = {"platform": platform.system().lower()}
     if not args.skip_cpu:
-        out["cpu_recording"] = run_cpu_bench(args.clynx)
+        out["cpu_recording"] = run_cpu_bench(args.agni)
     if not args.skip_s3:
-        out["s3_monomorphization"] = run_s3_bench(args.clynx)
+        out["s3_monomorphization"] = run_s3_bench(args.agni)
     if args.json:
         args.json.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     return 0

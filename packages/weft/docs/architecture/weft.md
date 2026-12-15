@@ -23,31 +23,31 @@ Test: stays in std if any framework needs it and there's one correct way (RFC be
 | File | Why |
 |---|---|
 | types, message, parser | core protocol |
-| cookie | RFC 6265; `message.cx` needs it (`Request.cookies`, `Response.set_cookie`) |
+| cookie | RFC 6265; `message.agni` needs it (`Request.cookies`, `Response.set_cookie`) |
 | events | transport telemetry; h2 is generic over the event hook |
 | multipart | streaming RFC 7578 parser, primitive |
 | compress | content-coding negotiation, primitive |
 | client, h2, qpack | protocol |
 | h3 | stays; decoupled from `App` (see 3.2) |
-| **new `server.cx`** | transport half of `router.cx` (3.1) |
-| **new `conditional.cx`** | ETag / If-None-Match / Range / 206 / 416 evaluation + safe path resolution, lifted from `static_files.cx` (3.3) |
+| **new `server.agni`** | transport half of `router.agni` (3.1) |
+| **new `conditional.agni`** | ETag / If-None-Match / Range / 206 / 416 evaluation + safe path resolution, lifted from `static_files.agni` (3.3) |
 | `mime_for_path` | primitive; moves from static_files to `types` or its own module, same name |
 
 ### Moves to weft
 | From std | To weft | Contents |
 |---|---|---|
-| `router.cx` sections b–f (~1.7k lines) | `weft::router` | `App`, `RouteTemplate`, `RouteMeta`, `Next`, `MiddlewareFn`, `PipelineStage`, `PipelineOutcome`, `ConfigError(Kind)`, `RequestContext` (framework fields), `BodyStream` re-export |
-| `controller.cx` | `weft::controller` | annotations, binding, `IntoResponse`, `Json`/`Created`/`NoContent`/`HttpProblem`, `ControllerGroup`, `register*` |
-| `middleware.cx` | `weft::middleware` | `CorsConfig`, `apply_cors`, `SecurityHeadersConfig`, `apply_security_headers` (opinionated defaults: CSP, HSTS) |
-| `static_files.cx` minus primitives | `weft::static_files` | `StaticConfig` (SPA fallback, `/assets/` immutable, `/api/` exclude), `StaticDir`, `StaticAssets` |
+| `router.agni` sections b–f (~1.7k lines) | `weft::router` | `App`, `RouteTemplate`, `RouteMeta`, `Next`, `MiddlewareFn`, `PipelineStage`, `PipelineOutcome`, `ConfigError(Kind)`, `RequestContext` (framework fields), `BodyStream` re-export |
+| `controller.agni` | `weft::controller` | annotations, binding, `IntoResponse`, `Json`/`Created`/`NoContent`/`HttpProblem`, `ControllerGroup`, `register*` |
+| `middleware.agni` | `weft::middleware` | `CorsConfig`, `apply_cors`, `SecurityHeadersConfig`, `apply_security_headers` (opinionated defaults: CSP, HSTS) |
+| `static_files.agni` minus primitives | `weft::static_files` | `StaticConfig` (SPA fallback, `/assets/` immutable, `/api/` exclude), `StaticDir`, `StaticAssets` |
 | `App.serve*` / `try_serve*` / `serve_tls*` / `serve_tls_reloadable` / `serve_listener` | same methods on `weft::App` | thin delegation to `std::http::server` |
 | h3 `serve(app, …)` / `serve_with_drain` / `serve_endpoint*` taking `AtomicShared<App>` | `weft::h3::serve*` | same signatures, wrap std h3 handler API |
 
-Facade: `weft` lib root (`src/lib.cx`) re-exports moved names the way `std/http.cx` did (`weft::App`, `weft::RequestContext`, `weft::CorsConfig`, …). `std/http.cx` drops those lines and keeps the rest.
+Facade: `weft` lib root (`src/lib.agni`) re-exports moved names the way `std/http.agni` did (`weft::App`, `weft::RequestContext`, `weft::CorsConfig`, …). `std/http.agni` drops those lines and keeps the rest.
 
 Migration for users:
 ```
-// before                                   // after (clynx.toml: weft = { path = ".../packages/weft" })
+// before                                   // after (agni.toml: weft = { path = ".../packages/weft" })
 import std::http::App;                      import weft::App;
 import std::http::controller;               import weft::controller;
 import std::http::middleware::CorsConfig;   import weft::middleware::CorsConfig;
@@ -57,9 +57,9 @@ Annotations change root too: `@controller::Get{..}` keeps its form, with `contro
 
 ## 3. Std-side refactors (behaviour-preserving, needed so std stays complete)
 
-### 3.1 `std::http::server` (from router.cx section a, ~2.4k lines)
+### 3.1 `std::http::server` (from router.agni section a, ~2.4k lines)
 Today the transport calls `App.dispatch_ctx(&mut RequestContext)`, and `RequestContext` holds the lazy body reader. Split:
-- `Exchange`: transport half of `RequestContext`: `req`, lazy `HttpReader` body (`read_body`, `body_stream`, `BodyStream`), 100-continue writer, `max_body_bytes`, raw read/write adapters (router.cx 620-691, 758-935).
+- `Exchange`: transport half of `RequestContext`: `req`, lazy `HttpReader` body (`read_body`, `body_stream`, `BodyStream`), 100-continue writer, `max_body_bytes`, raw read/write adapters (router.agni 620-691, 758-935).
 - `Server { limits: ServerLimits, handler, on_event }`. Handler = `own Fn(&mut Exchange): Response + Share + Transfer`.
 - Stay in std: `ShutdownToken`, `ReloadableTls`, `error_response_for_http`, h1 shards + monitor, worker pool, accept loop, TLS/ALPN, h2 glue, slowloris / deadline guards. Same behaviour and limits.
 - `serve_accept_loop` no longer calls `validate_routes`; `weft::App.serve*` validates before handing over (same order as today: validate → bind → accept).
@@ -74,22 +74,22 @@ h3 server takes the h2-style handler: `F: Fn(Request): Response + Share + Transf
 ETag generation, conditional / Range evaluation and traversal-safe path join → `std::http::conditional` (pub). `weft::static_files` calls them. Byte-identical responses.
 
 ### 3.4 `pub(std)` items weft needs
-- `types.cx` `is_valid_header_name` / `is_valid_header_value` → `pub` (useful to any framework).
+- `types.agni` `is_valid_header_name` / `is_valid_header_value` → `pub` (useful to any framework).
 - `eq_ascii_icase`, `eq_sv` → weft keeps private copies (trivial, wrong home for public std API).
-- `cookie.cx` `parse_cookie_pair_bounds` stays `pub(std)` (only `message.cx` uses it).
+- `cookie.agni` `parse_cookie_pair_bounds` stays `pub(std)` (only `message.agni` uses it).
 
 ## 4. Tests, benches, docs
 
 - Inline router/controller/middleware/static tests in `tests/test_compiler.py` (controller_ergonomics, std_http_and_controller, controller_auto_register, validate_and_controller_groups, middleware_and_extensions, static_spa_and_compress, embed_dir_basic_and_static_assets, http_concurrent_shutdown_wildcard_stream, cookies, server_events_and_json_logger, sql_prepared_cursor_pool_savepoint, os_windows_service_api, …): each program moves to `packages/weft/tests/` as an integration test (`fn main(): i32`) with only its imports changed. Assertions identical.
-- `tests/std_os/http/*.cx` (18): transport ones (h1_shards, slowloris, tls_slowloris, stream_pending, h3_*, https_hardening) are **duplicated**. The cairn copy is rewritten against `std::http::server` to keep std's transport covered; the weft copy is unchanged apart from imports, to prove `App` behaves the same. Framework ones (path_routing, middleware_ext, static_spa_compress, streaming_multipart, cookies' App parts) move.
+- `tests/std_os/http/*.agni` (18): transport ones (h1_shards, slowloris, tls_slowloris, stream_pending, h3_*, https_hardening) are **duplicated**. The cairn copy is rewritten against `std::http::server` to keep std's transport covered; the weft copy is unchanged apart from imports, to prove `App` behaves the same. Framework ones (path_routing, middleware_ext, static_spa_compress, streaming_multipart, cookies' App parts) move.
 - Regression proof: run the full old suite on cairn `main` → record pass list → after the move, every test passes in its new home. Counts must match.
-- `benchmarks/http/crux/server.cx` → `packages/weft/benchmarks/http/`; std gets a raw-`Server` bench, so App overhead vs raw transport becomes measurable.
+- `benchmarks/http/crux/server.agni` → `packages/weft/benchmarks/http/`; std gets a raw-`Server` bench, so App overhead vs raw transport becomes measurable.
 - `docs/std-index.md` regenerated (`scripts/gen_std_index.py`). `http-design-review.md` / `http-perf.md`: framework sections copied to `packages/weft/docs/`, cairn keeps transport parts + pointer.
 
 ## 5. Rollout order (each step builds + tests green alone)
 
-1. **cairn**: add `server.cx`, `conditional.cx`, h3 handler API. `router.cx` keeps `App` but runs on `std::http::server` internally. Full http suite green. No public change.
-2. **weft**: package skeleton (`clynx.toml`, `src/lib.cx`), copy router b–f, controller, middleware, static_files, h3 wrappers. Port tests + bench. Green against step-1 cairn.
+1. **cairn**: add `server.agni`, `conditional.agni`, h3 handler API. `router.agni` keeps `App` but runs on `std::http::server` internally. Full http suite green. No public change.
+2. **weft**: package skeleton (`agni.toml`, `src/lib.agni`), copy router b–f, controller, middleware, static_files, h3 wrappers. Port tests + bench. Green against step-1 cairn.
 3. **cairn**: delete moved code + facade lines; move or duplicate tests; regen std-index; docs. Green.
 4. Repoint anything outside cairn that used `std::http::App` (none found besides benchmarks).
 
@@ -97,7 +97,7 @@ cairn work happens on a branch in a worktree (cairn `main` is ahead 58 + has loc
 
 ## 6. New weft designs (additive)
 
-Shaped by Clynx facts: no macros, no owned trait objects (`own Fn` closures for dynamic storage), comptime `meta::methods/fields` + user annotations, `AtomicShared` for shared state, no hidden allocation, panic = abort, `fails`/`try` errors.
+Shaped by Agni facts: no macros, no owned trait objects (`own Fn` closures for dynamic storage), comptime `meta::methods/fields` + user annotations, `AtomicShared` for shared state, no hidden allocation, panic = abort, `fails`/`try` errors.
 
 | # | Design | .NET / Spring analog | Shape |
 |---|---|---|---|
@@ -119,20 +119,20 @@ Shaped by Clynx facts: no macros, no owned trait objects (`own Fn` closures for 
 ## 7. File map (weft)
 ```
 packages/weft/
-  clynx.toml  clynx.lock  README.md  ROADMAP.md  STATE.md
-  src/lib.cx              facade (same names as old std::http facade for moved items)
-  src/router.cx  controller.cx  middleware.cx  static_files.cx  h3.cx   (moved)
-  src/host.cx  di.cx  config.cx  filter.cx  ...                         (new, D1+)
-  tests/*.cx              ported integration tests
+  agni.toml  agni.lock  README.md  ROADMAP.md  STATE.md
+  src/lib.agni              facade (same names as old std::http facade for moved items)
+  src/router.agni  controller.agni  middleware.agni  static_files.agni  h3.agni   (moved)
+  src/host.agni  di.agni  config.agni  filter.agni  ...                         (new, D1+)
+  tests/*.agni              ported integration tests
   benchmarks/http/
   docs/architecture/weft.md
 ```
 
 ## 8. Verification
 - Step gates: build + touched tests.
-- Extraction done when: old-suite pass list == new pass list (cairn + weft combined); bench within noise of the pre-move baseline (same machine, A/B); `clynx check` clean on cairn stdlib + weft; std-index check green.
+- Extraction done when: old-suite pass list == new pass list (cairn + weft combined); bench within noise of the pre-move baseline (same machine, A/B); `agni check` clean on cairn stdlib + weft; std-index check green.
 - New designs: one test per feature, plus a sample app (`packages/weft/samples/todo_api`) that uses D1–D9 end to end.
 
 ## 9. Open questions
 - Package / annotation root name: `weft` (`@weft::Inject`). Assumed.
-- Manifest: `clynx.toml` (new name) for weft; rhift/veyl still on `crux.toml` + stale lock format 3 issue (separate fix).
+- Manifest: `agni.toml` (new name) for weft; rhift/veyl still on `crux.toml` + stale lock format 3 issue (separate fix).

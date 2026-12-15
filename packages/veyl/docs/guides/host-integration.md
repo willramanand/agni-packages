@@ -8,7 +8,7 @@ Veyl supports two host integration models:
 
 ## 1. Crux-Native Desktop Host (`SceneHost` + Platform Host)
 
-Add `veyl` and `rhift` in `clynx.toml` (see [examples/samples/hello_crux/](../../examples/samples/hello_crux/README.md)):
+Add `veyl` and `rhift` in `agni.toml` (see [examples/samples/hello_crux/](../../examples/samples/hello_crux/README.md)):
 
 ```toml
 [dependencies]
@@ -23,13 +23,13 @@ rhift = { path = "../../../../rhift", version = "0.1.0" }
 
 ### Loading Single-File vs Multi-File `.uix`
 - **Single-file at runtime / hot reload:**
-  ```crux
+  ```agni
   discard host.scene.compile_and_mount_uix(src.view());
   // Later on edit:
   let rep = host.scene.hot_reload_uix(updated_src.view());
   ```
 - **Multi-file `.uib` / `compile_uix_project`:**
-  ```crux
+  ```agni
   let po = compile_uix_project(sources.as_slice());
   // Load and mount by @component name (note: topological order places root last):
   if let bun = Bundle.load(po.uib.as_slice()) {
@@ -47,7 +47,7 @@ rhift = { path = "../../../../rhift", version = "0.1.0" }
 
 ## 2. C11 / C++17 / C# Host ABI (`veyl_get_api`)
 
-> **Packaging note:** Non-Clynx host tests compile and link against the ABI object files directly (`tests/tools/test_multihost.py`); the C ABI surface (`include/veyl/veyl.h`, `include/veyl/veyl_framework.h`) and veneers are already stable.
+> **Packaging note:** Non-Agni host tests compile and link against the ABI object files directly (`tests/tools/test_multihost.py`); the C ABI surface (`include/veyl/veyl.h`, `include/veyl/veyl_framework.h`) and veneers are already stable.
 
 ### Bootstrap Flow
 1. Build your `.uib` and `.meta.json` with `veyl build`:

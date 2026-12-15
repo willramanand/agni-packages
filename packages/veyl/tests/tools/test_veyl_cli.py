@@ -92,7 +92,7 @@ class VeylCliTest(unittest.TestCase):
             [
                 CRUXC,
                 "build",
-                str(REPO_ROOT / "tools" / "veyl-cli" / "main.cx"),
+                str(REPO_ROOT / "tools" / "veyl-cli" / "main.agni"),
                 "--module-root",
                 str(REPO_ROOT / "src"),
                 "--cache-root",
@@ -173,7 +173,7 @@ class VeylCliTest(unittest.TestCase):
             # Generate veneers via native CLI bindgen & verify compile checks
             c_hdr = tdir / "demo_counter.h"
             cpp_hdr = tdir / "demo_counter.hpp"
-            cx_ven = tdir / "demo_counter.cx"
+            cx_ven = tdir / "demo_counter.agni"
             for lang, out_p in [("c", c_hdr), ("cpp", cpp_hdr), ("crux", cx_ven)]:
                 bg = subprocess.run(
                     [str(self.veyl_exe), "bindgen", "--meta", str(meta), "--lang", lang, "--out", str(out_p)],
@@ -214,7 +214,7 @@ class VeylCliTest(unittest.TestCase):
             )
             self.assertEqual(cxx.returncode, 0, cxx.stderr)
 
-            (tdir / "veyl.cx").write_text((REPO_ROOT / "bindings" / "crux" / "veyl.cx").read_text(encoding="utf-8"), encoding="utf-8")
+            (tdir / "veyl.agni").write_text((REPO_ROOT / "bindings" / "crux" / "veyl.agni").read_text(encoding="utf-8"), encoding="utf-8")
             cx_chk = subprocess.run(
                 [CRUXC, "check", str(cx_ven), "--module-root", str(tdir), "--cache-root", str(tdir / ".cache")],
                 capture_output=True,

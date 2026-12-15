@@ -1,6 +1,6 @@
 # jobs
 
-Scoped worker-pool and structured parallel job execution for Clynx.
+Scoped worker-pool and structured parallel job execution for Agni.
 
 `jobs::scope` and `Pool.scope` guarantee that every job spawned inside a scope finishes before the scope returns, enabling safe borrowing of outer stack data under compiler-checked scope rules. Waiting threads (`Handle.join` or scope exit) cooperatively execute queued jobs while waiting, preventing deadlocks even with nested scopes or zero-worker pools.
 
@@ -8,7 +8,7 @@ Use `jobs` for short CPU-bound parallel fan-out (graphics command recording, lay
 
 ## Installation
 
-Add `jobs` to your `clynx.toml`:
+Add `jobs` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -19,12 +19,12 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-jobs = { path = "../clynx-packages/packages/jobs" }
+jobs = { path = "../agni-packages/packages/jobs" }
 ```
 
 ## Quick Start
 
-```clynx
+```agni
 module main;
 
 import jobs;

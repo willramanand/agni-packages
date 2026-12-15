@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="docs/assets/clynx-logo.png" alt="Clynx logo" width="128">
+  <img src="docs/assets/agni-logo.png" alt="Agni logo" width="128">
 </p>
 
-# Clynx Packages
+# Agni Packages
 
-First-party libraries and frameworks for the **Clynx** programming language (`clynx` / `clynxc`), licensed under MIT and published via the sparse Clynx package registry at [`https://pkg.willram.dev`](https://pkg.willram.dev).
+First-party libraries and frameworks for the **Agni** programming language (`agni` / `agnic`), licensed under MIT and published via the sparse Agni package registry at [`https://pkg.agnilang.org`](https://pkg.agnilang.org).
 
 ## Packages
 
@@ -19,7 +19,7 @@ First-party libraries and frameworks for the **Clynx** programming language (`cl
 | **veyl** | [`packages/veyl/README.md`](packages/veyl/README.md) | Native desktop and embedded UI engine (UIX declarative compiler, flexbox/grid layout, accessibility tree, text shaping, Rhift GPU renderer). |
 | **validate** | [`packages/validate/README.md`](packages/validate/README.md) | Declarative `@validate::*` field/struct validation annotations and RFC 7807 Problem Details JSON formatting. |
 | **sql-sqlite** | [`packages/sql-sqlite/README.md`](packages/sql-sqlite/README.md) | Embedded SQLite database driver implementing the `std::sql` connection/driver contract. |
-| **sql-wire** | [`packages/sql-wire/README.md`](packages/sql-wire/README.md) | Pure-Clynx wire-protocol SQL drivers for PostgreSQL, MySQL, and Microsoft SQL Server (sync & async). |
+| **sql-wire** | [`packages/sql-wire/README.md`](packages/sql-wire/README.md) | Pure-Agni wire-protocol SQL drivers for PostgreSQL, MySQL, and Microsoft SQL Server (sync & async). |
 | **sql-odbc** | [`packages/sql-odbc/README.md`](packages/sql-odbc/README.md) | ODBC SQL driver bridge implementing `std::sql`. |
 | **sql-table** | [`packages/sql-table/README.md`](packages/sql-table/README.md) | Tabular SQL result helpers and shared table types. |
 | **jobs** | [`packages/jobs/README.md`](packages/jobs/README.md) | Cooperative worker pool and job scheduling utilities (shared by `rhift` and apps). |
@@ -29,7 +29,7 @@ First-party libraries and frameworks for the **Clynx** programming language (`cl
 | **smtp** | [`packages/smtp/README.md`](packages/smtp/README.md) | SMTP client (`STARTTLS`, `AUTH`) and RFC 5322 / MIME message builder. |
 | **tally** | [`packages/tally/README.md`](packages/tally/README.md) | OpenTelemetry (OTLP/HTTP JSON) and Prometheus (`0.0.4`) telemetry exporters for `std::diag` metrics and tracing spans. |
 | **spool** | [`packages/spool/README.md`](packages/spool/README.md) | Durable background job queue, retries with exponential backoff, cron schedules, stale-lease recovery, and dead-letter queue over `warp` / `std::sql`. |
-| **redis** | [`packages/redis/README.md`](packages/redis/README.md) | Pure-Clynx RESP2/RESP3 Redis client with TLS, typed commands, pipelining, transactions, Pub/Sub, and bounded connection pooling. |
+| **redis** | [`packages/redis/README.md`](packages/redis/README.md) | Pure-Agni RESP2/RESP3 Redis client with TLS, typed commands, pipelining, transactions, Pub/Sub, and bounded connection pooling. |
 | **s3** | [`packages/s3/README.md`](packages/s3/README.md) | AWS SigV4 S3 / Cloudflare R2 / MinIO object storage client (bucket & object ops, multipart uploads, presigned URLs, retries). |
 | **cord** | [`packages/cord/README.md`](packages/cord/README.md) | CLI framework (subcommands, `@meta` typed arg parsing, auto-help, bash/zsh/fish/PowerShell completions) and `std::term` TUI widgets. |
 | **yaml** | [`packages/yaml/README.md`](packages/yaml/README.md) | YAML 1.2 Core Schema parser, emitter, DOM `Value`, multi-document streams, anchors/aliases, and `@serial::*` typed `decode<T>`/`encode<T>`. |
@@ -38,22 +38,22 @@ First-party libraries and frameworks for the **Clynx** programming language (`cl
 
 ## Quickstart
 
-Add any published package from [`https://pkg.willram.dev`](https://pkg.willram.dev) with `clynx`:
+Add any published package from [`https://pkg.agnilang.org`](https://pkg.agnilang.org) with `agni`:
 
 ~~~text
-clynx new my-app
+agni new my-app
 cd my-app
-clynx add weft@^0.1
-clynx check
-clynx test
-clynx build
+agni add weft@^0.1
+agni check
+agni test
+agni build
 ~~~
 
-Or reference a local checkout from this monorepo in `clynx.toml`:
+Or reference a local checkout from this monorepo in `agni.toml`:
 
 ~~~toml
 [dependencies]
-syn = { path = "../clynx-packages/packages/syn" }
+syn = { path = "../agni-packages/packages/syn" }
 ~~~
 
 Sibling path dependencies across `packages/` (for example `weft` -> `knot`, `loom`, `warp` -> `sql-sqlite`, `veyl` -> `rhift`) keep the monorepo layout self-contained for local development.

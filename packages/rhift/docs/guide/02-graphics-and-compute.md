@@ -3,26 +3,26 @@
 This guide explains how to record rendering and compute passes, configure descriptors and bind groups, and define vertex formats safely at compile time.
 
 Follow along with the runnable code:
-- Graphics: [`samples/tutorials/tests/01_hello_triangle.cx`](../../samples/tutorials/tests/01_hello_triangle.cx)
-- Compute: [`samples/tutorials/tests/02_compute_buffer.cx`](../../samples/tutorials/tests/02_compute_buffer.cx)
-- 3D Vertex Layouts: [`samples/vortex_demo/src/main.cx`](../../samples/vortex_demo/src/main.cx)
+- Graphics: [`samples/tutorials/tests/01_hello_triangle.agni`](../../samples/tutorials/tests/01_hello_triangle.agni)
+- Compute: [`samples/tutorials/tests/02_compute_buffer.agni`](../../samples/tutorials/tests/02_compute_buffer.agni)
+- 3D Vertex Layouts: [`samples/vortex_demo/src/main.agni`](../../samples/vortex_demo/src/main.agni)
 
 ---
 
-## 1. Graphics Rendering Basics (`01_hello_triangle.cx`)
+## 1. Graphics Rendering Basics (`01_hello_triangle.agni`)
 
 ### Render Targets, Views, and Row-Pitch Alignment
 
 When creating an offscreen texture that you plan to copy to a CPU `readback` buffer:
 
 1. Include both `.color_attachment` and `.copy_src` in `TextureUsage`:
-   ```crux
+   ```agni
    var tex_usage = Flags<TextureUsage>.empty();
    tex_usage.insert(.color_attachment);
    tex_usage.insert(.copy_src);
    ```
 2. Create a `TextureView` for rendering:
-   ```crux
+   ```agni
    let color_view = try dev.core.create_texture_view(&color_tex, TextureViewDesc { .. });
    ```
 3. Align your readback buffer's `row_pitch` to **256 bytes** (`D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`):
@@ -32,7 +32,7 @@ When creating an offscreen texture that you plan to copy to a CPU `readback` buf
 
 Every `GraphicsPipelineDesc` carries both DXIL (`*_dxil`) and SPIR-V (`*_spv`) bytecode slices so the same descriptor compiles on D3D12 and Vulkan:
 
-```crux
+```agni
 let no_vb: VertexBinding[0] = [];
 let no_va: VertexAttribute[0] = [];
 let pdesc = GraphicsPipelineDesc {
@@ -60,7 +60,7 @@ let pso = try dev.core.create_graphics_pipeline(&pdesc);
 
 Textures start in `ResourceState.undefined`. Transition them explicitly before rendering and before copying:
 
-```crux
+```agni
 var pool = try dev.core.create_command_pool(QueueKind.graphics);
 var cl = try pool.begin(&dev.core);
 
@@ -100,7 +100,7 @@ Because `rp: RenderPass<B>` holds `&mut cl`, Crux prevents calling `cl.copy_*`, 
 
 For real 3D geometry, define your Crux vertex struct and compute stride and attribute offsets at compile time using Crux `L-7 const fn`, `memory::size_of`, and `memory::offset_of` (verified with `static_assert`):
 
-```crux
+```agni
 import std::memory;
 
 struct MeshVertex {
@@ -121,16 +121,16 @@ static_assert(MESH_POS_OFFSET == 0, "pos must be at offset 0");
 static_assert(MESH_COLOR_OFFSET == 12, "color must be at offset 12");
 ```
 
-Then pass those constants into `VertexBinding` and `VertexAttribute` and bind vertex/index buffers inside the render pass with `rp.set_vertex_buffer(0, &vb, 0, MESH_STRIDE)` and `rp.set_index_buffer(&ib, 0, IndexFormat.u16)`. See [`samples/vortex_demo/src/main.cx`](../../samples/vortex_demo/src/main.cx) for a full 3D depth-buffered cube + alpha-blended overlay.
+Then pass those constants into `VertexBinding` and `VertexAttribute` and bind vertex/index buffers inside the render pass with `rp.set_vertex_buffer(0, &vb, 0, MESH_STRIDE)` and `rp.set_index_buffer(&ib, 0, IndexFormat.u16)`. See [`samples/vortex_demo/src/main.agni`](../../samples/vortex_demo/src/main.agni) for a full 3D depth-buffered cube + alpha-blended overlay.
 
 ---
 
-## 3. Compute Pipelines & Bind Groups (`02_compute_buffer.cx`)
+## 3. Compute Pipelines & Bind Groups (`02_compute_buffer.agni`)
 
 Compute pipelines require the `.compute` capability token (`dev.features.compute`):
 
 1. **Create a `BindGroupLayout`** matching your shader's bindings (slot numbers come directly from Slang reflection constants in `rhift_shaders::gen_compute_fill`):
-   ```crux
+   ```agni
    var cs_stage = Flags<ShaderStage>.empty();
    cs_stage.insert(.compute);
    let lentries: BindGroupLayoutEntry[2] = [
@@ -150,7 +150,7 @@ Compute pipelines require the `.compute` capability token (`dev.features.compute
    ```
 
 2. **Create a `BindGroup`** pointing those slots at live buffer `.key()` handles:
-   ```crux
+   ```agni
    let gentries: BindGroupEntry[2] = [
        BindGroupEntry { binding: 0, resource: BindResource.buffer { key: ubo.key(), offset: 0, size: 256 } },
        BindGroupEntry { binding: 1, resource: BindResource.buffer { key: storage.key(), offset: 0, size: BYTE_LEN } },
@@ -160,7 +160,7 @@ Compute pipelines require the `.compute` capability token (`dev.features.compute
    ```
 
 3. **Create the `ComputePipeline`** and record `cl.compute(cap)`:
-   ```crux
+   ```agni
    let cp_desc = ComputePipelineDesc {
        cs_dxil: rhift_shaders::compute_fill_cs_dxil(),
        cs_spirv: rhift_shaders::compute_fill_cs_spv(),
@@ -187,4 +187,4 @@ Compute pipelines require the `.compute` capability token (`dev.features.compute
 
 > **Note on dynamic offsets & bindless**:
 > - For dynamic uniform/storage offsets, set `kind: BindingKind.dynamic_uniform_buffer` / `dynamic_storage_buffer` and pass `set_bind_group_with_offsets(...)`.
-> - For Tier-3 features (MRT, depth/stencil compare, dual-source blend, mesh shaders, ray queries, VRS, bindless), see the capability tokens on `dev.features` and examples in [`tests/p2_multi_workload.cx`](../../tests/p2_multi_workload.cx) and [`tests/p4_nextgen_tier3.cx`](../../tests/p4_nextgen_tier3.cx).
+> - For Tier-3 features (MRT, depth/stencil compare, dual-source blend, mesh shaders, ray queries, VRS, bindless), see the capability tokens on `dev.features` and examples in [`tests/p2_multi_workload.agni`](../../tests/p2_multi_workload.agni) and [`tests/p4_nextgen_tier3.agni`](../../tests/p4_nextgen_tier3.agni).

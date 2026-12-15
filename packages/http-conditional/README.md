@@ -1,12 +1,12 @@
 # http-conditional
 
-HTTP conditional-request, byte-range, and traversal-safe static-path helpers for Clynx: `ETag` generation, RFC 9110 `If-None-Match` weak matching, single-span `Range` parsing with `304`/`206`/`416` response helpers, and safe request path parsing/joining.
+HTTP conditional-request, byte-range, and traversal-safe static-path helpers for Agni: `ETag` generation, RFC 9110 `If-None-Match` weak matching, single-span `Range` parsing with `304`/`206`/`416` response helpers, and safe request path parsing/joining.
 
 Use `http-conditional` in static file servers, asset/blob handlers, or API endpoints that support HTTP caching and partial content downloads.
 
 ## Installation
 
-Add `http-conditional` to your `clynx.toml`:
+Add `http-conditional` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -17,14 +17,14 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-http-conditional = { path = "../clynx-packages/packages/http-conditional" }
+http-conditional = { path = "../agni-packages/packages/http-conditional" }
 ```
 
-Import as `http_conditional` in Clynx source files.
+Import as `http_conditional` in Agni source files.
 
 ## Quick Start
 
-```clynx
+```agni
 module main;
 
 import http_conditional;
@@ -67,7 +67,7 @@ fn serve_blob(req: &Request, payload: Slice<u8>): Response {
 
 ### Traversal-Safe Static Path Resolution
 
-```clynx
+```agni
 import http_conditional;
 import std::http::message::Request;
 

@@ -4,8 +4,8 @@ This guide covers building the `veyl` CLI, authoring and inspecting `.uix` UI fi
 
 ## Prerequisites (Windows)
 
-- **Clynx compiler / driver:** `clynx` (`clynxc` for single-file builds) on `PATH`
-- **Sibling Rhift checkout:** `packages/rhift` in this monorepo (referenced via `../rhift` in `clynx.toml`)
+- **Agni compiler / driver:** `agni` (`agnic` for single-file builds) on `PATH`
+- **Sibling Rhift checkout:** `packages/rhift` in this monorepo (referenced via `../rhift` in `agni.toml`)
 - **Python 3.13+**, MSVC / LLVM, and Vulkan SDK / `slangc` (for tool tests and shader checks)
 
 On Linux (WSL Ubuntu), you also need `clang`, `libfontconfig1`, `libharfbuzz0b`, `libfreetype6`, `libicu74`, `libxkbcommon0`, `libxcb1`, `libwayland-client0`, and `libdbus-1-3`.
@@ -13,8 +13,8 @@ On Linux (WSL Ubuntu), you also need `clang`, `libfontconfig1`, `libharfbuzz0b`,
 ## 1. Build the `veyl` CLI
 
 ```powershell
-clynxc build `
-  tools/veyl-cli/main.cx `
+agnic build `
+  tools/veyl-cli/main.agni `
   --module-root src `
   -o build/veyl.exe
 ```
@@ -88,14 +88,14 @@ build/veyl.exe build veyl.json -o app.uib --meta-dir meta/
 Look at [examples/samples/hello_crux/](../examples/samples/hello_crux/README.md) for a minimal runnable Crux desktop app:
 
 ```powershell
-clynx run --offline --release --manifest-path examples/samples/hello_crux/clynx.toml
+agni run --offline --release --manifest-path examples/samples/hello_crux/agni.toml
 ```
 
 Or launch the built-in multi-design-system GPU showcase:
 
 ```powershell
-clynx build --offline --release --manifest-path tools/veyl-showcase/clynx.toml
-tools/veyl-showcase/.clynx/build/release/veyl_showcase.exe
+agni build --offline --release --manifest-path tools/veyl-showcase/agni.toml
+tools/veyl-showcase/.agni/build/release/veyl_showcase.exe
 ```
 
 Showcase hotkeys (when no text input is focused):

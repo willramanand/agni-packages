@@ -6,11 +6,11 @@ Veyl is an independent Crux-native UI engine and framework. Where specific rende
 
 | Component | Location | Attribution & License |
 |---|---|---|
-| Slug Quadratic Bézier Path Coverage | `src/render/path.cx`, `shaders/path_slug.slang` | Adapted from Eric Lengyel's Slug algorithm ("GPU-Centered Font Rendering Directly from Glyph Outlines", JCGT 2017) and Zed Industries GPUI (#66809), Apache-2.0 / MIT. |
-| Analytic Rounded-Box Shadow Blur | `shaders/common.slang`, `src/render/backend.cx` | Adapted from Raph Levien's fast analytic blurred rounded-rectangle technique, Apache-2.0 / MIT. |
-| Lossless QOI Image Codec | `src/render/image.cx` | Adapted from Dominic Szablewski's Quite OK Image Format (QOI) specification, MIT / MIT-0. |
-| Flexbox & CSS Grid Layout Conformance | `src/layout/engine.cx` | Conformance cases informed by DioxusLabs Taffy (MIT) and W3C CSS Flexbox / Grid specifications. |
-| RFC 1950/1951 DEFLATE & PNG Decoder | `src/render/image.cx` | Clean-room bounded implementation of W3C PNG (1.2) and IETF RFC 1950 / RFC 1951 specifications. |
+| Slug Quadratic Bézier Path Coverage | `src/render/path.agni`, `shaders/path_slug.slang` | Adapted from Eric Lengyel's Slug algorithm ("GPU-Centered Font Rendering Directly from Glyph Outlines", JCGT 2017) and Zed Industries GPUI (#66809), Apache-2.0 / MIT. |
+| Analytic Rounded-Box Shadow Blur | `shaders/common.slang`, `src/render/backend.agni` | Adapted from Raph Levien's fast analytic blurred rounded-rectangle technique, Apache-2.0 / MIT. |
+| Lossless QOI Image Codec | `src/render/image.agni` | Adapted from Dominic Szablewski's Quite OK Image Format (QOI) specification, MIT / MIT-0. |
+| Flexbox & CSS Grid Layout Conformance | `src/layout/engine.agni` | Conformance cases informed by DioxusLabs Taffy (MIT) and W3C CSS Flexbox / Grid specifications. |
+| RFC 1950/1951 DEFLATE & PNG Decoder | `src/render/image.agni` | Clean-room bounded implementation of W3C PNG (1.2) and IETF RFC 1950 / RFC 1951 specifications. |
 | Geist & Geist Mono Fonts (Bundled Assets) | `examples/assets/fonts/` | Geist & Geist Mono by Vercel (`geist@1.7.0`), SIL Open Font License 1.1 (OFL-1.1). |
 
 ## Dynamically Loaded System Libraries (Not Bundled)

@@ -462,7 +462,7 @@ layout mismatch (hand edit, stale module, `@layout::gpu` rule bug) is a compile 
 corruption (S5):
 
 ```c
-// generated: shaders/gen/material.cx  (from material.slang; never hand-edited, lock-hashed)
+// generated: shaders/gen/material.agni  (from material.slang; never hand-edited, lock-hashed)
 module shaders::material;
 
 @layout::gpu("std140")
@@ -515,7 +515,7 @@ accepts any prebuilt DXIL / SPIR-V blob with runtime reflection data. Offline co
 [P:L4] (aligned for SPIR-V u32 words):
 
 ```c
-// generated: shaders/gen/triangle.cx
+// generated: shaders/gen/triangle.agni
 pub const VS: ShaderBlobs = {
     dxil: @embed("../out/triangle.vs.dxil"), spirv: @embed("../out/triangle.vs.spv", align = 4), entry: "vs_main",
 };
@@ -871,7 +871,7 @@ compiler-generated C11 header `capi/include/rhift.h` (with `_Static_assert` on `
 - Real backends on WARP (D3D12) + lavapipe (Vulkan, Linux / WSL) in the gate; hardware on dev machines.
 - `test "name" { }` declarations [P:L3]; GPU-less environments skip with reason (skip ≠ pass; needs L-3).
 - Goldens: offscreen render → `readback(rect)` → PAM / PNG compare; same golden for both backends (C3 kept).
-- Compile-fail fixtures: each "compile error" claim in §4 has a `tests/reject/*.cx` case with the expected code.
+- Compile-fail fixtures: each "compile error" claim in §4 has a `tests/reject/*.agni` case with the expected code.
 - Perf: microbench per hot call vs raw twin (Crux calling the bindings directly), release, checks on.
 - C3 scenario port list (G3): `tests/c/gpu/{device,queue,resource,pipeline,command,present,golden,limits}.c`
   (46 cases) + `abi_test.c` + alloc sweep scenarios (`never-abort.md`).
@@ -990,7 +990,7 @@ Format: **need** — why Rhift needs it — pickup step — gap / proposal (prop
 - L-1 `@embed(.., align = N)` for SPIR-V / DXIL, large blobs — §4.7 — L4 — planned [P]; check: align honoured in
   rodata, digest in cache key (shader rebuild → Crux rebuild). **G1 (`F-007`, `ugly`, TEMP WORKAROUND)**: exporting
   `@build::embed` as `pub const: Slice<u8>` or `pub fn(): Slice<u8>` fails `E0204`, forcing a `ShaderBlob` raw-pointer
-  wrapper in `shaders/src/lib.cx`; needs static-lifetime `Slice<u8>` (shared with H4-2).
+  wrapper in `shaders/src/lib.agni`; needs static-lifetime `Slice<u8>` (shared with H4-2).
 - L-2 Field defaults inside nested initializers and array literals of descs (`colors: &[ColorState { format }]`),
   defaults in `ref struct` descs — §4.7 — R4b b4 + L6 — check: nested `{ }` with defaults, `&[..]` temporary
   slice lifetime to end of the full call expression. **G1 (`F-004`, `ugly`, TEMP WORKAROUND)**: struct field defaults
@@ -1043,7 +1043,7 @@ Format: **need** — why Rhift needs it — pickup step — gap / proposal (prop
   — H3.1 — [P] (spec §15 rule 5).
 - H3-5 **Imported `c enum` accepted in `c struct` fields across modules** (`F-009`, G1.4, `ugly`, TEMP WORKAROUND) —
   helper C structs wrapping bound D3D12 / Vulkan enums — H3.1 — [G] `E0609` rejects an imported `pub c enum` as a
-  `c struct` field (`d3d::DXGI_FORMAT` in `d3d12_cmd.cx`), forcing raw `i32` fields + `.raw()` casts.
+  `c struct` field (`d3d::DXGI_FORMAT` in `d3d12_cmd.agni`), forcing raw `i32` fields + `.raw()` casts.
 
 ### H4 atomics + statics (`memory-model.md`, not written yet)
 - H4-1 `Atomic<u64>` (completed serials, retire epoch), `unsafe impl Share` / `Transfer` with invariant comments for
@@ -1060,9 +1060,9 @@ Format: **need** — why Rhift needs it — pickup step — gap / proposal (prop
 ### H5 build conditions (`build-config.md`, not written yet)
 - H5-1 `@build::feature("d3d12" | "vulkan" | "null")` + `@target::os("windows")` compile whole backends out; an
   inactive backend's bindings never parsed — G-4 — H5.3 / H5.4 — [P]; G2 depends on it. **G1 (`F-005`, `F-012`, `ugly`)**:
-  `@target::os` is disallowed on `module` (`E0003`) and `crux test` compiles every `.cx` file under `src/` regardless
+  `@target::os` is disallowed on `module` (`E0003`) and `crux test` compiles every `.agni` file under `src/` regardless
   of gated imports, forcing per-item `@target::os` on every declaration in platform modules; also release O2
-  whole-program lowering of the 48k-line `d3d12.cx` + 23k-line `win32.cx` takes ~60–90s (`F-012`), reinforcing
+  whole-program lowering of the 48k-line `d3d12.agni` + 23k-line `win32.agni` takes ~60–90s (`F-012`), reinforcing
   whole-module gating + dead-item pruning / compile-time budgets (S3) before G2.
 - H5-2 **Gated enum variants / fields** (`Picked.d3d12`, `capi::Gpu.d3d12` only with feature `d3d12`) — §4.2 —
   H5.3 — [G] spec §16 rule 5 keeps E0122; proposal (chosen by U9 / R-G28 flip): allow conditions on variants of
@@ -1088,7 +1088,7 @@ Format: **need** — why Rhift needs it — pickup step — gap / proposal (prop
   TEMP WORKAROUND)**: `crux bind-c --com` succeeded on 215 COM interfaces and 745 clang-matched records, but skipped
   C structs with anonymous unions (`D3D12_RESOURCE_BARRIER`, `D3D12_TEXTURE_COPY_LOCATION`, `D3D12_ROOT_PARAMETER`,
   `D3D12_CLEAR_VALUE`) and widened their method params to `(const void*)?`; bind-c needs anonymous-union synthesis
-  before G2 drops the manual structs in `d3d12_cmd.cx`.
+  before G2 drops the manual structs in `d3d12_cmd.agni`.
 - H9-2 (**G1 gate**) **SAL annotations → pointer contracts** (`_In_reads_(n)`, `_Out_writes_`, `_COM_Outptr_`, `_In_opt_`) so
   the binding tool emits nullability + length obligations — S6 — H9.0 / R6a header tool — [G] spec §14 import keeps
   non-null annotations as obligations but does not mention SAL; proposal: SAL + Vulkan `len` / `optional` (vk.xml)
@@ -1128,9 +1128,9 @@ Format: **need** — why Rhift needs it — pickup step — gap / proposal (prop
 - R6a-5 **Panic reachability gate** for `export C` entries (`crux check --deny-panic-from rhift::capi`): lists
   P-codes reachable from each export — S9 — R6 "Embeddable libraries" — [G] proposal: call-graph query over
   checked-op sites; allowlist with reasons (C3 `never-abort-allow.txt` pattern).
-- R6a-6 **Package-CLI library ergonomics** (`F-001`, `F-002`, G1.0, `minor`) — allow `tests/*.cx` integration tests to
+- R6a-6 **Package-CLI library ergonomics** (`F-001`, `F-002`, G1.0, `minor`) — allow `tests/*.agni` integration tests to
   import the root package by package name (`import rhift;`), and make `crux build` succeed on library packages
-  (`entry = "src/lib.cx"`) without requiring `fn main()` — R6 package CLI — [G].
+  (`entry = "src/lib.agni"`) without requiring `fn main()` — R6 package CLI — [G].
 
 ### R8 concurrency
 - R8-1 Scoped jobs borrowing `&DeviceCore` + per-job `CommandPool` — §4.3 — R8 — [P].

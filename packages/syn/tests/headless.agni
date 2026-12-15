@@ -1,0 +1,330 @@
+// Headless startup, `std::context` cancellation/deadlines, and `std::diag` non-secret
+// telemetry checks (ROADMAP S7, design §3, §4.6, §11).
+module headless_test;
+
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::diag;
+import std::diag::InstrumentInfo;
+import std::diag::MetricListener;
+import std::diag::MetricValue;
+import std::diag::OwnedValue;
+import std::diag::SpanRecord;
+import std::diag::Tag;
+import std::diag::TraceListener;
+import std::diag::Value;
+import std::env;
+import std::fs;
+import std::path::Path;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::time::Duration;
+import std::time::SystemTime;
+import syn;
+import syn::ErrorKind;
+import syn::Provider;
+import syn::StoreOptions;
+
+struct SpyMetricCounts {
+    total_ops: u64;
+    total_errors: u64;
+    saw_forbidden_text: bool;
+}
+
+struct SpyMetrics impl MetricListener {
+    counts: Mutex<SpyMetricCounts>;
+}
+
+/// SAFETY(sync): `counts` is guarded by a `Mutex` safe for concurrent access across threads.
+SpyMetrics impl unsafe Share;
+/// SAFETY(sync): `Mutex` transfers ownership safely between threads.
+SpyMetrics impl unsafe Transfer;
+
+fn has_forbidden_text(s: StringView): bool {
+    return s.contains("org.agni.headless")
+        || s.contains("secret-tok")
+        || s.contains("registration-token")
+        || s.contains("top-secret-bytes");
+}
+
+fn check_no_secret_tag(t: &Tag): bool {
+    let k = t.key;
+    if (k != "op" && k != "backend" && k != "outcome" && k != "error_kind") {
+        return false;
+    }
+    match t.value {
+        .str { value: sv } => {
+            if (has_forbidden_text(sv)) {
+                return false;
+            }
+        },
+        _ => {},
+    }
+    return true;
+}
+
+fn SpyMetrics.on_metric(
+    self: &Self,
+    info: &InstrumentInfo,
+    value: MetricValue,
+    tags: Slice<Tag>
+) {
+    if (info.meter_name.view() != "syn") {
+        return;
+    }
+    var bad = false;
+    for (t in tags) {
+        if (!check_no_secret_tag(t)) {
+            bad = true;
+        }
+    }
+    var g = self.counts.lock();
+    let st = g.get_mut();
+    if (bad) {
+        st.saw_forbidden_text = true;
+    }
+    match value {
+        .counter_u64 { delta } => {
+            if (info.name.view() == "syn.operations") {
+                st.total_ops += delta;
+            } else if (info.name.view() == "syn.errors") {
+                st.total_errors += delta;
+            }
+        },
+        _ => {},
+    }
+}
+
+struct SpyTraces impl TraceListener {
+    spans: Mutex<ArrayList<String>>;
+    saw_forbidden: Atomic<bool>;
+}
+
+/// SAFETY(sync): All fields use `Mutex` and `Atomic<bool>` safe for concurrent access across threads.
+SpyTraces impl unsafe Share;
+/// SAFETY(sync): `Mutex` and `Atomic<bool>` transfer ownership safely between threads.
+SpyTraces impl unsafe Transfer;
+
+fn SpyTraces.on_span_end(self: &Self, span: &SpanRecord) {
+    if (span.tracer_name.view() != "syn") {
+        return;
+    }
+    if (has_forbidden_text(span.name.view())) {
+        self.saw_forbidden.store(true);
+    }
+    for (t in span.tags.as_slice()) {
+        match &t.value {
+            .str { value: s } => {
+                if (has_forbidden_text(s.view())) {
+                    self.saw_forbidden.store(true);
+                }
+            },
+            _ => {},
+        }
+    }
+    var g = self.spans.lock();
+    g.get_mut().push(String.from(span.name.view()));
+}
+
+fn fresh_dir(): Path? {
+    let tmp = match env::temp_dir() {
+        ok(t) => move t,
+        // Temp dir unavailable returns null for caller failure handling.
+        err(_e) => {
+            return null;
+        },
+    };
+    let now = SystemTime.now();
+    let secs = now.unix_secs() as u64;
+    let nanos = now.subsec_nanos() as u64;
+    let folder = String.format($"syn-headless-{secs}-{nanos}");
+    var root = Path.from_os(move tmp);
+    root.push(PathView.from_bytes(folder.as_bytes()));
+    return match fs::create_dir_all(root.view()) {
+        ok() => move root,
+        // Caller reports directory setup failure via exit code 40.
+        err(_e) => null,
+    };
+}
+
+fn test_store_context_and_diag(): i32 {
+    let store = match syn::open_memory("org.agni.headless") {
+        ok(s) => move s,
+        err(_e) => {
+            return 10;
+        },
+    };
+
+    let cs = CancelSource.new();
+    let ctx = cs.context();
+    match store.put_with_context(&ctx, "secret-tok", "top-secret-bytes".bytes()) {
+        ok() => {},
+        err(_e) => {
+            return 11;
+        },
+    }
+    cs.cancel();
+    match store.get_with_context(&ctx, "secret-tok") {
+        ok(_v) => {
+            return 12;
+        },
+        err(e) => {
+            if (e.kind != ErrorKind.canceled) {
+                return 13;
+            }
+        },
+    }
+    match store.put_with_context(&ctx, "secret-tok", "should-not-write".bytes()) {
+        ok() => {
+            return 14;
+        },
+        err(e) => {
+            if (e.kind != ErrorKind.canceled) {
+                return 15;
+            }
+        },
+    }
+    match store.remove_with_context(&ctx, "secret-tok") {
+        ok(_b) => {
+            return 16;
+        },
+        err(e) => {
+            if (e.kind != ErrorKind.canceled) {
+                return 17;
+            }
+        },
+    }
+
+    // Original value intact because canceled ops failed before mutating the backend.
+    match store.get("secret-tok") {
+        ok(found) => {
+            if let v = &found {
+                if (v.expose().len() != 16) {
+                    return 18;
+                }
+            } else {
+                return 19;
+            }
+        },
+        err(_e) => {
+            return 20;
+        },
+    }
+
+    // Expired deadline also maps to canceled without touching the store.
+    let expired = Context.timeout(Duration.from_millis(0));
+    match store.get_with_context(&expired, "secret-tok") {
+        ok(_v) => {
+            return 21;
+        },
+        err(e) => {
+            if (e.kind != ErrorKind.canceled) {
+                return 22;
+            }
+        },
+    }
+    return 0;
+}
+
+fn test_directory_headless_and_diag(root: &Path): i32 {
+    let src = match syn::directory(root.view()) {
+        ok(s) => move s,
+        err(_e) => {
+            return 30;
+        },
+    };
+    // Missing required token -> ErrorKind.missing.
+    match src.require("registration-token") {
+        ok(_v) => {
+            return 31;
+        },
+        err(e) => {
+            if (e.kind != ErrorKind.missing) {
+                return 32;
+            }
+        },
+    }
+    // Present required token with trailing newline -> stripped cleanly.
+    match fs::write_file(root.view().join("registration-token"), "top-secret-bytes\n".bytes()) {
+        ok() => {},
+        err(_e) => {
+            return 33;
+        },
+    }
+    match src.require("registration-token") {
+        ok(v) => {
+            let tok = syn::strip_final_newline(move v);
+            if (tok.expose().len() != 16) {
+                return 34;
+            }
+        },
+        err(_e) => {
+            return 35;
+        },
+    }
+    // Cancelled context fails before reading the directory entry.
+    let cs = CancelSource.new();
+    cs.cancel();
+    match src.require_with_context(&cs.context(), "registration-token") {
+        ok(_v) => {
+            return 36;
+        },
+        err(e) => {
+            if (e.kind != ErrorKind.canceled) {
+                return 37;
+            }
+        },
+    }
+    return 0;
+}
+
+fn main(): i32 {
+    let metrics = AtomicShared.new(
+        SpyMetrics {
+            counts: Mutex<SpyMetricCounts>.new(
+                SpyMetricCounts { total_ops: 0, total_errors: 0, saw_forbidden_text: false }
+            ),
+        }
+    );
+    let traces = AtomicShared.new(
+        SpyTraces {
+            spans: Mutex<ArrayList<String>>.new(ArrayList<String>.new()),
+            saw_forbidden: Atomic<bool>.new(false),
+        }
+    );
+    let _mg = diag::register_metric_listener_shared(metrics.clone());
+    let _tg = diag::register_trace_listener_shared(traces.clone());
+
+    var rc = test_store_context_and_diag();
+    if (rc != 0) {
+        return rc;
+    }
+    if let root = fresh_dir() {
+        rc = test_directory_headless_and_diag(&root);
+        // Cleanup temporary test directory; exit code reflects test assertions.
+        discard fs::remove_dir_all(root.view());
+        if (rc != 0) {
+            return rc;
+        }
+    } else {
+        return 40;
+    }
+
+    var mg_counts = metrics.get().counts.lock();
+    if (mg_counts.get().total_ops == 0 || mg_counts.get().total_errors == 0) {
+        return 50;
+    }
+    if (mg_counts.get().saw_forbidden_text || traces.get().saw_forbidden.load()) {
+        return 51;
+    }
+    var tg = traces.get().spans.lock();
+    if (tg.get().len() == 0) {
+        return 52;
+    }
+    return 0;
+}

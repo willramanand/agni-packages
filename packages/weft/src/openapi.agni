@@ -1,0 +1,4474 @@
+/// OpenAPI 3.1.0 schema generation, validation/auth introspection, deterministic JSON serializer,
+/// and hardened interactive docs UI (`weft::openapi`).
+module openapi;
+
+import advice::ProblemDetails;
+import auth;
+import auth::AllowAnonymous;
+import auth::AuthRegistry;
+import auth::AuthSchemeInfo;
+import auth::AuthSchemeKind;
+import auth::InstalledAuthRegistry;
+import auth::Authorize;
+import auth::Principal;
+import auth::RequireAnyRole;
+import auth::RequirePolicy;
+import auth::RequireRole;
+import auth::RequireScope;
+import binding::Body;
+import binding::DefaultBool;
+import binding::DefaultFloat;
+import binding::DefaultInt;
+import binding::DefaultStr;
+import binding::FromBody;
+import binding::FromCookie;
+import binding::FromCookieAs;
+import binding::FromForm;
+import binding::FromFormAs;
+import binding::FromHeader;
+import binding::FromHeaderAs;
+import binding::FromMultipart;
+import binding::FromPrincipal;
+import binding::FromQuery;
+import binding::FromQueryAs;
+import binding::FromRoute;
+import binding::FromRouteAs;
+import binding::FromServices;
+import binding::HeaderAttr as Header;
+import binding::JsonBody;
+import binding::MultipartForm;
+import binding::Path;
+import binding::PathAs;
+import binding::Pattern;
+import binding::QueryAttr as Query;
+import binding::QueryAs;
+import binding::Required;
+import describe::ResponseContent;
+import describe::ResponseShape;
+import describe::ResponseShapes;
+import router::App;
+import router::ConfigError;
+import router::ConfigErrorKind;
+import router::RequestContext;
+import router::RouteMeta;
+import router::RouteTemplate;
+import router::trim_ows_crlf;
+import std::collection::ArrayList;
+import std::collection::array_list;
+import std::crypto::sha2;
+import std::encoding::base64;
+import std::encoding::escape;
+import std::fmt;
+import http_conditional;
+import std::http::message::Response;
+import std::http::types::Method;
+import std::io::buffered::ByteWriter;
+import std::io::error::IoError;
+import std::json::Error as JsonError;
+import std::json::document as json_doc;
+import std::json::typed::Decode;
+import std::json::typed::Rename as JsonRename;
+import std::json::writer::Format;
+import std::json::writer::Writer;
+import std::memory::core as memory;
+import std::meta;
+import std::ops;
+import std::reflect;
+import std::reflect::TypeId;
+import std::serial::Rename as SerialRename;
+import std::serial::Skip as SerialSkip;
+import std::string;
+import std::string::String;
+import std::string::StringView;
+import std::string::view;
+import std::sync::AtomicShared;
+import validate::Email;
+import validate::FloatRange;
+import validate::Length;
+import validate::NonBlank;
+import validate::OneOf;
+import validate::Positive;
+import validate::Range;
+import validate::TrimmedLength;
+
+// --- String Helpers ---
+
+fn slice_sv(s: StringView, start: usize, end: usize): StringView from s {
+    let b = s.bytes();
+    var a = start;
+    var e = end;
+    if (a > b.len()) {
+        a = b.len();
+    }
+    if (e < a) {
+        e = a;
+    }
+    if (e > b.len()) {
+        e = b.len();
+    }
+    unsafe {
+        return StringView.from_utf8_unchecked(b[a..e]);
+    }
+}
+
+fn method_lower(m: Method): StringView {
+    return match m {
+        .get => "get",
+        .post => "post",
+        .put => "put",
+        .delete => "delete",
+        .patch => "patch",
+        .head => "head",
+        .options => "options",
+        .connect => "connect",
+        _ => "other",
+    };
+}
+
+fn push_ascii_byte(out: &mut String, ch: u8) {
+    var b: u8[1] = [ch];
+    out.push_utf8_lossy(b[0..1]);
+}
+
+fn push_unique_str(dst: &mut ArrayList<String>, val: StringView) {
+    let t = trim_ows_crlf(val);
+    if (t.is_empty()) {
+        return;
+    }
+    var i: usize = 0;
+    while (i < dst.len()) {
+        if (dst[i].view() == t) {
+            return;
+        }
+        i += 1;
+    }
+    dst.push(String.from(t));
+}
+
+fn split_csv_into(raw: StringView, dst: &mut ArrayList<String>) {
+    for (piece in raw.split(",")) {
+        let item = trim_ows_crlf(piece);
+        if (!item.is_empty()) {
+            push_unique_str(dst, item);
+        }
+    }
+}
+
+fn split_pipe_values(raw: StringView): ArrayList<String> {
+    var out = ArrayList<String>.new();
+    for (piece in raw.split("|")) {
+        let item = trim_ows_crlf(piece);
+        if (!item.is_empty()) {
+            out.push(String.from(item));
+        }
+    }
+    return move out;
+}
+
+/// Extracts short struct/type identifier from a potentially module-qualified name
+/// (stripping module prefixes outside `<...>` and sanitizing generic brackets).
+fn short_type_name(full: StringView): String {
+    let b = full.bytes();
+    var prefix_cut: usize = 0;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i + 1 < b.len()) {
+        if (b[i] == b'<') {
+            depth += 1;
+        } else if (b[i] == b'>' && depth > 0) {
+            depth -= 1;
+        } else if (depth == 0 && b[i] == b':' && b[i + 1] == b':') {
+            prefix_cut = i + 2;
+            i += 1;
+        }
+        i += 1;
+    }
+    let tail = slice_sv(full, prefix_cut, b.len());
+    var has_gen = false;
+    let tb = tail.bytes();
+    var ti: usize = 0;
+    while (ti < tb.len()) {
+        if (tb[ti] == b'<' || tb[ti] == b'>' || tb[ti] == b':') {
+            has_gen = true;
+            break;
+        }
+        ti += 1;
+    }
+    if (!has_gen) {
+        return String.from(tail);
+    }
+    // Build sanitized identifier for generic types like Foo<mod::Bar> -> Foo_Bar
+    var out = String.with_capacity(tb.len());
+    var j: usize = 0;
+    while (j < tb.len()) {
+        let ch = tb[j];
+        if (ch.is_ascii_alphanumeric() || ch == b'_') {
+            push_ascii_byte(&mut out, ch);
+        } else if (ch == b'<' || ch == b',' || ch == b':') {
+            if (j > 0 && tb[j - 1] != b':' && tb[j - 1] != b' ') {
+                out.push_str("_");
+            }
+        }
+        j += 1;
+    }
+    if (out.is_empty()) {
+        return String.from("Schema");
+    }
+    return move out;
+}
+
+/// Strips `mod::Wrapper<Inner>` -> `Inner` if outer matches `wrapper_short`, else `null`.
+fn unwrap_generic_1(full: StringView, wrapper_short: StringView): StringView? from full {
+    let b = full.bytes();
+    var lt: usize? = null;
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] == b'<') {
+            lt = i;
+            break;
+        }
+        i += 1;
+    }
+    if let lpos = lt {
+        let head = trim_ows_crlf(slice_sv(full, 0, lpos));
+        let hb = head.bytes();
+        var last_colon: usize = 0;
+        var k: usize = 0;
+        while (k + 1 < hb.len()) {
+            if (hb[k] == b':' && hb[k + 1] == b':') {
+                last_colon = k + 2;
+                k += 1;
+            }
+            k += 1;
+        }
+        let head_short = slice_sv(head, last_colon, hb.len());
+        if (head_short != wrapper_short) {
+            return null;
+        }
+        if (b.len() > lpos + 1 && b[b.len() - 1] == b'>') {
+            return trim_ows_crlf(slice_sv(full, lpos + 1, b.len() - 1));
+        }
+    }
+    return null;
+}
+
+// --- D10 OpenAPI Annotations ---
+
+/// Assigns an OpenAPI tag (and optional description) to a controller struct or endpoint method.
+@meta::annotation("struct", "fn")
+pub ref struct OpenApiTag impl Copy {
+    pub name: StringView;
+    pub description: StringView;
+}
+
+/// Sets the short summary for an OpenAPI operation.
+@meta::annotation("fn")
+pub ref struct Summary impl Copy {
+    pub text: StringView;
+}
+
+/// Sets the detailed description for an OpenAPI operation.
+@meta::annotation("fn")
+pub ref struct Description impl Copy {
+    pub text: StringView;
+}
+
+/// Marks an OpenAPI operation as deprecated.
+@meta::annotation("fn")
+pub struct Deprecated impl Copy {}
+
+/// Sets a custom `operationId` on an OpenAPI operation.
+@meta::annotation("fn")
+pub ref struct OperationId impl Copy {
+    pub id: StringView;
+}
+
+/// Excludes a controller struct or endpoint method from the generated OpenAPI document.
+@meta::annotation("struct", "fn")
+pub struct HideFromDocs impl Copy {}
+
+/// Declares an explicit additional HTTP status response entry for an endpoint method.
+@meta::annotation("fn")
+pub ref struct ResponseDoc impl Copy {
+    pub status: u16;
+    pub description: StringView;
+    pub media_type: StringView;
+}
+
+/// Attaches a generic OpenAPI vendor extension (`x-*` key with a JSON value) to a controller struct
+/// or endpoint method.
+@meta::annotation("struct", "fn")
+pub ref struct Extension impl Copy {
+    pub key: StringView;
+    pub value: StringView;
+}
+
+// --- JSON Schema 2020-12 / OpenAPI 3.1 Schema AST ---
+
+/// Property entry within a JSON Schema `"object"` node.
+///
+/// SAFETY: Owned `String` name and `SchemaNode`.
+pub struct SchemaProp impl unsafe Share, unsafe Transfer {
+    pub name: String;
+    pub schema: SchemaNode;
+}
+
+/// JSON Schema 2020-12 / OpenAPI 3.1.0 schema node.
+///
+/// SAFETY: All fields are owned value containers/primitives.
+pub struct SchemaNode impl unsafe Share, unsafe Transfer {
+    pub kind: String;
+    pub format: String;
+    pub nullable: bool;
+    pub ref_target: String;
+    pub title: String;
+    pub description: String;
+    pub items: ArrayList<SchemaNode>;
+    pub properties: ArrayList<SchemaProp>;
+    pub required: ArrayList<String>;
+    pub min_length: usize?;
+    pub max_length: usize?;
+    pub minimum_i64: i64?;
+    pub maximum_i64: i64?;
+    pub minimum_f64: f64?;
+    pub maximum_f64: f64?;
+    pub exclusive_minimum_i64: i64?;
+    pub pattern: String?;
+    pub enum_values: ArrayList<String>;
+    pub default_str: String?;
+    pub default_int: i64?;
+    pub default_float: f64?;
+    pub default_bool: bool?;
+}
+
+pub fn SchemaNode.empty(kind: StringView): Self {
+    return SchemaNode {
+        kind: String.from(kind),
+        format: String.new(),
+        nullable: false,
+        ref_target: String.new(),
+        title: String.new(),
+        description: String.new(),
+        items: ArrayList<SchemaNode>.new(),
+        properties: ArrayList<SchemaProp>.new(),
+        required: ArrayList<String>.new(),
+        min_length: null,
+        max_length: null,
+        minimum_i64: null,
+        maximum_i64: null,
+        minimum_f64: null,
+        maximum_f64: null,
+        exclusive_minimum_i64: null,
+        pattern: null,
+        enum_values: ArrayList<String>.new(),
+        default_str: null,
+        default_int: null,
+        default_float: null,
+        default_bool: null,
+    };
+}
+
+pub fn SchemaNode.string(): Self {
+    return SchemaNode.empty("string");
+}
+
+pub fn SchemaNode.integer(fmt: StringView): Self {
+    var s = SchemaNode.empty("integer");
+    s.format = String.from(fmt);
+    return move s;
+}
+
+pub fn SchemaNode.number(fmt: StringView): Self {
+    var s = SchemaNode.empty("number");
+    s.format = String.from(fmt);
+    return move s;
+}
+
+pub fn SchemaNode.boolean(): Self {
+    return SchemaNode.empty("boolean");
+}
+
+pub fn SchemaNode.null_type(): Self {
+    return SchemaNode.empty("null");
+}
+
+pub fn SchemaNode.object(): Self {
+    return SchemaNode.empty("object");
+}
+
+pub fn SchemaNode.array(item: SchemaNode): Self {
+    var s = SchemaNode.empty("array");
+    s.items.push(move item);
+    return move s;
+}
+
+pub fn SchemaNode.ref_schema(name: StringView): Self {
+    var s = SchemaNode.empty("ref");
+    s.ref_target = String.from("#/components/schemas/");
+    s.ref_target.push_str(name);
+    return move s;
+}
+
+pub fn SchemaNode.one_of(variants: ArrayList<SchemaNode>): Self {
+    var s = SchemaNode.empty("oneOf");
+    s.items = move variants;
+    return move s;
+}
+
+pub fn SchemaNode.nullable_ref(name: StringView): Self {
+    var list = ArrayList<SchemaNode>.new();
+    list.push(SchemaNode.ref_schema(name));
+    list.push(SchemaNode.null_type());
+    return SchemaNode.one_of(move list);
+}
+
+pub fn SchemaNode.clone(self: &Self): Self {
+    var out = SchemaNode.empty(self.kind.view());
+    out.format = String.from(self.format.view());
+    out.nullable = self.nullable;
+    out.ref_target = String.from(self.ref_target.view());
+    out.title = String.from(self.title.view());
+    out.description = String.from(self.description.view());
+    var ii: usize = 0;
+    while (ii < self.items.len()) {
+        out.items.push(self.items[ii].clone());
+        ii += 1;
+    }
+    var pi: usize = 0;
+    while (pi < self.properties.len()) {
+        out.properties.push(
+            SchemaProp {
+                name: String.from(self.properties[pi].name.view()),
+                schema: self.properties[pi].schema.clone(),
+            }
+        );
+        pi += 1;
+    }
+    var ri: usize = 0;
+    while (ri < self.required.len()) {
+        out.required.push(String.from(self.required[ri].view()));
+        ri += 1;
+    }
+    out.min_length = self.min_length;
+    out.max_length = self.max_length;
+    out.minimum_i64 = self.minimum_i64;
+    out.maximum_i64 = self.maximum_i64;
+    out.minimum_f64 = self.minimum_f64;
+    out.maximum_f64 = self.maximum_f64;
+    out.exclusive_minimum_i64 = self.exclusive_minimum_i64;
+    if let p = &self.pattern {
+        out.pattern = String.from((*p).view());
+    }
+    var ei: usize = 0;
+    while (ei < self.enum_values.len()) {
+        out.enum_values.push(String.from(self.enum_values[ei].view()));
+        ei += 1;
+    }
+    if let ds = &self.default_str {
+        out.default_str = String.from((*ds).view());
+    }
+    out.default_int = self.default_int;
+    out.default_float = self.default_float;
+    out.default_bool = self.default_bool;
+    return move out;
+}
+
+pub fn SchemaNode.with_nullable(self: Self, nullable: bool): Self {
+    if (!nullable) {
+        return move self;
+    }
+    if (self.kind.view() == "ref") {
+        var list = ArrayList<SchemaNode>.new();
+        list.push(move self);
+        list.push(SchemaNode.null_type());
+        return SchemaNode.one_of(move list);
+    }
+    if (self.kind.view() == "oneOf") {
+        var next = move self;
+        var has_null = false;
+        var i: usize = 0;
+        while (i < next.items.len()) {
+            if (next.items[i].kind.view() == "null") {
+                has_null = true;
+                break;
+            }
+            i += 1;
+        }
+        if (!has_null) {
+            next.items.push(SchemaNode.null_type());
+        }
+        return move next;
+    }
+    var next = move self;
+    next.nullable = true;
+    return move next;
+}
+
+pub fn SchemaNode.with_format(self: Self, fmt: StringView): Self {
+    var next = move self;
+    next.format = String.from(fmt);
+    return move next;
+}
+
+pub fn SchemaNode.with_description(self: Self, desc: StringView): Self {
+    var next = move self;
+    next.description = String.from(desc);
+    return move next;
+}
+
+pub fn SchemaNode.with_property(self: Self, name: StringView, prop: SchemaNode): Self {
+    var next = move self;
+    var i: usize = 0;
+    while (i < next.properties.len()) {
+        if (next.properties[i].name.view() == name) {
+            next.properties[i].schema = move prop;
+            return move next;
+        }
+        i += 1;
+    }
+    next.properties.push(SchemaProp { name: String.from(name), schema: move prop });
+    return move next;
+}
+
+pub fn SchemaNode.with_required(self: Self, name: StringView): Self {
+    var next = move self;
+    push_unique_str(&mut next.required, name);
+    return move next;
+}
+
+pub fn SchemaNode.has_constraints(self: &Self): bool {
+    return self.min_length != null
+        || self.max_length != null
+        || self.minimum_i64 != null
+        || self.maximum_i64 != null
+        || self.minimum_f64 != null
+        || self.maximum_f64 != null
+        || self.exclusive_minimum_i64 != null
+        || self.pattern != null
+        || !self.enum_values.is_empty()
+        || !self.format.is_empty()
+        || !self.description.is_empty()
+        || self.default_str != null
+        || self.default_int != null
+        || self.default_float != null
+        || self.default_bool != null;
+}
+
+// --- Schema Registry & Cycle Guard ---
+
+enum SchemaAliasKind: u8 impl ops::Eq {
+    direct = 0,
+    nullable = 1,
+    array = 2,
+    nullable_array = 3,
+}
+
+fn SchemaAliasKind.eq(self: &Self, other: &Self): bool {
+    return (*self).raw() == (*other).raw();
+}
+
+/// SAFETY: Owned `TypeId`, `String`, and `SchemaAliasKind`.
+struct SchemaAlias impl unsafe Share, unsafe Transfer {
+    type_id: TypeId;
+    name: String;
+    kind: SchemaAliasKind;
+}
+
+/// SAFETY: Owned `TypeId` and `String` names.
+struct TypeNameBinding impl unsafe Share, unsafe Transfer {
+    type_id: TypeId;
+    full_name: String;
+    short_name: String;
+}
+
+/// Named schema entry in `components.schemas`.
+///
+/// SAFETY: Owned `String` name and `SchemaNode`.
+pub struct NamedSchema impl unsafe Share, unsafe Transfer {
+    pub name: String;
+    pub schema: SchemaNode;
+}
+
+/// Cycle-safe schema registry building OpenAPI 3.1 `components.schemas`.
+///
+/// SAFETY: All fields are owned value collections.
+pub struct SchemaRegistry impl unsafe Share, unsafe Transfer {
+    pub schemas: ArrayList<NamedSchema>;
+    type_bindings: ArrayList<TypeNameBinding>;
+    aliases: ArrayList<SchemaAlias>;
+    in_progress: ArrayList<TypeId>;
+}
+
+pub fn SchemaRegistry.new(): Self {
+    return SchemaRegistry {
+        schemas: ArrayList<NamedSchema>.new(),
+        type_bindings: ArrayList<TypeNameBinding>.new(),
+        aliases: ArrayList<SchemaAlias>.new(),
+        in_progress: ArrayList<TypeId>.new(),
+    };
+}
+
+pub fn SchemaRegistry.clone(self: &Self): Self {
+    var out = SchemaRegistry.new();
+    var si: usize = 0;
+    while (si < self.schemas.len()) {
+        out.schemas.push(
+            NamedSchema {
+                name: String.from(self.schemas[si].name.view()),
+                schema: self.schemas[si].schema.clone(),
+            }
+        );
+        si += 1;
+    }
+    var ti: usize = 0;
+    while (ti < self.type_bindings.len()) {
+        let tb = &self.type_bindings[ti];
+        out.type_bindings.push(
+            TypeNameBinding {
+                type_id: tb.type_id,
+                full_name: String.from(tb.full_name.view()),
+                short_name: String.from(tb.short_name.view()),
+            }
+        );
+        ti += 1;
+    }
+    var ai: usize = 0;
+    while (ai < self.aliases.len()) {
+        let al = &self.aliases[ai];
+        out.aliases.push(
+            SchemaAlias {
+                type_id: al.type_id,
+                name: String.from(al.name.view()),
+                kind: al.kind,
+            }
+        );
+        ai += 1;
+    }
+    var pi: usize = 0;
+    while (pi < self.in_progress.len()) {
+        out.in_progress.push(self.in_progress[pi]);
+        pi += 1;
+    }
+    return move out;
+}
+
+fn SchemaRegistry.is_in_progress(self: &Self, tid: TypeId): bool {
+    var i: usize = 0;
+    while (i < self.in_progress.len()) {
+        if (self.in_progress[i] == tid) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn SchemaRegistry.pop_in_progress(self: &mut Self, tid: TypeId) {
+    var i: usize = 0;
+    while (i < self.in_progress.len()) {
+        if (self.in_progress[i] == tid) {
+            self.in_progress.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn SchemaRegistry.find_name_by_type(self: &Self, tid: TypeId): StringView? from self {
+    var i: usize = 0;
+    while (i < self.type_bindings.len()) {
+        if (self.type_bindings[i].type_id == tid) {
+            return self.type_bindings[i].short_name.view();
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn SchemaRegistry.has_schema_name(self: &Self, name: StringView): bool {
+    var i: usize = 0;
+    while (i < self.schemas.len()) {
+        if (self.schemas[i].name.view() == name) {
+            return true;
+        }
+        i += 1;
+    }
+    var ti: usize = 0;
+    while (ti < self.type_bindings.len()) {
+        if (self.type_bindings[ti].short_name.view() == name) {
+            return true;
+        }
+        ti += 1;
+    }
+    return false;
+}
+
+fn append_usize_dec(out: &mut String, v: usize) {
+    if (v == 0) {
+        out.push_str("0");
+        return;
+    }
+    var tmp = ArrayList<u8>.new();
+    var rem = v;
+    while (rem > 0) {
+        tmp.push(b'0' + ((rem % 10) as u8));
+        rem = rem / 10;
+    }
+    var i = tmp.len();
+    while (i > 0) {
+        i -= 1;
+        push_ascii_byte(out, tmp[i]);
+    }
+}
+
+fn SchemaRegistry.reserve_unique_name(
+    self: &mut Self,
+    tid: TypeId,
+    full_name: StringView,
+    preferred: StringView
+): String {
+    if let existing = self.find_name_by_type(tid) {
+        return String.from(existing);
+    }
+    var base = if (!preferred.is_empty()) {
+        short_type_name(preferred)
+    } else {
+        short_type_name(full_name)
+    };
+    var candidate = String.from(base.view());
+    var suffix: usize = 2;
+    while (self.has_schema_name(candidate.view())) {
+        candidate = String.from(base.view());
+        candidate.push_str("_");
+        append_usize_dec(&mut candidate, suffix);
+        suffix += 1;
+    }
+    self.type_bindings.push(
+        TypeNameBinding {
+            type_id: tid,
+            full_name: String.from(full_name),
+            short_name: String.from(candidate.view()),
+        }
+    );
+    return move candidate;
+}
+
+fn SchemaRegistry.add_alias(self: &mut Self, tid: TypeId, name: StringView, kind: SchemaAliasKind) {
+    var i: usize = 0;
+    while (i < self.aliases.len()) {
+        if (self.aliases[i].type_id == tid) {
+            return;
+        }
+        i += 1;
+    }
+    self.aliases.push(
+        SchemaAlias {
+            type_id: tid,
+            name: String.from(name),
+            kind: kind,
+        }
+    );
+}
+
+fn SchemaRegistry.upsert_named_schema(self: &mut Self, name: StringView, schema: SchemaNode) {
+    var i: usize = 0;
+    while (i < self.schemas.len()) {
+        if (self.schemas[i].name.view() == name) {
+            self.schemas[i].schema = move schema;
+            return;
+        }
+        i += 1;
+    }
+    self.schemas.push(NamedSchema { name: String.from(name), schema: move schema });
+}
+
+fn SchemaRegistry.register_aliases_for<T>(self: &mut Self, schema_name: StringView) {
+    self.add_alias(reflect::type_id<T>(), schema_name, .direct);
+    self.add_alias(reflect::type_id<T?>(), schema_name, .nullable);
+    self.add_alias(reflect::type_id<ArrayList<T>>(), schema_name, .array);
+    self.add_alias(reflect::type_id<ArrayList<T>?>(), schema_name, .nullable_array);
+    self.add_alias(reflect::type_id<ArrayList<T?>>(), schema_name, .array);
+}
+
+/// Registers an explicit named schema node that may not correspond to a single `meta::Record`.
+pub fn SchemaRegistry.register_custom(self: &mut Self, name: StringView, schema: SchemaNode): String {
+    let owned = String.from(name);
+    self.upsert_named_schema(owned.view(), move schema);
+    return move owned;
+}
+
+/// `$ref` (or nullable / array wrapper) for a registered record `TypeId` alias.
+fn SchemaRegistry.resolve_alias(self: &Self, tid: TypeId): SchemaNode? {
+    var i: usize = 0;
+    while (i < self.aliases.len()) {
+        if (self.aliases[i].type_id == tid) {
+            let nm = self.aliases[i].name.view();
+            return match self.aliases[i].kind {
+                .direct => SchemaNode.ref_schema(nm),
+                .nullable => SchemaNode.nullable_ref(nm),
+                .array => SchemaNode.array(SchemaNode.ref_schema(nm)),
+                .nullable_array => SchemaNode.array(SchemaNode.ref_schema(nm)).with_nullable(true),
+            };
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Resolves a schema node (or `$ref`) for arbitrary field type `tid` / `full_name` using
+/// registered schemas, cycle-guard `in_progress`, and registered wrapper aliases (`Option<T>`, `ArrayList<T>`).
+pub fn SchemaRegistry.resolve_by_type(self: &Self, tid: TypeId, full_name: StringView): SchemaNode? {
+    if let r = self.resolve_alias(tid) {
+        return move r;
+    }
+    // Name-based match for types referenced by `Result<Json<T>, E>` / wrapper reflection
+    let trimmed = trim_ows_crlf(full_name);
+    var ti: usize = 0;
+    while (ti < self.type_bindings.len()) {
+        let tb = &self.type_bindings[ti];
+        if (tb.full_name.view() == trimmed || tb.short_name.view() == trimmed) {
+            return SchemaNode.ref_schema(tb.short_name.view());
+        }
+        ti += 1;
+    }
+    // Also check if `full_name` matches short name of any custom/explicit schema
+    let sn = short_type_name(trimmed);
+    var si: usize = 0;
+    while (si < self.schemas.len()) {
+        if (self.schemas[si].name.view() == sn.view() || self.schemas[si].name.view() == trimmed) {
+            return SchemaNode.ref_schema(self.schemas[si].name.view());
+        }
+        si += 1;
+    }
+    return null;
+}
+
+// --- OpenApiField & OpenApiSchema Interfaces ---
+
+/// Field-level schema extraction trait so `Option<T>`, `ArrayList<T>`, primitives, and DTOs unwrap cleanly.
+pub interface OpenApiField {
+    fn openapi_schema(reg: &mut SchemaRegistry): SchemaNode;
+    fn openapi_nullable(): bool {
+        return false;
+    }
+}
+
+/// Explicit schema customization interface for user DTOs (`MyDto impl OpenApiSchema;` or `reg.register_record<MyDto>()`).
+pub interface OpenApiSchema {
+    fn schema_name(): StringView;
+    fn build_schema(reg: &mut SchemaRegistry): SchemaNode;
+}
+
+bool impl OpenApiField;
+pub fn bool.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.boolean();
+}
+
+i8 impl OpenApiField;
+pub fn i8.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int32");
+}
+
+i16 impl OpenApiField;
+pub fn i16.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int32");
+}
+
+i32 impl OpenApiField;
+pub fn i32.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int32");
+}
+
+i64 impl OpenApiField;
+pub fn i64.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int64");
+}
+
+isize impl OpenApiField;
+pub fn isize.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int64");
+}
+
+u8 impl OpenApiField;
+pub fn u8.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int32");
+}
+
+u16 impl OpenApiField;
+pub fn u16.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int32");
+}
+
+u32 impl OpenApiField;
+pub fn u32.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int32");
+}
+
+u64 impl OpenApiField;
+pub fn u64.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int64");
+}
+
+usize impl OpenApiField;
+pub fn usize.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.integer("int64");
+}
+
+f32 impl OpenApiField;
+pub fn f32.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.number("float");
+}
+
+f64 impl OpenApiField;
+pub fn f64.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.number("double");
+}
+
+std::string::String impl OpenApiField;
+pub fn std::string::String.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.string();
+}
+
+view::StringView impl OpenApiField;
+pub fn view::StringView.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.string();
+}
+
+Option<T: OpenApiField> impl OpenApiField;
+pub fn Option<T: OpenApiField>.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return T.openapi_schema(reg).with_nullable(true);
+}
+
+pub fn Option<T: OpenApiField>.openapi_nullable(): bool {
+    return true;
+}
+
+array_list::ArrayList<T: OpenApiField> impl OpenApiField;
+pub fn array_list::ArrayList<T: OpenApiField>.openapi_schema(reg: &mut SchemaRegistry): SchemaNode {
+    return SchemaNode.array(T.openapi_schema(reg));
+}
+
+// --- Unbounded Compile-Time Type Inspection (Zero E0806) ---
+
+/// Schema for built-in scalar / scalar-collection types by `TypeId` (`null` → not built-in).
+/// Nullable variants come back with `nullable = true`.
+fn scalar_schema_by_id(tid: TypeId): SchemaNode? {
+    if (tid == reflect::type_id<bool>()) {
+        return SchemaNode.boolean();
+    }
+    if (tid == reflect::type_id<bool?>()) {
+        return SchemaNode.boolean().with_nullable(true);
+    }
+    if (tid == reflect::type_id<i8>() || tid == reflect::type_id<i16>() || tid == reflect::type_id<i32>()
+        || tid == reflect::type_id<u8>() || tid == reflect::type_id<u16>() || tid == reflect::type_id<u32>()) {
+        return SchemaNode.integer("int32");
+    }
+    if (tid == reflect::type_id<i8?>() || tid == reflect::type_id<i16?>() || tid == reflect::type_id<i32?>()
+        || tid == reflect::type_id<u8?>() || tid == reflect::type_id<u16?>() || tid == reflect::type_id<u32?>()) {
+        return SchemaNode.integer("int32").with_nullable(true);
+    }
+    if (tid == reflect::type_id<i64>() || tid == reflect::type_id<isize>()
+        || tid == reflect::type_id<u64>() || tid == reflect::type_id<usize>()) {
+        return SchemaNode.integer("int64");
+    }
+    if (tid == reflect::type_id<i64?>() || tid == reflect::type_id<isize?>()
+        || tid == reflect::type_id<u64?>() || tid == reflect::type_id<usize?>()) {
+        return SchemaNode.integer("int64").with_nullable(true);
+    }
+    if (tid == reflect::type_id<f32>()) {
+        return SchemaNode.number("float");
+    }
+    if (tid == reflect::type_id<f32?>()) {
+        return SchemaNode.number("float").with_nullable(true);
+    }
+    if (tid == reflect::type_id<f64>()) {
+        return SchemaNode.number("double");
+    }
+    if (tid == reflect::type_id<f64?>()) {
+        return SchemaNode.number("double").with_nullable(true);
+    }
+    if (tid == reflect::type_id<String>() || tid == reflect::type_id<StringView>()) {
+        return SchemaNode.string();
+    }
+    if (tid == reflect::type_id<String?>() || tid == reflect::type_id<StringView?>()) {
+        return SchemaNode.string().with_nullable(true);
+    }
+    if (tid == reflect::type_id<ArrayList<String>>()) {
+        return SchemaNode.array(SchemaNode.string());
+    }
+    if (tid == reflect::type_id<ArrayList<String>?>()) {
+        return SchemaNode.array(SchemaNode.string()).with_nullable(true);
+    }
+    if (tid == reflect::type_id<ArrayList<i32>>() || tid == reflect::type_id<ArrayList<u32>>()) {
+        return SchemaNode.array(SchemaNode.integer("int32"));
+    }
+    if (tid == reflect::type_id<ArrayList<i32>?>() || tid == reflect::type_id<ArrayList<u32>?>()) {
+        return SchemaNode.array(SchemaNode.integer("int32")).with_nullable(true);
+    }
+    if (tid == reflect::type_id<ArrayList<i64>>() || tid == reflect::type_id<ArrayList<u64>>() || tid == reflect::type_id<ArrayList<usize>>()) {
+        return SchemaNode.array(SchemaNode.integer("int64"));
+    }
+    if (tid == reflect::type_id<ArrayList<i64>?>() || tid == reflect::type_id<ArrayList<u64>?>() || tid == reflect::type_id<ArrayList<usize>?>()) {
+        return SchemaNode.array(SchemaNode.integer("int64")).with_nullable(true);
+    }
+    if (tid == reflect::type_id<ArrayList<bool>>()) {
+        return SchemaNode.array(SchemaNode.boolean());
+    }
+    if (tid == reflect::type_id<ArrayList<f64>>()) {
+        return SchemaNode.array(SchemaNode.number("double"));
+    }
+    if (tid == reflect::type_id<ArrayList<f32>>()) {
+        return SchemaNode.array(SchemaNode.number("float"));
+    }
+    if (tid == reflect::type_id<MultipartForm>() || tid == reflect::type_id<Principal>()) {
+        return SchemaNode.object();
+    }
+    if (tid == reflect::type_id<MultipartForm?>() || tid == reflect::type_id<Principal?>()) {
+        return SchemaNode.object().with_nullable(true);
+    }
+    return null;
+}
+
+fn schema_for_field_kind(kind: u32): SchemaNode? {
+    return match kind {
+        0 => SchemaNode.boolean(),
+        1 | 2 | 3 | 5 | 6 | 7 => SchemaNode.integer("int32"),
+        4 | 8 => SchemaNode.integer("int64"),
+        9 => SchemaNode.number("float"),
+        10 => SchemaNode.number("double"),
+        11 => SchemaNode.object(),
+        _ => null,
+    };
+}
+
+/// Resolves a schema by `type_name` (registered record, `Option<...>`, `ArrayList<...>`, or `object`),
+/// returning `null` only when completely unknown.
+pub fn SchemaRegistry.resolve_type_name(self: &Self, full_name: StringView): SchemaNode? {
+    let trimmed = trim_ows_crlf(full_name);
+    if (trimmed.is_empty()) {
+        return null;
+    }
+    var ti: usize = 0;
+    while (ti < self.type_bindings.len()) {
+        let tb = &self.type_bindings[ti];
+        if (tb.full_name.view() == trimmed || tb.short_name.view() == trimmed) {
+            return SchemaNode.ref_schema(tb.short_name.view());
+        }
+        ti += 1;
+    }
+    let sn = short_type_name(trimmed);
+    var si: usize = 0;
+    while (si < self.schemas.len()) {
+        if (self.schemas[si].name.view() == sn.view() || self.schemas[si].name.view() == trimmed) {
+            return SchemaNode.ref_schema(self.schemas[si].name.view());
+        }
+        si += 1;
+    }
+    if (trimmed.ends_with("?")) {
+        let inner_name = slice_sv(trimmed, 0, trimmed.byte_len() - 1);
+        if let inner_s = self.resolve_type_name(inner_name) {
+            return (move inner_s).with_nullable(true);
+        }
+        return SchemaNode.object().with_nullable(true);
+    }
+    if let opt_inner = unwrap_generic_1(trimmed, "Option") {
+        if let inner_s = self.resolve_type_name(opt_inner) {
+            return (move inner_s).with_nullable(true);
+        }
+        return SchemaNode.object().with_nullable(true);
+    }
+    if let arr_inner = unwrap_generic_1(trimmed, "ArrayList") {
+        if let inner_s = self.resolve_type_name(arr_inner) {
+            return SchemaNode.array(move inner_s);
+        }
+        return SchemaNode.array(SchemaNode.object());
+    }
+    if let jb_inner = unwrap_generic_1(trimmed, "JsonBody") {
+        if let inner_s = self.resolve_type_name(jb_inner) {
+            return move inner_s;
+        }
+        return SchemaNode.object();
+    }
+    return null;
+}
+
+/// Schema for a response body type by `TypeId`: built-in scalar, else registered record / wrapper
+/// alias `$ref`, else `{}` (or use `schema_for_response` when `type_name`/`kind_code` is known).
+pub fn SchemaRegistry.schema_for_type_id(self: &Self, tid: TypeId): SchemaNode {
+    if let s = scalar_schema_by_id(tid) {
+        return move s;
+    }
+    if let r = self.resolve_alias(tid) {
+        return move r;
+    }
+    return SchemaNode.empty("");
+}
+
+/// Schema for a typed response body using `TypeId`, `type_name`, and `reflect_kind` code.
+pub fn SchemaRegistry.schema_for_response(
+    self: &Self,
+    tid: TypeId,
+    type_name: StringView,
+    kind_code: u32
+): SchemaNode {
+    if let s = scalar_schema_by_id(tid) {
+        return move s;
+    }
+    if let r = self.resolve_alias(tid) {
+        return move r;
+    }
+    if let named = self.resolve_type_name(type_name) {
+        return move named;
+    }
+    if let by_kind = schema_for_field_kind(kind_code) {
+        return move by_kind;
+    }
+    return SchemaNode.empty("");
+}
+
+fn scalar_or_builtin_schema<ref F>(reg: &SchemaRegistry): (SchemaNode, bool, bool) {
+    let tid = reflect::type_id<F>();
+    if let s = scalar_schema_by_id(tid) {
+        let opt = s.nullable;
+        return (move s, opt, true);
+    }
+    if let resolved = reg.resolve_by_type(tid, reflect::type_name<F>()) {
+        let is_opt = resolved.kind.view() == "oneOf" || resolved.nullable;
+        return (move resolved, is_opt, true);
+    }
+    let fname = reflect::type_name<F>();
+    if let opt_inner = unwrap_generic_1(fname, "Option") {
+        if let inner_node = reg.resolve_by_type(tid, opt_inner) {
+            return ((move inner_node).with_nullable(true), true, false);
+        }
+        return (SchemaNode.object().with_nullable(true), true, false);
+    }
+    if let arr_inner = unwrap_generic_1(fname, "ArrayList") {
+        if let inner_node = reg.resolve_by_type(tid, arr_inner) {
+            return (SchemaNode.array(move inner_node), false, false);
+        }
+        return (SchemaNode.array(SchemaNode.object()), false, false);
+    }
+    if let jb_inner = unwrap_generic_1(fname, "JsonBody") {
+        if let inner_node = reg.resolve_by_type(tid, jb_inner) {
+            return (move inner_node, false, false);
+        }
+        return (SchemaNode.object(), false, false);
+    }
+    return (SchemaNode.object(), false, false);
+}
+
+fn apply_extracted_constraints(
+    base: SchemaNode,
+    len_ann: Length?,
+    tr_ann: TrimmedLength?,
+    is_nb: bool,
+    range_ann: Range?,
+    frange_ann: FloatRange?,
+    is_pos: bool,
+    oneof_ann: OneOf?,
+    is_email: bool,
+    pat_ann: Pattern?,
+    ds_ann: DefaultStr?,
+    di_ann: DefaultInt?,
+    df_ann: DefaultFloat?,
+    db_ann: DefaultBool?
+): (SchemaNode, bool) {
+    var node = move base;
+    if let lr = len_ann {
+        node.min_length = lr.min;
+        node.max_length = lr.max;
+    }
+    if let tr = tr_ann {
+        node.min_length = tr.min;
+        node.max_length = tr.max;
+    }
+    if (is_nb) {
+        if (node.min_length == null) {
+            node.min_length = 1;
+        }
+        if (node.pattern == null) {
+            node.pattern = String.from(".*\\S.*");
+        }
+    }
+    if let rr = range_ann {
+        node.minimum_i64 = rr.min;
+        node.maximum_i64 = rr.max;
+    }
+    if let fr = frange_ann {
+        node.minimum_f64 = fr.min;
+        node.maximum_f64 = fr.max;
+    }
+    if (is_pos) {
+        node.exclusive_minimum_i64 = 0;
+    }
+    if let oo = oneof_ann {
+        let vals = split_pipe_values(oo.values);
+        var i: usize = 0;
+        while (i < vals.len()) {
+            node.enum_values.push(String.from(vals[i].view()));
+            i += 1;
+        }
+    }
+    if (is_email) {
+        if (node.format.is_empty()) {
+            node.format = String.from("email");
+        }
+    }
+    if let pat = pat_ann {
+        node.pattern = String.from(pat.regex);
+    }
+    var has_default = false;
+    if let ds = ds_ann {
+        has_default = true;
+        node.default_str = String.from(ds.value);
+    }
+    if let di = di_ann {
+        has_default = true;
+        node.default_int = di.value;
+    }
+    if let df = df_ann {
+        has_default = true;
+        node.default_float = df.value;
+    }
+    if let db = db_ann {
+        has_default = true;
+        node.default_bool = db.value;
+    }
+    return (move node, has_default);
+}
+
+fn apply_native_default_schema<ref T>(val: &T, node: &mut SchemaNode) {
+    let tid = reflect::type_id<T>();
+    // SAFETY: `tid` matches `T` identically, so transmuting `&raw *val` to the matched scalar pointer is sound.
+    unsafe {
+        if (tid == reflect::type_id<bool>()) {
+            node.default_bool = *memory::transmute<const bool*>(&raw *val);
+        } else if (tid == reflect::type_id<i32>()) {
+            node.default_int = (*memory::transmute<const i32*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<i64>()) {
+            node.default_int = *memory::transmute<const i64*>(&raw *val);
+        } else if (tid == reflect::type_id<u32>()) {
+            node.default_int = (*memory::transmute<const u32*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<f64>()) {
+            node.default_float = *memory::transmute<const f64*>(&raw *val);
+        } else if (tid == reflect::type_id<String>()) {
+            node.default_str = String.from((*memory::transmute<const String*>(&raw *val)).view());
+        }
+    }
+}
+
+/// Builds an OpenAPI 3.1 `SchemaNode` for record `T` using compile-time `meta::fields<T>()`,
+/// validation attributes (`@Required`, `@Length`, `@TrimmedLength`, `@NonBlank`, `@Range`,
+/// `@FloatRange`, `@Positive`, `@OneOf`, `@Email`, `@Pattern`), and `@Default*`.
+pub fn default_record_schema<T: meta::Record>(reg: &mut SchemaRegistry): SchemaNode {
+    var obj = SchemaNode.object();
+    const for <ref F>(f in meta::fields<T>()) {
+        if (!f.has<FromServices>() && !f.has<FromPrincipal>() && !f.has<SerialSkip>()) {
+            let wire_name = if let jm = f.annotation<JsonRename>() {
+                jm.name
+            } else if let sm = f.annotation<SerialRename>() {
+                sm.name
+            } else {
+                f.name()
+            };
+            let (raw_node, is_nullable, _known) = scalar_or_builtin_schema<F>(&*reg);
+            let (constrained, has_attr_default) = apply_extracted_constraints(
+                move raw_node,
+                f.annotation<Length>(),
+                f.annotation<TrimmedLength>(),
+                f.has<NonBlank>(),
+                f.annotation<Range>(),
+                f.annotation<FloatRange>(),
+                f.has<Positive>(),
+                f.annotation<OneOf>(),
+                f.has<Email>(),
+                f.annotation<Pattern>(),
+                f.annotation<DefaultStr>(),
+                f.annotation<DefaultInt>(),
+                f.annotation<DefaultFloat>(),
+                f.annotation<DefaultBool>()
+            );
+            var constrained_node = move constrained;
+            if (!has_attr_default) {
+                if (f.has_default()) {
+                    let dv = f.default();
+                    apply_native_default_schema<F>(&dv, &mut constrained_node);
+                }
+            }
+            let has_default = has_attr_default || f.has_default();
+            if ((f.has<Required>() || !is_nullable) && !has_default) {
+                obj.required.push(String.from(wire_name));
+            }
+            obj.properties.push(SchemaProp { name: String.from(wire_name), schema: move constrained_node });
+        }
+    }
+    return move obj;
+}
+
+/// Registers schema for record `T: meta::Record + OpenApiSchema` cleanly with recursion cycle guard.
+pub fn SchemaRegistry.register_schema<T: meta::Record + OpenApiSchema>(self: &mut Self): String {
+    let tid = reflect::type_id<T>();
+    if let existing = self.find_name_by_type(tid) {
+        return String.from(existing);
+    }
+    let name = self.reserve_unique_name(tid, reflect::type_name<T>(), T.schema_name());
+    self.register_aliases_for<T>(name.view());
+    if (self.is_in_progress(tid)) {
+        return move name;
+    }
+    self.in_progress.push(tid);
+    let node = T.build_schema(self);
+    self.upsert_named_schema(name.view(), move node);
+    self.pop_in_progress(tid);
+    return move name;
+}
+
+/// Registers schema for any record `T: meta::Record` (honoring `build_schema` if implemented on `T`,
+/// otherwise synthesizing `default_record_schema<T>()`), with cycle protection for recursive types.
+pub fn SchemaRegistry.register_record<T: meta::Record>(self: &mut Self): String {
+    let tid = reflect::type_id<T>();
+    if let existing = self.find_name_by_type(tid) {
+        return String.from(existing);
+    }
+    let name = self.reserve_unique_name(tid, reflect::type_name<T>(), "");
+    self.register_aliases_for<T>(name.view());
+    if (self.is_in_progress(tid)) {
+        return move name;
+    }
+    self.in_progress.push(tid);
+    var built_opt: SchemaNode? = null;
+    const for (mm in meta::methods<T>()) {
+        if (mm.name() == "build_schema") {
+            if let bf = mm.as_fn<fn(&mut SchemaRegistry): SchemaNode>() {
+                built_opt = bf(self);
+            }
+        }
+    }
+    if let built = move built_opt {
+        self.upsert_named_schema(name.view(), move built);
+    } else {
+        let auto_node = default_record_schema<T>(self);
+        self.upsert_named_schema(name.view(), move auto_node);
+    }
+    self.pop_in_progress(tid);
+    return move name;
+}
+
+/// Ensures shared RFC 9457 `ProblemFieldError` and `ProblemDetails` schemas exist in `components.schemas`.
+pub fn SchemaRegistry.ensure_problem_details(self: &mut Self) {
+    if (!self.has_schema_name("ProblemFieldError")) {
+        let pfe = SchemaNode.object()
+            .with_property("field", SchemaNode.string())
+            .with_property("code", SchemaNode.string())
+            .with_property("message", SchemaNode.string())
+            .with_required("field")
+            .with_required("code")
+            .with_required("message");
+        self.register_custom("ProblemFieldError", move pfe);
+    }
+    if (!self.has_schema_name("ProblemDetails")) {
+        let pd = SchemaNode.object()
+            .with_property("type", SchemaNode.string())
+            .with_property("title", SchemaNode.string())
+            .with_property("status", SchemaNode.integer("int32"))
+            .with_property("detail", SchemaNode.string().with_nullable(true))
+            .with_property("instance", SchemaNode.string().with_nullable(true))
+            .with_property("traceId", SchemaNode.string().with_nullable(true))
+            .with_property(
+                "errorDetails",
+                SchemaNode.array(SchemaNode.ref_schema("ProblemFieldError")).with_nullable(true)
+            )
+            .with_required("type")
+            .with_required("title")
+            .with_required("status");
+        self.register_custom("ProblemDetails", move pd);
+    }
+}
+
+// --- OpenAPI Document Model ---
+
+/// OpenAPI parameter definition (`path`, `query`, `header`, `cookie`).
+pub struct OpenApiParam impl unsafe Share, unsafe Transfer {
+    pub name: String;
+    pub location: String;
+    pub required: bool;
+    pub description: String;
+    pub schema: SchemaNode;
+}
+
+pub fn OpenApiParam.clone(self: &Self): Self {
+    return OpenApiParam {
+        name: String.from(self.name.view()),
+        location: String.from(self.location.view()),
+        required: self.required,
+        description: String.from(self.description.view()),
+        schema: self.schema.clone(),
+    };
+}
+
+/// Media type -> schema entry inside request bodies and responses.
+pub struct OpenApiMediaType impl unsafe Share, unsafe Transfer {
+    pub media_type: String;
+    pub schema: SchemaNode;
+}
+
+pub fn OpenApiMediaType.clone(self: &Self): Self {
+    return OpenApiMediaType {
+        media_type: String.from(self.media_type.view()),
+        schema: self.schema.clone(),
+    };
+}
+
+/// OpenAPI operation `requestBody`.
+pub struct OpenApiRequestBody impl unsafe Share, unsafe Transfer {
+    pub required: bool;
+    pub description: String;
+    pub content: ArrayList<OpenApiMediaType>;
+}
+
+pub fn OpenApiRequestBody.clone(self: &Self): Self {
+    var content = ArrayList<OpenApiMediaType>.new();
+    var i: usize = 0;
+    while (i < self.content.len()) {
+        content.push(self.content[i].clone());
+        i += 1;
+    }
+    return OpenApiRequestBody {
+        required: self.required,
+        description: String.from(self.description.view()),
+        content: move content,
+    };
+}
+
+/// Response header entry.
+pub struct OpenApiHeaderDoc impl unsafe Share, unsafe Transfer {
+    pub name: String;
+    pub description: String;
+    pub schema: SchemaNode;
+}
+
+pub fn OpenApiHeaderDoc.clone(self: &Self): Self {
+    return OpenApiHeaderDoc {
+        name: String.from(self.name.view()),
+        description: String.from(self.description.view()),
+        schema: self.schema.clone(),
+    };
+}
+
+/// OpenAPI operation response entry keyed by status string (`"200"`, `"201"`, `"401"`, ...).
+pub struct OpenApiResponseEntry impl unsafe Share, unsafe Transfer {
+    pub status: String;
+    pub description: String;
+    pub content: ArrayList<OpenApiMediaType>;
+    pub headers: ArrayList<OpenApiHeaderDoc>;
+}
+
+pub fn OpenApiResponseEntry.clone(self: &Self): Self {
+    var content = ArrayList<OpenApiMediaType>.new();
+    var i: usize = 0;
+    while (i < self.content.len()) {
+        content.push(self.content[i].clone());
+        i += 1;
+    }
+    var headers = ArrayList<OpenApiHeaderDoc>.new();
+    var hi: usize = 0;
+    while (hi < self.headers.len()) {
+        headers.push(self.headers[hi].clone());
+        hi += 1;
+    }
+    return OpenApiResponseEntry {
+        status: String.from(self.status.view()),
+        description: String.from(self.description.view()),
+        content: move content,
+        headers: move headers,
+    };
+}
+
+/// Security requirement item referencing one `components.securitySchemes` key and optional scopes.
+pub struct OpenApiSecurityReq impl unsafe Share, unsafe Transfer {
+    pub scheme_key: String;
+    pub scopes: ArrayList<String>;
+}
+
+pub fn OpenApiSecurityReq.clone(self: &Self): Self {
+    var sc = ArrayList<String>.new();
+    var i: usize = 0;
+    while (i < self.scopes.len()) {
+        sc.push(String.from(self.scopes[i].view()));
+        i += 1;
+    }
+    return OpenApiSecurityReq {
+        scheme_key: String.from(self.scheme_key.view()),
+        scopes: move sc,
+    };
+}
+
+/// Generic OpenAPI vendor extension (`x-*` key and validated RFC 8259 JSON value).
+pub struct OpenApiExtension impl unsafe Share, unsafe Transfer {
+    pub key: String;
+    pub json_value: String;
+}
+
+pub fn OpenApiExtension.clone(self: &Self): Self {
+    return OpenApiExtension {
+        key: String.from(self.key.view()),
+        json_value: String.from(self.json_value.view()),
+    };
+}
+
+/// Prefix used to store OpenAPI vendor extensions on `RouteMeta.tags` (`openapi.ext.x-*`).
+const ROUTE_META_EXT_PREFIX: StringView = "openapi.ext.";
+
+/// Validates an OpenAPI vendor extension key (`x-*` with non-empty suffix and no whitespace/control
+/// bytes) and ensures `json_value` is valid RFC 8259 JSON.
+pub fn validate_extension(key: StringView, json_value: StringView) fails ConfigError {
+    if (!key.starts_with("x-") || key.byte_len() <= 2) {
+        return err(
+            ConfigError.of(
+                .config_validation,
+                key,
+                "OpenAPI vendor extension key must start with 'x-' and have a non-empty suffix"
+            )
+        );
+    }
+    let kb = key.bytes();
+    var i: usize = 0;
+    while (i < kb.len()) {
+        let ch = kb[i];
+        if (ch <= 32 || ch == 127) {
+            return err(
+                ConfigError.of(
+                    .config_validation,
+                    key,
+                    "OpenAPI vendor extension key must not contain whitespace or control characters"
+                )
+            );
+        }
+        i += 1;
+    }
+    match json_doc::parse(json_value) {
+        ok(_) => { return ok(); },
+        err(_) => {
+            return err(
+                ConfigError.of(
+                    .config_validation,
+                    key,
+                    "OpenAPI vendor extension value must be valid JSON"
+                )
+            );
+        },
+    }
+}
+
+fn encode_json_string(value: StringView): String {
+    var sink = ByteWriter.new();
+    {
+        var w = Writer.new(&mut sink, Format.compact());
+        discard w.string_view(value);
+        discard w.finish();
+    }
+    match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => { return move s; },
+        err(_) => { return String.from("\"\""); },
+    }
+}
+
+/// Discovered OpenAPI operation entry.
+pub struct OpenApiOperation impl unsafe Share, unsafe Transfer {
+    pub method: Method;
+    pub path: String;
+    pub operation_id: String;
+    pub summary: String;
+    pub description: String;
+    pub deprecated: bool;
+    pub hide_from_docs: bool;
+    pub is_websocket: bool;
+    pub tags: ArrayList<String>;
+    pub parameters: ArrayList<OpenApiParam>;
+    pub request_body: OpenApiRequestBody?;
+    pub responses: ArrayList<OpenApiResponseEntry>;
+    pub allow_anonymous: bool;
+    pub auth_required: bool;
+    pub auth_schemes: ArrayList<String>;
+    pub auth_scopes: ArrayList<String>;
+    pub has_roles_or_policy: bool;
+    pub security: ArrayList<OpenApiSecurityReq>;
+    /// Statically described responses (`IntoResponse.describe_response` /
+    /// `IntoActionResult.describe_action_result`), resolved into `responses` at document build;
+    /// explicit `responses` entries (`@ResponseDoc`) win per status.
+    pub response_shapes: ResponseShapes;
+    /// Validated `x-*` vendor extensions serialized deterministically on this operation.
+    pub extensions: ArrayList<OpenApiExtension>;
+}
+
+pub fn OpenApiOperation.new(method: Method, path: StringView): Self {
+    return OpenApiOperation {
+        method: method,
+        path: String.from(path),
+        operation_id: String.new(),
+        summary: String.new(),
+        description: String.new(),
+        deprecated: false,
+        hide_from_docs: false,
+        is_websocket: false,
+        tags: ArrayList<String>.new(),
+        parameters: ArrayList<OpenApiParam>.new(),
+        request_body: null,
+        responses: ArrayList<OpenApiResponseEntry>.new(),
+        allow_anonymous: false,
+        auth_required: false,
+        auth_schemes: ArrayList<String>.new(),
+        auth_scopes: ArrayList<String>.new(),
+        has_roles_or_policy: false,
+        security: ArrayList<OpenApiSecurityReq>.new(),
+        response_shapes: ResponseShapes.new(),
+        extensions: ArrayList<OpenApiExtension>.new(),
+    };
+}
+
+pub fn OpenApiOperation.clone(self: &Self): Self {
+    var out = OpenApiOperation.new(self.method, self.path.view());
+    out.operation_id = String.from(self.operation_id.view());
+    out.summary = String.from(self.summary.view());
+    out.description = String.from(self.description.view());
+    out.deprecated = self.deprecated;
+    out.hide_from_docs = self.hide_from_docs;
+    out.is_websocket = self.is_websocket;
+    var ti: usize = 0;
+    while (ti < self.tags.len()) {
+        out.tags.push(String.from(self.tags[ti].view()));
+        ti += 1;
+    }
+    var pi: usize = 0;
+    while (pi < self.parameters.len()) {
+        out.parameters.push(self.parameters[pi].clone());
+        pi += 1;
+    }
+    if let rb = &self.request_body {
+        out.request_body = rb.clone();
+    }
+    var ri: usize = 0;
+    while (ri < self.responses.len()) {
+        out.responses.push(self.responses[ri].clone());
+        ri += 1;
+    }
+    out.allow_anonymous = self.allow_anonymous;
+    out.auth_required = self.auth_required;
+    var si: usize = 0;
+    while (si < self.auth_schemes.len()) {
+        out.auth_schemes.push(String.from(self.auth_schemes[si].view()));
+        si += 1;
+    }
+    var sci: usize = 0;
+    while (sci < self.auth_scopes.len()) {
+        out.auth_scopes.push(String.from(self.auth_scopes[sci].view()));
+        sci += 1;
+    }
+    out.has_roles_or_policy = self.has_roles_or_policy;
+    var sri: usize = 0;
+    while (sri < self.security.len()) {
+        out.security.push(self.security[sri].clone());
+        sri += 1;
+    }
+    out.response_shapes = self.response_shapes.clone();
+    var ei: usize = 0;
+    while (ei < self.extensions.len()) {
+        out.extensions.push(self.extensions[ei].clone());
+        ei += 1;
+    }
+    return move out;
+}
+
+/// Sets or replaces a validated `x-*` vendor extension with raw JSON `json_value` on `self`.
+pub fn OpenApiOperation.set_extension(self: &mut Self, key: StringView, json_value: StringView) fails ConfigError {
+    try validate_extension(key, json_value);
+    var i: usize = 0;
+    while (i < self.extensions.len()) {
+        if (self.extensions[i].key.view() == key) {
+            self.extensions[i].json_value = String.from(json_value);
+            return ok();
+        }
+        i += 1;
+    }
+    self.extensions.push(
+        OpenApiExtension {
+            key: String.from(key),
+            json_value: String.from(json_value),
+        }
+    );
+    return ok();
+}
+
+/// Sets or replaces a validated `x-*` vendor extension with a JSON-encoded string `value` on `self`.
+pub fn OpenApiOperation.set_extension_str(self: &mut Self, key: StringView, value: StringView) fails ConfigError {
+    let encoded = encode_json_string(value);
+    return self.set_extension(key, encoded.view());
+}
+
+/// Builder helper: attaches a validated `x-*` vendor extension with raw JSON `json_value`.
+pub fn OpenApiOperation.with_extension(self: Self, key: StringView, json_value: StringView): Self fails ConfigError {
+    var next = move self;
+    try next.set_extension(key, json_value);
+    return ok(move next);
+}
+
+/// Builder helper: attaches a validated `x-*` vendor extension with a JSON-encoded string `value`.
+pub fn OpenApiOperation.with_extension_str(self: Self, key: StringView, value: StringView): Self fails ConfigError {
+    var next = move self;
+    try next.set_extension_str(key, value);
+    return ok(move next);
+}
+
+pub fn OpenApiOperation.upsert_response(self: &mut Self, entry: OpenApiResponseEntry) {
+    var i: usize = 0;
+    while (i < self.responses.len()) {
+        if (self.responses[i].status.view() == entry.status.view()) {
+            self.responses[i] = move entry;
+            return;
+        }
+        i += 1;
+    }
+    self.responses.push(move entry);
+}
+
+fn OpenApiOperation.has_param(self: &Self, name: StringView, location: StringView): bool {
+    var i: usize = 0;
+    while (i < self.parameters.len()) {
+        if (self.parameters[i].name.view() == name && self.parameters[i].location.view() == location) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn OpenApiOperation.add_or_update_param(self: &mut Self, p: OpenApiParam) {
+    var i: usize = 0;
+    while (i < self.parameters.len()) {
+        if (self.parameters[i].name.view() == p.name.view()
+            && self.parameters[i].location.view() == p.location.view()) {
+            self.parameters[i] = move p;
+            return;
+        }
+        i += 1;
+    }
+    self.parameters.push(move p);
+}
+
+/// Top-level OpenAPI tag metadata.
+pub struct OpenApiTagDef impl unsafe Share, unsafe Transfer {
+    pub name: String;
+    pub description: String;
+}
+
+pub fn OpenApiTagDef.clone(self: &Self): Self {
+    return OpenApiTagDef {
+        name: String.from(self.name.view()),
+        description: String.from(self.description.view()),
+    };
+}
+
+/// Top-level OpenAPI `servers` entry.
+pub struct OpenApiServer impl unsafe Share, unsafe Transfer {
+    pub url: String;
+    pub description: String;
+}
+
+pub fn OpenApiServer.clone(self: &Self): Self {
+    return OpenApiServer {
+        url: String.from(self.url.view()),
+        description: String.from(self.description.view()),
+    };
+}
+
+/// OpenAPI `components.securitySchemes` entry.
+pub struct OpenApiSecurityScheme impl unsafe Share, unsafe Transfer {
+    pub key: String;
+    pub scheme_name: String;
+    pub kind: String;          // "http" or "apiKey"
+    pub scheme: String;        // "bearer" / "basic"
+    pub bearer_format: String; // e.g. "JWT"
+    pub location: String;      // "header" / "query" / "cookie"
+    pub param_name: String;
+}
+
+pub fn OpenApiSecurityScheme.clone(self: &Self): Self {
+    return OpenApiSecurityScheme {
+        key: String.from(self.key.view()),
+        scheme_name: String.from(self.scheme_name.view()),
+        kind: String.from(self.kind.view()),
+        scheme: String.from(self.scheme.view()),
+        bearer_format: String.from(self.bearer_format.view()),
+        location: String.from(self.location.view()),
+        param_name: String.from(self.param_name.view()),
+    };
+}
+
+// --- Configuration & Registry ---
+
+/// Interactive documentation UI mode served at `OpenApiConfig.docs_path`.
+pub enum DocsUi: u8 impl Copy, ops::Eq {
+    none = 0,
+    builtin_html = 1,
+    swagger_cdn = 2,
+    scalar_cdn = 3,
+}
+
+pub fn DocsUi.eq(self: &Self, other: &Self): bool {
+    return (*self).raw() == (*other).raw();
+}
+
+/// Configuration for OpenAPI 3.1 document generation and `/openapi.json` + `/docs` serving.
+///
+/// SAFETY: Owned configuration strings and lists.
+pub struct OpenApiConfig impl unsafe Share, unsafe Transfer {
+    pub enabled: bool;
+    pub title: String;
+    pub version: String;
+    pub description: String;
+    pub spec_path: String;
+    pub docs_path: String?;
+    pub docs_ui: DocsUi;
+    pub cdn_url: String;
+    /// Subresource Integrity (`integrity="..."`) for the CDN script (`swagger-ui-bundle.js` /
+    /// the Scalar bundle); see `with_cdn_integrity`.
+    pub cdn_js_integrity: String;
+    /// Subresource Integrity for the CDN stylesheet (`swagger-ui.css`; Scalar loads none).
+    pub cdn_css_integrity: String;
+    /// Opt-out: serve a CDN docs UI without SRI pins (`allow_unpinned_cdn`).
+    pub cdn_allow_unpinned: bool;
+    pub pretty_json: bool;
+    pub include_untagged_routes: bool;
+    pub require_auth: bool;
+    pub servers: ArrayList<OpenApiServer>;
+}
+
+pub fn OpenApiConfig.new(title: StringView, version: StringView): Self {
+    return OpenApiConfig {
+        enabled: true,
+        title: String.from(title),
+        version: String.from(version),
+        description: String.new(),
+        spec_path: String.from("/openapi.json"),
+        docs_path: null,
+        docs_ui: .builtin_html,
+        cdn_url: String.new(),
+        cdn_js_integrity: String.new(),
+        cdn_css_integrity: String.new(),
+        cdn_allow_unpinned: false,
+        pretty_json: true,
+        include_untagged_routes: false,
+        require_auth: false,
+        servers: ArrayList<OpenApiServer>.new(),
+    };
+}
+
+pub fn OpenApiConfig.default(): Self {
+    return OpenApiConfig.new("Weft API", "1.0.0");
+}
+
+pub fn OpenApiConfig.clone(self: &Self): Self {
+    var out = OpenApiConfig.new(self.title.view(), self.version.view());
+    out.enabled = self.enabled;
+    out.description = String.from(self.description.view());
+    out.spec_path = String.from(self.spec_path.view());
+    if let dp = &self.docs_path {
+        out.docs_path = String.from((*dp).view());
+    }
+    out.docs_ui = self.docs_ui;
+    out.cdn_url = String.from(self.cdn_url.view());
+    out.cdn_js_integrity = String.from(self.cdn_js_integrity.view());
+    out.cdn_css_integrity = String.from(self.cdn_css_integrity.view());
+    out.cdn_allow_unpinned = self.cdn_allow_unpinned;
+    out.pretty_json = self.pretty_json;
+    out.include_untagged_routes = self.include_untagged_routes;
+    out.require_auth = self.require_auth;
+    var i: usize = 0;
+    while (i < self.servers.len()) {
+        out.servers.push(self.servers[i].clone());
+        i += 1;
+    }
+    return move out;
+}
+
+pub fn OpenApiConfig.with_description(self: Self, desc: StringView): Self {
+    var next = move self;
+    next.description = String.from(desc);
+    return move next;
+}
+
+pub fn OpenApiConfig.with_spec_path(self: Self, path: StringView): Self {
+    var next = move self;
+    next.spec_path = String.from(path);
+    return move next;
+}
+
+pub fn OpenApiConfig.with_docs_path(self: Self, path: StringView?): Self {
+    var next = move self;
+    if let p = path {
+        next.docs_path = String.from(p);
+    } else {
+        next.docs_path = null;
+    }
+    return move next;
+}
+
+pub fn OpenApiConfig.with_docs_ui(self: Self, ui: DocsUi): Self {
+    var next = move self;
+    next.docs_ui = ui;
+    return move next;
+}
+
+pub fn OpenApiConfig.with_cdn_url(self: Self, url: StringView): Self {
+    var next = move self;
+    next.cdn_url = String.from(url);
+    return move next;
+}
+
+/// Pins the CDN docs assets with Subresource Integrity: `js` / `css` are SRI metadata
+/// (`"sha384-<base64>"`, several space-separated hashes allowed; `sha256` / `sha384` / `sha512`).
+/// The `<script>` / `<link>` tags get `integrity="..." crossorigin="anonymous"`, so a compromised
+/// or swapped CDN file is refused by the browser instead of running on the docs origin.
+/// `swagger_cdn` needs both (`swagger-ui-bundle.js`, `swagger-ui.css`); `scalar_cdn` loads one
+/// script and needs only `js` (`css` may be empty). Compute a pin for the exact versioned file
+/// the `cdn_url` names, e.g. `openssl dgst -sha384 -binary f.js | openssl base64 -A`.
+pub fn OpenApiConfig.with_cdn_integrity(self: Self, js: StringView, css: StringView): Self {
+    var next = move self;
+    next.cdn_js_integrity = String.from(js);
+    next.cdn_css_integrity = String.from(css);
+    return move next;
+}
+
+/// Explicitly serves a CDN docs UI without SRI pins (the CDN can then run any script on the
+/// docs origin). Without this or `with_cdn_integrity`, a CDN `docs_ui` is a `ConfigError`.
+pub fn OpenApiConfig.allow_unpinned_cdn(self: Self): Self {
+    var next = move self;
+    next.cdn_allow_unpinned = true;
+    return move next;
+}
+
+pub fn OpenApiConfig.with_pretty_json(self: Self, pretty: bool): Self {
+    var next = move self;
+    next.pretty_json = pretty;
+    return move next;
+}
+
+pub fn OpenApiConfig.with_include_untagged_routes(self: Self, inc: bool): Self {
+    var next = move self;
+    next.include_untagged_routes = inc;
+    return move next;
+}
+
+pub fn OpenApiConfig.with_require_auth(self: Self, req: bool): Self {
+    var next = move self;
+    next.require_auth = req;
+    return move next;
+}
+
+pub fn OpenApiConfig.add_server(self: Self, url: StringView, description: StringView): Self {
+    var next = move self;
+    next.servers.push(OpenApiServer { url: String.from(url), description: String.from(description) });
+    return move next;
+}
+
+/// Application extension storing discovered controller operations, tags, and component schemas.
+///
+/// SAFETY: Built during startup route registration and read-only afterward.
+pub struct OpenApiRegistry impl unsafe Share, unsafe Transfer {
+    pub config: OpenApiConfig;
+    pub schemas: SchemaRegistry;
+    pub operations: ArrayList<OpenApiOperation>;
+    pub tags: ArrayList<OpenApiTagDef>;
+    /// Validation errors captured from malformed `@openapi::Extension` annotations during
+    /// controller registration; surfaced by `validate_extensions` / `mount_openapi_endpoints`.
+    pub extension_errors: ArrayList<ConfigError>;
+}
+
+pub fn OpenApiRegistry.new(config: OpenApiConfig): Self {
+    return OpenApiRegistry {
+        config: move config,
+        schemas: SchemaRegistry.new(),
+        operations: ArrayList<OpenApiOperation>.new(),
+        tags: ArrayList<OpenApiTagDef>.new(),
+        extension_errors: ArrayList<ConfigError>.new(),
+    };
+}
+
+pub fn OpenApiRegistry.register_tag(self: &mut Self, name: StringView, description: StringView) {
+    let t = trim_ows_crlf(name);
+    if (t.is_empty()) {
+        return;
+    }
+    var i: usize = 0;
+    while (i < self.tags.len()) {
+        if (self.tags[i].name.view() == t) {
+            if (self.tags[i].description.is_empty() && !description.is_empty()) {
+                self.tags[i].description = String.from(description);
+            }
+            return;
+        }
+        i += 1;
+    }
+    self.tags.push(OpenApiTagDef { name: String.from(t), description: String.from(description) });
+}
+
+pub fn OpenApiRegistry.record_operation(self: &mut Self, op: OpenApiOperation) {
+    var i: usize = 0;
+    while (i < self.operations.len()) {
+        if (self.operations[i].method == op.method && self.operations[i].path.view() == op.path.view()) {
+            self.operations[i] = move op;
+            return;
+        }
+        i += 1;
+    }
+    self.operations.push(move op);
+}
+
+/// Attaches a validated `x-*` vendor extension with raw JSON `json_value` to an already-recorded
+/// operation `(method, path)` in `self`.
+pub fn OpenApiRegistry.with_operation_extension(
+    self: &mut Self,
+    method: Method,
+    path: StringView,
+    key: StringView,
+    json_value: StringView
+) fails ConfigError {
+    try validate_extension(key, json_value);
+    var i: usize = 0;
+    while (i < self.operations.len()) {
+        if (self.operations[i].method == method && self.operations[i].path.view() == path) {
+            return self.operations[i].set_extension(key, json_value);
+        }
+        i += 1;
+    }
+    var op = OpenApiOperation.new(method, path);
+    try op.set_extension(key, json_value);
+    self.operations.push(move op);
+    return ok();
+}
+
+/// Attaches a validated `x-*` vendor extension with a JSON-encoded string `value` to an operation
+/// `(method, path)` in `self`.
+pub fn OpenApiRegistry.with_operation_extension_str(
+    self: &mut Self,
+    method: Method,
+    path: StringView,
+    key: StringView,
+    value: StringView
+) fails ConfigError {
+    let encoded = encode_json_string(value);
+    return self.with_operation_extension(method, path, key, encoded.view());
+}
+
+/// Installs an `OpenApiRegistry` extension onto `app`.
+pub fn install_openapi(app: &mut App, config: OpenApiConfig) {
+    app.set_extension<OpenApiRegistry>(OpenApiRegistry.new(move config));
+}
+
+/// Attaches a validated `x-*` vendor extension with raw JSON `json_value` to `meta` (`RouteMeta`).
+pub fn set_route_extension(meta: &mut RouteMeta, key: StringView, json_value: StringView) fails ConfigError {
+    try validate_extension(key, json_value);
+    var tag_key = String.from(ROUTE_META_EXT_PREFIX);
+    tag_key.push_str(key);
+    meta.set_tag(tag_key.view(), json_value);
+    return ok();
+}
+
+/// Attaches a validated `x-*` vendor extension with a JSON-encoded string `value` to `meta`.
+pub fn set_route_extension_str(meta: &mut RouteMeta, key: StringView, value: StringView) fails ConfigError {
+    let encoded = encode_json_string(value);
+    return set_route_extension(meta, key, encoded.view());
+}
+
+/// Attaches a validated `x-*` vendor extension with raw JSON `json_value` to `(method, path)` on
+/// `app`'s installed `OpenApiRegistry`.
+pub fn set_operation_extension(
+    app: &mut App,
+    method: Method,
+    path: StringView,
+    key: StringView,
+    json_value: StringView
+) fails ConfigError {
+    try validate_extension(key, json_value);
+    if let oa = app.get_extension_mut<OpenApiRegistry>() {
+        return oa.with_operation_extension(method, path, key, json_value);
+    }
+    return err(
+        ConfigError.of(
+            .config_validation,
+            path,
+            "OpenApiRegistry is not installed on App"
+        )
+    );
+}
+
+/// Attaches a validated `x-*` vendor extension with a JSON-encoded string `value` to `(method, path)`
+/// on `app`'s installed `OpenApiRegistry`.
+pub fn set_operation_extension_str(
+    app: &mut App,
+    method: Method,
+    path: StringView,
+    key: StringView,
+    value: StringView
+) fails ConfigError {
+    let encoded = encode_json_string(value);
+    return set_operation_extension(app, method, path, key, encoded.view());
+}
+
+fn route_has_openapi_extension(meta: &RouteMeta): bool {
+    var i: usize = 0;
+    while (i < meta.tags.len()) {
+        if (meta.tags[i].key.view().starts_with(ROUTE_META_EXT_PREFIX)) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn apply_route_meta_extensions(op: &mut OpenApiOperation, meta: &RouteMeta) {
+    var i: usize = 0;
+    while (i < meta.tags.len()) {
+        let tk = meta.tags[i].key.view();
+        if (tk.starts_with(ROUTE_META_EXT_PREFIX)) {
+            let ext_key = slice_sv(tk, ROUTE_META_EXT_PREFIX.byte_len(), tk.byte_len());
+            discard op.set_extension(ext_key, meta.tags[i].value.view());
+        }
+        i += 1;
+    }
+}
+
+fn record_op_extension_or_error(
+    oa: &mut OpenApiRegistry,
+    op: &mut OpenApiOperation,
+    key: StringView,
+    json_value: StringView
+) {
+    match op.set_extension(key, json_value) {
+        ok() => {},
+        err(ce) => {
+            oa.extension_errors.push(move ce);
+        },
+    }
+}
+
+/// Validates every `@openapi::Extension` annotation, `OpenApiOperation` extension, and
+/// `RouteMeta` `openapi.ext.*` tag on `app`.
+pub fn validate_extensions(app: &App) fails ConfigError {
+    if let oa = app.get_extension<OpenApiRegistry>() {
+        if (!oa.extension_errors.is_empty()) {
+            let e = &oa.extension_errors[0];
+            return err(ConfigError.of(e.kind, e.route.view(), e.detail.view()));
+        }
+        var oi: usize = 0;
+        while (oi < oa.operations.len()) {
+            var ei: usize = 0;
+            while (ei < oa.operations[oi].extensions.len()) {
+                let ext = &oa.operations[oi].extensions[ei];
+                try validate_extension(ext.key.view(), ext.json_value.view());
+                ei += 1;
+            }
+            oi += 1;
+        }
+    }
+    var first_err: ConfigError? = null;
+    var err_addr: usize = 0;
+    /// SAFETY(borrow): `first_err` outlives the synchronous `app.visit_routes` callback.
+    unsafe {
+        err_addr = memory::transmute<usize>(&raw first_err);
+    }
+    app.visit_routes(
+        fn [move err_addr](_method: Method, _pattern: StringView, meta: &RouteMeta) {
+            /// SAFETY(borrow): `err_addr` points to `first_err` on the caller stack during synchronous traversal.
+            unsafe {
+                let err_ptr = memory::transmute<(ConfigError?)*>(err_addr);
+                if (*err_ptr != null) {
+                    return;
+                }
+                var i: usize = 0;
+                while (i < meta.tags.len()) {
+                    let tk = meta.tags[i].key.view();
+                    if (tk.starts_with(ROUTE_META_EXT_PREFIX)) {
+                        let ext_key = slice_sv(tk, ROUTE_META_EXT_PREFIX.byte_len(), tk.byte_len());
+                        match validate_extension(ext_key, meta.tags[i].value.view()) {
+                            ok() => {},
+                            err(ce) => {
+                                *err_ptr = move ce;
+                                return;
+                            },
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    );
+    if let ce = move first_err {
+        return err(move ce);
+    }
+    return ok();
+}
+
+// --- Controller Input / Body / Response Capture Helpers (called by controller.agni) ---
+
+fn push_form_prop(op: &mut OpenApiOperation, name: StringView, schema: SchemaNode, req: bool) {
+    if let rb = &mut op.request_body {
+        if (!rb.content.is_empty()) {
+            rb.content[0].schema = rb.content[0].schema.clone().with_property(name, move schema);
+            if (req) {
+                rb.content[0].schema = rb.content[0].schema.clone().with_required(name);
+                rb.required = true;
+            }
+            return;
+        }
+    }
+    var base_obj = SchemaNode.object().with_property(name, move schema);
+    var obj = SchemaNode.object();
+    if (req) {
+        obj = (move base_obj).with_required(name);
+    } else {
+        obj = move base_obj;
+    }
+    var content = ArrayList<OpenApiMediaType>.new();
+    content.push(
+        OpenApiMediaType {
+            media_type: String.from("application/x-www-form-urlencoded"),
+            schema: move obj,
+        }
+    );
+    op.request_body = OpenApiRequestBody {
+        required: req,
+        description: String.new(),
+        content: move content,
+    };
+}
+
+/// Inspects an endpoint `Input: meta::Record` struct, extracting path, query, header, cookie,
+/// form, multipart, and body parameters/schemas while skipping `@FromServices` and `@FromPrincipal`.
+pub fn collect_input_openapi<Input: meta::Record>(op: &mut OpenApiOperation, reg: &mut SchemaRegistry) {
+    let input_tname = reflect::type_name<Input>();
+    let is_json_body_extractor = unwrap_generic_1(input_tname, "JsonBody") != null;
+    let is_route_extractor = unwrap_generic_1(input_tname, "Route") != null;
+    if (is_json_body_extractor) {
+        const for <ref F>(f in meta::fields<Input>()) {
+            if (f.name() == "value") {
+                let (raw_schema, is_nullable, _known) = scalar_or_builtin_schema<F>(&*reg);
+                var content = ArrayList<OpenApiMediaType>.new();
+                content.push(
+                    OpenApiMediaType {
+                        media_type: String.from("application/json"),
+                        schema: move raw_schema,
+                    }
+                );
+                op.request_body = OpenApiRequestBody {
+                    required: !is_nullable,
+                    description: String.new(),
+                    content: move content,
+                };
+            }
+        }
+        return;
+    }
+    if (is_route_extractor) {
+        return;
+    }
+    const for <ref F>(f in meta::fields<Input>()) {
+        if (!f.has<FromServices>() && !f.has<FromPrincipal>()) {
+            let fname = f.name();
+            let (raw_schema, is_nullable, _known) = scalar_or_builtin_schema<F>(&*reg);
+            let (schema_raw, has_attr_default) = apply_extracted_constraints(
+                move raw_schema,
+                f.annotation<Length>(),
+                f.annotation<TrimmedLength>(),
+                f.has<NonBlank>(),
+                f.annotation<Range>(),
+                f.annotation<FloatRange>(),
+                f.has<Positive>(),
+                f.annotation<OneOf>(),
+                f.has<Email>(),
+                f.annotation<Pattern>(),
+                f.annotation<DefaultStr>(),
+                f.annotation<DefaultInt>(),
+                f.annotation<DefaultFloat>(),
+                f.annotation<DefaultBool>()
+            );
+            var schema = move schema_raw;
+            if (!has_attr_default) {
+                if (f.has_default()) {
+                    let dv = f.default();
+                    apply_native_default_schema<F>(&dv, &mut schema);
+                }
+            }
+            let has_default = has_attr_default || f.has_default();
+            let is_req = (f.has<Required>() || !is_nullable) && !has_default;
+
+            if (f.has<FromRoute>() || f.has<Path>()) {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(fname),
+                        location: String.from("path"),
+                        required: true,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if let ra = f.annotation<FromRouteAs>() {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(ra.name),
+                        location: String.from("path"),
+                        required: true,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if let pa = f.annotation<PathAs>() {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(pa.name),
+                        location: String.from("path"),
+                        required: true,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if (f.has<FromQuery>() || f.has<Query>()) {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(fname),
+                        location: String.from("query"),
+                        required: f.has<Required>() && !has_default,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if let qa = f.annotation<FromQueryAs>() {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(qa.name),
+                        location: String.from("query"),
+                        required: f.has<Required>() && !has_default,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if let m0qa = f.annotation<QueryAs>() {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(m0qa.name),
+                        location: String.from("query"),
+                        required: f.has<Required>() && !has_default,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if (f.has<FromHeader>()) {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(fname),
+                        location: String.from("header"),
+                        required: is_req,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if let ha = f.annotation<FromHeaderAs>() {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(ha.name),
+                        location: String.from("header"),
+                        required: is_req,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if let m0ha = f.annotation<Header>() {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(m0ha.name),
+                        location: String.from("header"),
+                        required: is_req,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if (f.has<FromCookie>()) {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(fname),
+                        location: String.from("cookie"),
+                        required: is_req,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if let ca = f.annotation<FromCookieAs>() {
+                op.add_or_update_param(
+                    OpenApiParam {
+                        name: String.from(ca.name),
+                        location: String.from("cookie"),
+                        required: is_req,
+                        description: String.new(),
+                        schema: move schema,
+                    }
+                );
+            } else if (f.has<FromForm>()) {
+                push_form_prop(op, fname, move schema, is_req);
+            } else if let fa = f.annotation<FromFormAs>() {
+                push_form_prop(op, fa.name, move schema, is_req);
+            } else if (f.has<FromMultipart>()) {
+                var content = ArrayList<OpenApiMediaType>.new();
+                var mp = SchemaNode.object().with_property(
+                    "file",
+                    SchemaNode.string().with_format("binary")
+                );
+                content.push(
+                    OpenApiMediaType {
+                        media_type: String.from("multipart/form-data"),
+                        schema: move mp,
+                    }
+                );
+                op.request_body = OpenApiRequestBody {
+                    required: true,
+                    description: String.new(),
+                    content: move content,
+                };
+            } else if (f.has<FromBody>() || f.has<Body>()) {
+                var content = ArrayList<OpenApiMediaType>.new();
+                content.push(
+                    OpenApiMediaType {
+                        media_type: String.from("application/json"),
+                        schema: move schema,
+                    }
+                );
+                op.request_body = OpenApiRequestBody {
+                    required: !is_nullable,
+                    description: String.new(),
+                    content: move content,
+                };
+            }
+        }
+    }
+}
+
+/// Registers JSON request body schema `B: meta::Record` and attaches `application/json` `requestBody`.
+pub fn register_body_schema<B: meta::Record>(op: &mut OpenApiOperation, reg: &mut SchemaRegistry) {
+    let sname = reg.register_record<B>();
+    var content = ArrayList<OpenApiMediaType>.new();
+    content.push(
+        OpenApiMediaType {
+            media_type: String.from("application/json"),
+            schema: SchemaNode.ref_schema(sname.view()),
+        }
+    );
+    op.request_body = OpenApiRequestBody {
+        required: true,
+        description: String.new(),
+        content: move content,
+    };
+}
+
+fn add_problem_response(op: &mut OpenApiOperation, reg: &mut SchemaRegistry, status: StringView, desc: StringView) {
+    reg.ensure_problem_details();
+    var content = ArrayList<OpenApiMediaType>.new();
+    content.push(
+        OpenApiMediaType {
+            media_type: String.from("application/problem+json"),
+            schema: SchemaNode.ref_schema("ProblemDetails"),
+        }
+    );
+    op.upsert_response(
+        OpenApiResponseEntry {
+            status: String.from(status),
+            description: String.from(desc),
+            content: move content,
+            headers: ArrayList<OpenApiHeaderDoc>.new(),
+        }
+    );
+}
+
+fn OpenApiOperation.has_response(self: &Self, status: StringView): bool {
+    var i: usize = 0;
+    while (i < self.responses.len()) {
+        if (self.responses[i].status.view() == status) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn shape_status_key(status: u16): String {
+    if (status == 0) {
+        return String.from("default");
+    }
+    var buf = String.new();
+    append_usize_dec(&mut buf, status as usize);
+    return move buf;
+}
+
+fn shape_content_schema(c: &ResponseContent, reg: &mut SchemaRegistry): SchemaNode {
+    match c.body {
+        .untyped => {},
+        .typed => {
+            if let tid = c.type_id {
+                return reg.schema_for_response(tid, c.type_name.view(), c.kind_code);
+            }
+        },
+        .text => {
+            return SchemaNode.string();
+        },
+        .problem => {
+            reg.ensure_problem_details();
+            return SchemaNode.ref_schema("ProblemDetails");
+        },
+    }
+    return SchemaNode.empty("");
+}
+
+/// Resolves `op.response_shapes` into `op.responses`; explicit entries (`@ResponseDoc`) win per status.
+fn apply_response_shapes(op: &mut OpenApiOperation, reg: &mut SchemaRegistry) {
+    var si: usize = 0;
+    while (si < op.response_shapes.entries.len()) {
+        let key = shape_status_key(op.response_shapes.entries[si].status);
+        if (!op.has_response(key.view())) {
+            let shape = op.response_shapes.entries[si].clone();
+            var content = ArrayList<OpenApiMediaType>.new();
+            var ci: usize = 0;
+            while (ci < shape.content.len()) {
+                content.push(
+                    OpenApiMediaType {
+                        media_type: String.from(shape.content[ci].media_type.view()),
+                        schema: shape_content_schema(&shape.content[ci], reg),
+                    }
+                );
+                ci += 1;
+            }
+            var headers = ArrayList<OpenApiHeaderDoc>.new();
+            if (shape.location_header) {
+                headers.push(
+                    OpenApiHeaderDoc {
+                        name: String.from("Location"),
+                        description: String.from("URI of the created resource"),
+                        schema: SchemaNode.string(),
+                    }
+                );
+            }
+            op.responses.push(
+                OpenApiResponseEntry {
+                    status: move key,
+                    description: String.from(shape.description.view()),
+                    content: move content,
+                    headers: move headers,
+                }
+            );
+        }
+        si += 1;
+    }
+}
+
+/// Orders `op.responses` by status key (`"default"` sorts after the numeric codes) for stable output.
+fn sort_responses(op: &mut OpenApiOperation) {
+    var sorted = ArrayList<OpenApiResponseEntry>.new();
+    while (!op.responses.is_empty()) {
+        let e = op.responses.remove(0);
+        var at = sorted.len();
+        var k: usize = 0;
+        while (k < sorted.len()) {
+            if (e.status.view().compare(&sorted[k].status.view()).is_lt()) {
+                at = k;
+                break;
+            }
+            k += 1;
+        }
+        sorted.insert(at, move e);
+    }
+    op.responses = move sorted;
+}
+
+/// Documents binding failures: `400` when the operation binds parameters or a body, `422`
+/// (validation) when it binds a body. `@ResponseDoc` entries for those statuses still win.
+fn add_binding_problem_shapes(op: &mut OpenApiOperation) {
+    let has_body = op.request_body != null;
+    if (has_body || !op.parameters.is_empty()) {
+        op.response_shapes.add_if_absent(ResponseShape.new(400, "Bad Request").with_problem());
+    }
+    if (has_body) {
+        op.response_shapes.add_if_absent(ResponseShape.new(422, "Unprocessable Entity").with_problem());
+    }
+}
+
+/// Captures controller & method D10 annotations, tags, route template path params, and auth flags
+/// into an `OpenApiOperation`, then registers it on `app`'s `OpenApiRegistry` (if present).
+/// `shapes` is the action return type's static description (`R.describe_response` /
+/// `R.describe_action_result`, see `describe`).
+pub fn record_controller_action<C: meta::Record, Input: meta::Record>(
+    app: &mut App,
+    method: Method,
+    pattern: StringView,
+    method_name: StringView,
+    rmeta: &RouteMeta,
+    summary_ann: Summary?,
+    desc_ann: Description?,
+    dep_ann: Deprecated?,
+    opid_ann: OperationId?,
+    hide_ann: HideFromDocs?,
+    resp_ann: ResponseDoc?,
+    method_tag_ann: OpenApiTag?,
+    has_body_4arg: bool,
+    shapes: ResponseShapes
+) {
+    if let oa = app.get_extension_mut<OpenApiRegistry>() {
+        if (!oa.config.enabled) {
+            return;
+        }
+        let ctrl_hide = meta::of<C>().has<HideFromDocs>();
+        if (ctrl_hide || hide_ann != null) {
+            return;
+        }
+        var op = OpenApiOperation.new(method, pattern);
+        if let oid = opid_ann {
+            op.operation_id = String.from(oid.id);
+        } else {
+            let cshort = short_type_name(reflect::type_name<C>());
+            var auto_id = String.from(cshort.view());
+            auto_id.push_str("_");
+            auto_id.push_str(method_name);
+            op.operation_id = move auto_id;
+        }
+        if let s = summary_ann {
+            op.summary = String.from(s.text);
+        }
+        if let d = desc_ann {
+            op.description = String.from(d.text);
+        }
+        if (dep_ann != null) {
+            op.deprecated = true;
+        }
+        if let ctag = meta::of<C>().annotation<OpenApiTag>() {
+            push_unique_str(&mut op.tags, ctag.name);
+            oa.register_tag(ctag.name, ctag.description);
+        } else {
+            let cshort = short_type_name(reflect::type_name<C>());
+            var tname = cshort.view();
+            if (tname.ends_with("Controller") && tname.byte_len() > 10) {
+                tname = slice_sv(tname, 0, tname.byte_len() - 10);
+            }
+            push_unique_str(&mut op.tags, tname);
+        }
+        if let mtag = method_tag_ann {
+            push_unique_str(&mut op.tags, mtag.name);
+            oa.register_tag(mtag.name, mtag.description);
+        }
+
+        collect_input_openapi<Input>(&mut op, &mut oa.schemas);
+        op.response_shapes = move shapes;
+
+        if let rdoc = resp_ann {
+            var code_buf = String.new();
+            append_usize_dec(&mut code_buf, rdoc.status as usize);
+            var content = ArrayList<OpenApiMediaType>.new();
+            if (!rdoc.media_type.is_empty()) {
+                var inferred = SchemaNode.empty("");
+                var si: usize = 0;
+                while (si < op.response_shapes.entries.len()) {
+                    if (op.response_shapes.entries[si].status == rdoc.status) {
+                        let sh = &op.response_shapes.entries[si];
+                        var ci: usize = 0;
+                        while (ci < sh.content.len()) {
+                            if (sh.content[ci].media_type.view() == rdoc.media_type) {
+                                inferred = shape_content_schema(&sh.content[ci], &mut oa.schemas);
+                                break;
+                            }
+                            ci += 1;
+                        }
+                        break;
+                    }
+                    si += 1;
+                }
+                content.push(
+                    OpenApiMediaType {
+                        media_type: String.from(rdoc.media_type),
+                        schema: move inferred,
+                    }
+                );
+            }
+            op.upsert_response(
+                OpenApiResponseEntry {
+                    status: move code_buf,
+                    description: String.from(rdoc.description),
+                    content: move content,
+                    headers: ArrayList<OpenApiHeaderDoc>.new(),
+                }
+            );
+        }
+
+        // Capture auth flags from RouteMeta (same predicate as `AuthFilter`).
+        if (route_is_anonymous(rmeta)) {
+            op.allow_anonymous = true;
+        }
+        if (auth::route_has_explicit_auth(rmeta)) {
+            op.auth_required = true;
+        }
+        if let sc = rmeta.get_tag("auth.schemes") {
+            split_csv_into(sc, &mut op.auth_schemes);
+        }
+        if let scp = rmeta.get_tag("auth.scopes") {
+            split_csv_into(scp, &mut op.auth_scopes);
+            op.has_roles_or_policy = true;
+        }
+        if (rmeta.get_tag("auth.roles_all") != null
+            || rmeta.get_tag("auth.roles_any") != null
+            || rmeta.get_tag("auth.policy") != null) {
+            op.has_roles_or_policy = true;
+        }
+        if let cext = meta::of<C>().annotation<Extension>() {
+            record_op_extension_or_error(oa, &mut op, cext.key, cext.value);
+        }
+        const for (m in meta::methods<C>()) {
+            if (m.name() == method_name) {
+                if let mext = m.annotation<Extension>() {
+                    record_op_extension_or_error(oa, &mut op, mext.key, mext.value);
+                }
+            }
+        }
+        apply_route_meta_extensions(&mut op, rmeta);
+
+        // Fallback if any route template `{param}` wasn't already added from Input
+        match RouteTemplate.parse(pattern) {
+            ok(tmpl) => {
+                let pnames = tmpl.param_names();
+                var pi: usize = 0;
+                while (pi < pnames.len()) {
+                    let pname = pnames[pi].view();
+                    if (!op.has_param(pname, "path")) {
+                        op.add_or_update_param(
+                            OpenApiParam {
+                                name: String.from(pname),
+                                location: String.from("path"),
+                                required: true,
+                                description: String.new(),
+                                schema: SchemaNode.string(),
+                            }
+                        );
+                    }
+                    pi += 1;
+                }
+            },
+            err(_) => {},
+        }
+        if (!has_body_4arg) {
+            add_binding_problem_shapes(&mut op);
+        }
+        oa.record_operation(move op);
+    }
+}
+
+/// Companion helper for 4-arg controller actions `(self, ctx, input, body: B)` that registers `B`.
+pub fn record_controller_action_with_body<C: meta::Record, Input: meta::Record, B: meta::Record>(
+    app: &mut App,
+    method: Method,
+    pattern: StringView,
+    method_name: StringView,
+    rmeta: &RouteMeta,
+    summary_ann: Summary?,
+    desc_ann: Description?,
+    dep_ann: Deprecated?,
+    opid_ann: OperationId?,
+    hide_ann: HideFromDocs?,
+    resp_ann: ResponseDoc?,
+    method_tag_ann: OpenApiTag?,
+    shapes: ResponseShapes
+) {
+    if let oa = app.get_extension_mut<OpenApiRegistry>() {
+        if (oa.config.enabled && !meta::of<C>().has<HideFromDocs>() && hide_ann == null) {
+            oa.schemas.register_record<B>();
+        }
+    }
+    record_controller_action<C, Input>(
+        app,
+        method,
+        pattern,
+        method_name,
+        rmeta,
+        summary_ann,
+        desc_ann,
+        dep_ann,
+        opid_ann,
+        hide_ann,
+        resp_ann,
+        method_tag_ann,
+        true,
+        move shapes
+    );
+    if let oa = app.get_extension_mut<OpenApiRegistry>() {
+        var i = oa.operations.len();
+        while (i > 0) {
+            i -= 1;
+            if (oa.operations[i].method == method && oa.operations[i].path.view() == pattern) {
+                register_body_schema<B>(&mut oa.operations[i], &mut oa.schemas);
+                add_binding_problem_shapes(&mut oa.operations[i]);
+                break;
+            }
+        }
+    }
+}
+
+// --- OpenAPI Document Assembly & Security Scheme Wiring ---
+
+/// Complete assembled OpenAPI 3.1.0 document ready for inspection or JSON serialization.
+pub struct OpenApiDoc impl unsafe Share, unsafe Transfer {
+    pub title: String;
+    pub version: String;
+    pub description: String;
+    pub servers: ArrayList<OpenApiServer>;
+    pub tags: ArrayList<OpenApiTagDef>;
+    pub operations: ArrayList<OpenApiOperation>;
+    pub schemas: SchemaRegistry;
+    pub security_schemes: ArrayList<OpenApiSecurityScheme>;
+}
+
+fn security_key_for_info(info: &AuthSchemeInfo): String {
+    let n = info.name.view();
+    match info.kind {
+        .bearer => {
+            if (n == "Bearer") { return String.from("bearerAuth"); }
+            return String.from(n);
+        },
+        .api_key_header => {
+            if (n == "ApiKey") { return String.from("apiKeyAuth"); }
+            return String.from(n);
+        },
+        .api_key_query => {
+            if (n == "ApiKey") { return String.from("apiKeyAuth"); }
+            return String.from(n);
+        },
+        .cookie => {
+            if (n == "Cookie") { return String.from("cookieAuth"); }
+            return String.from(n);
+        },
+        .basic => {
+            if (n == "Basic") { return String.from("basicAuth"); }
+            return String.from(n);
+        },
+    }
+}
+
+/// `base`, or `base_2`, `base_3`, ... when a custom scheme name collides with an earlier
+/// `components.securitySchemes` key (keys must be unique; `resolve_security_keys` maps by scheme name).
+fn unique_security_key(schemes: &ArrayList<OpenApiSecurityScheme>, base: String): String {
+    var candidate = String.from(base.view());
+    var n: usize = 2;
+    while (true) {
+        var taken = false;
+        var i: usize = 0;
+        while (i < schemes.len()) {
+            if (schemes[i].key.view() == candidate.view()) {
+                taken = true;
+                break;
+            }
+            i += 1;
+        }
+        if (!taken) {
+            return move candidate;
+        }
+        candidate = String.from(base.view());
+        candidate.push_str("_");
+        append_usize_dec(&mut candidate, n);
+        n += 1;
+    }
+    return move candidate;
+}
+
+/// `components.securitySchemes` keys a route's `auth.schemes` entry `raw_name` selects. Matches
+/// the runtime (`AuthFilter` filters by `AuthScheme.scheme_name`): every scheme whose name equals
+/// `raw_name` (several verifiers may share one name, e.g. two JWT issuers both "Bearer"). Only
+/// when no scheme name matches does it fall back to a spec key (`bearerAuth`), so a custom scheme
+/// *named* `bearerAuth` wins over the JWT scheme merely *keyed* `bearerAuth`.
+/// `AuthFilter`'s anonymous test: the `auth.anonymous` tag counts only when its value is `"true"`.
+fn route_is_anonymous(meta: &RouteMeta): bool {
+    if let a = meta.get_tag("auth.anonymous") {
+        return a == "true";
+    }
+    return false;
+}
+
+fn resolve_security_keys(schemes: &ArrayList<OpenApiSecurityScheme>, raw_name: StringView): ArrayList<String> {
+    var out = ArrayList<String>.new();
+    var i: usize = 0;
+    while (i < schemes.len()) {
+        if (schemes[i].scheme_name.view() == raw_name) {
+            out.push(String.from(schemes[i].key.view()));
+        }
+        i += 1;
+    }
+    if (!out.is_empty()) {
+        return move out;
+    }
+    i = 0;
+    while (i < schemes.len()) {
+        if (schemes[i].key.view() == raw_name) {
+            out.push(String.from(schemes[i].key.view()));
+            break;
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+fn sort_operations_deterministic(ops: &mut ArrayList<OpenApiOperation>) {
+    var i: usize = 0;
+    while (i < ops.len()) {
+        var best = i;
+        var j = i + 1;
+        while (j < ops.len()) {
+            let jp = openapi_path_key(ops[j].path.view());
+            let bp = openapi_path_key(ops[best].path.view());
+            let cmp = jp.view().compare(&bp.view());
+            if (cmp.is_lt()
+                || (cmp.is_eq()
+                    && method_lower(ops[j].method).compare(&method_lower(ops[best].method)).is_lt())) {
+                best = j;
+            }
+            j += 1;
+        }
+        if (best != i) {
+            unsafe {
+                let p1 = (&raw ops[i]).cast_mut();
+                let p2 = (&raw ops[best]).cast_mut();
+                memory::swap(&mut *p1, &mut *p2);
+            }
+        }
+        i += 1;
+    }
+}
+
+fn sort_schemas_deterministic(list: &mut ArrayList<NamedSchema>) {
+    var i: usize = 0;
+    while (i < list.len()) {
+        var best = i;
+        var j = i + 1;
+        while (j < list.len()) {
+            if (list[j].name.view().compare(&list[best].name.view()).is_lt()) {
+                best = j;
+            }
+            j += 1;
+        }
+        if (best != i) {
+            unsafe {
+                let p1 = (&raw list[i]).cast_mut();
+                let p2 = (&raw list[best]).cast_mut();
+                memory::swap(&mut *p1, &mut *p2);
+            }
+        }
+        i += 1;
+    }
+}
+
+fn sort_tags_deterministic(list: &mut ArrayList<OpenApiTagDef>) {
+    var i: usize = 0;
+    while (i < list.len()) {
+        var best = i;
+        var j = i + 1;
+        while (j < list.len()) {
+            if (list[j].name.view().compare(&list[best].name.view()).is_lt()) {
+                best = j;
+            }
+            j += 1;
+        }
+        if (best != i) {
+            unsafe {
+                let p1 = (&raw list[i]).cast_mut();
+                let p2 = (&raw list[best]).cast_mut();
+                memory::swap(&mut *p1, &mut *p2);
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Builds the complete OpenAPI 3.1.0 document for `app`, combining controller-captured metadata,
+/// registered WebSocket/functional routes, and `AuthRegistry` security schemes.
+/// Returns `null` if `OpenApiRegistry` is not installed or `config.enabled == false`.
+pub fn openapi_document(app: &App): OpenApiDoc? {
+    if let oa = app.get_extension<OpenApiRegistry>() {
+        return build_openapi_doc_from(app, oa);
+    }
+    return null;
+}
+
+fn build_openapi_doc_from(app: &App, oa: &OpenApiRegistry): OpenApiDoc? {
+    if (!oa.config.enabled) {
+        return null;
+    }
+
+    var schemas = oa.schemas.clone();
+    var tags = ArrayList<OpenApiTagDef>.new();
+    var ti: usize = 0;
+    while (ti < oa.tags.len()) {
+        tags.push(oa.tags[ti].clone());
+        ti += 1;
+    }
+
+    var ops = ArrayList<OpenApiOperation>.new();
+    var oi: usize = 0;
+    while (oi < oa.operations.len()) {
+        if (!oa.operations[oi].hide_from_docs) {
+            var op = oa.operations[oi].clone();
+            apply_response_shapes(&mut op, &mut schemas);
+            ops.push(move op);
+        }
+        oi += 1;
+    }
+
+    // Scan all registered routes on App to sync final auth metadata & capture WS / functional routes
+    let include_untagged = oa.config.include_untagged_routes;
+    var ops_addr: usize = 0;
+    unsafe {
+        ops_addr = memory::transmute<usize>(&raw ops);
+    }
+    app.visit_routes(
+        fn [move ops_addr, move include_untagged](method: Method, pattern: StringView, meta: &RouteMeta) {
+            unsafe {
+                let ops_ptr = memory::transmute<ArrayList<OpenApiOperation>*>(ops_addr);
+            var hide = false;
+            if let h = meta.get_tag("openapi.hide") {
+                hide = h == "true";
+            }
+            var is_ws = false;
+            if let w = meta.get_tag("openapi.ws") {
+                is_ws = w == "true";
+            }
+
+            var found_idx: usize? = null;
+            var idx: usize = 0;
+            while (idx < (*ops_ptr).len()) {
+                if ((*ops_ptr)[idx].method == method && (*ops_ptr)[idx].path.view() == pattern) {
+                    found_idx = idx;
+                    break;
+                }
+                idx += 1;
+            }
+
+            if let fi = found_idx {
+                if (hide) {
+                    discard (*ops_ptr).remove(fi);
+                    return;
+                }
+                let op = &mut (*ops_ptr)[fi];
+                if (route_is_anonymous(meta)) {
+                    op.allow_anonymous = true;
+                }
+                if (auth::route_has_explicit_auth(meta)) {
+                    op.auth_required = true;
+                }
+                if let sc = meta.get_tag("auth.schemes") {
+                    split_csv_into(sc, &mut op.auth_schemes);
+                }
+                if let scp = meta.get_tag("auth.scopes") {
+                    split_csv_into(scp, &mut op.auth_scopes);
+                    op.has_roles_or_policy = true;
+                }
+                if (meta.get_tag("auth.roles_all") != null
+                    || meta.get_tag("auth.roles_any") != null
+                    || meta.get_tag("auth.policy") != null) {
+                    op.has_roles_or_policy = true;
+                }
+                apply_route_meta_extensions(op, meta);
+                return;
+            }
+
+            // Skip synthetic `.connect` companion for WebSocket routes (already represented by `.get`)
+            if (is_ws && method == .connect) {
+                return;
+            }
+            if (hide) {
+                return;
+            }
+            let has_summary = meta.get_tag("openapi.summary") != null;
+            let has_tag = meta.get_tag("openapi.tag") != null;
+            let has_ext = route_has_openapi_extension(meta);
+            if (!is_ws && !include_untagged && !has_summary && !has_tag && !has_ext) {
+                return;
+            }
+
+            var extra = OpenApiOperation.new(method, pattern);
+            extra.is_websocket = is_ws;
+            if let s = meta.get_tag("openapi.summary") {
+                extra.summary = String.from(s);
+            }
+            if let t = meta.get_tag("openapi.tag") {
+                split_csv_into(t, &mut extra.tags);
+            } else if (is_ws) {
+                extra.tags.push(String.from("WebSocket"));
+            }
+            if (route_is_anonymous(meta)) {
+                extra.allow_anonymous = true;
+            }
+            if (auth::route_has_explicit_auth(meta)) {
+                extra.auth_required = true;
+            }
+            if let sc = meta.get_tag("auth.schemes") {
+                split_csv_into(sc, &mut extra.auth_schemes);
+            }
+            if let scp = meta.get_tag("auth.scopes") {
+                split_csv_into(scp, &mut extra.auth_scopes);
+                extra.has_roles_or_policy = true;
+            }
+            if (meta.get_tag("auth.roles_all") != null
+                || meta.get_tag("auth.roles_any") != null
+                || meta.get_tag("auth.policy") != null) {
+                extra.has_roles_or_policy = true;
+            }
+            apply_route_meta_extensions(&mut extra, meta);
+            match RouteTemplate.parse(pattern) {
+                ok(tmpl) => {
+                    let pnames = tmpl.param_names();
+                    var pi: usize = 0;
+                    while (pi < pnames.len()) {
+                        extra.add_or_update_param(
+                            OpenApiParam {
+                                name: String.from(pnames[pi].view()),
+                                location: String.from("path"),
+                                required: true,
+                                description: String.new(),
+                                schema: SchemaNode.string(),
+                            }
+                        );
+                        pi += 1;
+                    }
+                },
+                err(_) => {},
+            }
+            extra.upsert_response(
+                OpenApiResponseEntry {
+                    status: if (is_ws) { String.from("101") } else { String.from("200") },
+                    description: if (is_ws) { String.from("Switching Protocols") } else { String.from("OK") },
+                    content: ArrayList<OpenApiMediaType>.new(),
+                    headers: ArrayList<OpenApiHeaderDoc>.new(),
+                }
+            );
+            (*ops_ptr).push(move extra);
+            }
+        }
+    );
+
+    // Discover security schemes from AuthRegistry
+    var sec_schemes = ArrayList<OpenApiSecurityScheme>.new();
+    var auth_by_default = false;
+    // HostBuilder installs the registry shared (`InstalledAuthRegistry`); bare Apps may hold it
+    // directly. Read whichever `AuthFilter` enforces, so documented security matches enforcement.
+    var active_reg: &AuthRegistry? = null;
+    if let sr = app.get_extension<InstalledAuthRegistry>() {
+        active_reg = sr.shared.get();
+    } else if let direct = app.get_extension<AuthRegistry>() {
+        active_reg = direct;
+    }
+    if let areg = active_reg {
+        auth_by_default = areg.require_auth_by_default;
+        let infos = areg.scheme_infos();
+        var ii: usize = 0;
+        while (ii < infos.len()) {
+            let info = &infos[ii];
+            let key = unique_security_key(&sec_schemes, security_key_for_info(info));
+            match info.kind {
+                .bearer => {
+                    sec_schemes.push(
+                        OpenApiSecurityScheme {
+                            key: move key,
+                            scheme_name: String.from(info.name.view()),
+                            kind: String.from("http"),
+                            scheme: String.from("bearer"),
+                            bearer_format: String.from(info.bearer_format.view()),
+                            location: String.new(),
+                            param_name: String.new(),
+                        }
+                    );
+                },
+                .basic => {
+                    sec_schemes.push(
+                        OpenApiSecurityScheme {
+                            key: move key,
+                            scheme_name: String.from(info.name.view()),
+                            kind: String.from("http"),
+                            scheme: String.from("basic"),
+                            bearer_format: String.new(),
+                            location: String.new(),
+                            param_name: String.new(),
+                        }
+                    );
+                },
+                .api_key_header => {
+                    sec_schemes.push(
+                        OpenApiSecurityScheme {
+                            key: move key,
+                            scheme_name: String.from(info.name.view()),
+                            kind: String.from("apiKey"),
+                            scheme: String.new(),
+                            bearer_format: String.new(),
+                            location: String.from("header"),
+                            param_name: String.from(info.param_name.view()),
+                        }
+                    );
+                },
+                .api_key_query => {
+                    sec_schemes.push(
+                        OpenApiSecurityScheme {
+                            key: move key,
+                            scheme_name: String.from(info.name.view()),
+                            kind: String.from("apiKey"),
+                            scheme: String.new(),
+                            bearer_format: String.new(),
+                            location: String.from("query"),
+                            param_name: String.from(info.param_name.view()),
+                        }
+                    );
+                },
+                .cookie => {
+                    sec_schemes.push(
+                        OpenApiSecurityScheme {
+                            key: move key,
+                            scheme_name: String.from(info.name.view()),
+                            kind: String.from("apiKey"),
+                            scheme: String.new(),
+                            bearer_format: String.new(),
+                            location: String.from("cookie"),
+                            param_name: String.from(info.param_name.view()),
+                        }
+                    );
+                },
+            }
+            ii += 1;
+        }
+    }
+
+    // Wire operation security requirements & 401/403 responses
+    var ki: usize = 0;
+    while (ki < ops.len()) {
+        let op = &mut ops[ki];
+        if (!op.allow_anonymous && (op.auth_required || auth_by_default)) {
+            op.auth_required = true;
+            if (!op.auth_schemes.is_empty()) {
+                var si: usize = 0;
+                while (si < op.auth_schemes.len()) {
+                    let keys = resolve_security_keys(&sec_schemes, op.auth_schemes[si].view());
+                    var kk: usize = 0;
+                    while (kk < keys.len()) {
+                        var dup = false;
+                        var di: usize = 0;
+                        while (di < op.security.len()) {
+                            if (op.security[di].scheme_key.view() == keys[kk].view()) {
+                                dup = true;
+                                break;
+                            }
+                            di += 1;
+                        }
+                        if (!dup) {
+                            var sc = ArrayList<String>.new();
+                            var sci: usize = 0;
+                            while (sci < op.auth_scopes.len()) {
+                                sc.push(String.from(op.auth_scopes[sci].view()));
+                                sci += 1;
+                            }
+                            op.security.push(
+                                OpenApiSecurityReq { scheme_key: String.from(keys[kk].view()), scopes: move sc }
+                            );
+                        }
+                        kk += 1;
+                    }
+                    si += 1;
+                }
+            } else {
+                var si: usize = 0;
+                while (si < sec_schemes.len()) {
+                    var sc = ArrayList<String>.new();
+                    var sci: usize = 0;
+                    while (sci < op.auth_scopes.len()) {
+                        sc.push(String.from(op.auth_scopes[sci].view()));
+                        sci += 1;
+                    }
+                    op.security.push(
+                        OpenApiSecurityReq {
+                            scheme_key: String.from(sec_schemes[si].key.view()),
+                            scopes: move sc,
+                        }
+                    );
+                    si += 1;
+                }
+            }
+            add_problem_response(op, &mut schemas, "401", "Unauthorized");
+            if (op.has_roles_or_policy) {
+                add_problem_response(op, &mut schemas, "403", "Forbidden");
+            }
+        } else {
+            op.security.clear();
+        }
+        sort_responses(op);
+        ki += 1;
+    }
+
+    // Collect any operation tags into top-level tags list if not already explicitly described
+    var op_idx: usize = 0;
+    while (op_idx < ops.len()) {
+        var otag_i: usize = 0;
+        while (otag_i < ops[op_idx].tags.len()) {
+            let tn = ops[op_idx].tags[otag_i].view();
+            var has_t = false;
+            var t_i: usize = 0;
+            while (t_i < tags.len()) {
+                if (tags[t_i].name.view() == tn) {
+                    has_t = true;
+                    break;
+                }
+                t_i += 1;
+            }
+            if (!has_t) {
+                tags.push(OpenApiTagDef { name: String.from(tn), description: String.new() });
+            }
+            otag_i += 1;
+        }
+        op_idx += 1;
+    }
+
+    sort_operations_deterministic(&mut ops);
+    sort_schemas_deterministic(&mut schemas.schemas);
+    sort_tags_deterministic(&mut tags);
+
+    var servers = ArrayList<OpenApiServer>.new();
+    var svi: usize = 0;
+    while (svi < oa.config.servers.len()) {
+        servers.push(oa.config.servers[svi].clone());
+        svi += 1;
+    }
+
+    return OpenApiDoc {
+        title: String.from(oa.config.title.view()),
+        version: String.from(oa.config.version.view()),
+        description: String.from(oa.config.description.view()),
+        servers: move servers,
+        tags: move tags,
+        operations: move ops,
+        schemas: move schemas,
+        security_schemes: move sec_schemes,
+    };
+}
+
+// --- JSON Serialization ---
+
+fn write_schema_node(w: &mut Writer, s: &SchemaNode) fails JsonError {
+    try w.begin_object();
+    if (s.kind.view() == "ref") {
+        try w.key_view("$ref");
+        try w.string_view(s.ref_target.view());
+        try w.end_object();
+        return ok();
+    }
+    if (s.kind.view() == "oneOf") {
+        try w.key_view("oneOf");
+        try w.begin_array();
+        var i: usize = 0;
+        while (i < s.items.len()) {
+            try write_schema_node(w, &s.items[i]);
+            i += 1;
+        }
+        try w.end_array();
+        if (!s.description.is_empty()) {
+            try w.key_view("description");
+            try w.string_view(s.description.view());
+        }
+        try w.end_object();
+        return ok();
+    }
+    if (!s.kind.is_empty()) {
+        try w.key_view("type");
+        if (s.nullable && s.kind.view() != "null") {
+            try w.begin_array();
+            try w.string_view(s.kind.view());
+            try w.string_view("null");
+            try w.end_array();
+        } else {
+            try w.string_view(s.kind.view());
+        }
+    }
+    if (!s.format.is_empty()) {
+        try w.key_view("format");
+        try w.string_view(s.format.view());
+    }
+    if (!s.title.is_empty()) {
+        try w.key_view("title");
+        try w.string_view(s.title.view());
+    }
+    if (!s.description.is_empty()) {
+        try w.key_view("description");
+        try w.string_view(s.description.view());
+    }
+    if (s.kind.view() == "array" && !s.items.is_empty()) {
+        try w.key_view("items");
+        try write_schema_node(w, &s.items[0]);
+    }
+    if (s.kind.view() == "object" && !s.properties.is_empty()) {
+        try w.key_view("properties");
+        try w.begin_object();
+        var pi: usize = 0;
+        while (pi < s.properties.len()) {
+            try w.key_view(s.properties[pi].name.view());
+            try write_schema_node(w, &s.properties[pi].schema);
+            pi += 1;
+        }
+        try w.end_object();
+    }
+    if (!s.required.is_empty()) {
+        try w.key_view("required");
+        try w.begin_array();
+        var ri: usize = 0;
+        while (ri < s.required.len()) {
+            try w.string_view(s.required[ri].view());
+            ri += 1;
+        }
+        try w.end_array();
+    }
+    if let mn = s.min_length {
+        try w.key_view("minLength");
+        try w.int(mn as i64);
+    }
+    if let mx = s.max_length {
+        try w.key_view("maxLength");
+        try w.int(mx as i64);
+    }
+    if let mn = s.minimum_i64 {
+        try w.key_view("minimum");
+        try w.int(mn);
+    } else if let fmn = s.minimum_f64 {
+        try w.key_view("minimum");
+        try w.float(fmn);
+    }
+    if let mx = s.maximum_i64 {
+        try w.key_view("maximum");
+        try w.int(mx);
+    } else if let fmx = s.maximum_f64 {
+        try w.key_view("maximum");
+        try w.float(fmx);
+    }
+    if let ex = s.exclusive_minimum_i64 {
+        try w.key_view("exclusiveMinimum");
+        try w.int(ex);
+    }
+    if let pat = &s.pattern {
+        try w.key_view("pattern");
+        try w.string_view((*pat).view());
+    }
+    if (!s.enum_values.is_empty()) {
+        try w.key_view("enum");
+        try w.begin_array();
+        var ei: usize = 0;
+        while (ei < s.enum_values.len()) {
+            try w.string_view(s.enum_values[ei].view());
+            ei += 1;
+        }
+        try w.end_array();
+    }
+    if let ds = &s.default_str {
+        try w.key_view("default");
+        try w.string_view((*ds).view());
+    } else if let di = s.default_int {
+        try w.key_view("default");
+        try w.int(di);
+    } else if let df = s.default_float {
+        try w.key_view("default");
+        try w.float(df);
+    } else if let db = s.default_bool {
+        try w.key_view("default");
+        try w.boolean(db);
+    }
+    try w.end_object();
+    return ok();
+}
+
+fn write_json_value_deterministic(w: &mut Writer, val: json_doc::Value) fails JsonError {
+    let k = val.kind();
+    if (k == .array) {
+        try w.begin_array();
+        for (item in val.items()) {
+            try write_json_value_deterministic(w, item);
+        }
+        return w.end_array();
+    }
+    if (k == .object) {
+        var keys = ArrayList<String>.new();
+        for (m in val.members()) {
+            var exists = false;
+            var ki: usize = 0;
+            while (ki < keys.len()) {
+                if (keys[ki].view() == m.key) {
+                    exists = true;
+                    break;
+                }
+                ki += 1;
+            }
+            if (!exists) {
+                keys.push(String.from(m.key));
+            }
+        }
+        var i: usize = 0;
+        while (i < keys.len()) {
+            var best = i;
+            var j = i + 1;
+            while (j < keys.len()) {
+                if (keys[j].view().compare(&keys[best].view()).is_lt()) {
+                    best = j;
+                }
+                j += 1;
+            }
+            if (best != i) {
+                /// SAFETY(bounds): `i` and `best` are distinct valid indices in `keys`.
+                unsafe {
+                    let p1 = (&raw keys[i]).cast_mut();
+                    let p2 = (&raw keys[best]).cast_mut();
+                    memory::swap(&mut *p1, &mut *p2);
+                }
+            }
+            i += 1;
+        }
+        try w.begin_object();
+        var mi: usize = 0;
+        while (mi < keys.len()) {
+            let kview = keys[mi].view();
+            try w.key_view(kview);
+            try write_json_value_deterministic(w, val.get(kview));
+            mi += 1;
+        }
+        return w.end_object();
+    }
+    return w.value(val);
+}
+
+fn write_operation_json(w: &mut Writer, op: &OpenApiOperation) fails JsonError {
+    try w.begin_object();
+    if (!op.tags.is_empty()) {
+        try w.key_view("tags");
+        try w.begin_array();
+        var ti: usize = 0;
+        while (ti < op.tags.len()) {
+            try w.string_view(op.tags[ti].view());
+            ti += 1;
+        }
+        try w.end_array();
+    }
+    if (!op.summary.is_empty()) {
+        try w.key_view("summary");
+        try w.string_view(op.summary.view());
+    }
+    if (!op.description.is_empty()) {
+        try w.key_view("description");
+        try w.string_view(op.description.view());
+    }
+    if (!op.operation_id.is_empty()) {
+        try w.key_view("operationId");
+        try w.string_view(op.operation_id.view());
+    }
+    if (op.deprecated) {
+        try w.key_view("deprecated");
+        try w.boolean(true);
+    }
+    if (!op.parameters.is_empty()) {
+        try w.key_view("parameters");
+        try w.begin_array();
+        var pi: usize = 0;
+        while (pi < op.parameters.len()) {
+            let p = &op.parameters[pi];
+            try w.begin_object();
+            try w.key_view("name");
+            try w.string_view(p.name.view());
+            try w.key_view("in");
+            try w.string_view(p.location.view());
+            try w.key_view("required");
+            try w.boolean(p.required);
+            if (!p.description.is_empty()) {
+                try w.key_view("description");
+                try w.string_view(p.description.view());
+            }
+            try w.key_view("schema");
+            try write_schema_node(w, &p.schema);
+            try w.end_object();
+            pi += 1;
+        }
+        try w.end_array();
+    }
+    if let rb = &op.request_body {
+        try w.key_view("requestBody");
+        try w.begin_object();
+        try w.key_view("required");
+        try w.boolean(rb.required);
+        if (!rb.description.is_empty()) {
+            try w.key_view("description");
+            try w.string_view(rb.description.view());
+        }
+        try w.key_view("content");
+        try w.begin_object();
+        var ci: usize = 0;
+        while (ci < rb.content.len()) {
+            try w.key_view(rb.content[ci].media_type.view());
+            try w.begin_object();
+            try w.key_view("schema");
+            try write_schema_node(w, &rb.content[ci].schema);
+            try w.end_object();
+            ci += 1;
+        }
+        try w.end_object();
+        try w.end_object();
+    }
+    try w.key_view("responses");
+    try w.begin_object();
+    if (op.responses.is_empty()) {
+        try w.key_view("200");
+        try w.begin_object();
+        try w.key_view("description");
+        try w.string_view("OK");
+        try w.end_object();
+    } else {
+        var r_order = ArrayList<usize>.with_capacity(op.responses.len());
+        var rk: usize = 0;
+        while (rk < op.responses.len()) {
+            r_order.push(rk);
+            rk += 1;
+        }
+        var ri_s: usize = 0;
+        while (ri_s < r_order.len()) {
+            var best = ri_s;
+            var rj = ri_s + 1;
+            while (rj < r_order.len()) {
+                if (op.responses[r_order[rj]].status.view().compare(&op.responses[r_order[best]].status.view()).is_lt()) {
+                    best = rj;
+                }
+                rj += 1;
+            }
+            if (best != ri_s) {
+                let tmp = r_order[ri_s];
+                r_order[ri_s] = r_order[best];
+                r_order[best] = tmp;
+            }
+            ri_s += 1;
+        }
+        var ri: usize = 0;
+        while (ri < r_order.len()) {
+            let resp = &op.responses[r_order[ri]];
+            try w.key_view(resp.status.view());
+            try w.begin_object();
+            try w.key_view("description");
+            try w.string_view(if (resp.description.is_empty()) { "Response" } else { resp.description.view() });
+            if (!resp.headers.is_empty()) {
+                try w.key_view("headers");
+                try w.begin_object();
+                var hi: usize = 0;
+                while (hi < resp.headers.len()) {
+                    try w.key_view(resp.headers[hi].name.view());
+                    try w.begin_object();
+                    if (!resp.headers[hi].description.is_empty()) {
+                        try w.key_view("description");
+                        try w.string_view(resp.headers[hi].description.view());
+                    }
+                    try w.key_view("schema");
+                    try write_schema_node(w, &resp.headers[hi].schema);
+                    try w.end_object();
+                    hi += 1;
+                }
+                try w.end_object();
+            }
+            if (!resp.content.is_empty()) {
+                try w.key_view("content");
+                try w.begin_object();
+                var ci: usize = 0;
+                while (ci < resp.content.len()) {
+                    try w.key_view(resp.content[ci].media_type.view());
+                    try w.begin_object();
+                    try w.key_view("schema");
+                    try write_schema_node(w, &resp.content[ci].schema);
+                    try w.end_object();
+                    ci += 1;
+                }
+                try w.end_object();
+            }
+            try w.end_object();
+            ri += 1;
+        }
+    }
+    try w.end_object();
+
+    if (!op.security.is_empty()) {
+        try w.key_view("security");
+        try w.begin_array();
+        var si: usize = 0;
+        while (si < op.security.len()) {
+            try w.begin_object();
+            try w.key_view(op.security[si].scheme_key.view());
+            try w.begin_array();
+            var sci: usize = 0;
+            while (sci < op.security[si].scopes.len()) {
+                try w.string_view(op.security[si].scopes[sci].view());
+                sci += 1;
+            }
+            try w.end_array();
+            try w.end_object();
+            si += 1;
+        }
+        try w.end_array();
+    }
+
+    // Emit all `x-*` vendor extensions (including `x-websocket` when applicable) in strict
+    // lexicographical key order.
+    var exts = ArrayList<OpenApiExtension>.new();
+    var has_ws_ext = false;
+    var exi: usize = 0;
+    while (exi < op.extensions.len()) {
+        let ext = &op.extensions[exi];
+        match validate_extension(ext.key.view(), ext.json_value.view()) {
+            ok() => {
+                if (ext.key.view() == "x-websocket") {
+                    has_ws_ext = true;
+                }
+                exts.push(ext.clone());
+            },
+            err(_) => {
+                // Skip invalid extensions during serialization so corrupt OpenAPI JSON is never emitted.
+            },
+        }
+        exi += 1;
+    }
+    if (op.is_websocket && !has_ws_ext) {
+        exts.push(OpenApiExtension { key: String.from("x-websocket"), json_value: String.from("true") });
+    }
+    var es_i: usize = 0;
+    while (es_i < exts.len()) {
+        var best = es_i;
+        var es_j = es_i + 1;
+        while (es_j < exts.len()) {
+            if (exts[es_j].key.view().compare(&exts[best].key.view()).is_lt()) {
+                best = es_j;
+            }
+            es_j += 1;
+        }
+        if (best != es_i) {
+            /// SAFETY(bounds): `es_i` and `best` are distinct valid indices in `exts`.
+            unsafe {
+                let p1 = (&raw exts[es_i]).cast_mut();
+                let p2 = (&raw exts[best]).cast_mut();
+                memory::swap(&mut *p1, &mut *p2);
+            }
+        }
+        es_i += 1;
+    }
+    var ew_i: usize = 0;
+    while (ew_i < exts.len()) {
+        match json_doc::parse(exts[ew_i].json_value.view()) {
+            ok(parsed) => {
+                try w.key_view(exts[ew_i].key.view());
+                try write_json_value_deterministic(w, parsed.root());
+            },
+            err(_) => {
+                // Already validated above; unreachable unless mutated externally.
+            },
+        }
+        ew_i += 1;
+    }
+    try w.end_object();
+    return ok();
+}
+
+/// OpenAPI 3.1 base dialect (JSON Schema 2020-12 + OAS vocabulary) for every schema in the document.
+const OAS_31_DIALECT: StringView = "https://spec.openapis.org/oas/3.1/dialect/base";
+
+/// OpenAPI path-template key for a weft route pattern: catch-all `{*rest}` -> `{rest}`
+/// (OpenAPI has no wildcard syntax; the parameter is still documented as a `path` parameter).
+fn openapi_path_key(pattern: StringView): String {
+    let b = pattern.bytes();
+    var out = String.new();
+    var run: usize = 0;
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] == b'{' && i + 1 < b.len() && b[i + 1] == b'*') {
+            out.push_str(slice_sv(pattern, run, i + 1));
+            i += 2;
+            run = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(slice_sv(pattern, run, b.len()));
+    return move out;
+}
+
+fn write_openapi_doc(w: &mut Writer, doc: &OpenApiDoc) fails JsonError {
+    try w.begin_object();
+    try w.key_view("openapi");
+    try w.string_view("3.1.0");
+    try w.key_view("jsonSchemaDialect");
+    try w.string_view(OAS_31_DIALECT);
+
+    try w.key_view("info");
+    try w.begin_object();
+    try w.key_view("title");
+    try w.string_view(doc.title.view());
+    try w.key_view("version");
+    try w.string_view(doc.version.view());
+    if (!doc.description.is_empty()) {
+        try w.key_view("description");
+        try w.string_view(doc.description.view());
+    }
+    try w.end_object();
+
+    if (!doc.servers.is_empty()) {
+        try w.key_view("servers");
+        try w.begin_array();
+        var svi: usize = 0;
+        while (svi < doc.servers.len()) {
+            try w.begin_object();
+            try w.key_view("url");
+            try w.string_view(doc.servers[svi].url.view());
+            if (!doc.servers[svi].description.is_empty()) {
+                try w.key_view("description");
+                try w.string_view(doc.servers[svi].description.view());
+            }
+            try w.end_object();
+            svi += 1;
+        }
+        try w.end_array();
+    }
+
+    if (!doc.tags.is_empty()) {
+        var tag_order = ArrayList<usize>.with_capacity(doc.tags.len());
+        var tk: usize = 0;
+        while (tk < doc.tags.len()) {
+            tag_order.push(tk);
+            tk += 1;
+        }
+        var ts_i: usize = 0;
+        while (ts_i < tag_order.len()) {
+            var best = ts_i;
+            var ts_j = ts_i + 1;
+            while (ts_j < tag_order.len()) {
+                if (doc.tags[tag_order[ts_j]].name.view().compare(&doc.tags[tag_order[best]].name.view()).is_lt()) {
+                    best = ts_j;
+                }
+                ts_j += 1;
+            }
+            if (best != ts_i) {
+                let tmp = tag_order[ts_i];
+                tag_order[ts_i] = tag_order[best];
+                tag_order[best] = tmp;
+            }
+            ts_i += 1;
+        }
+        try w.key_view("tags");
+        try w.begin_array();
+        var ti: usize = 0;
+        while (ti < tag_order.len()) {
+            let tag = &doc.tags[tag_order[ti]];
+            try w.begin_object();
+            try w.key_view("name");
+            try w.string_view(tag.name.view());
+            if (!tag.description.is_empty()) {
+                try w.key_view("description");
+                try w.string_view(tag.description.view());
+            }
+            try w.end_object();
+            ti += 1;
+        }
+        try w.end_array();
+    }
+
+    var op_order = ArrayList<usize>.with_capacity(doc.operations.len());
+    var ok_i: usize = 0;
+    while (ok_i < doc.operations.len()) {
+        op_order.push(ok_i);
+        ok_i += 1;
+    }
+    var os_i: usize = 0;
+    while (os_i < op_order.len()) {
+        var best = os_i;
+        var os_j = os_i + 1;
+        while (os_j < op_order.len()) {
+            let jp = openapi_path_key(doc.operations[op_order[os_j]].path.view());
+            let bp = openapi_path_key(doc.operations[op_order[best]].path.view());
+            let cmp = jp.view().compare(&bp.view());
+            if (cmp.is_lt()
+                || (cmp.is_eq()
+                    && method_lower(doc.operations[op_order[os_j]].method)
+                        .compare(&method_lower(doc.operations[op_order[best]].method))
+                        .is_lt())) {
+                best = os_j;
+            }
+            os_j += 1;
+        }
+        if (best != os_i) {
+            let tmp = op_order[os_i];
+            op_order[os_i] = op_order[best];
+            op_order[best] = tmp;
+        }
+        os_i += 1;
+    }
+
+    try w.key_view("paths");
+    try w.begin_object();
+    var i: usize = 0;
+    while (i < op_order.len()) {
+        let key = openapi_path_key(doc.operations[op_order[i]].path.view());
+        try w.key_view(key.view());
+        try w.begin_object();
+        while (i < op_order.len()) {
+            let cur_key = openapi_path_key(doc.operations[op_order[i]].path.view());
+            if (cur_key.view() != key.view()) {
+                break;
+            }
+            try w.key_view(method_lower(doc.operations[op_order[i]].method));
+            try write_operation_json(w, &doc.operations[op_order[i]]);
+            i += 1;
+        }
+        try w.end_object();
+    }
+    try w.end_object();
+
+    if (!doc.schemas.schemas.is_empty() || !doc.security_schemes.is_empty()) {
+        try w.key_view("components");
+        try w.begin_object();
+        if (!doc.schemas.schemas.is_empty()) {
+            var schema_order = ArrayList<usize>.with_capacity(doc.schemas.schemas.len());
+            var sk_i: usize = 0;
+            while (sk_i < doc.schemas.schemas.len()) {
+                schema_order.push(sk_i);
+                sk_i += 1;
+            }
+            var ss_i: usize = 0;
+            while (ss_i < schema_order.len()) {
+                var best = ss_i;
+                var ss_j = ss_i + 1;
+                while (ss_j < schema_order.len()) {
+                    if (doc.schemas.schemas[schema_order[ss_j]]
+                        .name
+                        .view()
+                        .compare(&doc.schemas.schemas[schema_order[best]].name.view())
+                        .is_lt()) {
+                        best = ss_j;
+                    }
+                    ss_j += 1;
+                }
+                if (best != ss_i) {
+                    let tmp = schema_order[ss_i];
+                    schema_order[ss_i] = schema_order[best];
+                    schema_order[best] = tmp;
+                }
+                ss_i += 1;
+            }
+            try w.key_view("schemas");
+            try w.begin_object();
+            var si: usize = 0;
+            while (si < schema_order.len()) {
+                let sc = &doc.schemas.schemas[schema_order[si]];
+                try w.key_view(sc.name.view());
+                try write_schema_node(w, &sc.schema);
+                si += 1;
+            }
+            try w.end_object();
+        }
+        if (!doc.security_schemes.is_empty()) {
+            var sec_order = ArrayList<usize>.with_capacity(doc.security_schemes.len());
+            var sek_i: usize = 0;
+            while (sek_i < doc.security_schemes.len()) {
+                sec_order.push(sek_i);
+                sek_i += 1;
+            }
+            var ses_i: usize = 0;
+            while (ses_i < sec_order.len()) {
+                var best = ses_i;
+                var ses_j = ses_i + 1;
+                while (ses_j < sec_order.len()) {
+                    if (doc.security_schemes[sec_order[ses_j]]
+                        .key
+                        .view()
+                        .compare(&doc.security_schemes[sec_order[best]].key.view())
+                        .is_lt()) {
+                        best = ses_j;
+                    }
+                    ses_j += 1;
+                }
+                if (best != ses_i) {
+                    let tmp = sec_order[ses_i];
+                    sec_order[ses_i] = sec_order[best];
+                    sec_order[best] = tmp;
+                }
+                ses_i += 1;
+            }
+            try w.key_view("securitySchemes");
+            try w.begin_object();
+            var ski: usize = 0;
+            while (ski < sec_order.len()) {
+                let s = &doc.security_schemes[sec_order[ski]];
+                try w.key_view(s.key.view());
+                try w.begin_object();
+                try w.key_view("type");
+                try w.string_view(s.kind.view());
+                if (s.kind.view() == "http") {
+                    try w.key_view("scheme");
+                    try w.string_view(s.scheme.view());
+                    if (!s.bearer_format.is_empty()) {
+                        try w.key_view("bearerFormat");
+                        try w.string_view(s.bearer_format.view());
+                    }
+                } else {
+                    try w.key_view("in");
+                    try w.string_view(s.location.view());
+                    try w.key_view("name");
+                    try w.string_view(s.param_name.view());
+                }
+                try w.end_object();
+                ski += 1;
+            }
+            try w.end_object();
+        }
+        try w.end_object();
+    }
+
+    try w.end_object();
+    return w.finish();
+}
+
+/// Serializes `self` as OpenAPI 3.1.0 JSON (`Format.pretty()` when `pretty == true`).
+pub fn OpenApiDoc.to_json(self: &Self, pretty: bool): String {
+    var sink = ByteWriter.new();
+    let fmt = if (pretty) { Format.pretty() } else { Format.compact() };
+    var ok_write = true;
+    {
+        var w = Writer.new(&mut sink, fmt);
+        match write_openapi_doc(&mut w, self) {
+            ok() => {},
+            err(_) => { ok_write = false; },
+        }
+    }
+    if (!ok_write) {
+        return String.from("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Weft API\",\"version\":\"1.0.0\"},\"paths\":{}}");
+    }
+    match String.from_utf8((move sink).into_bytes()) {
+        ok(s) => { return move s; },
+        err(_) => { return String.from("{}"); },
+    }
+}
+
+// --- Hardened Docs UI & Endpoint Mounting ---
+
+/// Validates the raw `cdn_url` (no trimming): the HTML and the CSP origin are both built from
+/// this exact value, so any space / control byte anywhere is rejected, not stripped.
+fn validate_cdn_url(url: StringView) fails ConfigError {
+    if (!url.starts_with("https://") || url.byte_len() <= 8) {
+        return err(
+            ConfigError.of(
+                .host_lifecycle,
+                "/docs",
+                "OpenApiConfig.cdn_url must be a valid https:// URL when using swagger_cdn or scalar_cdn"
+            )
+        );
+    }
+    let b = url.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch <= 32 || ch >= 127 || ch == b'"' || ch == b'\'' || ch == b'<' || ch == b'>' || ch == b'\\') {
+            return err(
+                ConfigError.of(
+                    .host_lifecycle,
+                    "/docs",
+                    "OpenApiConfig.cdn_url contains invalid or unsafe characters"
+                )
+            );
+        }
+        i += 1;
+    }
+    // Authority (`origin_from_https_url` copies it into the CSP): host chars + optional `:port`
+    // only, so no `*` wildcard, `;` / `,` directive or source-list injection, no userinfo.
+    var end: usize = 8;
+    while (end < b.len() && b[end] != b'/' && b[end] != b'?' && b[end] != b'#') {
+        end += 1;
+    }
+    var host_end = end;
+    var k: usize = 8;
+    while (k < end) {
+        if (b[k] == b':') {
+            host_end = k;
+            break;
+        }
+        k += 1;
+    }
+    var authority_ok = host_end > 8 && b[8] != b'.' && b[8] != b'-' && b[host_end - 1] != b'.'
+        && b[host_end - 1] != b'-';
+    k = 8;
+    while (authority_ok && k < host_end) {
+        let c = b[k];
+        let host_ch = c.is_ascii_alphanumeric()
+            || c == b'.' || c == b'-';
+        if (!host_ch) {
+            authority_ok = false;
+        }
+        k += 1;
+    }
+    if (authority_ok && host_end < end) {
+        // `:port`: 1-5 digits, value 1..65535.
+        let digits = end - host_end - 1;
+        if (digits == 0 || digits > 5) {
+            authority_ok = false;
+        }
+        var port: u32 = 0;
+        k = host_end + 1;
+        while (authority_ok && k < end) {
+            if (b[k] < b'0' || b[k] > b'9') {
+                authority_ok = false;
+            } else {
+                port = port * 10 + ((b[k] - b'0') as u32);
+            }
+            k += 1;
+        }
+        if (authority_ok && (port == 0 || port > 65535)) {
+            authority_ok = false;
+        }
+    }
+    if (!authority_ok) {
+        return err(
+            ConfigError.of(
+                .host_lifecycle,
+                "/docs",
+                "OpenApiConfig.cdn_url host must be a DNS name or IPv4 address with an optional :port (no userinfo, wildcard or CSP separators)"
+            )
+        );
+    }
+    return ok();
+}
+
+fn is_b64_char(ch: u8): bool {
+    return ch.is_ascii_alphanumeric()
+        || ch == b'+' || ch == b'/' || ch == b'=';
+}
+
+/// True when `v` is SRI metadata: one or more space-separated `sha256-` / `sha384-` /
+/// `sha512-` + base64 tokens (no options, no other characters).
+fn is_valid_sri(v: StringView): bool {
+    let b = v.bytes();
+    if (b.len() == 0) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < b.len()) {
+        let rest = slice_sv(v, i, b.len());
+        if (!(rest.starts_with("sha256-") || rest.starts_with("sha384-") || rest.starts_with("sha512-"))) {
+            return false;
+        }
+        i += 7;
+        let start = i;
+        while (i < b.len() && is_b64_char(b[i])) {
+            i += 1;
+        }
+        if (i == start) {
+            return false;
+        }
+        if (i < b.len()) {
+            if (b[i] != b' ' || i + 1 == b.len()) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    return true;
+}
+
+fn sri_error(detail: StringView): ConfigError {
+    return ConfigError.of(.config_validation, "/docs", detail);
+}
+
+/// CDN docs UIs need SRI pins (`with_cdn_integrity`) unless `allow_unpinned_cdn()`.
+fn validate_cdn_integrity(cfg: &OpenApiConfig) fails ConfigError {
+    let js = cfg.cdn_js_integrity.view();
+    let css = cfg.cdn_css_integrity.view();
+    if (!js.is_empty() && !is_valid_sri(js)) {
+        return err(sri_error("OpenApiConfig.with_cdn_integrity: js must be SRI metadata like \"sha384-<base64>\""));
+    }
+    if (!css.is_empty() && !is_valid_sri(css)) {
+        return err(sri_error("OpenApiConfig.with_cdn_integrity: css must be SRI metadata like \"sha384-<base64>\""));
+    }
+    if (cfg.cdn_allow_unpinned) {
+        return ok();
+    }
+    let missing = js.is_empty() || (cfg.docs_ui == .swagger_cdn && css.is_empty());
+    if (missing) {
+        return err(
+            sri_error(
+                "CDN docs UI without Subresource Integrity: set OpenApiConfig.with_cdn_integrity(js, css) (swagger_cdn: both; scalar_cdn: js), or opt out with allow_unpinned_cdn()"
+            )
+        );
+    }
+    return ok();
+}
+
+/// ` integrity="..." crossorigin="anonymous"` for a pinned CDN asset; empty when unpinned.
+fn sri_attrs(integrity: StringView): String {
+    var out = String.new();
+    if (integrity.is_empty()) {
+        return move out;
+    }
+    out.push_str(" integrity=\"");
+    out.push_str(html_escape(integrity).view());
+    out.push_str("\" crossorigin=\"anonymous\"");
+    return move out;
+}
+
+/// HTML-escapes `raw` for element text and quoted attributes (`&`, `<`, `>`, `"`, `'`) via
+/// `std::encoding::escape`; non-ASCII UTF-8 passes through unchanged.
+fn html_escape(raw: StringView): String {
+    return escape::escape_attr(raw);
+}
+
+/// Escapes `raw` for a JavaScript string literal (single- or double-quoted) embedded in an
+/// inline HTML `<script>` via `std::encoding::escape::escape_js_string`.
+pub fn js_string_escape(raw: StringView): String {
+    return escape::escape_js_string(raw);
+}
+
+/// CSP source expression `'sha256-<base64>'` pinning one inline `<script>` / `<style>` body.
+fn csp_hash_source(body: StringView): String {
+    let digest = sha2::sha256(body.bytes());
+    var out = String.from("'sha256-");
+    out.push_str(base64::encode(&digest[..]).view());
+    out.push('\'');
+    return move out;
+}
+
+fn origin_from_https_url(url: StringView): String {
+    let b = url.bytes();
+    var i: usize = 8; // skip "https://"
+    while (i < b.len() && b[i] != b'/' && b[i] != b'?' && b[i] != b'#') {
+        i += 1;
+    }
+    return String.from(slice_sv(url, 0, i));
+}
+
+/// CSP directives shared by every docs UI: no plugins / base / forms / framing.
+const DOCS_CSP_TAIL: StringView = "; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Builds the docs page and its `Content-Security-Policy`.
+///
+/// Inline `<script>` / `<style>` bodies are pinned by `'sha256-...'` hashes instead of
+/// `'unsafe-inline'`, so an injection that slips past escaping still cannot run script.
+/// CDN UIs keep `style-src 'unsafe-inline'` (Swagger UI / Scalar set inline styles at runtime).
+fn build_docs_html(cfg: &OpenApiConfig): (String, String) {
+    let h_title = html_escape(cfg.title.view());
+    let h_desc = html_escape(cfg.description.view());
+    let h_spec = html_escape(cfg.spec_path.view());
+    let j_spec = js_string_escape(cfg.spec_path.view());
+    let h_cdn = html_escape(cfg.cdn_url.view());
+
+    if (cfg.docs_ui == .swagger_cdn) {
+        let origin = origin_from_https_url(cfg.cdn_url.view());
+        var script = String.from("window.onload=function(){SwaggerUIBundle({url:'");
+        script.push_str(j_spec.view());
+        script.push_str("',dom_id:'#swagger-ui'});};");
+
+        var csp = String.from("default-src 'none'; connect-src 'self'; img-src 'self' data: ");
+        csp.push_str(origin.view());
+        csp.push_str("; script-src ");
+        csp.push_str(origin.view());
+        csp.push(' ');
+        csp.push_str(csp_hash_source(script.view()).view());
+        csp.push_str("; style-src ");
+        csp.push_str(origin.view());
+        csp.push_str(" 'unsafe-inline'");
+        csp.push_str(DOCS_CSP_TAIL);
+
+        var html = String.from("<!doctype html><html><head><meta charset=\"utf-8\"><title>");
+        html.push_str(h_title.view());
+        html.push_str("</title><link rel=\"stylesheet\" href=\"");
+        html.push_str(h_cdn.view());
+        html.push_str("/swagger-ui.css\"");
+        html.push_str(sri_attrs(cfg.cdn_css_integrity.view()).view());
+        html.push_str("></head><body><div id=\"swagger-ui\"></div><script src=\"");
+        html.push_str(h_cdn.view());
+        html.push_str("/swagger-ui-bundle.js\"");
+        html.push_str(sri_attrs(cfg.cdn_js_integrity.view()).view());
+        html.push_str("></script><script>");
+        html.push_str(script.view());
+        html.push_str("</script></body></html>");
+        return (move html, move csp);
+    }
+
+    if (cfg.docs_ui == .scalar_cdn) {
+        let origin = origin_from_https_url(cfg.cdn_url.view());
+        var csp = String.from("default-src 'none'; connect-src 'self'; img-src 'self' data: ");
+        csp.push_str(origin.view());
+        csp.push_str("; script-src ");
+        csp.push_str(origin.view());
+        csp.push_str("; style-src ");
+        csp.push_str(origin.view());
+        csp.push_str(" 'unsafe-inline'");
+        csp.push_str(DOCS_CSP_TAIL);
+
+        var html = String.from("<!doctype html><html><head><meta charset=\"utf-8\"><title>");
+        html.push_str(h_title.view());
+        html.push_str("</title></head><body><script id=\"api-reference\" data-url=\"");
+        html.push_str(h_spec.view());
+        html.push_str("\"></script><script src=\"");
+        html.push_str(h_cdn.view());
+        html.push_str("\"");
+        html.push_str(sri_attrs(cfg.cdn_js_integrity.view()).view());
+        html.push_str("></script></body></html>");
+        return (move html, move csp);
+    }
+
+    // Self-contained zero-CDN builtin explorer.
+    let style = "body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#111}pre{background:#f5f5f5;padding:1rem;border-radius:6px;overflow:auto}";
+    var script = String.from("fetch('");
+    script.push_str(j_spec.view());
+    script.push_str(
+        "').then(function(r){return r.text();}).then(function(t){document.getElementById('spec').textContent=t;}).catch(function(e){document.getElementById('spec').textContent=String(e);});"
+    );
+    var csp = String.from("default-src 'none'; connect-src 'self'; script-src ");
+    csp.push_str(csp_hash_source(script.view()).view());
+    csp.push_str("; style-src ");
+    csp.push_str(csp_hash_source(style).view());
+    csp.push_str(DOCS_CSP_TAIL);
+
+    var html = String.from("<!doctype html><html><head><meta charset=\"utf-8\"><title>");
+    html.push_str(h_title.view());
+    html.push_str("</title><style>");
+    html.push_str(style);
+    html.push_str("</style></head><body><h1>");
+    html.push_str(h_title.view());
+    html.push_str("</h1>");
+    if (!h_desc.is_empty()) {
+        html.push_str("<p>");
+        html.push_str(h_desc.view());
+        html.push_str("</p>");
+    }
+    html.push_str("<p>OpenAPI 3.1 Spec: <a href=\"");
+    html.push_str(h_spec.view());
+    html.push_str("\">");
+    html.push_str(h_spec.view());
+    html.push_str("</a></p><pre id=\"spec\">Loading OpenAPI specification...</pre><script>");
+    html.push_str(script.view());
+    html.push_str("</script></body></html>");
+    return (move html, move csp);
+}
+
+/// Mounts the OpenAPI 3.1 spec endpoint (`config.spec_path`, default `"/openapi.json"`)
+/// and optional interactive docs endpoint (`config.docs_path`) on `app`.
+///
+/// The spec is rendered once, here: `HostBuilder.build` calls this after every route. On a bare
+/// `App`, call it after the last route registration and after the auth registry install
+/// (`auth::install_auth_registry`); later routes / schemes never reach the spec.
+///
+/// Validates `cdn_url` (`https://` strict) and its SRI pins (`with_cdn_integrity`, or
+/// `allow_unpinned_cdn`) when `docs_ui` uses a CDN, attaches `auth.*` metadata
+/// honoring `config.require_auth`, and sets strict CSP headers on `/docs`.
+pub fn mount_openapi_endpoints(app: &mut App) fails ConfigError {
+    var cfg_opt: OpenApiConfig? = null;
+    if let oa = app.get_extension<OpenApiRegistry>() {
+        if (!oa.config.enabled) {
+            return ok();
+        }
+        cfg_opt = oa.config.clone();
+    }
+    if let cfg = move cfg_opt {
+        return mount_openapi_endpoints_cfg(app, move cfg);
+    }
+    return ok();
+}
+
+/// Pre-rendered spec + strong ETag, shared read-only by every request.
+///
+/// SAFETY: Immutable owned strings after construction.
+struct SpecPayload impl unsafe Share, unsafe Transfer {
+    json: String;
+    etag: String;
+}
+
+/// Clients revalidate with `If-None-Match` (cheap 304) instead of caching a stale spec.
+const SPEC_CACHE_CONTROL: StringView = "no-cache";
+
+fn mount_openapi_endpoints_cfg(app: &mut App, cfg: OpenApiConfig) fails ConfigError {
+    try validate_extensions(&*app);
+
+    if (cfg.docs_path != null && (cfg.docs_ui == .swagger_cdn || cfg.docs_ui == .scalar_cdn)) {
+        try validate_cdn_url(cfg.cdn_url.view());
+        try validate_cdn_integrity(&cfg);
+    }
+
+    // Built once at mount (routes are frozen by then); every request serves the same bytes.
+    var spec_json = String.from("{}");
+    if let doc = openapi_document(&*app) {
+        spec_json = doc.to_json(cfg.pretty_json);
+    }
+    let spec = SpecPayload {
+        etag: http_conditional::etag_from_bytes(spec_json.view().bytes()),
+        json: move spec_json,
+    };
+    let shared_spec = AtomicShared.new(move spec);
+
+    var spec_meta = RouteMeta.new();
+    spec_meta.set_tag("openapi.hide", "true");
+    if (cfg.require_auth) {
+        auth::require_auth(&mut spec_meta, "");
+    } else {
+        auth::allow_anonymous(&mut spec_meta);
+    }
+
+    try app.route_with_meta(
+        .get,
+        cfg.spec_path.view(),
+        move spec_meta,
+        fn [move shared_spec](ctx: &mut RequestContext): Response {
+            let payload = shared_spec.get();
+            if (http_conditional::if_none_match_matches(&ctx.req, payload.etag.view())) {
+                return http_conditional::not_modified_response(payload.etag.view(), SPEC_CACHE_CONTROL, true);
+            }
+            // std ResponseBody has no shared / borrowed-bytes variant: one copy per request.
+            var bytes = ArrayList<u8>.with_capacity(payload.json.view().bytes().len());
+            bytes.extend_from_slice(payload.json.view().bytes());
+            var resp = Response.bytes(200, "application/json", move bytes);
+            discard resp.headers.set("ETag", payload.etag.view());
+            discard resp.headers.set("Cache-Control", SPEC_CACHE_CONTROL);
+            discard resp.headers.set("X-Content-Type-Options", "nosniff");
+            return move resp;
+        }
+    );
+
+    if let dp = &cfg.docs_path {
+        if (cfg.docs_ui != .none) {
+            let (html, csp) = build_docs_html(&cfg);
+            let shared_html = AtomicShared.new(move html);
+            let shared_csp = AtomicShared.new(move csp);
+
+            var docs_meta = RouteMeta.new();
+            docs_meta.set_tag("openapi.hide", "true");
+            if (cfg.require_auth) {
+                auth::require_auth(&mut docs_meta, "");
+            } else {
+                auth::allow_anonymous(&mut docs_meta);
+            }
+
+            try app.route_with_meta(
+                .get,
+                (*dp).view(),
+                move docs_meta,
+                fn [move shared_html, move shared_csp](_ctx: &mut RequestContext): Response {
+                    var bytes = ArrayList<u8>.new();
+                    bytes.extend_from_slice(shared_html.get().view().bytes());
+                    var resp = Response.bytes(
+                        200,
+                        "text/html; charset=utf-8",
+                        move bytes
+                    );
+                    discard resp.headers.set("Content-Security-Policy", shared_csp.get().view());
+                    discard resp.headers.set("X-Content-Type-Options", "nosniff");
+                    discard resp.headers.set("Referrer-Policy", "no-referrer");
+                    discard resp.headers.set("Cache-Control", "no-store");
+                    return move resp;
+                }
+            );
+        }
+    }
+    return ok();
+}

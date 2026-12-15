@@ -4,10 +4,10 @@ Minimal runnable Crux desktop application embedding a `.uix` interface and rende
 
 ## Files
 
-- `clynx.toml` — Declares `veyl` and `rhift` path dependencies.
+- `agni.toml` — Declares `veyl` and `rhift` path dependencies.
 - `ui/App.uix` — Counter + theme switcher + text input UI.
 - `ui/veyl.json` — Allows validating the UI standalone with `veyl check ui/veyl.json`.
-- `src/main.cx` — Opens a native desktop window (`Win32DesktopHost<D3d12>` / `LinuxDesktopHost<Vulkan>`), mounts `ui/App.uix`, and runs an idle-friendly event loop.
+- `src/main.agni` — Opens a native desktop window (`Win32DesktopHost<D3d12>` / `LinuxDesktopHost<Vulkan>`), mounts `ui/App.uix`, and runs an idle-friendly event loop.
 
 ## Commands
 
@@ -16,8 +16,8 @@ Minimal runnable Crux desktop application embedding a `.uix` interface and rende
 veyl check examples/samples/hello_crux/ui/veyl.json
 
 # Type-check the Crux application
-clynx check --offline --manifest-path examples/samples/hello_crux/clynx.toml
+agni check --offline --manifest-path examples/samples/hello_crux/agni.toml
 
 # Build & run
-clynx run --offline --release --manifest-path examples/samples/hello_crux/clynx.toml
+agni run --offline --release --manifest-path examples/samples/hello_crux/agni.toml
 ```

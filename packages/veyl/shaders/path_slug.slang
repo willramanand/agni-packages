@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Slug / GPUI #66809 quadratic Bezier winding-number coverage shader.
-// Matches CPU reference `eval_curve_winding` & `0x2E74` root eligibility in `src/render/path.cx`.
+// Matches CPU reference `eval_curve_winding` & `0x2E74` root eligibility in `src/render/path.agni`.
 // BindGroup 0 (`space1` on D3D12, set 0 on Vulkan):
 //   binding 0 (b0, space1): FrameUniforms
 //   binding 1 (t1, space1): StructuredBuffer<QuadInstance> (read-only SSBO)

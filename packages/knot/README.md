@@ -1,6 +1,6 @@
 # knot
 
-JOSE / JWS / JWT signing & verification, rotated JWK / JWKS caching, OAuth 2.0 + PKCE (S256), and OpenID Connect (OIDC) client primitives for Clynx.
+JOSE / JWS / JWT signing & verification, rotated JWK / JWKS caching, OAuth 2.0 + PKCE (S256), and OpenID Connect (OIDC) client primitives for Agni.
 
 ## Capabilities
 
@@ -12,7 +12,7 @@ JOSE / JWS / JWT signing & verification, rotated JWK / JWKS caching, OAuth 2.0 +
 
 ## Quickstart
 
-Add `knot` to `clynx.toml`:
+Add `knot` to `agni.toml`:
 
 ```toml
 [dependencies]
@@ -23,7 +23,7 @@ knot = { path = "../knot" }
 
 ### Sign & Verify JWTs (`JwtSigner` + `JwtVerifier`)
 
-```cx
+```agni
 import knot::JwtClaims;
 import knot::JwtSigner;
 import knot::JwtVerifier;
@@ -61,7 +61,7 @@ fn jwt_roundtrip() fails KnotError {
 
 ### Typed Custom Claims (`VerifiedJwt.decode<T>()`)
 
-```cx
+```agni
 import knot::JwtVerifier;
 import knot::KnotError;
 import std::json::typed as jtyped;
@@ -82,7 +82,7 @@ fn read_tenant(verifier: &JwtVerifier, token: StringView): TenantClaims fails Kn
 
 ### Rotated Remote JWKS Cache (`JwksCache.remote`)
 
-```cx
+```agni
 import knot::JwksCache;
 import knot::JwtVerifier;
 import knot::JwtVerifyOptions;
@@ -113,7 +113,7 @@ fn build_jwks_verifier(): JwtVerifier fails KnotError {
 
 ### OAuth 2.0 + PKCE (S256) & OIDC
 
-```cx
+```agni
 import knot::AuthorizationUrlRequest;
 import knot::JwtVerifyOptions;
 import knot::KnotError;

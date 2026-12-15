@@ -45,7 +45,7 @@ class UixE2ETest(unittest.TestCase):
                 .replace('"', '\\"')
                 .replace("\n", "\\n")
             )
-            driver = tdir / "compile_driver.cx"
+            driver = tdir / "compile_driver.agni"
             driver.write_text(
                 "module uix_e2e_driver;\n\n"
                 "import bundle::format::Bundle;\n"
@@ -99,7 +99,7 @@ class UixE2ETest(unittest.TestCase):
             # Run bindgen against compiler-emitted .meta.json for C11, C++17, and Crux
             c_hdr = tdir / "demo_counter.h"
             cpp_hdr = tdir / "demo_counter.hpp"
-            cx_ven = tdir / "demo_counter.cx"
+            cx_ven = tdir / "demo_counter.agni"
             for lang, out_p in [("c", c_hdr), ("cpp", cpp_hdr), ("crux", cx_ven)]:
                 gen = subprocess.run(
                     [PYTHON, str(GEN_PY), "--meta", out_meta, "--lang", lang, "--out", str(out_p)],
@@ -164,12 +164,12 @@ class UixE2ETest(unittest.TestCase):
             )
             self.assertEqual(cpp_chk.returncode, 0, f"clang++ C++17 failed:\n{cpp_chk.stderr}")
 
-            # Verify Crux veneer typechecks against standalone bindings/crux/veyl.cx
-            (tdir / "veyl.cx").write_text(
-                (REPO_ROOT / "bindings" / "crux" / "veyl.cx").read_text(encoding="utf-8"),
+            # Verify Crux veneer typechecks against standalone bindings/crux/veyl.agni
+            (tdir / "veyl.agni").write_text(
+                (REPO_ROOT / "bindings" / "crux" / "veyl.agni").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
-            cx_user = tdir / "check_cx.cx"
+            cx_user = tdir / "check_cx.agni"
             cx_user.write_text(
                 "module check_cx;\n\n"
                 "import demo_counter::Counter;\n"

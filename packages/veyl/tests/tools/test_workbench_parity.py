@@ -33,7 +33,7 @@ class WorkbenchParityTest(unittest.TestCase):
             [
                 CRUXC,
                 "build",
-                str(REPO_ROOT / "tools" / "veyl-cli" / "main.cx"),
+                str(REPO_ROOT / "tools" / "veyl-cli" / "main.agni"),
                 "--module-root",
                 str(REPO_ROOT / "src"),
                 "--cache-root",
@@ -90,7 +90,7 @@ class WorkbenchParityTest(unittest.TestCase):
 
                 if fname == "workbench.uix":
                     cpp_out = out_dir / "workbench_veneer.hpp"
-                    cx_out = out_dir / "workbench_veneer.cx"
+                    cx_out = out_dir / "workbench_veneer.agni"
                     for lang, dst in [("cpp", cpp_out), ("crux", cx_out)]:
                         bg = subprocess.run(
                             [str(self.veyl_exe), "bindgen", "--meta", str(meta_path), "--lang", lang, "--out", str(dst)],

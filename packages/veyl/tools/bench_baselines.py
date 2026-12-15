@@ -47,8 +47,8 @@ def main() -> int:
         bench_exe = tmp / "veyl-bench.exe"
         cli_exe = tmp / "veyl-cli.exe"
 
-        _build_release(REPO_ROOT / "tools" / "veyl-bench" / "main.cx", bench_exe, cache_dir)
-        _build_release(REPO_ROOT / "tools" / "veyl-cli" / "main.cx", cli_exe, cache_dir)
+        _build_release(REPO_ROOT / "tools" / "veyl-bench" / "main.agni", bench_exe, cache_dir)
+        _build_release(REPO_ROOT / "tools" / "veyl-cli" / "main.agni", cli_exe, cache_dir)
 
         t0 = time.perf_counter()
         run_bench = subprocess.run(

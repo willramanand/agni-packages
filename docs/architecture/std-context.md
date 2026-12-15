@@ -2,20 +2,20 @@
 
 Status: plan (2026-12-09). Scope: cairn `stdlib/std` (paths relative to it unless prefixed) on main @ 9b5689a8f (E1 merged).
 Per-row detail for V1–V28: `docs/architecture/std-vocabulary.md` (refs re-checked on main: all still hold, except
-`ShutdownToken`, which moved to `http/server.cx:585`). This doc adds consumer counts, new rows V29–V38 and the full G1.1 design.
+`ShutdownToken`, which moved to `http/server.agni:585`). This doc adds consumer counts, new rows V29–V38 and the full G1.1 design.
 Counts = grep hits (std / cairn tests / vortex-crux / veyl / rhift / syn). Builds, copies and bindings dirs are left out.
 
 ## 1. Problem
 
 - Cancel/stop: 3 public tokens + 5 private wake mechanisms. Each module rolls its own → none compose. Example: a
-  Windows service stop must be bridged to http shutdown by hand (`os/windows/service.cx:141-143` doc comment).
-- Server loops find out about shutdown by **polling**: accept `wait_readable(50 ms)` (`http/server.cx:2638`, `:2792`),
+  Windows service stop must be bridged to http shutdown by hand (`os/windows/service.agni:141-143` doc comment).
+- Server loops find out about shutdown by **polling**: accept `wait_readable(50 ms)` (`http/server.agni:2638`, `:2792`),
   keep-alive peek 25 ms (`:675`), TLS 25 ms (`:1440`), monitor 1 ms (`:2293`, `:2463`), h3 25 ms
-  (`http/h3.cx:1849`, `:2195`, `:2337`). Result → an idle server still wakes up ~20-40×/s and shutdown waits up to 50 ms.
+  (`http/h3.agni:1849`, `:2195`, `:2337`). Result → an idle server still wakes up ~20-40×/s and shutdown waits up to 50 ms.
 - Timeouts come in 3 shapes (`deadline: Instant?` 93, `timeout: Duration` 75, raw ints) plus `_timeout` twin functions.
   Nothing can be cancelled across threads except sql.
-- `io::ErrorKind` has no `cancelled` (`io/error.cx:9-54`). Http has only `timeout` (`http/types.cx:226`). Sql has both
-  (`sql/error.cx:120-122`).
+- `io::ErrorKind` has no `cancelled` (`io/error.agni:9-54`). Http has only `timeout` (`http/types.agni:226`). Sql has both
+  (`sql/error.agni:120-122`).
 - Consumers hand-roll their own versions: vortex stop flags, veyl's own `Instant`/`DurationNs`/`Clock`, vortex logger,
   endian codecs, fnv hashes, user dirs.
 - Language spec §12 has an open gate ("library representation of cancellation results"). This doc decides it for leaf IO.
@@ -26,47 +26,47 @@ Lane per ROADMAP: A runtime, B types+time, C formats, D net+security, M = consum
 
 | ID | Concept | std sites | Consumers (vx / veyl / rhift / syn) | Canonical type + home | Lane |
 |---|---|---|---|---|---|
-| V1 | cancel / stop token | `http/server.cx:585 ShutdownToken` (72/24+16 inline); `os/windows/service.cx:144 ServiceStopToken` (23/1); `sql/control.cx:256 SqlCancel` + `cancel_handle` ×12 defs, e.g. `sql/conn.cx:286` (75/27) | vx 22 stop flags: `vortex_server/src/http_tcp.cx:1658,1982,2145`, `console_listener.cx:118,271,305`, `kiln/src/render/session/windowed.cx:970 worker_cont` | `context::{Context, CancelSource, Canceller}` (§4) | A (G1.1); sql after split; vx in M |
-| V2 | timeout shape | raw ints: `sql/control.cx:100,114,124` (`*_ns`), `sql/conn.cx:249` + `sql/sqlite.cx:580` (`set_busy_timeout_ms(i32)`), `sqlite.cx:189`, `pool.cx:56`, `http/h3.cx:108 max_age_secs: u64`, **new** `http/middleware.cx:82 max_age_secs: u64?`, `cookie.cx:272 max_age(i64)`; twins: `net/tcp.cx:1578,1592,1602`, `net/unix.cx:652,658`, `net/async_tcp.cx:719,736,803` | veyl → V30 | relative `timeout: Duration?`, absolute `deadline: Instant?`, per-operation → `ctx: &Context`; twins merge into `connect(&ctx, ..)` | B (ints), A (twins) |
-| V3 | wait outcome | `os/wait.cx:14 WaitResult`, `net/wait.cx:36 WaitOutcome`; bool waits `net/tcp.cx:1301`, `net/udp.cx:1583`, `http/server.cx:628`, `service.cx:207` | rhift 5 | `os::wait::WaitOutcome{ready, timed_out, interrupted}` (+ `cancelled` arm) | A |
-| V4 | IO interest | `net/wait.cx:26`, `task/poll.cx:19,21`, `task.cx:135,137` | 0 | `io::Interest` + `Flags` | A |
-| V5 | raw OS handle | `raw_socket` ×8 (tcp 1137/1839, udp 956, unix 570/799, async_tcp 334/969, quic endpoint), `os/wait.cx:63,69` | rhift 57 (`as_raw`) | `os::AsRawHandle` | A |
-| V6 | uuid | `sql/types.cx:669` (fails SqlError); `os/windows/com.cx:44 Guid` (ABI, keep) | veyl 40 / rhift 6 = COM Guid (keep) | `std::uuid::Uuid` | B (G1.3) |
-| V7 | decimal | `sql/types.cx:437` | 0 | `math::decimal::Decimal` | B (G1.3) |
-| V8 | civil time | `sql/types.cx:118,206,322,376`; `time/system.cx:294,310 utc_offset_secs: i32` | vx 9 + `kiln_core/src/core/log.cx:105 WallTime`, `:126-150 wall_time_*` | `time::{Date, TimeOfDay, LocalDateTime, UtcOffset}`, `DateTime` | B |
-| V9 | http date | `http/message.cx:571,707`; `http/cookie.cx:272,279` | 0 | `time::httpdate::{format, parse}` | B |
-| V10 | file mtime | `fs.cx:715,717` | vx 1 / veyl 4 | `Metadata.modified(): SystemTime` | B |
-| V11 | secret bytes | `sql/wire/secret.cx:20`; `crypto/x25519.cx:68` (name clash); `crypto.cx:30` vs `memory/cleansing.cx:63` | syn 107 (`src/secret.cx:32 SecretBytes`) | `memory::SecretBytes`; one wipe fn | B (before split A2) |
-| V12 | TLS config dup | `net/tls.cx:484,811,858,913` vs `net/quic/tls.cx:45,573,585,622` | vx 2 (`quic::Identity`) | `net::tls::*` | D |
-| V13 | TLS session surface | `net/tls.cx:2140`, `949,957,1592,1621,1643` | 0 | enum return; generic names | D |
-| V14 | sql driver TLS | `sql/pg/conn.cx:149-153`, `sql/mysql/conn.cx:188-194`, `sql/tds/login.cx:136-140` | 0 | `tls: tls::ClientConfig?` | D (split B) |
-| V15 | keys / certs | `crypto/ecdsa.cx:74,398`, `crypto/rsa.cx:112,372`; no public cert type | vx: PEM via quic Identity | `<alg>::{VerifyingKey, SigningKey}`; G3.1 `x509::Certificate` = only cert type (tls, quic, sql) | D |
-| V16 | digest family | `crypto/hmac.cx:17`, `crypto/rsa.cx:23,31` | 0 | `crypto::{Digest, HashAlg}` | D |
+| V1 | cancel / stop token | `http/server.agni:585 ShutdownToken` (72/24+16 inline); `os/windows/service.agni:144 ServiceStopToken` (23/1); `sql/control.agni:256 SqlCancel` + `cancel_handle` ×12 defs, e.g. `sql/conn.agni:286` (75/27) | vx 22 stop flags: `vortex_server/src/http_tcp.agni:1658,1982,2145`, `console_listener.agni:118,271,305`, `kiln/src/render/session/windowed.agni:970 worker_cont` | `context::{Context, CancelSource, Canceller}` (§4) | A (G1.1); sql after split; vx in M |
+| V2 | timeout shape | raw ints: `sql/control.agni:100,114,124` (`*_ns`), `sql/conn.agni:249` + `sql/sqlite.agni:580` (`set_busy_timeout_ms(i32)`), `sqlite.agni:189`, `pool.agni:56`, `http/h3.agni:108 max_age_secs: u64`, **new** `http/middleware.agni:82 max_age_secs: u64?`, `cookie.agni:272 max_age(i64)`; twins: `net/tcp.agni:1578,1592,1602`, `net/unix.agni:652,658`, `net/async_tcp.agni:719,736,803` | veyl → V30 | relative `timeout: Duration?`, absolute `deadline: Instant?`, per-operation → `ctx: &Context`; twins merge into `connect(&ctx, ..)` | B (ints), A (twins) |
+| V3 | wait outcome | `os/wait.agni:14 WaitResult`, `net/wait.agni:36 WaitOutcome`; bool waits `net/tcp.agni:1301`, `net/udp.agni:1583`, `http/server.agni:628`, `service.agni:207` | rhift 5 | `os::wait::WaitOutcome{ready, timed_out, interrupted}` (+ `cancelled` arm) | A |
+| V4 | IO interest | `net/wait.agni:26`, `task/poll.agni:19,21`, `task.agni:135,137` | 0 | `io::Interest` + `Flags` | A |
+| V5 | raw OS handle | `raw_socket` ×8 (tcp 1137/1839, udp 956, unix 570/799, async_tcp 334/969, quic endpoint), `os/wait.agni:63,69` | rhift 57 (`as_raw`) | `os::AsRawHandle` | A |
+| V6 | uuid | `sql/types.agni:669` (fails SqlError); `os/windows/com.agni:44 Guid` (ABI, keep) | veyl 40 / rhift 6 = COM Guid (keep) | `std::uuid::Uuid` | B (G1.3) |
+| V7 | decimal | `sql/types.agni:437` | 0 | `math::decimal::Decimal` | B (G1.3) |
+| V8 | civil time | `sql/types.agni:118,206,322,376`; `time/system.agni:294,310 utc_offset_secs: i32` | vx 9 + `kiln_core/src/core/log.agni:105 WallTime`, `:126-150 wall_time_*` | `time::{Date, TimeOfDay, LocalDateTime, UtcOffset}`, `DateTime` | B |
+| V9 | http date | `http/message.agni:571,707`; `http/cookie.agni:272,279` | 0 | `time::httpdate::{format, parse}` | B |
+| V10 | file mtime | `fs.agni:715,717` | vx 1 / veyl 4 | `Metadata.modified(): SystemTime` | B |
+| V11 | secret bytes | `sql/wire/secret.agni:20`; `crypto/x25519.agni:68` (name clash); `crypto.agni:30` vs `memory/cleansing.agni:63` | syn 107 (`src/secret.agni:32 SecretBytes`) | `memory::SecretBytes`; one wipe fn | B (before split A2) |
+| V12 | TLS config dup | `net/tls.agni:484,811,858,913` vs `net/quic/tls.agni:45,573,585,622` | vx 2 (`quic::Identity`) | `net::tls::*` | D |
+| V13 | TLS session surface | `net/tls.agni:2140`, `949,957,1592,1621,1643` | 0 | enum return; generic names | D |
+| V14 | sql driver TLS | `sql/pg/conn.agni:149-153`, `sql/mysql/conn.agni:188-194`, `sql/tds/login.agni:136-140` | 0 | `tls: tls::ClientConfig?` | D (split B) |
+| V15 | keys / certs | `crypto/ecdsa.agni:74,398`, `crypto/rsa.agni:112,372`; no public cert type | vx: PEM via quic Identity | `<alg>::{VerifyingKey, SigningKey}`; G3.1 `x509::Certificate` = only cert type (tls, quic, sql) | D |
+| V16 | digest family | `crypto/hmac.agni:17`, `crypto/rsa.agni:23,31` | 0 | `crypto::{Digest, HashAlg}` | D |
 | V17 | compressor | gzip / lz4 / zstd, see vocab V17 | vx 8 | `compress::{Encoder, Decoder, Level, Limits}` | C |
-| V18 | byte source / sink | `net/tls.cx:1970,2018`; `net/async_tcp.cx:34,43` (AsyncRead/Write live in net); BodyStream / multipart `read_chunk`; `ArrayList<u8>` not `io::Write`; `io/buffered.cx:61 ByteWriter` (vx 43 uses: canonical, keep) | vx uses std | `io::Read`/`Write` impls; `io::{AsyncRead, AsyncWrite}` | A (+D) |
-| V19 | url / query | `net/url.cx:84`, `http/client.cx:224`, `sql/wire/url.cx:31-575` | 0 | `net::url::{Url, QueryPair}` | D |
-| V20 | peer address as String | `http/message.cx:110`, `http/events.cx:51` | vx `SocketAddr` 293 (ok) | `net::SocketAddr?` | D |
-| V21 | path as StringView | std 36 (`sql/pool.cx:391`, `log/json_logger.cx:299`, `net/unix.cx:84,96,404,606,652`) | vx 233 / veyl 14 / rhift 5 | `PathLike` / `PathView` | S + M |
+| V18 | byte source / sink | `net/tls.agni:1970,2018`; `net/async_tcp.agni:34,43` (AsyncRead/Write live in net); BodyStream / multipart `read_chunk`; `ArrayList<u8>` not `io::Write`; `io/buffered.agni:61 ByteWriter` (vx 43 uses: canonical, keep) | vx uses std | `io::Read`/`Write` impls; `io::{AsyncRead, AsyncWrite}` | A (+D) |
+| V19 | url / query | `net/url.agni:84`, `http/client.agni:224`, `sql/wire/url.agni:31-575` | 0 | `net::url::{Url, QueryPair}` | D |
+| V20 | peer address as String | `http/message.agni:110`, `http/events.agni:51` | vx `SocketAddr` 293 (ok) | `net::SocketAddr?` | D |
+| V21 | path as StringView | std 36 (`sql/pool.agni:391`, `log/json_logger.agni:299`, `net/unix.agni:84,96,404,606,652`) | vx 233 / veyl 14 / rhift 5 | `PathLike` / `PathView` | S + M |
 | V22 | private helper dups | hex_val ×8, icase ×7 (vocab V22) | — | `string::ascii` | S |
-| V23 | error vocabulary | 38 pub error types; kind-only io cause `net/tls.cx:138`, `http/types.cx:216`; no `cancelled` in io / http | syn 77 `io::ErrorKind` uses (check exhaustive matches) | full `io::Error` cause; `io::ErrorKind.cancelled`, `HttpErrorKind.cancelled` (G1.1) | A/B |
-| V24 | async result | `net/async_tcp.cx:26`, `net/async_tls.cx:75`, `sql/async_sql.cx:143,183` | 0 | `Result<T, E>`; `task::BoxOp` | A |
-| V25 | fallible / async iteration | Rows `sql/conn.cx:2251`; `fs/watch.cx:660,835`; `os/signal.cx:160,217,236,308` | vx 1 | `iter::TryIterator`, `task::Stream` | A |
-| V26 | logger | `log/json_logger.cx:183,251,267` | vx own: `kiln_core/src/core/log.cx:78 LogLevel`, `:346 LogSink`, `vortex_server/src/perf_stats.cx:287 PerfLogSink`; **0 consumers import `std::log`** | `log::{Level, Record, Handler}` + G1.5 `diag` | A |
-| V27 | allocator param | `fs.cx:373`, `process/command.cx:521`, SmallList | rhift `allocator.cx:40`, `gpu_alloc.cx:94` (GPU domain, keep) | `AllocRef`; `using` / `_in` | S |
+| V23 | error vocabulary | 38 pub error types; kind-only io cause `net/tls.agni:138`, `http/types.agni:216`; no `cancelled` in io / http | syn 77 `io::ErrorKind` uses (check exhaustive matches) | full `io::Error` cause; `io::ErrorKind.cancelled`, `HttpErrorKind.cancelled` (G1.1) | A/B |
+| V24 | async result | `net/async_tcp.agni:26`, `net/async_tls.agni:75`, `sql/async_sql.agni:143,183` | 0 | `Result<T, E>`; `task::BoxOp` | A |
+| V25 | fallible / async iteration | Rows `sql/conn.agni:2251`; `fs/watch.agni:660,835`; `os/signal.agni:160,217,236,308` | vx 1 | `iter::TryIterator`, `task::Stream` | A |
+| V26 | logger | `log/json_logger.agni:183,251,267` | vx own: `kiln_core/src/core/log.agni:78 LogLevel`, `:346 LogSink`, `vortex_server/src/perf_stats.agni:287 PerfLogSink`; **0 consumers import `std::log`** | `log::{Level, Record, Handler}` + G1.5 `diag` | A |
+| V27 | allocator param | `fs.agni:373`, `process/command.agni:521`, SmallList | rhift `allocator.agni:40`, `gpu_alloc.agni:94` (GPU domain, keep) | `AllocRef`; `using` / `_in` | S |
 | V28 | text out | `to_text` ×4 vs `to_string` | 0 | `fmt::Display` | S |
-| V29 | interruptible wait (new) | `net/wait.cx:400 Interrupter`, `:416 Waiter`; `task/poll.cx:196 PollWaker`; `http/server.cx:2091 MonitorPark`; `sql/async_sql/driver.cx:335 AsyncWakeSlot`; `sql/control.cx:50 WireWakeFn` = 5 wake mechanisms | tests 10 | context hook slab (`task::Waker`) + `net::wait::wait(sock, interest, &ctx)` | A (G1.1) |
-| V30 | monotonic clock (new) | `time/instant.cx:17`, `time/duration.cx:14`; no `Clock` interface | veyl own: `src/core/clock.cx` `Instant` (distinct u64), `DurationNs`, `Clock` :83, `FakeClock` :88 (32 sites) | `time::{Instant, Duration}` + new `time::Clock` iface + `time::ManualClock` | B (with G1.2) |
-| V31 | binary cursor / endian (new) | `sql/wire/buf.cx:77-262 Reader`; `math.cx:57-157 {from,to}_{le,be}_bytes` | vx `vortex_proto/src/codec.cx:269 ByteWriterLE`, `:358 ByteReaderLE`, `kiln_core/src/util/bytes.cx:13-77`, `vortex_game/src/dev/vislog.cx:731`; endian fn defs vx 77 / veyl 10 / rhift 27 | `encoding::binary::{Reader (ref struct), Writer}`, `fails binary::Error`; sql wire reuses | C |
-| V32 | non-crypto hash (new) | only `hash.cx:33 SipHash13`; private `http/conditional.cx:129 fnv1a_64`; no crc32 | fnv defs vx 10 (`kiln_core/src/util/hash.cx`) / veyl 4; veyl `bundle/format.cx:415 crc32_ieee` | `hash::{Fnv1a64 impl Hasher, crc32}` | C |
-| V33 | user dirs (new) | `env.cx:194 temp_dir` only | vx 15 LOCALAPPDATA / XDG sites (`kiln_core/src/core/log.cx:251 default_log_dir`); veyl 2 | `env::{home_dir, config_dir, cache_dir, data_dir, state_dir}` | A |
-| V34 | polling as cancel (new) | see §1 polls in `http/server.cx` / `http/h3.cx` | vx `vortex_server/src/http_tcp.cx:1448-1569` | hooks wake loops (§4.6) | A (G1.1 phase 3) |
-| V35 | blocking waits with no cancel (new) | `sync/mpsc.cx:242 recv`, `process/child.cx:225 Child.wait`, `os/wait.cx:75,85`, `sync/mutex.cx:229` | vx 92 `recv` / `try_recv` | ctx forms (phase 5) | A (follow-up) |
-| V36 | DNS cannot be cancelled (new) | `net/tcp.cx:863 resolve_host` (blocking getaddrinfo; `:1597` says so) | 0 | `net::dns::Resolver` takes `&Context` | D (G3.3) |
-| V37 | deterministic RNG (new) | `random/rng.cx:6 Rng` | vx `vortex_worldgen/src/dungeon_planner.cx:56`, `open_world/decorators.cx:686`, `structure_gen.cx:953` | keep the algorithms (C++ parity), add `impl random::Rng` | M |
-| V38 | app HTTP stack (new) | — | vx own admin HTTP server: `vortex_server/src/http_tcp.cx` (raw WSAPoll / poll) | `http::server::Server` + ctx | M |
+| V29 | interruptible wait (new) | `net/wait.agni:400 Interrupter`, `:416 Waiter`; `task/poll.agni:196 PollWaker`; `http/server.agni:2091 MonitorPark`; `sql/async_sql/driver.agni:335 AsyncWakeSlot`; `sql/control.agni:50 WireWakeFn` = 5 wake mechanisms | tests 10 | context hook slab (`task::Waker`) + `net::wait::wait(sock, interest, &ctx)` | A (G1.1) |
+| V30 | monotonic clock (new) | `time/instant.agni:17`, `time/duration.agni:14`; no `Clock` interface | veyl own: `src/core/clock.agni` `Instant` (distinct u64), `DurationNs`, `Clock` :83, `FakeClock` :88 (32 sites) | `time::{Instant, Duration}` + new `time::Clock` iface + `time::ManualClock` | B (with G1.2) |
+| V31 | binary cursor / endian (new) | `sql/wire/buf.agni:77-262 Reader`; `math.agni:57-157 {from,to}_{le,be}_bytes` | vx `vortex_proto/src/codec.agni:269 ByteWriterLE`, `:358 ByteReaderLE`, `kiln_core/src/util/bytes.agni:13-77`, `vortex_game/src/dev/vislog.agni:731`; endian fn defs vx 77 / veyl 10 / rhift 27 | `encoding::binary::{Reader (ref struct), Writer}`, `fails binary::Error`; sql wire reuses | C |
+| V32 | non-crypto hash (new) | only `hash.agni:33 SipHash13`; private `http/conditional.agni:129 fnv1a_64`; no crc32 | fnv defs vx 10 (`kiln_core/src/util/hash.agni`) / veyl 4; veyl `bundle/format.agni:415 crc32_ieee` | `hash::{Fnv1a64 impl Hasher, crc32}` | C |
+| V33 | user dirs (new) | `env.agni:194 temp_dir` only | vx 15 LOCALAPPDATA / XDG sites (`kiln_core/src/core/log.agni:251 default_log_dir`); veyl 2 | `env::{home_dir, config_dir, cache_dir, data_dir, state_dir}` | A |
+| V34 | polling as cancel (new) | see §1 polls in `http/server.agni` / `http/h3.agni` | vx `vortex_server/src/http_tcp.agni:1448-1569` | hooks wake loops (§4.6) | A (G1.1 phase 3) |
+| V35 | blocking waits with no cancel (new) | `sync/mpsc.agni:242 recv`, `process/child.agni:225 Child.wait`, `os/wait.agni:75,85`, `sync/mutex.agni:229` | vx 92 `recv` / `try_recv` | ctx forms (phase 5) | A (follow-up) |
+| V36 | DNS cannot be cancelled (new) | `net/tcp.agni:863 resolve_host` (blocking getaddrinfo; `:1597` says so) | 0 | `net::dns::Resolver` takes `&Context` | D (G3.3) |
+| V37 | deterministic RNG (new) | `random/rng.agni:6 Rng` | vx `vortex_worldgen/src/dungeon_planner.agni:56`, `open_world/decorators.agni:686`, `structure_gen.agni:953` | keep the algorithms (C++ parity), add `impl random::Rng` | M |
+| V38 | app HTTP stack (new) | — | vx own admin HTTP server: `vortex_server/src/http_tcp.agni` (raw WSAPoll / poll) | `http::server::Server` + ctx | M |
 
 OK, no change: `task::Context` (poll context; always written qualified: 149 std / 40 tests, 0 bare imports), `hash::Hasher`,
-COM `Guid`, `io::ByteWriter`, `SocketAddr`, rhift GPU allocators, vx app clocks (`kiln/src/platform/clock.cx:21 FrameClock`).
+COM `Guid`, `io::ByteWriter`, `SocketAddr`, rhift GPU allocators, vx app clocks (`kiln/src/platform/clock.agni:21 FrameClock`).
 
 ## 3. Canonical types (summary)
 
@@ -101,7 +101,7 @@ COM `Guid`, `io::ByteWriter`, `SocketAddr`, rhift GPU allocators, vx app clocks 
 
 ### 4.2 API sketch (signatures only; bodies elided)
 
-```crux
+```agni
 module std::context;
 
 /// Why a context is done.
@@ -161,7 +161,7 @@ pub(std) fn Context.wake_event(self: &Self): usize? fails io::Error    // lazy m
 
 Easy path (few lines):
 
-```crux
+```agni
 let src = CancelSource.new();
 let _sig = try signal::cancel_on([Signal.interrupt, Signal.terminate][..], src.canceller());
 discard http::server::serve_with_drain(&app, &listener, &src.context(), Duration.from_secs(10));
@@ -177,7 +177,7 @@ let resp = try client.get(&Context.timeout(Duration.from_secs(5)), "https://exam
 - `cancel()`:
   1. `done.swap(1, .acq_rel)`; if it was already 1 → return.
   2. Lock → take the hooks → write the wake objects (if created) → `cv.notify_all` → unlock.
-  3. Run the hooks outside the lock (the ServiceStopToken pattern, `os/windows/service.cx:173-195`).
+  3. Run the hooks outside the lock (the ServiceStopToken pattern, `os/windows/service.agni:173-195`).
      Children are cancelled through an iterative worklist (no recursion depth).
 - `is_done()`: `state == null` → skip; else `done.load(.acquire)`; then `deadline <= Instant.now()` only if a deadline is set.
 - Parent link: child `State` sits in the parent slab (strong ref); child holds parent + slot.
@@ -205,7 +205,7 @@ number of threads can wait on one ctx, no thread-locals are needed (std has none
 
 | Wait kind | Linux | Windows | macOS (designed, cfg, untested) |
 |---|---|---|---|
-| socket readiness (connect, accept, keep-alive, sql wire) | `poll([sock, eventfd])` | `WSAPoll([sock, loopback UDP socket connected to itself])`; foreign senders dropped, keep `net/wait.cx:460` test | `poll([sock, pipe])` |
+| socket readiness (connect, accept, keep-alive, sql wire) | `poll([sock, eventfd])` | `WSAPoll([sock, loopback UDP socket connected to itself])`; foreign senders dropped, keep `net/wait.agni:460` test | `poll([sock, pipe])` |
 | in-flight stream read / write (`set_context`) | hook → `shutdown(fd, SHUT_RDWR)` | hook → `CancelIoEx((HANDLE)sock, null)` + `shutdown(SD_BOTH)` | `shutdown` |
 | `WaitHandle` waits (process, service, timers) | eventfd in poll / epoll | `WaitForMultipleObjects([h, wake_event])` | kqueue `EVFILT_USER` |
 | Poller loops (h1 shards, h3) | hook → `PollWaker.wake` | same (IOCP post) | same |
@@ -213,22 +213,22 @@ number of threads can wait on one ctx, no thread-locals are needed (std has none
 | `Context.wait` | Condvar | Condvar | Condvar |
 | DNS | check ctx before / after `getaddrinfo` | same now; G3.3: `GetAddrInfoExW` + `GetAddrInfoExCancel` | as Linux |
 
-- Deadline → poll timeout = `remaining`, rounded up to whole ms (reuse `net/wait.cx remaining_ms`). Loop on spurious wakes.
+- Deadline → poll timeout = `remaining`, rounded up to whole ms (reuse `net/wait.agni remaining_ms`). Loop on spurious wakes.
 - After a wake → `ctx.reason()` decides the outcome. A readable wake fd alone never counts as cancelled.
 - Error kind: the op's own error type with kind `cancelled` / `timed_out` (io: new `.cancelled`; http: new `.cancelled`;
   sql: existing `cancelled` / `timeout`). This decides the spec §12 gate for leaf IO; task-scope (`tasks {}`) cancel stays M6.
 - Stream binding: `TcpStream.set_context(&mut self, ctx: &Context) fails io::Error` / `clear_context()` stores the `DoneHook`
   inside the stream. `drop fn TcpStream` drops the hook before `closesocket`/`close`, and hook drop waits for a running
   callback → abort can never hit a reused fd. Ctx deadline on a bound stream is checked at op start and enforced through
-  `min(read_timeout, remaining)` (pattern already in `http/client.cx:835`). An exact abort at the deadline needs the timer wheel (phase 5).
+  `min(read_timeout, remaining)` (pattern already in `http/client.agni:835`). An exact abort at the deadline needs the timer wheel (phase 5).
 
 ### 4.6 Relation to async, wakers, reactor
 
 - `Done` = leaf op. Clones `cx.waker()` into the hook slab. Drop = deregister (matches D1061 "cancel = drop").
 - Ctx-aware async leaves (`TcpConnectOp`) check `is_done()` before each poll, then register both the socket and `Done`.
-  This replaces the leaf's own deadline timer (`net/async_tcp.cx:673-684`).
-- `PollWaker` (`task/poll.cx:196`) gains `to_waker(): task::Waker`. Server shard loops register it once per loop, not per conn.
-- Reactor interface unchanged in G1.1. Async deadlines keep 1 OS timer per `Done` with a deadline (`task/timer.cx:17`);
+  This replaces the leaf's own deadline timer (`net/async_tcp.agni:673-684`).
+- `PollWaker` (`task/poll.agni:196`) gains `to_waker(): task::Waker`. Server shard loops register it once per loop, not per conn.
+- Reactor interface unchanged in G1.1. Async deadlines keep 1 OS timer per `Done` with a deadline (`task/timer.agni:17`);
   a reactor timer wheel (http-perf §4.13 `task::wheel`) is phase 5, measured.
 
 ### 4.7 Threading order (net / http in the sweep; sql waits for the split)
@@ -238,9 +238,9 @@ number of threads can wait on one ctx, no thread-locals are needed (std has none
 3. `TcpListener` / `UdpSocket.wait_readable(&ctx): WaitOutcome`; stream `set_context`.
 4. `AsyncTcpStream.connect(&ctx, ..)` replaces 3 async twins.
 5. http server h1 / h2: `serve*(.., ctx: &Context, ..)`; `ShutdownToken` → private `Drain` (`active_connections`
-   has 0 users outside `http/server.cx`); `_with_shutdown` twins merge; `Exchange.context(): &Context from self`
+   has 0 users outside `http/server.agni`); `_with_shutdown` twins merge; `Exchange.context(): &Context from self`
    = server ctx + handler deadline.
-6. router `App.serve*` (moves to weft later) + h3 (`http/h3.cx`, 13 token sites).
+6. router `App.serve*` (moves to weft later) + h3 (`http/h3.agni`, 13 token sites).
 7. client: `send` / `get` / `post_*` take `&Context`; deadline = min(ctx, `total_timeout`); transport `set_context`.
 8. delete `ShutdownToken` + gates.
 
@@ -251,10 +251,10 @@ they call old connects with `ctx.remaining()`.
 
 | Phase | New | Changed |
 |---|---|---|
-| 0 | — | clynx-packages `docs/std-migration.md` §4, `docs/architecture/std-vocabulary.md` (V1 → this doc) |
-| 1 | `context.cx`, `context/wake.cx`; `tests/std_os/context/{cancel_wait,hooks,async_done,net_wait}.cx`; `benchmarks/context/ctx_bench.cx` | `io/error.cx`, `net/wait.cx`, `task/poll.cx`, `os/windows/service.cx`, `os/signal.cx`, `tests/test_compiler.py`, `docs/manual/26-async.md`, `docs/std-index.md` (`scripts/gen_std_index.py`) |
-| 2 | `tests/std_os/net/{connect_cancel,stream_abort}.cx` | `net/{tcp,unix,udp,async_tcp,wait}.cx`, tests using `connect_*_timeout` (17 tests + 3 inline) |
-| 3 | `tests/std_os/http/shutdown_latency.cx`, client cancel test | `http/{server,router,h2,h3,client,types}.cx`, `http.cx`, 10 `tests/std_os/http/*` + 16 inline token uses, `benchmarks/http/crux/server.cx` |
+| 0 | — | agni-packages `docs/std-migration.md` §4, `docs/architecture/std-vocabulary.md` (V1 → this doc) |
+| 1 | `context.agni`, `context/wake.agni`; `tests/std_os/context/{cancel_wait,hooks,async_done,net_wait}.agni`; `benchmarks/context/ctx_bench.agni` | `io/error.agni`, `net/wait.agni`, `task/poll.agni`, `os/windows/service.agni`, `os/signal.agni`, `tests/test_compiler.py`, `docs/manual/26-async.md`, `docs/std-index.md` (`scripts/gen_std_index.py`) |
+| 2 | `tests/std_os/net/{connect_cancel,stream_abort}.agni` | `net/{tcp,unix,udp,async_tcp,wait}.agni`, tests using `connect_*_timeout` (17 tests + 3 inline) |
+| 3 | `tests/std_os/http/shutdown_latency.agni`, client cancel test | `http/{server,router,h2,h3,client,types}.agni`, `http.agni`, 10 `tests/std_os/http/*` + 16 inline token uses, `benchmarks/http/crux/server.agni` |
 
 ## 6. Steps
 
@@ -267,18 +267,18 @@ phases 2–3 = follow-up phases in lane A (re-check sites at phase start).
     Check: `rg "std::context" docs/std-migration.md` ≥ 10 rows.
 
 ### Phase 1 — type (lane A, before fork)
-1.1 [O] `context.cx`: Context, CancelSource, Canceller, Reason, DoneHook (gen, running handshake), Done skeleton;
+1.1 [O] `context.agni`: Context, CancelSource, Canceller, Reason, DoneHook (gen, running handshake), Done skeleton;
     `io::ErrorKind.cancelled` (+ description). Check: `pytest tests/test_compiler.py -k context` →
     tests: deadline math, child cancel cascade (3 levels), source drop cancels + unlinks, hook drop deregisters, hook drop
     waits for a running callback (callback sleeps 50 ms on thread B), callback that drops its own hook (no deadlock),
     cross-thread `cancel` wakes `wait(null)` < 10 ms × 100 runs; `crux bench benchmarks/context` meets the §4.4 targets.
     **Security review** (unsafe Share / Transfer, callback lifetime).
-1.2 [O] `context/wake.cx` lazy wake objects (Linux eventfd, Windows connected loopback UDP + manual-reset event, macOS
+1.2 [O] `context/wake.agni` lazy wake objects (Linux eventfd, Windows connected loopback UDP + manual-reset event, macOS
     pipe / kqueue behind cfg); `net::wait::wait(sock, interest, &ctx): WaitOutcome`; Waiter / Interrupter rebuilt on it,
-    made pub(std). Check: `tests/std_os/net/wait.cx` + `wait_only.cx` green; new `net_wait.cx`: cancel wakes poll
+    made pub(std). Check: `tests/std_os/net/wait.agni` + `wait_only.agni` green; new `net_wait.agni`: cancel wakes poll
     < 10 ms on Windows + Linux; foreign-sender datagram does not end the wait (old diagnostic test kept).
     **Security review** (wake socket).
-1.3 [S] async: `Done.poll` (waker hook + deadline Sleep); `PollWaker.to_waker`. Check: `async_done.cx` under
+1.3 [S] async: `Done.poll` (waker hook + deadline Sleep); `PollWaker.to_waker`. Check: `async_done.agni` under
     `OsReactor` + `LocalExecutor`: cancel from another thread readies `Done`; deadline readies it; dropping `Done`
     before cancel → no wake (counter stays 0).
 1.4 [S] `os::windows::service`: `run_service` / `run_service_or_console` main fn takes `&Context`; ServiceStopToken
@@ -287,20 +287,20 @@ phases 2–3 = follow-up phases in lane A (re-check sites at phase start).
 
 ### Phase 2 — net threading (lane A)
 2.1 [O] tcp / unix `connect(&ctx, ..)`, `connect_addrs(&ctx, ..)`, `connect_host(&ctx, ..)`, `UnixStream.connect(&ctx, ..)`;
-    twins deleted; DNS checks ctx before / after. Check: `connect_cancel.cx`: cancel during connect to a blackhole
+    twins deleted; DNS checks ctx before / after. Check: `connect_cancel.agni`: cancel during connect to a blackhole
     address (firewall-dropped port, harness-made) returns `cancelled` < 50 ms; ctx deadline → `timed_out`; existing
     connect tests migrated, green.
 2.2 [O] `wait_readable(&ctx): WaitOutcome` (tcp listener, udp); `TcpStream` / `UnixStream.set_context` / `clear_context`
-    (shutdown on Linux; CancelIoEx + shutdown on Windows). Check: `stream_abort.cx`: thread A blocked in `read`,
+    (shutdown on Linux; CancelIoEx + shutdown on Windows). Check: `stream_abort.agni`: thread A blocked in `read`,
     B cancels → A gets `cancelled` < 50 ms on both OSes, 100 runs; stream dropped while bound → no abort hits the reused
     fd (open 1000 sockets after drop, then cancel, all still usable). **Security review.**
-2.3 [S] `AsyncTcpStream.connect(&ctx, ..)` (3 twins gone); `TcpConnectOp` uses ctx (`net/async_tcp.cx:560-690`).
+2.3 [S] `AsyncTcpStream.connect(&ctx, ..)` (3 twins gone); `TcpConnectOp` uses ctx (`net/async_tcp.agni:560-690`).
     Check: async connect cancel + deadline tests; `pytest -k async_tcp`.
 
 ### Phase 3 — http threading (lane A)
-3.1 [O] `http/server.cx` h1 / h2: ctx param, private `Drain`, accept + keep-alive + TLS + monitor waits woken by hooks
+3.1 [O] `http/server.agni` h1 / h2: ctx param, private `Drain`, accept + keep-alive + TLS + monitor waits woken by hooks
     (no 25 / 50 ms polls), `Exchange.context()`. Check: `tests/std_os/http/{h1_shards,server_raw,slowloris,tls_slowloris,
-    h2_reset_drain,https_hardening}.cx` green; new `shutdown_latency.cx` (idle server, 20 runs, median < 5 ms; fails on
+    h2_reset_drain,https_hardening}.agni` green; new `shutdown_latency.agni` (idle server, 20 runs, median < 5 ms; fails on
     old code ≥ 25 ms); idle wakeups over 10 s via harness ctx-switch count (old ≈ 200 → new ≤ 5); http A/B
     `python benchmarks/http/run.py --impls crux,crux-base --repeats 5` in quiet window, no regression beyond spread.
     **Security review** (net protocol, drain).
@@ -309,7 +309,7 @@ phases 2–3 = follow-up phases in lane A (re-check sites at phase start).
 3.3 [O] client: `send` / `get` / `post_bytes` / `post_json(&ctx, ..)`; `HttpErrorKind.cancelled`; transport `set_context`.
     Check: cancel mid-body vs slow test server → `cancelled` < 50 ms; `total_timeout` test still green; pooled conn after
     a cancelled request is not reused (closed). **Security review.**
-3.4 [S] delete `ShutdownToken`, `http.cx` re-export, Waiter / Interrupter pub; migration rows → branch / main; regen
+3.4 [S] delete `ShutdownToken`, `http.agni` re-export, Waiter / Interrupter pub; migration rows → branch / main; regen
     std-index; manual. Check: gates `rg "ShutdownToken|ServiceStopToken|connect(_addrs|_host|_addr)?_timeout" stdlib tests docs/manual` = 0.
 
 ### Later (listed only)
@@ -319,7 +319,7 @@ phases 2–3 = follow-up phases in lane A (re-check sites at phase start).
   consumer `WaitHandle.wait(&ctx)`), `mpsc.recv(&ctx)`, `Child.wait(&ctx)`, `WaitHandle.wait(&ctx)`, `jobs` / `thread::Scope` cancel, reactor timer
   wheel for async + stream deadlines (A/B vs per-op OS timers).
 - G3.3: cancellable DNS (Windows `GetAddrInfoExCancel`; Linux resolver over sockets).
-- M: vx stop flags + `http_tcp.cx` (V1 / V38), veyl clock (V30), consumer rows V21 / V26 / V31–V33 / V37.
+- M: vx stop flags + `http_tcp.agni` (V1 / V38), veyl clock (V30), consumer rows V21 / V26 / V31–V33 / V37.
 
 ## 7. Verification
 
@@ -405,7 +405,7 @@ Deviations from §4 / §6, all accepted in review:
 
 ### Step 1.2 (cairn branch `std/g1-context`)
 
-- Landed: `context/wake.cx` lazy socket wake (Windows connected loopback UDP pair, `SO_EXCLUSIVEADDRUSE`; Linux
+- Landed: `context/wake.agni` lazy socket wake (Windows connected loopback UDP pair, `SO_EXCLUSIVEADDRUSE`; Linux
   eventfd; macOS pipe, compile-only); `net::wait::wait(sock, interest, &ctx)`; `os::wait::WaitOutcome`
   (`.interrupted` → `.cancelled`, migration row in `docs/std-migration.md` §4); Waiter / Interrupter `pub(std)` on
   `CancelSource`.
@@ -420,7 +420,7 @@ Deviations from §4 / §6, all accepted in review:
   port on Windows fails instead of skipping. Send socket also bound to 127.0.0.1 with `SO_EXCLUSIVEADDRUSE`. macOS
   `posix_errno` reads `__error()`.
 - **D1.2-7:** pub `net::wait::{DiagnosticWaiter, DiagnosticInterrupter}` (diag family, unstable) forward to the
-  `pub(std)` Waiter so `tests/std_os/net/waiter.cx` can pin its guarantees (pending kept, merge, consume → re-block,
+  `pub(std)` Waiter so `tests/std_os/net/waiter.agni` can pin its guarantees (pending kept, merge, consume → re-block,
   flood = one, re-arm, orphan). Deleted with Waiter in the sql split (C11). Sql wire suites (batch_unit, mysql_conn,
   pg_copy_notify_unit, tds_conn, wire_fake) 5/5 with `CRUX_INTERNAL_VENDOR_ROOT=<main build>/vendor-stage`.
 
@@ -429,7 +429,7 @@ Deviations from §4 / §6, all accepted in review:
 - Landed: `Done` wakes on cancel (waker hook, moved on `will_wake` change) and on the deadline (one `timer::Sleep` under
   an `OsReactor`); under a reactor it also watches the scope's wake object so `run_local` needs no polling slice;
   `PollWaker.to_waker`.
-- **Known risk (review):** on Windows an `OsReactor` waits on at most 63 handles (`MAX_WAIT_HANDLES - 1`, `sys/windows.cx`
+- **Known risk (review):** on Windows an `OsReactor` waits on at most 63 handles (`MAX_WAIT_HANDLES - 1`, `sys/windows.agni`
   `watch_handle`); each pending deadline wait (a `Done` with a deadline or a `timer::Sleep`) takes one. The 64th gets
   no deadline wake: `run_local` finishes it only on cancel; a polling executor still sees `reason()`. Each pending poll
   retries the timer (create + close an OS timer per poll while capped). Documented in the `Done` doc + manual 26-async.
@@ -474,7 +474,7 @@ Deviations from §4 / §6, all accepted in review:
 - Phase 1 gate: Windows 19/19 (vendor env); Linux 17 OK + 1 skip (Windows-only service). **Hardening debt:**
   `test_std_sql_pool_waiter_wakes` does not run on Linux: no Linux vendored sqlite (the recipe allow-list rejects
   `unlink` / `utimes`) → fix the vendor recipe in a follow-up.
-- Carry (code nits, phase 2 end): `stdlib/std/os.cx:5` doc line is 136 cols; there is no test for the
+- Carry (code nits, phase 2 end): `stdlib/std/os.agni:5` doc line is 136 cols; there is no test for the
   `run_service_or_console` `.os_error` path (hold a `SignalListener`, expect `.os_error`).
 
 ### Step 2.1 (cairn main `92c895f61`, reviewer PASS)
@@ -496,24 +496,24 @@ Deviations from §4 / §6, all accepted in review:
 - **Hardening debt (pre-existing, found here):** POSIX `SO_RCVTIMEO` read returns EAGAIN → `would_block` instead of
   `timed_out` (Linux `test_std_net_tcp` exit 49, `http_client` exit 61); Windows `test_std_net_unix` AF_UNIX EOF-read
   flake (WSAETIMEDOUT, ~4-7/60 runs, also on main). Linux sql tests need the Linux vendored sqlite (1.4 debt).
-- Carry nit: `tests/std_os/net/connect_cancel.cx:304-308` comment, the localhost case may hit the `::1` attempt, not
+- Carry nit: `tests/std_os/net/connect_cancel.agni:304-308` comment, the localhost case may hit the `::1` attempt, not
   the black hole.
 
 ### Step 2.2 (cairn main `eb5be360a`, reviewer + verifier PASS)
 
 - Landed: `TcpListener.wait_readable(&ctx)` / `UdpSocket.wait_readable(&ctx): os::wait::WaitOutcome` (callers in
-  `http/server.cx`, `net/quic/endpoint.cx`, `sql/tds/browser.cx`, and `t3_tds_ntlm_fedauth_browser.cx` updated);
+  `http/server.agni`, `net/quic/endpoint.agni`, `sql/tds/browser.agni`, and `t3_tds_ntlm_fedauth_browser.agni` updated);
   `TcpStream` / `UnixStream.set_context(&ctx)` / `clear_context()` with heap-allocated `AtomicShared<StreamAbort>`
   (move-safe `hook_raw` pointer) and `clear_abort_hook()` dropping/joining `DoneHook` strictly before
   `wsa_closesocket` / `fd_handle` close; Windows `CancelIoEx` (`WSA_FLAG_OVERLAPPED`) + `shutdown(SD_BOTH)`;
   POSIX/macOS `shutdown(SHUT_RDWR)`; bound ctx deadline enforced via `min(timeout, remaining)` and `ctx.check()`.
 - Fixed pre-existing POSIX `SO_RCVTIMEO` / `SO_SNDTIMEO` `EAGAIN`/`EWOULDBLOCK` -> `ErrorKind.timed_out` mapping
   (only when `!nonblocking && active_us != 0`, leaving non-blocking `.would_block` intact).
-- Verified (`stream_abort.cx` + `verify_probe.cx`): TCP abort x100 mean 52 µs / worst 188 µs (Windows), mean 75 µs /
+- Verified (`stream_abort.agni` + `verify_probe.agni`): TCP abort x100 mean 52 µs / worst 188 µs (Windows), mean 75 µs /
   worst 160 µs (Linux WSL); Unix abort 57 µs (Windows), 62 µs (Linux); 1000-socket fd-reuse after drop OK;
   `test_net_stream_abort` + 18 Windows net/caller tests PASS; 8 Linux WSL net tests PASS (`test_nc5_net_udp` blocked
   by missing Linux vendored `aws-lc`, 1.4 hardening debt); `--target macos-arm64 --emit-obj` 283 objects OK.
-- Review nits (carry): `tests/std_os/net/stream_abort.cx:283,313` (`ms(0)` fallback and comment), optional checked-in
+- Review nits (carry): `tests/std_os/net/stream_abort.agni:283,313` (`ms(0)` fallback and comment), optional checked-in
   blocked-write abort test (`peek`/`write` verified via scratch probe).
 
 ### Step 2.3 (Phase 2 end; cairn main `ba8bc5bca`, reviewer + verifier PASS)
@@ -524,9 +524,9 @@ Deviations from §4 / §6, all accepted in review:
   `_timeout` twins deleted (`rg` grep gate = 0). `TcpConnectOp` uses `ctx.reason()` + `context::Done` + socket
   registration (no per-op `timer::Sleep`), dropping `sock_reg` and `done` before `PendingConnect` closes its socket.
 - Updated `std::sql::async_sql::{mysql,pg,tds}` and `tests/fixtures/sql_async/{tcp_1000_echo,tls_async}`.
-- Closed all Phase 2 carry nits: `stdlib/std/os.cx:5` wrapped <= 98 cols; `run_service_or_console` `.os_error` test
-  added while holding a `SignalListener`; `connect_cancel.cx` `::1` comment; `stream_abort.cx` `ms(1)` fallback & comment.
-- Cancel latency (`async_connect_cancel.cx`, blackhole x20): Windows mean 660 µs / worst 963 µs (200 ms deadline ->
+- Closed all Phase 2 carry nits: `stdlib/std/os.agni:5` wrapped <= 98 cols; `run_service_or_console` `.os_error` test
+  added while holding a `SignalListener`; `connect_cancel.agni` `::1` comment; `stream_abort.agni` `ms(1)` fallback & comment.
+- Cancel latency (`async_connect_cancel.agni`, blackhole x20): Windows mean 660 µs / worst 963 µs (200 ms deadline ->
   `timed_out` at 200 ms); Linux WSL mean 110 µs / worst 125 µs (200 ms deadline -> 206 ms). Windows 7/7 (+1 live TDS
   skip), Linux WSL 10/10 PASS, `--target linux-x64` & `macos-arm64` `--emit-obj` 152 objects OK.
 
@@ -535,14 +535,14 @@ Deviations from §4 / §6, all accepted in review:
 - Landed: `http::server` h1/h2 threaded over `&Context`, private `Drain` + `ConnSlotGuard`, `Exchange.context(): &Context from self`; `_with_shutdown` twins merged into `serve_conn`/`serve_h2_conn`; `ShutdownToken` temporarily retained for `router`/`h3` until Step 3.2/3.4.
 - Replaced idle 25/50/1 ms polls across accept, keep-alive, TLS handshake/read, shard monitor, and `H2PollerWait` with `listener.wait_readable(ctx)`, `wait_tcp_ready_or_cancel`, `Condvar`, `PollWaker.to_waker()`, and `H2AsyncDone.waker` (shard_drive expired-deadline drain guards `remaining()` with `!stopping` so graceful drain does not spin `poller.wait(..., 0)`).
 - Verified: 23/23 Windows HTTP/h1/h2/h3/poller tests + unscaled `shutdown_latency.exe` (`CRUX_TEST_SCALE_PCT=100`) PASS; `--target windows-x64`/`linux-x64`/`macos-arm64` `cruxc check` PASS. Linux WSL runtime blocked by missing Linux vendor-stage/nghttp2 (1.4 hardening debt). Pending quiet-window `benchmarks/http/run.py` A/B vs `crux-base`.
-- Review nits (carry): `serve_one_tls` (`server.cx:1593-1595`) dispatches sequential `serve_h2_conn` without `H2PollerWait`; intermediate commit `f4c4068b` fixed at `d06f68b9b`.
+- Review nits (carry): `serve_one_tls` (`server.agni:1593-1595`) dispatches sequential `serve_h2_conn` without `H2PollerWait`; intermediate commit `f4c4068b` fixed at `d06f68b9b`.
 
 ### Step 3.2 (cairn main `42ad27cc1`, reviewer + verifier PASS)
 
-- Landed: `App.serve*` (`http/router.cx`) and all `http/h3.cx` server entry points (`serve*`, `serve_with_drain`,
+- Landed: `App.serve*` (`http/router.agni`) and all `http/h3.agni` server entry points (`serve*`, `serve_with_drain`,
   `serve_endpoint*`, `serve_handler*`) threaded over `ctx: &Context`; deleted temporary `ShutdownToken.context` /
-  `*_with_token` bridges from `http/server.cx` (`ShutdownToken` type retained until Step 3.4).
-- Replaced idle 25 ms polling in `http/h3.cx` (`h3_drive`, `serve_h3_pooled`, `serve_h3_sharded`) with
+  `*_with_token` bridges from `http/server.agni` (`ShutdownToken` type retained until Step 3.4).
+- Replaced idle 25 ms polling in `http/h3.agni` (`h3_drive`, `serve_h3_pooled`, `serve_h3_sharded`) with
   `Endpoint.pump_with_limit` woken by `ctx.hook_waker(w.to_waker())`, `Endpoint.demux_ctx(&demux_ctx)` woken by
   `demux_cancel.cancel()` on final shard finish, and `seq_cst` Dekker handshake across `H3MonitorPark.sleeping`,
   `busy_since`, and `finished` under unconditional `park.cv.wait`. Client-side `H3Client` polls remain for Step 3.3.

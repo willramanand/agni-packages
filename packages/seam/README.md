@@ -4,7 +4,7 @@ Cross-platform desktop application framework for **Windows** (D3D12 / Vulkan + W
 
 ## Installation
 
-Add `seam` to your `clynx.toml`:
+Add `seam` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -14,16 +14,16 @@ seam = { path = "../seam" }
 Fetch and check your workspace:
 
 ```powershell
-clynx fetch --manifest-path clynx.toml
-clynx check --manifest-path clynx.toml
-clynx check --target linux-x64 --manifest-path clynx.toml
+agni fetch --manifest-path agni.toml
+agni check --manifest-path agni.toml
+agni check --target linux-x64 --manifest-path agni.toml
 ```
 
 ## Quickstart
 
 Runs natively on Windows (`D3D12` / `Vulkan` via `Win32DesktopHost`) and Linux (`Vulkan` via `LinuxDesktopHost` with Wayland/XCB auto-selection) using one unified `AppBuilder` -> `SeamApp` runtime:
 
-```cx
+```agni
 import seam;
 import std::string::String;
 
@@ -33,7 +33,7 @@ fn main() {
 
     var builder = seam::AppBuilder.new("dev.example.notes", "Seam Notes")
         .window(1100, 720)
-        .theme_preset(.clynx, .system)
+        .theme_preset(.agni, .system)
         .backend(.auto)
         .shell(move shell)
         .route_view(
@@ -60,7 +60,7 @@ fn main() {
 | Module | Responsibilities | Key Types & Functions |
 | :--- | :--- | :--- |
 | `host` | GPU/headless `veyl` + `rhift` runtime, `.uix` compile & live hot-reload, frame timing, a11y tree snapshots | `SeamHost`, `SeamInputEvent`, `SeamKeyPress`, `UixFileWatcher`, `run_desktop_loop` |
-| `theme` | Built-in design-system presets (`clynx`, `lumen`, `material`, `fluent`), OS dark-mode detection, `--seam-*` CSS emission | `SeamTheme`, `ThemeMode`, `ThemePreset`, `ThemePalette` |
+| `theme` | Built-in design-system presets (`agni`, `lumen`, `material`, `fluent`), OS dark-mode detection, `--seam-*` CSS emission | `SeamTheme`, `ThemeMode`, `ThemePreset`, `ThemePalette` |
 | `window` | Window geometry, DPI/frame metrics, backend selection (`auto`, `d3d12`, `vulkan`, `headless`), Win11 DWM backdrops | `WindowConfig`, `WindowMetrics`, `BackendPreference`, `BackdropStyle` |
 | `platform` | OS paths (`AppDirs`), clipboard (`os_clipboard_get`/`set`), validated URL opening (`open_url`), dark-mode probing | `PlatformServices`, `AppDirs`, `HeadlessPlatform`, `validate_open_url` |
 | `router` | Client-side desktop router with static/typed/wildcard segments, percent-decoded query strings, guards, bounded history | `Router`, `RouteMatch`, `RouteMeta`, `GuardDecision`, `RouteGuardContext` |
@@ -76,7 +76,7 @@ fn main() {
 
 `seam` embeds `veyl::EmbeddedHost<rhift::Null>` with `MockTextBackend` so full UI compilation, CSS token injection, `@state` updates, `Router` navigation, `AppShellSpec` rendering, `TaskBridge` completion draining, and `a11y_snapshot()` assertions run deterministically in CI without a GPU or display server:
 
-```cx
+```agni
 import seam;
 import std::string::String;
 
@@ -104,7 +104,7 @@ fn test_headless_app() fails seam::SeamError {
 Run the full package test suite:
 
 ```powershell
-clynx test --manifest-path packages/seam/clynx.toml --test-jobs 4
+agni test --manifest-path packages/seam/agni.toml --test-jobs 4
 ```
 
 ## Running `examples/notes_app`
@@ -113,12 +113,12 @@ Build and run the multi-view Notes sample app in headless smoke mode or as a nat
 
 ```powershell
 # Fetch & build
-clynx fetch --manifest-path packages/seam/examples/notes_app/clynx.toml
-clynx build --manifest-path packages/seam/examples/notes_app/clynx.toml
+agni fetch --manifest-path packages/seam/examples/notes_app/agni.toml
+agni build --manifest-path packages/seam/examples/notes_app/agni.toml
 
 # Headless CI smoke verification (exits 0)
-.\packages\seam\examples\notes_app\.clynx\build\dev\notes_app.exe --smoke
+.\packages\seam\examples\notes_app\.agni\build\dev\notes_app.exe --smoke
 
 # Interactive native window (Windows D3D12/Vulkan or Linux Vulkan)
-.\packages\seam\examples\notes_app\.clynx\build\dev\notes_app.exe
+.\packages\seam\examples\notes_app\.agni\build\dev\notes_app.exe
 ```

@@ -8,11 +8,11 @@ builder only.
 
 ## Gaps that affect every user (report upstream)
 - **mssql / std tds: session state leaks between pool borrowers.** TDS RESETCONNECTION bit never set
-  (`std/sql/tds/packet.cx:155` `write_message` takes `reset_conn`, no caller; all callers use `write_message_bytes`);
+  (`std/sql/tds/packet.agni:155` `write_message` takes `reset_conn`, no caller; all callers use `write_message_bytes`);
   `reset_for_reuse` only rolls back. `SET LOCK_TIMEOUT`, `#temp`, `CONTEXT_INFO` carry to the next borrower. Fix:
   RESETCONNECTION on first request after checkout (SqlClient), `TdsConfig.session_init` re-run after connect + reset
   (HikariCP `connectionInitSql`, sqlx `after_connect`), `TxOptions.lock_timeout`, test asserts `@@OPTIONS`.
-- std::sql errors: `diag_to_sql` (`tds/conn.cx:249`) keeps number only, drops state / class / proc / line; 1222 lock
+- std::sql errors: `diag_to_sql` (`tds/conn.agni:249`) keeps number only, drops state / class / proc / line; 1222 lock
   timeout maps to `.timeout` = client query timeout, and `is_retryable` counts it → `SqlError.native` + `lock_timeout`
   cause + `sql::retry(policy, f)`.
 - std::sql: no `Rows.next_result_set`; no `PoolConfig.default_query_timeout`; `Rows` is a `ref struct` → can't feed a

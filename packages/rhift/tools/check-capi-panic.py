@@ -18,7 +18,7 @@ def discover_exports(repo_root: Path) -> list[str]:
         repo_root / "src",
     ]
     for root in scan_roots:
-        for path in sorted(root.rglob("*.cx")):
+        for path in sorted(root.rglob("*.agni")):
             for sym in EXPORT_RE.findall(path.read_text(encoding="utf-8")):
                 if sym not in seen:
                     seen.add(sym)
@@ -28,7 +28,7 @@ def discover_exports(repo_root: Path) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify [lib] deny-panic-from over all Rhift C ABI exports")
-    ap.add_argument("--clynx", "--crux", dest="clynx", help="Path to clynx executable (required unless --verify-manifest-only)")
+    ap.add_argument("--agni", "--crux", dest="agni", help="Path to agni executable (required unless --verify-manifest-only)")
     ap.add_argument("--release", action="store_true", help="Run panic gate with release lowering (--release)")
     ap.add_argument(
         "--verify-manifest-only",
@@ -36,11 +36,11 @@ def main() -> int:
         help="Verify deny-panic-from & panic-allowlist sync only (when crux build already ran [lib] deny-panic-from)",
     )
     args = ap.parse_args()
-    if not args.verify_manifest_only and not args.clynx:
+    if not args.verify_manifest_only and not args.agni:
         ap.error("--crux is required unless --verify-manifest-only is passed")
 
     repo_root = Path(__file__).resolve().parent.parent
-    capi_manifest = repo_root / "capi" / "clynx.toml"
+    capi_manifest = repo_root / "capi" / "agni.toml"
     allowlist_path = repo_root / "capi" / "panic-allowlist.txt"
     if not capi_manifest.is_file():
         print(f"[panic-gate] missing {capi_manifest}", file=sys.stderr)
@@ -92,7 +92,7 @@ def main() -> int:
         return 0
 
     cmd = [
-        args.clynx,
+        args.agni,
         "check",
         "--offline",
         "--locked",

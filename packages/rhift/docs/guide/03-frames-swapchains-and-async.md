@@ -3,10 +3,10 @@
 This guide covers multi-frame CPU/GPU pacing (`FrameRing`), windowed presentation (`Swapchain`), and integrating GPU waits with Crux R9 async (`OsReactor` + `FenceWait<B>` + `PresentWait<B>`).
 
 See runnable code in:
-- [`samples/tutorials/tests/03_frame_graph_and_uploads.cx`](../../samples/tutorials/tests/03_frame_graph_and_uploads.cx)
-- [`samples/tutorials/tests/04_async_frame_loop.cx`](../../samples/tutorials/tests/04_async_frame_loop.cx)
-- [`tests/swapchain_render.cx`](../../tests/swapchain_render.cx)
-- [`tests/async_waits.cx`](../../tests/async_waits.cx)
+- [`samples/tutorials/tests/03_frame_graph_and_uploads.agni`](../../samples/tutorials/tests/03_frame_graph_and_uploads.agni)
+- [`samples/tutorials/tests/04_async_frame_loop.agni`](../../samples/tutorials/tests/04_async_frame_loop.agni)
+- [`tests/swapchain_render.agni`](../../tests/swapchain_render.agni)
+- [`tests/async_waits.agni`](../../tests/async_waits.agni)
 
 ---
 
@@ -14,20 +14,20 @@ See runnable code in:
 
 Creating a new upload buffer and command pool every frame wastes driver memory. `FrameRing<B>` manages `frames_in_flight` slots (1..4), giving each slot its own `CommandPool<B>` and bump-allocated mapped `UploadRing`:
 
-```crux
+```agni
 var ring = try FrameRing<B>.new(&dev.core, 2, 65536); // 2 frames in flight, 64 KiB upload/slot
 ```
 
 ### Frame Lifecycle (`begin` -> `WriteSlice` -> `flush` -> `submit` -> `end`)
 
 1. **`ring.begin(&dev.core, timeout_ns)`**: Waits for the oldest submission on the current slot, calls `core.collect_retired(...)`, resets the slot's `UploadRing`, and lends a borrowed `FrameContext<B>`.
-2. **`ctx.upload.alloc<T>(count, align)`**: Bump-allocates a write-only `WriteSlice<T>`. You can write sequentially via `ws.write(i, val)` / `ws.copy_from(slice)` OR split disjoint halves across worker threads with `ws.split_at(mid)` and `std::jobs::scope` (see [`tests/frame_ring_heaps.cx`](../../tests/frame_ring_heaps.cx#L99-L130)).
+2. **`ctx.upload.alloc<T>(count, align)`**: Bump-allocates a write-only `WriteSlice<T>`. You can write sequentially via `ws.write(i, val)` / `ws.copy_from(slice)` OR split disjoint halves across worker threads with `ws.split_at(mid)` and `std::jobs::scope` (see [`tests/frame_ring_heaps.agni`](../../tests/frame_ring_heaps.agni#L99-L130)).
 3. **`try ctx.flush(&dev.core)`**: Flushes dirty mapped bytes **before** `dev.graphics.submit(...)` so non-coherent Vulkan memory satisfies Vulkan's write-visibility rules.
 4. **Record & submit**: Begin a command list from `ctx.pool.begin(&dev.core)` referencing `ctx.upload.buffer()` + `ws.gpu_offset()`, submit it, get `sub`, drop `ctx`, and record `try ring.end(&dev.core, sub)`.
 
 At shutdown, retire the ring with your final submission:
 
-```crux
+```agni
 try (move ring).retire(&dev.core, last_sub);
 ```
 
@@ -39,7 +39,7 @@ try (move ring).retire(&dev.core, last_sub);
 
 Request `.swapchain` when opening the device (`dev.features.swapchain`), then create a `Swapchain<B>` bound to a platform window (`NativeWindow.win32`, `NativeWindow.dcomp`, `NativeWindow.xcb`, `NativeWindow.wayland`, or `NativeWindow.headless` on `Null`):
 
-```crux
+```agni
 var sc = try dev.core.create_swapchain(cap, &mut dev.graphics, win.native(), SwapchainDesc {
     width: 1280,
     height: 720,
@@ -53,7 +53,7 @@ var sc = try dev.core.create_swapchain(cap, &mut dev.graphics, win.native(), Swa
 
 ### Handling All 4 `AcquireStatus` Outcomes
 
-```crux
+```agni
 if (try sc.wait_for_frame(10000000000)) {
     match try sc.acquire(&dev.core, &mut dev.graphics, 10000000000) {
         .ready { image } => {
@@ -82,7 +82,7 @@ if (try sc.wait_for_frame(10000000000)) {
 
 ## 3. Async Waits with Crux R9 (`OsReactor`, `FenceWait<B>`, `PresentWait<B>`)
 
-Instead of blocking an OS thread in `dev.core.wait(...)` or `sc.wait_for_frame(...)`, use [`FenceWait<B>`](../../src/async_wait.cx) (`rhift::fence_wait`) and [`PresentWait<B>`](../../src/async_wait.cx) (`rhift::present_wait`) under `std::task::reactor::OsReactor`:
+Instead of blocking an OS thread in `dev.core.wait(...)` or `sc.wait_for_frame(...)`, use [`FenceWait<B>`](../../src/async_wait.agni) (`rhift::fence_wait`) and [`PresentWait<B>`](../../src/async_wait.agni) (`rhift::present_wait`) under `std::task::reactor::OsReactor`:
 
 - `rhift::fence_wait(&dev.core, sub)` (`FenceWait<B>`) returns `GpuError?` (`null` on success):
   - **D3D12**: Arms `ID3D12Fence::SetEventOnCompletion` on a manual-reset Win32 event (no worker thread spawned).
@@ -92,9 +92,9 @@ Instead of blocking an OS thread in `dev.core.wait(...)` or `sc.wait_for_frame(.
   - Dropping `FenceWait<B>` mid-flight immediately deregisters its `OsReactor` watch (`reactor.len()` drops back to `0`).
 - `rhift::present_wait(&*sc)` (`PresentWait<B>`) waits on a waitable D3D12 swapchain's frame-latency handle via `OsReactor` (or completes immediately if a slot is free or on Vulkan/Null). Note: Windows `OsReactor` uses `WaitForMultipleObjectsEx`, which consumes one semaphore count upon waking from DXGI's `GetFrameLatencyWaitableObject`.
 
-### Example Async Render Loop (`04_async_frame_loop.cx`)
+### Example Async Render Loop (`04_async_frame_loop.agni`)
 
-```crux
+```agni
 import std::task::reactor::OsReactor;
 import std::task::timer;
 import std::time::Duration;
@@ -132,7 +132,7 @@ async fn frame_loop(
 
 Drive the coroutine to completion on an OS reactor:
 
-```crux
+```agni
 var r = try OsReactor.new();
 let rc = try r.block_on(frame_loop(&mut dev, &mut sc));
 assert(r.len() == 0);

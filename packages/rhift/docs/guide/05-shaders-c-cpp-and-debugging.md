@@ -9,7 +9,7 @@ This guide explains how Rhift compiles Slang shaders with typed reflection, how 
 Rhift compiles `.slang` sources in `shaders/` into:
 - **DXIL** (`sm_6_0`, `.dxil`) for D3D12
 - **SPIR-V** (`spirv_1_6 / vulkan1.3`, `.spv`) for Vulkan
-- **Crux reflection modules** (`shaders/src/gen_<name>.cx`) containing binding slot constants and C-layout structs with runtime `verify_layout()` checks
+- **Crux reflection modules** (`shaders/src/gen_<name>.agni`) containing binding slot constants and C-layout structs with runtime `verify_layout()` checks
 - **A locked SHA-256 manifest** (`shaders/shaders.lock.json`)
 
 ### Commands
@@ -29,12 +29,12 @@ python tools/compile-shaders.py --verify-lock
 
 Inside Crux packages, embed precompiled shader bytes at compile time with `@build::embed`:
 
-```crux
+```agni
 const MY_VS_DXIL: Slice<u8> = @build::embed("../shaders/out/triangle_vs.dxil");
 const MY_VS_SPV:  Slice<u8> = @build::embed("../shaders/out/triangle_vs.spv");
 ```
 
-Or depend on `rhift_shaders` (`shaders/clynx.toml`) and call helpers such as `rhift_shaders::triangle_vs_dxil()` and `rhift_shaders::gen_triangle::verify_layout()`.
+Or depend on `rhift_shaders` (`shaders/agni.toml`) and call helpers such as `rhift_shaders::triangle_vs_dxil()` and `rhift_shaders::gen_triangle::verify_layout()`.
 
 ---
 
@@ -45,8 +45,8 @@ Or depend on `rhift_shaders` (`shaders/clynx.toml`) and call helpers such as `rh
 ### Build the C Shared Library
 
 ```powershell
-clynx build --offline --locked --manifest-path capi/clynx.toml          # Dev
-clynx build --offline --locked --manifest-path capi/clynx.toml --release # Release
+agni build --offline --locked --manifest-path capi/agni.toml          # Dev
+agni build --offline --locked --manifest-path capi/agni.toml --release # Release
 ```
 
 ### Minimal C11 Pattern ([`capi/tests/test_c11.c`](../../capi/tests/test_c11.c))
@@ -91,11 +91,11 @@ int main(void) {
 
 Compile on Windows with Clang (`vcvars64.bat` environment):
 ```cmd
-clang -std=c11 -Wall -Wextra -Werror -Icapi\include my_app.c capi\.clynx\build\release\rhift.lib -o my_app.exe
+clang -std=c11 -Wall -Wextra -Werror -Icapi\include my_app.c capi\.agni\build\release\rhift.lib -o my_app.exe
 ```
 Compile on Linux:
 ```bash
-clang -std=c11 -pthread -Wall -Wextra -Werror -Icapi/include my_app.c -Lcapi/.clynx/build/release -lrhift -Wl,-rpath,capi/.clynx/build/release -o my_app
+clang -std=c11 -pthread -Wall -Wextra -Werror -Icapi/include my_app.c -Lcapi/.agni/build/release -lrhift -Wl,-rpath,capi/.agni/build/release -o my_app
 ```
 Remember to place `rhift.dll` alongside `my_app.exe` on Windows.
 
@@ -143,7 +143,7 @@ See the full C++ golden triangle + compute + swapchain example in [`capi/tests/t
 
 During development, open instances with `DebugLevel.validation` (or `DebugLevel.gpu_validation` for deep shader-level checks). Assert zero validation warnings or errors before shutdown:
 
-```crux
+```agni
 let msgs = dev.core.debug_message_count();
 assert(msgs == 0);
 ```
@@ -152,7 +152,7 @@ assert(msgs == 0);
 
 Set `gpu_crash_info: true` on `InstanceDesc` to enable GPU breadcrumb/crash diagnostics (`VK_EXT_device_fault` / DRED where supported). When any call returns `GpuError.device_lost { reason }`, query the crash report:
 
-```crux
+```agni
 if (dev.core.is_lost()) {
     let report = dev.core.query_crash_report();
     // Inspect report fields / LostReason before closing resources

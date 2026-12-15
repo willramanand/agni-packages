@@ -1,0 +1,797 @@
+// Instance, device, queue submission, and sync operations for the `Null` HAL backend.
+module hal::null_backend::device;
+
+import error::FeatureId;
+import error::GpuError;
+import error::InvalidKind;
+import error::LostReason;
+import error::MemoryKind;
+import hal::backend::OpenedDevice;
+import hal::backend::RawBoxGuard;
+import hal::backend::RawExportedDmabuf;
+import hal::backend::RawSlot;
+import hal::backend::box_raw;
+import hal::backend::signal_wait_handle;
+import hal::backend::unbox_raw;
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::flags::Flags;
+import std::os::wait;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import types::AdapterInfo;
+import types::AdapterKind;
+import types::AdoptedDeviceDesc;
+import types::BINDLESS_MAX_BUFFERS;
+import types::BINDLESS_MAX_SAMPLERS;
+import types::BINDLESS_MAX_TEXTURES;
+import types::CacheFingerprint;
+import types::DebugLevel;
+import types::DeviceDesc;
+import types::DmabufImportDesc;
+import types::ExternalInteropCaps;
+import types::ExternalSyncKind;
+import types::FeatureSet;
+import types::GpuCrashReport;
+import types::InstanceDesc;
+import types::Limits;
+import types::Picked;
+import types::QueueId;
+import types::QueueKind;
+import types::Serial;
+import types::Submission;
+import types::TextureExDesc;
+import types::copy_ascii_name;
+import types::feature_set_t0;
+import hal::null_backend::state::MAX_SERIAL;
+import hal::null_backend::state::NullAccelStructSlot;
+import hal::null_backend::state::NullBufferSlot;
+import hal::null_backend::state::NullCommandList;
+import hal::null_backend::state::NullCommandListHandle;
+import hal::null_backend::state::NullDevice;
+import hal::null_backend::state::NullDeviceHandle;
+import hal::null_backend::state::NullFenceWaiter;
+import hal::null_backend::state::NullGroupSlot;
+import hal::null_backend::state::NullHeapSlot;
+import hal::null_backend::state::NullInstance;
+import hal::null_backend::state::NullInstanceHandle;
+import hal::null_backend::state::NullLayoutSlot;
+import hal::null_backend::state::NullPipelineCacheSlot;
+import hal::null_backend::state::NullQueryPoolSlot;
+import hal::null_backend::state::NullQueue;
+import hal::null_backend::state::NullQueueHandle;
+import hal::null_backend::state::NullResourceStore;
+import hal::null_backend::state::NullSharedState;
+import hal::null_backend::state::NullSimpleSlot;
+import hal::null_backend::state::NullTextureSlot;
+import hal::null_backend::state::NullViewSlot;
+import hal::null_backend::state::completed_atomic_for;
+import hal::null_backend::state::lost_reason_from_code;
+import hal::null_backend::state::lost_reason_to_code;
+import hal::null_backend::resources::null_create_texture;
+
+// Unsafe low-level hooks (wrapped safely by typed `rhift::null_*(&DeviceCore<Null>)` in lib.agni).
+pub unsafe fn null_set_auto_complete_raw(dev: NullDeviceHandle, on: bool) {
+    unsafe {
+        let d = dev.ptr;
+        if (on) {
+            (*d).shared.get().auto_complete.store(1);
+        } else {
+            (*d).shared.get().auto_complete.store(0);
+        }
+    }
+}
+
+pub unsafe fn null_advance_completed_raw(dev: NullDeviceHandle, q_id: QueueId, serial: Serial) {
+    unsafe {
+        let d = dev.ptr;
+        let st = (*d).shared.get();
+        let slot = completed_atomic_for(st, q_id);
+        let target = serial.repr();
+        while (true) {
+            let cur = slot.load();
+            if (cur >= target) {
+                break;
+            }
+            match slot.compare_exchange(cur, target) {
+                ok(_) => {
+                    break;
+                },
+                err(_) => {},
+            }
+        }
+        var wg = st.fence_waiters.lock();
+        let waiters = wg.get_mut();
+        var i: usize = 0;
+        while (i < waiters.len()) {
+            if ((*waiters)[i].queue.repr() == q_id.repr() && (*waiters)[i].target <= target) {
+                signal_wait_handle((*waiters)[i].event.get());
+                discard waiters.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+pub unsafe fn null_inject_device_lost_raw(dev: NullDeviceHandle, reason: LostReason) {
+    unsafe {
+        let d = dev.ptr;
+        let st = (*d).shared.get();
+        let code = lost_reason_to_code(reason);
+        discard st.lost_code.compare_exchange(0, code);
+        var wg = st.fence_waiters.lock();
+        let waiters = wg.get_mut();
+        for (var i: usize = 0; i < waiters.len(); i += 1) {
+            signal_wait_handle((*waiters)[i].event.get());
+        }
+        waiters.clear();
+    }
+}
+
+pub unsafe fn null_signal_count_raw(dev: NullDeviceHandle): u64 {
+    unsafe {
+        let d = dev.ptr;
+        return (*d).shared.get().signal_count.load();
+    }
+}
+
+pub unsafe fn null_cross_wait_count_raw(dev: NullDeviceHandle): u64 {
+    unsafe {
+        let d = dev.ptr;
+        return (*d).shared.get().cross_wait_count.load();
+    }
+}
+
+pub fn null_kind(): Picked {
+    return Picked.null_backend;
+}
+
+pub fn null_create_instance(desc: &InstanceDesc): NullInstanceHandle fails GpuError {
+    var adapters_list = ArrayList<AdapterInfo>.new();
+
+    var name0: u8[128] = [0; 128];
+    let len0 = copy_ascii_name("Rhift Null Discrete GPU".bytes(), &mut name0);
+    let full_features: FeatureSet = feature_set_t0() | .indirect_count | .bindless | .swapchain | .mesh_shader | .ray_query | .vrs;
+    try adapters_list.try_push(AdapterInfo {
+        index: 0,
+        vendor: 0x10DE,
+        device: 0x0001,
+        luid: 0x0000000100000001,
+        kind: AdapterKind.discrete,
+        name: name0,
+        name_len: len0,
+        dedicated_video_memory: 8 * 1024 * 1024 * 1024,
+        limits: Limits {
+            gpu_upload_heap: true,
+            bc_compression: true,
+            sampler_anisotropy: true,
+            independent_blend: true,
+            dual_source_blend: true,
+            multi_draw_indirect: true,
+            depth_clamp: true,
+            wireframe: true,
+            hdr_swapchain: true,
+            tearing_vrr: true,
+            max_bindless_textures: BINDLESS_MAX_TEXTURES,
+            max_bindless_buffers: BINDLESS_MAX_BUFFERS,
+            max_bindless_samplers: BINDLESS_MAX_SAMPLERS,
+            enhanced_barriers: true,
+            async_compute_queue: true,
+            dedicated_copy_queue: true,
+            mesh_shader: true,
+            task_shader: true,
+            max_mesh_workgroup_count_x: 65536,
+            max_mesh_workgroup_count_y: 65536,
+            max_mesh_workgroup_count_z: 65536,
+            ray_query: true,
+            accel_struct_scratch_align: 256,
+            wave_ops: true,
+            wave_size_min: 32,
+            wave_size_max: 32,
+            shader_f16: true,
+            vrs_tier: 2,
+            ..
+        },
+        supported: full_features,
+    });
+
+    if (desc.allow_software) {
+        var name1: u8[128] = [0; 128];
+        let len1 = copy_ascii_name("Rhift Null Software Adapter".bytes(), &mut name1);
+        let sw_features: FeatureSet = .depth | .timeline | .dynamic_rendering;
+        try adapters_list.try_push(AdapterInfo {
+            index: 1,
+            vendor: 0x1414,
+            device: 0x008C,
+            luid: 0x0000000100000002,
+            kind: AdapterKind.software,
+            name: name1,
+            name_len: len1,
+            dedicated_video_memory: 0,
+            limits: Limits { max_texture_2d: 4096, gpu_upload_heap: true, .. },
+            supported: sw_features,
+        });
+    }
+
+    let dbg = match desc.debug {
+        .off => false,
+        .validation => true,
+        .gpu_validation => true,
+    };
+
+    let raw = try box_raw<NullInstance>(NullInstance {
+        adapters_list: move adapters_list,
+        debug_enabled: dbg,
+    });
+    return ok(NullInstanceHandle { ptr: raw });
+}
+
+pub unsafe fn null_adapters(inst: &NullInstanceHandle): Slice<AdapterInfo> from inst {
+    unsafe {
+        let p = inst.ptr;
+        let sl = (*p).adapters_list.as_slice();
+        return Slice<AdapterInfo>.from_raw_parts(inst, sl.as_ptr(), sl.len());
+    }
+}
+
+pub unsafe fn null_open_device(
+    inst: NullInstanceHandle,
+    adapter_index: u32,
+    desc: &DeviceDesc,
+): OpenedDevice<NullDeviceHandle, NullQueueHandle> fails GpuError {
+    unsafe {
+        let ip = inst.ptr;
+        if ((adapter_index as usize) >= (*ip).adapters_list.len()) {
+            return err(GpuError.invalid { what: InvalidKind.adapter_index });
+        }
+        let info = (*ip).adapters_list[adapter_index as usize];
+        let granted = desc.request & info.supported;
+
+        let shared = AtomicShared<NullSharedState>.new(NullSharedState {
+            completed_gfx: Atomic<u64>.new(0),
+            completed_compute: Atomic<u64>.new(0),
+            completed_copy: Atomic<u64>.new(0),
+            signal_count: Atomic<u64>.new(0),
+            wait_count: Atomic<u64>.new(0),
+            cross_wait_count: Atomic<u64>.new(0),
+            debug_messages: Atomic<u64>.new(0),
+            lost_code: Atomic<u32>.new(0),
+            auto_complete: Atomic<u32>.new(1),
+            live_heaps: Atomic<u64>.new(0),
+            live_buffers: Atomic<u64>.new(0),
+            live_textures: Atomic<u64>.new(0),
+            live_views: Atomic<u64>.new(0),
+            live_samplers: Atomic<u64>.new(0),
+            live_layouts: Atomic<u64>.new(0),
+            live_groups: Atomic<u64>.new(0),
+            live_pipelines: Atomic<u64>.new(0),
+            live_bindless: Atomic<u64>.new(0),
+            draw_count: Atomic<u64>.new(0),
+            dispatch_count: Atomic<u64>.new(0),
+            barrier_count: Atomic<u64>.new(0),
+            copy_count: Atomic<u64>.new(0),
+            submit_count: Atomic<u64>.new(0),
+            label_count: Atomic<u64>.new(0),
+            timestamp_counter: Atomic<u64>.new(1),
+            fence_waiters: Mutex<ArrayList<NullFenceWaiter>>.new(ArrayList<NullFenceWaiter>.new()),
+            store: Mutex<NullResourceStore>.new(NullResourceStore {
+                heaps: ArrayList<NullHeapSlot>.new(),
+                free_heaps: ArrayList<u32>.new(),
+                buffers: ArrayList<NullBufferSlot>.new(),
+                free_buffers: ArrayList<u32>.new(),
+                textures: ArrayList<NullTextureSlot>.new(),
+                free_textures: ArrayList<u32>.new(),
+                views: ArrayList<NullViewSlot>.new(),
+                free_views: ArrayList<u32>.new(),
+                samplers: ArrayList<NullSimpleSlot>.new(),
+                free_samplers: ArrayList<u32>.new(),
+                layouts: ArrayList<NullLayoutSlot>.new(),
+                free_layouts: ArrayList<u32>.new(),
+                groups: ArrayList<NullGroupSlot>.new(),
+                free_groups: ArrayList<u32>.new(),
+                gfx_pipelines: ArrayList<NullSimpleSlot>.new(),
+                free_gfx_pipelines: ArrayList<u32>.new(),
+                compute_pipelines: ArrayList<NullSimpleSlot>.new(),
+                free_compute_pipelines: ArrayList<u32>.new(),
+                mesh_pipelines: ArrayList<NullSimpleSlot>.new(),
+                free_mesh_pipelines: ArrayList<u32>.new(),
+                accels: ArrayList<NullAccelStructSlot>.new(),
+                free_accels: ArrayList<u32>.new(),
+                query_pools: ArrayList<NullQueryPoolSlot>.new(),
+                free_query_pools: ArrayList<u32>.new(),
+                pipeline_caches: ArrayList<NullPipelineCacheSlot>.new(),
+                free_pipeline_caches: ArrayList<u32>.new(),
+                bindless_textures: ArrayList<NullSimpleSlot>.new(),
+                free_bindless_textures: ArrayList<u32>.new(),
+                bindless_buffers: ArrayList<NullSimpleSlot>.new(),
+                free_bindless_buffers: ArrayList<u32>.new(),
+                bindless_samplers: ArrayList<NullSimpleSlot>.new(),
+                free_bindless_samplers: ArrayList<u32>.new(),
+            }),
+        });
+
+        var dev_guard = try RawBoxGuard<NullDevice>.new(NullDevice {
+            shared: move shared,
+            adapter_index: adapter_index,
+            debug_enabled: (*ip).debug_enabled,
+        });
+
+        var gfx_guard = try RawBoxGuard<NullQueue>.new(NullQueue {
+            id: QueueId.from_repr(0),
+            kind: QueueKind.graphics,
+            next_serial: 1,
+            last_submitted: 0,
+        });
+
+        var comp_guard = RawBoxGuard<NullQueue>.empty();
+        if (desc.queues.compute) {
+            comp_guard = try RawBoxGuard<NullQueue>.new(NullQueue {
+                id: QueueId.from_repr(1),
+                kind: QueueKind.compute,
+                next_serial: 1,
+                last_submitted: 0,
+            });
+        }
+
+        var copy_guard = RawBoxGuard<NullQueue>.empty();
+        if (desc.queues.copy) {
+            copy_guard = try RawBoxGuard<NullQueue>.new(NullQueue {
+                id: QueueId.from_repr(2),
+                kind: QueueKind.copy,
+                next_serial: 1,
+                last_submitted: 0,
+            });
+        }
+
+        var comp_q: NullQueueHandle? = null;
+        if let cp = comp_guard.take_ptr() {
+            comp_q = NullQueueHandle { ptr: cp };
+        }
+        var copy_q: NullQueueHandle? = null;
+        if let xp = copy_guard.take_ptr() {
+            copy_q = NullQueueHandle { ptr: xp };
+        }
+        if let dev_ptr = dev_guard.take_ptr() {
+            if let gfx_ptr = gfx_guard.take_ptr() {
+                return ok(OpenedDevice<NullDeviceHandle, NullQueueHandle> {
+                    device: NullDeviceHandle { ptr: dev_ptr },
+                    graphics: NullQueueHandle { ptr: gfx_ptr },
+                    compute: comp_q,
+                    copy: copy_q,
+                    granted: granted,
+                });
+            }
+        }
+    }
+    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+}
+
+pub unsafe fn null_queue_id(q: NullQueueHandle): QueueId {
+    unsafe {
+        return (*q.ptr).id;
+    }
+}
+
+pub unsafe fn null_queue_kind(q: NullQueueHandle): QueueKind {
+    unsafe {
+        return (*q.ptr).kind;
+    }
+}
+
+pub unsafe fn null_queue_signal(dev: NullDeviceHandle, q: NullQueueHandle): Serial fails GpuError {
+    unsafe {
+        let d = dev.ptr;
+        let qp = q.ptr;
+        let st = (*d).shared.get();
+        if let reason = lost_reason_from_code(st.lost_code.load()) {
+            return err(GpuError.device_lost { reason: reason });
+        }
+        if ((*qp).next_serial >= MAX_SERIAL) {
+            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+        }
+        let s = (*qp).next_serial;
+        (*qp).next_serial += 1;
+        (*qp).last_submitted = s;
+        discard st.signal_count.fetch_add_wrapping(1);
+        if (st.auto_complete.load() != 0) {
+            completed_atomic_for(st, (*qp).id).store(s);
+        }
+        return ok(Serial.from_repr(s));
+    }
+}
+
+pub unsafe fn null_queue_wait_for(dev: NullDeviceHandle, q: NullQueueHandle, wait_on: Submission) fails GpuError {
+    unsafe {
+        let d = dev.ptr;
+        let st = (*d).shared.get();
+        if let reason = lost_reason_from_code(st.lost_code.load()) {
+            return err(GpuError.device_lost { reason: reason });
+        }
+        discard q.ptr;
+        discard wait_on.serial;
+        discard st.cross_wait_count.fetch_add_wrapping(1);
+        return ok();
+    }
+}
+
+pub unsafe fn null_queue_completed_serial(dev: NullDeviceHandle, q_id: QueueId): Serial {
+    unsafe {
+        let d = dev.ptr;
+        let v = completed_atomic_for((*d).shared.get(), q_id).load();
+        return Serial.from_repr(v);
+    }
+}
+
+pub unsafe fn null_device_wait_serial(dev: NullDeviceHandle, sub: Submission, timeout_ns: u64): bool fails GpuError {
+    discard timeout_ns;
+    unsafe {
+        let d = dev.ptr;
+        let st = (*d).shared.get();
+        if let reason = lost_reason_from_code(st.lost_code.load()) {
+            return err(GpuError.device_lost { reason: reason });
+        }
+        discard st.wait_count.fetch_add_wrapping(1);
+        let cur = completed_atomic_for(st, sub.queue).load();
+        return ok(cur >= sub.serial.repr());
+    }
+}
+
+pub unsafe fn null_device_arm_fence_event(
+    dev: NullDeviceHandle,
+    sub: Submission,
+    event: &AtomicShared<wait::WaitHandle>,
+): bool fails GpuError {
+    unsafe {
+        let d = dev.ptr;
+        let st = (*d).shared.get();
+        if let reason = lost_reason_from_code(st.lost_code.load()) {
+            return err(GpuError.device_lost { reason: reason });
+        }
+        let target = sub.serial.repr();
+        if (target == 0) {
+            return ok(true);
+        }
+        var wg = st.fence_waiters.lock();
+        if let reason2 = lost_reason_from_code(st.lost_code.load()) {
+            return err(GpuError.device_lost { reason: reason2 });
+        }
+        let cur = completed_atomic_for(st, sub.queue).load();
+        if (cur >= target) {
+            return ok(true);
+        }
+        let waiters = wg.get_mut();
+        for (var i: usize = 0; i < waiters.len(); i += 1) {
+            if (AtomicShared<wait::WaitHandle>.ptr_eq(&(*waiters)[i].event, event)) {
+                (*waiters)[i].queue = sub.queue;
+                (*waiters)[i].target = target;
+                return ok(false);
+            }
+        }
+        match waiters.try_push(NullFenceWaiter {
+            queue: sub.queue,
+            target: target,
+            event: event.clone(),
+        }) {
+            ok() => { return ok(false); },
+            err(_) => { return err(GpuError.out_of_memory { kind: MemoryKind.host }); },
+        }
+    }
+}
+
+pub unsafe fn null_device_wait_idle(dev: NullDeviceHandle) fails GpuError {
+    unsafe {
+        let d = dev.ptr;
+        let st = (*d).shared.get();
+        if let reason = lost_reason_from_code(st.lost_code.load()) {
+            return err(GpuError.device_lost { reason: reason });
+        }
+        return ok();
+    }
+}
+
+pub unsafe fn null_device_debug_messages(dev: NullDeviceHandle): u64 {
+    unsafe {
+        let d = dev.ptr;
+        return (*d).shared.get().debug_messages.load();
+    }
+}
+
+pub unsafe fn null_device_is_lost(dev: NullDeviceHandle): bool {
+    unsafe {
+        let d = dev.ptr;
+        return (*d).shared.get().lost_code.load() != 0;
+    }
+}
+
+pub unsafe fn null_device_lost_reason(dev: NullDeviceHandle): LostReason? {
+    unsafe {
+        let d = dev.ptr;
+        return lost_reason_from_code((*d).shared.get().lost_code.load());
+    }
+}
+
+pub unsafe fn null_device_timestamp_period_ns(dev: NullDeviceHandle): f64 {
+    discard dev;
+    return 1.0;
+}
+
+pub unsafe fn null_device_cache_fingerprint(dev: NullDeviceHandle): CacheFingerprint {
+    discard dev;
+    return CacheFingerprint {
+        backend_id: 0,
+        vendor_id: 0x5248,
+        device_id: 0x0001,
+        driver_version: 1,
+        uuid: [0x52, 0x48, 0x49, 0x46, 0x54, 0x4E, 0x55, 0x4C, 0, 0, 0, 0, 0, 0, 0, 1],
+    };
+}
+
+pub unsafe fn null_queue_submit(dev: NullDeviceHandle, q: NullQueueHandle, cl: NullCommandListHandle): Serial fails GpuError {
+    unsafe {
+        let cmd = unbox_raw<NullCommandList>(cl.ptr);
+        if let f = cmd.fault {
+            return err(f);
+        }
+        let st = (*dev.ptr).shared.get();
+        let s = try null_queue_signal(dev, q);
+        discard st.draw_count.fetch_add_wrapping(cmd.draws);
+        discard st.dispatch_count.fetch_add_wrapping(cmd.dispatches);
+        discard st.barrier_count.fetch_add_wrapping(cmd.barriers);
+        discard st.copy_count.fetch_add_wrapping(cmd.copies);
+        discard st.submit_count.fetch_add_wrapping(1);
+        return ok(s);
+    }
+}
+
+pub unsafe fn null_queue_submit_batch(
+    dev: NullDeviceHandle,
+    q: NullQueueHandle,
+    lists: Slice<NullCommandListHandle>,
+): Serial fails GpuError {
+    unsafe {
+        let st = (*dev.ptr).shared.get();
+        var total_draws: u64 = 0;
+        var total_dispatches: u64 = 0;
+        var total_barriers: u64 = 0;
+        var total_copies: u64 = 0;
+        var first_fault: GpuError? = null;
+        for (var i: usize = 0; i < lists.len(); i += 1) {
+            let cmd = unbox_raw<NullCommandList>(lists[i].ptr);
+            if (first_fault == null) {
+                first_fault = cmd.fault;
+            }
+            total_draws += cmd.draws;
+            total_dispatches += cmd.dispatches;
+            total_barriers += cmd.barriers;
+            total_copies += cmd.copies;
+        }
+        if let f = first_fault {
+            return err(f);
+        }
+        let s = try null_queue_signal(dev, q);
+        discard st.draw_count.fetch_add_wrapping(total_draws);
+        discard st.dispatch_count.fetch_add_wrapping(total_dispatches);
+        discard st.barrier_count.fetch_add_wrapping(total_barriers);
+        discard st.copy_count.fetch_add_wrapping(total_copies);
+        discard st.submit_count.fetch_add_wrapping(1);
+        return ok(s);
+    }
+}
+
+pub unsafe fn null_device_reap_completed(dev: NullDeviceHandle) {
+    discard dev;
+}
+
+pub unsafe fn null_adopt_device(desc: &AdoptedDeviceDesc): OpenedDevice<NullDeviceHandle, NullQueueHandle> fails GpuError {
+    if (desc.native_device == 0 || desc.native_graphics_queue == 0) {
+        return err(GpuError.invalid { what: InvalidKind.null_handle });
+    }
+    let shared = AtomicShared<NullSharedState>.new(NullSharedState {
+        completed_gfx: Atomic<u64>.new(0),
+        completed_compute: Atomic<u64>.new(0),
+        completed_copy: Atomic<u64>.new(0),
+        signal_count: Atomic<u64>.new(0),
+        wait_count: Atomic<u64>.new(0),
+        cross_wait_count: Atomic<u64>.new(0),
+        debug_messages: Atomic<u64>.new(0),
+        lost_code: Atomic<u32>.new(0),
+        auto_complete: Atomic<u32>.new(1),
+        live_heaps: Atomic<u64>.new(0),
+        live_buffers: Atomic<u64>.new(0),
+        live_textures: Atomic<u64>.new(0),
+        live_views: Atomic<u64>.new(0),
+        live_samplers: Atomic<u64>.new(0),
+        live_layouts: Atomic<u64>.new(0),
+        live_groups: Atomic<u64>.new(0),
+        live_pipelines: Atomic<u64>.new(0),
+        live_bindless: Atomic<u64>.new(0),
+        draw_count: Atomic<u64>.new(0),
+        dispatch_count: Atomic<u64>.new(0),
+        barrier_count: Atomic<u64>.new(0),
+        copy_count: Atomic<u64>.new(0),
+        submit_count: Atomic<u64>.new(0),
+        label_count: Atomic<u64>.new(0),
+        timestamp_counter: Atomic<u64>.new(1000),
+        fence_waiters: Mutex<ArrayList<NullFenceWaiter>>.new(ArrayList<NullFenceWaiter>.new()),
+        store: Mutex<NullResourceStore>.new(NullResourceStore {
+            heaps: ArrayList<NullHeapSlot>.new(),
+            free_heaps: ArrayList<u32>.new(),
+            buffers: ArrayList<NullBufferSlot>.new(),
+            free_buffers: ArrayList<u32>.new(),
+            textures: ArrayList<NullTextureSlot>.new(),
+            free_textures: ArrayList<u32>.new(),
+            views: ArrayList<NullViewSlot>.new(),
+            free_views: ArrayList<u32>.new(),
+            samplers: ArrayList<NullSimpleSlot>.new(),
+            free_samplers: ArrayList<u32>.new(),
+            layouts: ArrayList<NullLayoutSlot>.new(),
+            free_layouts: ArrayList<u32>.new(),
+            groups: ArrayList<NullGroupSlot>.new(),
+            free_groups: ArrayList<u32>.new(),
+            gfx_pipelines: ArrayList<NullSimpleSlot>.new(),
+            free_gfx_pipelines: ArrayList<u32>.new(),
+            compute_pipelines: ArrayList<NullSimpleSlot>.new(),
+            free_compute_pipelines: ArrayList<u32>.new(),
+            mesh_pipelines: ArrayList<NullSimpleSlot>.new(),
+            free_mesh_pipelines: ArrayList<u32>.new(),
+            accels: ArrayList<NullAccelStructSlot>.new(),
+            free_accels: ArrayList<u32>.new(),
+            query_pools: ArrayList<NullQueryPoolSlot>.new(),
+            free_query_pools: ArrayList<u32>.new(),
+            pipeline_caches: ArrayList<NullPipelineCacheSlot>.new(),
+            free_pipeline_caches: ArrayList<u32>.new(),
+            bindless_textures: ArrayList<NullSimpleSlot>.new(),
+            free_bindless_textures: ArrayList<u32>.new(),
+            bindless_buffers: ArrayList<NullSimpleSlot>.new(),
+            free_bindless_buffers: ArrayList<u32>.new(),
+            bindless_samplers: ArrayList<NullSimpleSlot>.new(),
+            free_bindless_samplers: ArrayList<u32>.new(),
+        }),
+    });
+    var dev_guard = try RawBoxGuard<NullDevice>.new(NullDevice {
+        shared: move shared,
+        adapter_index: 0,
+        debug_enabled: desc.debug != DebugLevel.off,
+    });
+    var gfx_guard = try RawBoxGuard<NullQueue>.new(NullQueue {
+        id: QueueId.from_repr(0),
+        kind: QueueKind.graphics,
+        next_serial: 1,
+        last_submitted: 0,
+    });
+    let granted: FeatureSet = feature_set_t0() | .indirect_count | .bindless | .swapchain;
+    if let dp = dev_guard.take_ptr() {
+        if let gp = gfx_guard.take_ptr() {
+            return ok(OpenedDevice<NullDeviceHandle, NullQueueHandle> {
+                device: NullDeviceHandle { ptr: dp },
+                graphics: NullQueueHandle { ptr: gp },
+                compute: null,
+                copy: null,
+                granted: granted,
+            });
+        }
+    }
+    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+}
+
+pub unsafe fn null_adopt_texture(dev: NullDeviceHandle, native_handle: usize, desc: &TextureExDesc): RawSlot fails GpuError {
+    if (native_handle == 0) {
+        return err(GpuError.invalid { what: InvalidKind.null_handle });
+    }
+    unsafe {
+        return null_create_texture(dev, desc);
+    }
+}
+
+pub unsafe fn null_device_native_handle(dev: NullDeviceHandle): usize? {
+    return dev.ptr.expose_provenance();
+}
+
+pub unsafe fn null_device_native_instance_handle(dev: NullDeviceHandle): usize? {
+    return dev.ptr.expose_provenance();
+}
+
+pub unsafe fn null_device_native_physical_handle(dev: NullDeviceHandle): usize? {
+    return dev.ptr.expose_provenance();
+}
+
+pub unsafe fn null_queue_native_handle(q: NullQueueHandle): usize? {
+    return q.ptr.expose_provenance();
+}
+
+pub unsafe fn null_queue_native_family(q: NullQueueHandle): u32 {
+    discard q;
+    return 0;
+}
+
+pub unsafe fn null_texture_native_handle(dev: NullDeviceHandle, slot: u32, generation: u32): usize? {
+    unsafe {
+        let st = (*dev.ptr).shared.get();
+        let g = st.store.lock();
+        let store = g.get();
+        if ((slot as usize) < store.textures.len()
+            && store.textures[slot as usize].alive
+            && store.textures[slot as usize].generation == generation)
+        {
+            return ((generation as usize) << 32) | ((slot as usize) + 1);
+        }
+    }
+    return null;
+}
+
+pub unsafe fn null_external_interop_caps(dev: NullDeviceHandle): ExternalInteropCaps {
+    discard dev;
+    return ExternalInteropCaps.none();
+}
+
+pub unsafe fn null_create_exportable_dmabuf_texture(dev: NullDeviceHandle, desc: &TextureExDesc): RawExportedDmabuf fails GpuError {
+    discard dev;
+    discard desc;
+    return err(GpuError.unsupported { feature: FeatureId.external_interop });
+}
+
+pub unsafe fn null_import_dmabuf_texture(dev: NullDeviceHandle, desc: &DmabufImportDesc): RawSlot fails GpuError {
+    discard dev;
+    discard desc;
+    return err(GpuError.unsupported { feature: FeatureId.external_interop });
+}
+
+pub unsafe fn null_queue_export_sync_fd(dev: NullDeviceHandle, q: NullQueueHandle, kind: ExternalSyncKind): i32 fails GpuError {
+    discard dev;
+    discard q;
+    discard kind;
+    return err(GpuError.unsupported { feature: FeatureId.external_interop });
+}
+
+pub unsafe fn null_queue_import_wait_sync_fd(dev: NullDeviceHandle, q: NullQueueHandle, fd: i32, kind: ExternalSyncKind) fails GpuError {
+    discard dev;
+    discard q;
+    discard fd;
+    discard kind;
+    return err(GpuError.unsupported { feature: FeatureId.external_interop });
+}
+
+pub unsafe fn null_device_query_crash_report(dev: NullDeviceHandle): GpuCrashReport {
+    unsafe {
+        let st = (*dev.ptr).shared.get();
+        if (lost_reason_from_code(st.lost_code.load()) == null) {
+            return GpuCrashReport.empty();
+        }
+        var sum: u8[256] = [0; 256];
+        let msg = "null-injected-crash".bytes();
+        var n = msg.len();
+        if (n > 256) { n = 256; }
+        for (var i: usize = 0; i < n; i += 1) {
+            sum[i] = msg[i];
+        }
+        return GpuCrashReport {
+            available: true,
+            vendor_code: 0xDEAD0001,
+            breadcrumb_count: 1,
+            last_completed_op: 1,
+            page_fault_va: 0xDEAD0000,
+            summary: sum,
+            summary_len: n as u32,
+        };
+    }
+}
+
+pub unsafe fn null_destroy_queue(dev: NullDeviceHandle, q: NullQueueHandle) {
+    discard dev;
+    unsafe {
+        discard unbox_raw<NullQueue>(q.ptr);
+    }
+}
+
+pub unsafe fn null_destroy_device(dev: NullDeviceHandle) {
+    unsafe {
+        discard unbox_raw<NullDevice>(dev.ptr);
+    }
+}
+
+pub unsafe fn null_destroy_instance(inst: NullInstanceHandle) {
+    unsafe {
+        discard unbox_raw<NullInstance>(inst.ptr);
+    }
+}

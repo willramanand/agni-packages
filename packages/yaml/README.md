@@ -1,6 +1,6 @@
 # yaml
 
-YAML 1.2 Core Schema parser, emitter, DOM (`Value`), multi-document stream support, anchors/aliases/merge keys with alias-bomb protection, and `@serial::*` typed `decode<T>` / `encode<T>` for Clynx.
+YAML 1.2 Core Schema parser, emitter, DOM (`Value`), multi-document stream support, anchors/aliases/merge keys with alias-bomb protection, and `@serial::*` typed `decode<T>` / `encode<T>` for Agni.
 
 ## Features
 
@@ -11,7 +11,7 @@ YAML 1.2 Core Schema parser, emitter, DOM (`Value`), multi-document stream suppo
 
 ## Quickstart: Typed Struct Decode / Encode
 
-```cx
+```agni
 import yaml;
 import std::collection::array_list::ArrayList;
 import std::serial;
@@ -40,7 +40,7 @@ fn load_config() fails yaml::YamlError {
 
 ## DOM, Anchors, Multi-Doc, & Strict Limits
 
-```cx
+```agni
 import yaml;
 import std::collection::array_list::ArrayList;
 

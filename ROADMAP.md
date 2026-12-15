@@ -1,4 +1,4 @@
-# Clynx ecosystem roadmap (std gaps + first-party packages)
+# Agni ecosystem roadmap (std gaps + first-party packages)
 
 Gap scan 2026-12-08 against Go / .NET standard libraries plus ecosystem. Rule: **std** gets unopinionated building blocks
 (batteries included, no forced route); **packages** get app-shaping frameworks, big protocol clients, codegen stacks.
@@ -65,11 +65,11 @@ and the full `project-tool-1` shard passed on retry. Only `tests/test_project.py
 `87ffbf68d`. The test now waits for the archive to reach the required age. All three
 `project-tool` shards and `work-dirs` passed on Windows in 185.76 s and on Ubuntu in 56.20 s.
 
-- [x] L0.4 Retired the Clynx frontend, bootstrap, `--frontend` and comparison tools in cairn `8747b17a8`.
+- [x] L0.4 Retired the Agni frontend, bootstrap, `--frontend` and comparison tools in cairn `8747b17a8`.
       Verified archive tag `frontend-cx-final` at `16a3fbaf5`. The original 550 cases matched.
       Of 841 additional package and Vortex files, 18 exposed stale `closure_outer` names. Parser fix and
       regression shipped in `6258f654e`. C++ syntax and receiver tests (L-OWN.2) cover two-phase autoref, view-only loans,
-      E0202 on overlap, the pg `conn.cx` call, cross-module views and edits that widen or narrow a callee's view.
+      E0202 on overlap, the pg `conn.agni` call, cross-module views and edits that widen or narrow a callee's view.
       Clean Release builds of `cruxc` and `crux` took 77.18 s before and 36.67 s after (one sample each).
       Windows CTest recorded 171 passes, 26 failures and 2 skips. Every failure reproduced on the baseline
       or passed on retry.
@@ -204,7 +204,7 @@ suites after integration.
       criteria. The p02 move needs review and leaves a separate error. Only the p14 import
       is mechanical. It still requires review because other modules can define the same name.
       Through `bd2f9c660`, rich output and explicit `--diagnostic-style=plain` show origins
-      and advice. Editor hover and `clynx explain` share tested examples for E0202, E0901
+      and advice. Editor hover and `agni explain` share tested examples for E0202, E0901
       and E0902. Windows review confirmed unchanged short output and JSON 1.1 on all 16
       programs. At `5e467e721`, editor actions for E0101, E0110, E0111 and E0412 use typed subjects
       from the checker. Through `7280c87c8`, E0301, E0830 and E0601 also use checker facts.
@@ -220,7 +220,7 @@ suites after integration.
       Coverage is now 36 of 115 rules. Add comparisons for `result.constructor` and
       `type.mismatch`. Cover the remaining rules and producers. Verify JSON and editor
       actions per code.
-- [x] L11.2 Use L3.3 fixes in `clynx fix --migrate <id|all>`. Show a diff by default. Test every mechanical
+- [x] L11.2 Use L3.3 fixes in `agni fix --migrate <id|all>`. Show a diff by default. Test every mechanical
       rewrite and point judgment calls to the guide.
 - [ ] L11.3 Write `docs/migration/AGENT-BRIEF.md` with a self-contained checklist for pinning the toolchain,
       applying fixes in order, building, resolving remaining guide IDs, testing and reporting gaps. Try it on one package.
@@ -239,7 +239,7 @@ suites after integration.
       resolves all 1,120 cited IDs among 1,123 entries. The [history](https://github.com/willramanand/crux/blob/main/docs/history.md)
       pins 62 original documents. All 80 architecture documents state their status and review
       revision. Offline Fast tests found no broken Markdown links or unresolved decisions.
-- [x] L6.6 Standardize user-facing names on Clynx across binaries, environment, cache paths, schemas and
+- [x] L6.6 Standardize user-facing names on Agni across binaries, environment, cache paths, schemas and
       messages. Document prior aliases and test output.
 - [x] LC1 Copy and cleanup share storage rules at `880ca36bd`. At `a45eba9c5` the
       [signature solver](https://github.com/willramanand/crux/blob/main/docs/architecture/capability-derivation.md#settling-signatures)
@@ -434,46 +434,46 @@ precede borrowing children. L10.7 needs L10.6a, L10.6b and L10.6c. L10.8 needs L
       u8 ASCII imports, long-line formatting and lockfile line endings. Verify repeatability.
 - [x] L8.2 Measure redundant `discard` use before adding a lint. Test silenced names.
 - [x] L8.3 Round-trip pointer type arguments through fmt-cx twice without drift.
-- [x] L11.4 Validate the agent pack on clynx-packages, veyl, rhift and vortex-crux in order. Build and test each. (clynx-packages `c67bdf34`, cairn `108e786aa`)
+- [x] L11.4 Validate the agent pack on agni-packages, veyl, rhift and vortex-crux in order. Build and test each. (agni-packages `c67bdf34`, cairn `108e786aa`)
       Repair guide and fix-it gaps before continuing. Include ProjectThoth only if requested.
-      Then inventory and migrate all Clynx packages before resuming framework or library work under Order.
+      Then inventory and migrate all Agni packages before resuming framework or library work under Order.
 
-**Long term.** L-SH revisits a single deliberate Clynx port from `frontend-cx-final` after the specification
+**Long term.** L-SH revisits a single deliberate Agni port from `frontend-cx-final` after the specification
 is stable and L is complete. Reconsider async destructors only with G5.1 evidence after L10.8. Splitting
 `panic.c` remains a low-priority backlog item.
 
 ## G0 — Toolchain (cairn) — biggest unlock
 
 - [x] G0.1 Git deps, CPM-style (user 2026-12-08: "like CMake CPM — name the git package + commit / tag / revision in
-      clynx.toml, it pulls + links"). **Exists today** (`cairn/docs/manual/10-modules.md:291`, `src/git_source.cpp`):
+      agni.toml, it pulls + links"). **Exists today** (`cairn/docs/manual/10-modules.md:291`, `src/git_source.cpp`):
       `{ git, rev = <full 40-hex> }`, shared cache, checksum in lock, `--offline` / `--locked`, hardened fetch (no
       hooks / filters / global config), lock `subdir` rows. **Add:**
       - `tag = "v1.2.0"`, `branch = "main"`, short `rev` → manifest keeps the human ref; lock pins resolved full
-        commit + checksum. `--locked` refuses if a tag now points elsewhere; `clynx update` re-resolves + warns on a
+        commit + checksum. `--locked` refuses if a tag now points elsewhere; `agni update` re-resolves + warns on a
         moved tag. Branch = always re-resolved by `update` only, never by a plain build.
       - Monorepo pick: `package = "weft"` (find member by name in the repo's workspace) or `subdir = "packages/weft"`
-        → `weft = { git = "https://github.com/willramanand/clynx-packages", tag = "weft-v0.1.0" }`.
+        → `weft = { git = "https://github.com/willramanand/agni-packages", tag = "weft-v0.1.0" }`.
       - `version = "^1.2"` with `git` → highest semver tag matching (CPM `VERSION`); conflicts across the graph →
         one resolution or a clear error naming both requirers.
-      - `clynx add weft --git URL --tag T` / `--branch` / `--rev`.
+      - `agni add weft --git URL --tag T` / `--branch` / `--rev`.
       - Docs + manual §10 rewritten; tests incl. moved-tag, offline, monorepo member, private ssh.
       Registry (G0.2) reuses the same resolver later.
-- [x] G0.2 Registry service + `clynx publish` (index, checksums, yank) — live at `https://pkg.willram.dev` (`cairn` `108e786aa`). **Hosting decided (user 2026-12-08): Cloudflare
+- [x] G0.2 Registry service + `agni publish` (index, checksums, yank) — live at `https://pkg.agnilang.org` (`cairn` `108e786aa`). **Hosting decided (user 2026-12-08): Cloudflare
       — Worker (API, TypeScript) + R2 (immutable package archives, content-addressed, served via custom domain / CDN,
       Worker off the download path) + D1 (SQLite: packages, versions, checksums, owners, yanks, hashed API tokens).**
       Sparse index (Cargo-style, one file per package) generated into R2 on publish. Auth: GitHub OAuth → scoped
       tokens. Publish checks: manifest + name rules, size caps, checksum, immutable versions, rate limit. Lock stores
       checksum → registry compromise can't swap a pinned version. Reuses G0.1 resolver. Domain (user 2026-12-08): subdomain
-      of `willram.dev` for now (default `pkg.willram.dev`; index + archives `static.pkg.willram.dev` or path split
-      decided in design). Registry URL configurable in clynx (default registry = config value, not hardcoded) →
+      of `willram.dev` for now (default `pkg.agnilang.org`; index + archives `static.pkg.agnilang.org` or path split
+      decided in design). Registry URL configurable in agni (default registry = config value, not hardcoded) →
       later move to own domain = config change + redirect. Needs from user at build time: `wrangler login`
       (interactive); deploy = confirm first. Design doc before build.
-- [x] G0.3 Automatic C header interop (`@import_c("header.h")` / `import c "header.h" as alias`) (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (user 2026-12-13):
-      Parse C headers via libclang (or bundled clang AST dump) into deterministic cached Clynx `extern "C"` modules
-      (`.clynx/cimport/<hash>.cx`), configured via `clynx.toml` `[c-interop]` (`include_dirs`, `defines`, `libs`,
+- [x] G0.3 Automatic C header interop (`@import_c("header.h")` / `import c "header.h" as alias`) (`cairn` `108e786aa`, `agni-packages` `c67bdf34`) (user 2026-12-13):
+      Parse C headers via libclang (or bundled clang AST dump) into deterministic cached Agni `extern "C"` modules
+      (`.agni/cimport/<hash>.agni`), configured via `agni.toml` `[c-interop]` (`include_dirs`, `defines`, `libs`,
       `pkg_config`). Tier 1 covers functions, structs, unions, enums, typedefs, and simple `#define` constants;
       raw calls stay `unsafe` behind thin safe facades. Migrate stdlib C-FFI bindings (`aws-lc`, `sqlite3`, `nghttp2`,
-      `ngtcp2`, `llhttp`, `zlib`, etc.) and `clynx-packages` C-FFI bindings (`rhift`, `veyl`, `syn`, etc.) over to
+      `ngtcp2`, `llhttp`, `zlib`, etc.) and `agni-packages` C-FFI bindings (`rhift`, `veyl`, `syn`, etc.) over to
       this approach. Update manual/FFI docs to mark `@import_c` as the preferred/recommended method while keeping
       manual `extern "C"` documented as the escape hatch. Design doc (`docs/architecture/c-import.md`) before build.
 
@@ -483,7 +483,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 - [ ] G0.8 → moved to L8.2 (language + compiler phase).
 - [ ] G0.9 → moved to L7.2 (language + compiler phase).
 - [x] G0.10 (catch-up done 2026-12-11: cairn `6bed21aa1`, packages `951e39aa`; rule stays) Migrate-on-change (user 2026-12-11, standing rule): every change that sets a new style / API ships with a
-      sweep of clynx-packages + cairn main (std, tests, examples, manual) for old-style usage; brief lists the grep,
+      sweep of agni-packages + cairn main (std, tests, examples, manual) for old-style usage; brief lists the grep,
       reviewer checks it is empty. Catch-up sweep first (next free lane): private copies of std StringView helpers
       (`eq_sv`, `eq_ascii_icase`, `trim_sv`, `to_lower_ascii`) → `eq_ignore_ascii_case` / `trim_ascii` /
       `starts_with_ignore_ascii_case`; hand-rolled percent-decode → std `percent_decode`; needless `discard` on
@@ -491,10 +491,10 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 - [ ] G0.11 → moved to L7.4 (language + compiler phase).
 - [ ] G0.12 → moved to L8.3 (language + compiler phase).
 - [ ] G0.13 → moved to L0.2 (language + compiler phase).
-- [x] G0.14 `Duration` ops (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (found A0 verify): `saturating_add`, `min` / `max`, integer divide / multiply → weft
+- [x] G0.14 `Duration` ops (`cairn` `108e786aa`, `agni-packages` `c67bdf34`) (found A0 verify): `saturating_add`, `min` / `max`, integer divide / multiply → weft
       watchdog + service `duration_ms_u32` hand-roll today. Sweep both repos after.
 - [ ] G0.15 → moved to L-OWN.4 (formerly L3.2).
-- [x] G0.16 ASCII / slice std gaps (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (G0.10 sweep kept private copies for these): `Slice<u8>` ASCII-icase eq,
+- [x] G0.16 ASCII / slice std gaps (`cairn` `108e786aa`, `agni-packages` `c67bdf34`) (G0.10 sweep kept private copies for these): `Slice<u8>` ASCII-icase eq,
       `contains_ignore_ascii_case`, `Slice.contains` / `ArrayList.contains`, `String.push_byte`, public
       `ascii::hex_value(u8): u8?`, u8 `is_ascii_upper` / `is_ascii_lower`; OWS trim (space / tab only, RFC 9110)
       beside `trim_ascii`. Then delete the kept copies (cairn std ~11 `hex_val` copies, weft / syn keeps).
@@ -526,10 +526,10 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 - [x] G2.3 `std::encoding::toml` (the manifest format; typed decode like `json::typed`). (`5646664c9`)
 - [x] G2.4 `std::encoding::{base32, pem}`; html / xml escape primitives. (`17719fe2d`)
 - [x] G2.5 `std::archive::{tar, zip}` (reader / writer, zip-slip + bomb bounds, uses compress). (`836d7249b`)
-- [x] G2.6 `std::encoding::escape::escape_js_string` (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (found weft M3 S4): JS string-literal escape safe inside an inline
+- [x] G2.6 `std::encoding::escape::escape_js_string` (`cairn` `108e786aa`, `agni-packages` `c67bdf34`) (found weft M3 S4): JS string-literal escape safe inside an inline
       HTML `<script>` (`\`, quotes, `<` `>` `&`, C0 + DEL, U+2028 / U+2029 -> `\uXXXX`; UTF-8 kept). weft carries
       `openapi::js_string_escape` until then; swap it for the std call + drop the local copy.
-- [x] G2.7 Data-format pass (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) — design done: cairn `docs/architecture/data-formats.md` (10 steps phase a, §10;
+- [x] G2.7 Data-format pass (`cairn` `108e786aa`, `agni-packages` `c67bdf34`) — design done: cairn `docs/architecture/data-formats.md` (10 steps phase a, §10;
       follow-ups phase b, §13). Step 2 (P1 compiler: deferred `static_assert` + generic const fn) in progress.
       (user 2026-12-11: json top-level, toml / xml / csv under `encoding` = history accident —
       json landed 11-28, `encoding` made 12-06 for byte codecs, later formats copied it). Design doc first (cairn
@@ -555,14 +555,14 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 - [x] G3.2 `std::http::websocket` (RFC 6455 client + server upgrade on `std::http::server` Exchange; RFC 8441 over h2). (`d546cf216`)
 - [x] G3.3 `std::net::dns`: resolver for SRV / TXT / MX / CAA, system config, timeouts (beyond `resolve_host`). (`e8d6495a0`)
 - [x] G3.4 `std::net::smtp` client (STARTTLS, AUTH) + MIME message builder. (`9c636dbd9`) L5.7 moves SMTP to a package.
-- [x] G3.5 WebSocket graceful close after cancel (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (found weft M3 S3): H1 read-timeout / cancel kills socket; needs
+- [x] G3.5 WebSocket graceful close after cancel (`cairn` `108e786aa`, `agni-packages` `c67bdf34`) (found weft M3 S3): H1 read-timeout / cancel kills socket; needs
       half-close + cancel-safe reads (G5.1). On HTTP/1.1 (TCP + TLS) a cancelled read fires
-      `stream_abort_hook` (`std/net/tcp.cx`: `CancelIoEx` + `shutdown(SD_BOTH)` / `SHUT_RDWR`) → write half gone, server
+      `stream_abort_hook` (`std/net/tcp.agni`: `CancelIoEx` + `shutdown(SD_BOTH)` / `SHUT_RDWR`) → write half gone, server
       can't send Close(1001) on shutdown; peer sees EOF. H2 upgraded streams only wake waiters → fine. Fix: keep the
       write half of an upgraded stream open after a cancelled read, or std server sends Close(1001) itself. Then flip
-      `STD_H1_CANCEL_KEEPS_WRITE_HALF` in `packages/weft/tests/m3_ws.cx`. Blocks weft todo_api server-push feed (pull
+      `STD_H1_CANCEL_KEEPS_WRITE_HALF` in `packages/weft/tests/m3_ws.agni`. Blocks weft todo_api server-push feed (pull
       until then).
-- [x] G3.6 `std::http::message::Request` exposes scheme / is-secure (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) (found weft M3 S3): std drops `:scheme` and has no
+- [x] G3.6 `std::http::message::Request` exposes scheme / is-secure (`cairn` `108e786aa`, `agni-packages` `c67bdf34`) (found weft M3 S3): std drops `:scheme` and has no
       TLS flag, so weft's WS same-origin check can't tell `http` from `https` per request (falls back to
       "every listener TLS" → https/wss Origins only). Per-request flag → exact RFC 6454 tuple compare, mixed hosts too.
 
@@ -574,7 +574,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 
 - [x] G5.0 Async std snapshots shipped in snapshot format v4. See L4.6 for the SQL follow-up.
 - [ ] G5.A → moved to L10 (language + compiler phase).
-- [x] G5.1 `std::http` server rework (`cairn` `108e786aa`, `clynx-packages` `c67bdf34`) → ONE async-native server (user 2026-12-11: no consumers yet → replace, never two
+- [x] G5.1 `std::http` server rework (`cairn` `108e786aa`, `agni-packages` `c67bdf34`) → ONE async-native server (user 2026-12-11: no consumers yet → replace, never two
       impls). Design doc first (cairn `docs/architecture/http-async-server.md`). Every transport (h1 plain + TLS, h2,
       h3, websocket) runs on per-core shards: one `LocalExecutor` per shard over its reactor (futures need no `Send`).
       One handler interface (async); a plain fn handler = ready future. Blocking work → `task::spawn_blocking`; the
@@ -609,7 +609,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 | loom | DI + config + host lifecycle | shipped (`packages/loom`) |
 | tally | OpenTelemetry (OTLP/HTTP) & Prometheus exporters for `std::diag` | shipped (`packages/tally`) |
 | spool | durable background jobs: queues, retries, cron schedules, DLQ | shipped (`packages/spool`) |
-| redis | pure-Clynx RESP2/RESP3 client, pipelines, transactions, Pub/Sub, pool | shipped (`packages/redis`) |
+| redis | pure-Agni RESP2/RESP3 client, pipelines, transactions, Pub/Sub, pool | shipped (`packages/redis`) |
 | s3 | AWS SigV4 S3 / R2 / MinIO object storage client + presigned URLs + multipart | shipped (`packages/s3`) |
 | cord | CLI framework (subcommands, `@meta` parsing, completions) + TUI widgets on `std::term` | shipped (`packages/cord`) |
 | yaml | YAML 1.2 Core Schema parser/emitter + `@serial::*` typed `decode<T>`/`encode<T>` | shipped (`packages/yaml`) |
@@ -623,7 +623,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 ## Order (updated 2026-12-12)
 
 0. **L — language + compiler phase.** Work through the ledger and language plan first. Then migrate
-   all Clynx packages before resuming framework and library work below.
+   all Agni packages before resuming framework and library work below.
 
 1. ~~Finish weft M0 + syn M1~~ → **paused (user 2026-12-09): rest of weft + syn moves after the std sweep (step 3).**
    Done so far: weft E1, syn M0 + S4 + S5 (merged, pushed). Compiler bug fixes found along the way continue anytime.
@@ -657,7 +657,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
    (v0.1) → M2+. Built against new std types from the start (context, diag, x509, toml, ...) → less to migrate.
 4. Split warp and database drivers into packages. Keep the SQL interface and pool in std (L5.7).
    Thread `std::context` through SQL. G0 toolchain separately.
-   - **Then knot (user 2026-12-11):** once warp completes, build `knot` next and move weft `auth.cx` JWT / JOSE into
+   - **Then knot (user 2026-12-11):** once warp completes, build `knot` next and move weft `auth.agni` JWT / JOSE into
      it (weft depends on knot).
 5. **M — consumer migration (user 2026-12-09): after the G1–G4 sweep + std reworks (vocabulary, context, sql split)
    land, bring every consumer to the new designs + standards.** One crew step per repo / package, own worktree.
@@ -679,7 +679,7 @@ is stable and L is complete. Reconsider async destructors only with G5.1 evidenc
 writer, duration, uuid, certificate, ...). No module-local stand-ins; packages (weft, syn, sql drivers) take the std
 type too.
 
-**Design bar, every item:** idiomatic Clynx (fails / try, linear + drop for resources, `ref struct` borrows,
+**Design bar, every item:** idiomatic Agni (fails / try, linear + drop for resources, `ref struct` borrows,
 `meta`-driven typed decode where it fits), easy default path in a few lines, cross-platform (Windows + Linux tested;
 macOS designed + coded behind cfg, tested once user has a Mac), measured perf (bench vs baseline / reference impl in
 design doc).

@@ -1,4 +1,4 @@
-# Clynx Syn — design
+# Agni Syn — design
 
 Status: architecture reference (initial draft 2026-12-08; M1 Windows + DirectorySource and M2 Linux `libsecret` implemented; macOS M3 pending). Package `packages/syn`, import name `syn`,
 versioned on its own (not std).
@@ -12,7 +12,7 @@ Three callers need secrets without plaintext files and without per-app native gl
 | # | Caller | Needs |
 |---|---|---|
 | W1 | Desktop app (Vortex launcher) | save refresh token in user's OS store; read after restart; delete on sign-out |
-| W2 | CLI (Clynx package manager) | many registries/accounts; unattended CI must never prompt or hang |
+| W2 | CLI (Agni package manager) | many registries/accounts; unattended CI must never prompt or hang |
 | W3 | Dedicated server under a service identity | read operator-provisioned registration token from systemd creds / container mount / protected dir; same code everywhere |
 | W4 | Server self-generated identity key | evaluated in §9; not v1 |
 
@@ -24,29 +24,29 @@ Non-goals v1: cloud vaults (Vault, AWS/Azure/GCP SM), custom encrypted-file form
 | Fact | Where | Consequence |
 |---|---|---|
 | A type with a destructor is never copyable; no user copy ctor; `.clone()` only if defined | Spec §5 "Copy and move" (line 202-204) | `SecretBytes` with `drop fn` is move-only for free; Syn defines no `clone` |
-| Format holes accept only `std::fmt::Describe` named types (else E0102) | Spec §10 bullet "Formatting" (line ~593); `cairn/stdlib/std/fmt.cx:28` | Redaction = one `description()`; no other formatter path exists |
+| Format holes accept only `std::fmt::Describe` named types (else E0102) | Spec §10 bullet "Formatting" (line ~593); `cairn/stdlib/std/fmt.agni:28` | Redaction = one `description()`; no other formatter path exists |
 | External `meta::fields<T>()` sees only `pub` fields unless `@meta::fields("all")` | Spec §13 line 1012 | private byte field invisible to reflection-derived encoders (JSON, log) |
-| `write_volatile` is never merged, split or elided | Spec §15 Raw memory rule 6 (line 1515-1517) | non-elidable wipe is expressible in Clynx today |
-| `Cleansing<A>` allocator wipes via volatile stores + `atomic::compiler_fence(.seq_cst)`; helper `cleanse_ptr` is **private** | `cairn/stdlib/std/memory/cleansing.cx:53-63` | std has the mechanism but no public safe wipe in the core layer → std primitive S-P1 (§10) |
-| `std::crypto::cleanse` exists but calls AWS-LC `OPENSSL_cleanse` | `cairn/stdlib/std/crypto.cx:29-40` | using it drags AWS-LC into every Syn user → avoid |
-| Precedent secret type: `std::sql::wire::secret::Secret` (ArrayList<u8>, cleanse on drop, `Describe` → `Secret(redacted)`, `expose(): Slice<u8>`, `wipe`, `from_list`) — "driver-internal, not re-exported" | `cairn/stdlib/std/sql/wire/secret.cx:1-82`; used as `PgConfig.password: Secret` `sql/pg/conn.cx:145` | Syn copies its shape; propose promoting it to public std (§10) |
-| `x25519::Secret` keeps bytes inline: "moving may leave prior stack/register copies" | `cairn/stdlib/std/crypto/x25519.cx:65-67` | `SecretBytes` keeps bytes on the heap → a move copies a pointer, not the secret |
-| Error style: `struct io::Error { kind, code }` + `ErrorKind` enum; error enums may `wraps` | `cairn/stdlib/std/io/error.cx:9`; Spec §8 line 506 | `syn::Error { kind, code }`, same shape |
-| `T? fails E` is an established signature | `cairn/stdlib/std/env.cx:51` `var_os(): OsString? fails io::Error` | `get(): SecretBytes? fails Error` is idiomatic |
+| `write_volatile` is never merged, split or elided | Spec §15 Raw memory rule 6 (line 1515-1517) | non-elidable wipe is expressible in Agni today |
+| `Cleansing<A>` allocator wipes via volatile stores + `atomic::compiler_fence(.seq_cst)`; helper `cleanse_ptr` is **private** | `cairn/stdlib/std/memory/cleansing.agni:53-63` | std has the mechanism but no public safe wipe in the core layer → std primitive S-P1 (§10) |
+| `std::crypto::cleanse` exists but calls AWS-LC `OPENSSL_cleanse` | `cairn/stdlib/std/crypto.agni:29-40` | using it drags AWS-LC into every Syn user → avoid |
+| Precedent secret type: `std::sql::wire::secret::Secret` (ArrayList<u8>, cleanse on drop, `Describe` → `Secret(redacted)`, `expose(): Slice<u8>`, `wipe`, `from_list`) — "driver-internal, not re-exported" | `cairn/stdlib/std/sql/wire/secret.agni:1-82`; used as `PgConfig.password: Secret` `sql/pg/conn.agni:145` | Syn copies its shape; propose promoting it to public std (§10) |
+| `x25519::Secret` keeps bytes inline: "moving may leave prior stack/register copies" | `cairn/stdlib/std/crypto/x25519.agni:65-67` | `SecretBytes` keeps bytes on the heap → a move copies a pointer, not the secret |
+| Error style: `struct io::Error { kind, code }` + `ErrorKind` enum; error enums may `wraps` | `cairn/stdlib/std/io/error.agni:9`; Spec §8 line 506 | `syn::Error { kind, code }`, same shape |
+| `T? fails E` is an established signature | `cairn/stdlib/std/env.agni:51` `var_os(): OsString? fails io::Error` | `get(): SecretBytes? fails Error` is idiomatic |
 | `x.ok_or(e)` turns `T?` into `T fails E` | Spec §8 line 518 | `require` is sugar; kept only for the directory source (§8 D4) |
-| Platform split by `@target::os(..)` before `module` + gated `import`s; fields cannot be gated (E0122) | Spec §16 Build conditions rule 5 (line 1680-1688); veyl `src/lib.cx:143-162`, `src/platform/linux/text_f15.cx:1-2` | one backend module per OS, each exporting the same private type name `Backend` |
+| Platform split by `@target::os(..)` before `module` + gated `import`s; fields cannot be gated (E0122) | Spec §16 Build conditions rule 5 (line 1680-1688); veyl `src/lib.agni:143-162`, `src/platform/linux/text_f15.agni:1-2` | one backend module per OS, each exporting the same private type name `Backend` |
 | System lib link: manifest `[target.windows-x64] libraries = ["advapi32"]` (bare names only) | `cairn/docs/manual/17-c-interop.md:556-572`; `cairn/src/project.cpp:819` | Windows backend links advapi32 statically |
-| `std::dylib::Library.open` bare name → system dirs only; Linux refuses unsafe `LD_LIBRARY_PATH`; absent lib → `DylibError.missing` | manual 17 lines 574-612 | Linux/macOS backends load at run time → missing libsecret = `unavailable`, not a link failure; veyl does the same for fontconfig/harfbuzz (`text_f15.cx:224-226`) and libdbus (`platform/linux/atspi.cx:521`) |
+| `std::dylib::Library.open` bare name → system dirs only; Linux refuses unsafe `LD_LIBRARY_PATH`; absent lib → `DylibError.missing` | manual 17 lines 574-612 | Linux/macOS backends load at run time → missing libsecret = `unavailable`, not a link failure; veyl does the same for fontconfig/harfbuzz (`text_f15.agni:224-226`) and libdbus (`platform/linux/atspi.agni:521`) |
 | macOS: profiles exist, but only the host target links; no macOS host build yet | `cairn/docs/manual/12-targets.md:219-226`; Spec §14 ObjC "None of this is claimed before macOS execution tests" | macOS backend = type-check + objects only until cairn gets a macOS host; roadmap M3 blocked |
-| `std::fs`: `OpenOptions` = read/write/append/truncate/create/create_new only (`create_new` already refuses a symlink); no `File.metadata()`, no final-path query, no non-blocking/regular-only open, no mode at create, no no-replace rename; `write_atomic` = temp + rename-over; `io::Error.code` is `i32` | `cairn/stdlib/std/fs.cx:38-53, 104-265, 309, 486-505`; `io/error.cx:58-63` | directory source needs std primitives S-P2..S-P4; identity key (W4) needs S-P5, S-P6 (§10) |
-| `ClientRequest.bearer_auth(token: StringView)` builds a plain `String "Bearer <token>"` | `cairn/stdlib/std/http/client.cx:141-147` | the HTTP layer keeps an un-wiped copy; Syn cannot clear it (§4.5) |
-| Manifest name `clynx.toml`; `crux.toml` still read | `cairn/src/lsp/workspace.cpp:85` | new package uses `clynx.toml` |
+| `std::fs`: `OpenOptions` = read/write/append/truncate/create/create_new only (`create_new` already refuses a symlink); no `File.metadata()`, no final-path query, no non-blocking/regular-only open, no mode at create, no no-replace rename; `write_atomic` = temp + rename-over; `io::Error.code` is `i32` | `cairn/stdlib/std/fs.agni:38-53, 104-265, 309, 486-505`; `io/error.agni:58-63` | directory source needs std primitives S-P2..S-P4; identity key (W4) needs S-P5, S-P6 (§10) |
+| `ClientRequest.bearer_auth(token: StringView)` builds a plain `String "Bearer <token>"` | `cairn/stdlib/std/http/client.agni:141-147` | the HTTP layer keeps an un-wiped copy; Syn cannot clear it (§4.5) |
+| Manifest name `agni.toml`; `crux.toml` still read | `cairn/src/lsp/workspace.cpp:85` | new package uses `agni.toml` |
 
 ## 3. Recommended v1 API by workflow
 
 ### W1 launcher
 
-```crux
+```agni
 import syn;
 import syn::Interaction;
 import syn::StoreOptions;
@@ -73,21 +73,21 @@ fn sign_out(store: &syn::Store) fails syn::Error {
 
 ### W2 CLI
 
-```crux
+```agni
 import std::string::utf8;
 import syn;
 import syn::ErrorKind;
 
 // Default interaction is `.never`: no call can open a dialog or wait for a user.
 fn registry_token(store: &syn::Store, registry: StringView, account: StringView): syn::SecretBytes? fails CliError {
-    var key = String.from(registry);       // key = "<registry-host>/<account>", e.g. "pkg.clynx.dev/alice"
+    var key = String.from(registry);       // key = "<registry-host>/<account>", e.g. "pkg.agnilang.org/alice"
     key.push_str("/");
     key.push_str(account);
     match store.get(key.view()) {
         ok(found) => { return ok(move found); },
         err(e) => {
             return match e.kind {
-                .locked => err(CliError.keyring_locked),        // print: unlock keyring or set CLYNX_TOKEN
+                .locked => err(CliError.keyring_locked),        // print: unlock keyring or set AGNI_TOKEN
                 .unavailable => err(CliError.no_keyring),       // print: headless; use env / --token-file
                 _ => err(CliError.store { cause: e }),
             };
@@ -102,12 +102,12 @@ fn publish(req: ClientRequest, token: &syn::SecretBytes): Response fails CliErro
 }
 ```
 
-`let store = try syn::open("dev.clynx.pkg");` opens with `.never`. CI without a keyring gets `unavailable`
+`let store = try syn::open("org.agni.pkg");` opens with `.never`. CI without a keyring gets `unavailable`
 from the first operation in < 1 s; the CLI then uses its env / file token path. Syn never falls back itself.
 
 ### W3 dedicated server
 
-```crux
+```agni
 import syn;
 
 fn start(config: &Config) fails StartError {
@@ -128,7 +128,7 @@ Same binary, same call, every deployment: only the path differs, and the operato
 
 ### Public surface (whole v1)
 
-```crux
+```agni
 module syn;
 
 pub fn open(namespace: StringView): Store fails Error;                       // interaction .never
@@ -204,7 +204,7 @@ retries once; the second answer stands. Cost: a truly absent name costs two fail
 
 ### 4.4 `SecretBytes`
 
-```crux
+```agni
 pub struct SecretBytes impl fmt::Describe {
     bytes: ArrayList<u8>;          // private; never grown in place
 }
@@ -238,7 +238,7 @@ visible step. `unsafe` code can read anything.
 ### 4.5 What Syn can and cannot wipe
 
 Wipe primitive: `std::memory::secure_zero` (S-P1, §10): volatile stores + `compiler_fence(.seq_cst)` — the
-`cleansing.cx:53-63` pattern, guaranteed not elided (Spec §15 Raw memory rule 6). Syn calls it; no private copy.
+`cleansing.agni:53-63` pattern, guaranteed not elided (Spec §15 Raw memory rule 6). Syn calls it; no private copy.
 
 | Memory | Wiped? |
 |---|---|
@@ -282,7 +282,7 @@ caller knows which name it asked for). Mapping per backend: §6 tables.
 | grammar | reverse-DNS: `[a-z0-9-]+(\.[a-z0-9-]+)+` | segments `[a-z0-9._@+:-]+` joined by `/` |
 | length | 3..=128 bytes | 1..=256 bytes |
 | rejected | uppercase, `_`, empty label | uppercase, empty segment, leading/trailing `/`, `.` or `..` segment, NUL, non-ASCII |
-| examples | `com.vortex.launcher`, `dev.clynx.pkg` | `primary/refresh-token`, `pkg.clynx.dev/alice@example.com`, `localhost:8080/ci` |
+| examples | `com.vortex.launcher`, `org.agni.pkg` | `primary/refresh-token`, `pkg.agnilang.org/alice@example.com`, `localhost:8080/ci` |
 
 **Case:** Windows `TargetName` "is case-insensitive" (CREDENTIALW docs); Keychain `kSecAttrService/Account` and libsecret
 attributes compare exactly. Lowercase-only names make all three agree with no folding rule. Callers lowercase
@@ -292,9 +292,9 @@ host names / emails themselves (`invalid_name` tells them).
 
 | Backend | Identity of one entry |
 |---|---|
-| Windows | `CRED_TYPE_GENERIC`, `TargetName = "<namespace>/<key>"`, `UserName = key`, `Persist = CRED_PERSIST_LOCAL_MACHINE`, `Comment = "clynx-syn/1"` |
+| Windows | `CRED_TYPE_GENERIC`, `TargetName = "<namespace>/<key>"`, `UserName = key`, `Persist = CRED_PERSIST_LOCAL_MACHINE`, `Comment = "agni-syn/1"` |
 | macOS | `kSecClassGenericPassword`, `kSecAttrService = namespace`, `kSecAttrAccount = key`, `kSecAttrLabel = "<namespace>/<key>"` |
-| Linux | schema `dev.clynx.syn` (flags `NONE`), attributes `namespace`, `key`; label `"<namespace>/<key>"`; collection = `default` alias |
+| Linux | schema `org.agni.syn` (flags `NONE`), attributes `namespace`, `key`; label `"<namespace>/<key>"`; collection = `default` alias |
 
 `LOCAL_MACHINE` not `ENTERPRISE`: a token must not roam to other machines with the profile.
 
@@ -325,7 +325,7 @@ host names / emails themselves (`invalid_name` tells them).
 - Trust: the **directory is trusted** (the deployment created it); the **lookup name is not** (it may come from
   config). Containment therefore comes from the leaf grammar, plus a check on the *opened* handle, all with std
   primitives (§10):
-  ```crux
+  ```agni
   var opts = OpenOptions.new();
   opts.read = true;
   opts.regular_only = true;                          // S-P2: FIFO / device / dir fail, open never blocks
@@ -342,7 +342,7 @@ host names / emails themselves (`invalid_name` tells them).
   ([openat2(2)](https://man7.org/linux/man-pages/man2/openat2.2.html)).
   Windows long paths: `final_path` of a file past 260 bytes comes back `\\?\C:\...` while the root may be plain;
   std `starts_with` treats the two as one prefix (cairn `fix/path-verbatim-prefix-eq`); until that is on the
-  toolchain Syn also compares both sides with `\\?\` dropped (`plain_form`, `directory.cx`).
+  toolchain Syn also compares both sides with `\\?\` dropped (`plain_form`, `directory.agni`).
 - Hard links: a hard link in the directory to a file elsewhere passes containment (`final_path` names the
   link's own path). Inside the trust model: creating one needs write access to the directory, which only the
   deployment has (a writer can plant any file there anyway).
@@ -385,7 +385,7 @@ belongs to W4 (§9).
 
 `CredWriteW(&CREDENTIALW{ Type=CRED_TYPE_GENERIC, TargetName, CredentialBlobSize, CredentialBlob, Persist }, 0)`,
 `CredReadW(target, CRED_TYPE_GENERIC, 0, &out)` + copy + wipe blob + `CredFree`, `CredDeleteW(target, CRED_TYPE_GENERIC, 0)`.
-UTF-16 names via `std::string::utf16` (as `std::os::windows::eventlog` does, `eventlog.cx:55-70`) (S4: see §14 —
+UTF-16 names via `std::string::utf16` (as `std::os::windows::eventlog` does, `eventlog.agni:55-70`) (S4: see §14 —
 ASCII names are widened byte by byte instead).
 
 | Win32 result | Syn |
@@ -547,26 +547,26 @@ accounts and LocalService alike, so no Credential Manager (and no logon-session 
 
 ```
 packages/syn/
-  clynx.toml                 [package] name = "syn"; [target.windows-x64|arm64] libraries = ["advapi32"]
+  agni.toml                 [package] name = "syn"; [target.windows-x64|arm64] libraries = ["advapi32"]
   README.md  ROADMAP.md  STATE.md  LICENSE
   docs/architecture/syn.md
-  src/lib.cx                 module syn: open, open_with, directory, re-exports
-  src/secret.cx              SecretBytes (wipe = std::memory::secure_zero)
-  src/error.cx               Error, ErrorKind
-  src/name.cx                namespace / key / leaf validation
-  src/store.cx               Store, StoreOptions, Interaction, Provider
-  src/directory.cx           DirectorySource (portable half: cap, grammar)
-  src/backend/memory.cx
-  src/backend/win32/credman.cx      @target::os("windows") — extern C CredWriteW/CredReadW/CredDeleteW/CredFree
-  src/backend/macos/keychain.cx     @target::os("macos")   — dylib Security + CoreFoundation
-  src/backend/linux/libsecret.cx    @target::os("linux")   — dylib libsecret/glib/gobject
+  src/lib.agni                 module syn: open, open_with, directory, re-exports
+  src/secret.agni              SecretBytes (wipe = std::memory::secure_zero)
+  src/error.agni               Error, ErrorKind
+  src/name.agni                namespace / key / leaf validation
+  src/store.agni               Store, StoreOptions, Interaction, Provider
+  src/directory.agni           DirectorySource (portable half: cap, grammar)
+  src/backend/memory.agni
+  src/backend/win32/credman.agni      @target::os("windows") — extern C CredWriteW/CredReadW/CredDeleteW/CredFree
+  src/backend/macos/keychain.agni     @target::os("macos")   — dylib Security + CoreFoundation
+  src/backend/linux/libsecret.agni    @target::os("linux")   — dylib libsecret/glib/gobject
   (directory source is portable code over std::fs S-P2..S-P4: no per-OS file)
-  tests/  (secret.cx, names.cx, memory_store.cx, native_store.cx, directory.cx, headless.cx; fn main(): i32)
+  tests/  (secret.agni, names.agni, memory_store.agni, native_store.agni, directory.agni, headless.agni; fn main(): i32)
   examples/launcher  examples/cli  examples/server
 ```
 
-Each `backend/<os>/*.cx` declares the same private `Backend` type; `store.cx` imports it under the matching
-`@target`, as veyl `lib.cx:143-162` does for its platform modules (S4: see §14 — the stateless Windows backend
+Each `backend/<os>/*.agni` declares the same private `Backend` type; `store.agni` imports it under the matching
+`@target`, as veyl `lib.agni:143-162` does for its platform modules (S4: see §14 — the stateless Windows backend
 has no `Backend` type; `Store` dispatches on its `provider` field). All raw `extern C` / symbol tables stay private
 to their backend file (veyl AGENTS rule: raw OS ABI private).
 
@@ -597,7 +597,7 @@ Creation must be atomic and must not race a second instance:
    (S-P5; `O_CREAT|O_EXCL` refuses symlinks; Windows `CREATE_NEW` inherits the dir ACL); write; `sync_all`.
 2. publish without replace: `fs::rename_noreplace(tmp, final)` (S-P6) → `already_exists` means another
    instance won: remove ours, read theirs.
-3. `fs::sync_dir(dir)` (exists, `fs.cx:465`).
+3. `fs::sync_dir(dir)` (exists, `fs.agni:465`).
 
 Missing-vs-first-start cannot be inferred from the key directory alone (wiping it removes any marker too). The
 caller states intent: `identity::load_or_create(dir, name, .first_start)` for an explicit `server init` /
@@ -606,7 +606,7 @@ silent new identity breaks registration and looks like impersonation). An extern
 directory service, DB row with the public-key fingerprint) is what lets the server know it should already have a key.
 
 Why not v1: needs S-P5 + S-P6 (today `create_new` gives `0666 & ~umask` — often world-readable — and
-`fs::rename` always replaces, `fs.cx:38-53, 309`); W1–W3 don't need it.
+`fs::rename` always replaces, `fs.agni:38-53, 309`); W1–W3 don't need it.
 
 ## 10. Package boundaries — std primitives Syn needs
 
@@ -614,19 +614,19 @@ Syn is designed assuming S-P1..S-P4 land in cairn std before M1 (small, separate
 None is secret-specific except S-P1; each is useful to any std user.
 
 **S-P1 `std::memory::secure_zero`** — v1, needed by `SecretBytes`.
-```crux
-// std/memory/cleansing.cx, re-exported from std::memory (core layer: no allocator, no AWS-LC)
+```agni
+// std/memory/cleansing.agni, re-exported from std::memory (core layer: no allocator, no AWS-LC)
 pub fn secure_zero(bytes: SliceMut<u8>);
 ```
 Sets every byte to 0; the stores are never elided, merged into a later write, or moved after the return (Spec
 §15 Raw memory rule 6 + `compiler_fence(.seq_cst)`). Empty slice = no-op. Not atomic, no inter-thread ordering.
-Impl, all targets: the existing `cleanse_ptr` loop (`cleansing.cx:53-63`), widened to aligned `u64` volatile
+Impl, all targets: the existing `cleanse_ptr` loop (`cleansing.agni:53-63`), widened to aligned `u64` volatile
 stores for the middle of the slice (each still one access, rule 6). Rejected per-OS calls: `SecureZeroMemory` is
 an inline header function, not a linkable symbol; `explicit_bzero` is glibc ≥ 2.25 / BSD only; `memset_s` needs
-Annex K (`__STDC_WANT_LIB_EXT1__`) on macOS. One Clynx loop = same guarantee everywhere, no libc dependency.
+Annex K (`__STDC_WANT_LIB_EXT1__`) on macOS. One Agni loop = same guarantee everywhere, no libc dependency.
 `Cleansing.free/realloc` and `std::sql::wire::secret::Secret` then call it (drops AWS-LC from the SQL secret path).
 
-**S-P2 `OpenOptions.regular_only: bool`** (`std/fs.cx`) — v1, directory source.
+**S-P2 `OpenOptions.regular_only: bool`** (`std/fs.agni`) — v1, directory source.
 Open succeeds only on a regular file; never blocks on a FIFO. Other kinds fail `is_a_directory` (dir) or
 `invalid_input` (FIFO, socket, device), `code` 0. POSIX: `open(.., O_NONBLOCK)` → `fstat` → not `S_ISREG` → close +
 fail → else clear `O_NONBLOCK` with `fcntl(F_SETFL)`. Windows: `CreateFileW` → `GetFileType == FILE_TYPE_DISK` and
@@ -640,8 +640,8 @@ documented; Syn maps to `untrusted` with the code, never skips the check); macOS
 whole `get` once on that: kubelet may delete the old `..<timestamp>` dir between our open and the check.
 
 **S-P4 `File.metadata(self: &Self): Metadata fails io::Error`** — v1, exact-size read + cap.
-Same `Metadata` as `fs::metadata` (`fs.cx:607`) from the handle: POSIX `fstat`, Windows
-`GetFileInformationByHandle` (already bound privately at `sys/windows.cx:87`).
+Same `Metadata` as `fs::metadata` (`fs.agni:607`) from the handle: POSIX `fstat`, Windows
+`GetFileInformationByHandle` (already bound privately at `sys/windows.agni:87`).
 
 **S-P5 `OpenOptions.mode: u32`** (default `0o666`) — W4 only. POSIX permission bits passed to `open(O_CREAT)`
 (umask still applies); ignored on Windows (inherits dir ACL, documented).
@@ -653,7 +653,7 @@ fs support varies) with fallback `link(from, to)` + `unlink(from)` on `EINVAL`/`
 ([renameat2(2)](https://man7.org/linux/man-pages/man2/renameat2.2.html), [linkat(2)](https://man7.org/linux/man-pages/man2/linkat.2.html)).
 
 Not needed (checked): `O_NOFOLLOW` / no-follow open (would break k8s mounts; `create_new` already refuses
-symlinks per `fs.cx:49-51` and [open(2)](https://man7.org/linux/man-pages/man2/open.2.html)); `openat` / dir handles
+symlinks per `fs.agni:49-51` and [open(2)](https://man7.org/linux/man-pages/man2/open.2.html)); `openat` / dir handles
 (directory is trusted); `mlock` (§4.5).
 
 Later / outside Syn:
@@ -694,7 +694,7 @@ Claims not confirmed on vendor pages (verify in the named step):
   lost) — Syn locks + verifies in-process, cannot fix cross-process races (§4.1, §6.2, §14). May be
   build-specific: recheck on a release build
 - Same-key replace vs a concurrent reader, no other Syn writer: absent reads still seen on this machine (7 of
-  10 `clynx test` runs, 1 of 6 inline-only runs); the verifier's probe measured 0 absent in ~17k reads. Cause
+  10 `agni test` runs, 1 of 6 inline-only runs); the verifier's probe measured 0 absent in ~17k reads. Cause
   unconfirmed (cross-process writer in the logon session, or same-key non-atomicity); `get` may return null
   for an existing key while any write happens (§4.1). Investigate on a quiet machine with
   `SYN_TEST_STRICT_REPLACE=1`
@@ -724,8 +724,8 @@ cairn macOS host) follow without API change. Removed from v1, with reasons:
 ## 14. Implementation notes
 
 M0 (S0–S3, 2026-12-08):
-- Entry module is `module lib;` (toolchain convention, `clynx new --lib`); callers still `import syn;`.
-  Files per §7: `secret.cx`, `error.cx`, `name.cx`, `store.cx`, `backend/memory.cx`.
+- Entry module is `module lib;` (toolchain convention, `agni new --lib`); callers still `import syn;`.
+  Files per §7: `secret.agni`, `error.agni`, `name.agni`, `store.agni`, `backend/memory.agni`.
 - `Error.description()` = fixed kind text (`"syn: locked"`): `Describe` returns a borrowed `StringView`, so a
   `Copy` error cannot format its `code` into it. `code` stays a public field.
 - `ErrorKind`, `Interaction`, `Provider` implement `ops::Eq` (enums need a hand-written `eq`).
@@ -736,28 +736,28 @@ M0 (S0–S3, 2026-12-08):
   fix: no v1 surface that cannot be exercised; both are additive later). `.native` → `unavailable` until M1 lands
   a backend.
 - Memory store: `Mutex<Map<String, SecretBytes>>`; `get` returns a copy, replaced / removed values wipe on drop
-  (inline test in `backend/memory.cx` with the `pub(pkg)` test-only `FreeSpy` / `filled` from `secret.cx`).
+  (inline test in `backend/memory.agni` with the `pub(pkg)` test-only `FreeSpy` / `filled` from `secret.agni`).
 - Language-enforced (tested): not `Copy` (`let b = a;` → E0205, `T: Copy` bound → E0102), no `==` (E0102),
   no `clone` (E0100), private field unreachable (E0111), `meta::fields` from another package sees 0 fields,
   `$"{s}"` prints `SecretBytes(redacted)`. Drop / reassignment wipe proven with a spying allocator that reads
-  the block at `free`; `wipe` / `strip_final_newline` proven by raw-pointer reads (inline tests, `secret.cx`).
+  the block at `free`; `wipe` / `strip_final_newline` proven by raw-pointer reads (inline tests, `secret.agni`).
 - Drop / `wipe` zero the whole capacity, not only `len()`: S4/S5 staging buffers (and `truncate`) can leave old
   bytes in spare capacity. Reached soundly with `ArrayList.resize_zeroed(capacity)` (never reallocates) then
   `secure_zero`, so `from_list` needs no `capacity == len` precondition. Tested with a stale 48-byte tail
   (spy at `free` + raw-pointer read); both tests fail on the old len-only wipe.
 - Leaf grammar tightened beyond §5.4's original regex (review fix): Windows device stems (`CON`, `nul.txt`,
-  `COM0-9`, `LPT0-9`, any case) and a trailing `.` are rejected on every OS. `tests/names.cx` covers them plus
+  `COM0-9`, `LPT0-9`, any case) and a trailing `.` are rejected on every OS. `tests/names.agni` covers them plus
   near-misses; the leaf list fails (exit 301) on the old validator. S5 acceptance: `get("CON")` must not block.
-- Compile-fail fixtures: `tests/reject/*.cx` (`// expect-error: E####`), run by `tools/check.py` with all
-  six `--target` checks and `clynx test`.
+- Compile-fail fixtures: `tests/reject/*.agni` (`// expect-error: E####`), run by `tools/check.py` with all
+  six `--target` checks and `agni test`.
 - Compiler issue seen (cairn): `if let v = found` with `found: SecretBytes?` bound by `ok(found)` should be
   E0205 (needs `move` / `&found`) and is in a plain function, but inside nested `for` loops over arrays it
   reached lowering as E9000 "unchecked resource copy reached lowering". Tests use `if let v = &found`.
 
 S4 Windows Credential Manager (2026-12-08):
-- `src/backend/win32/credman.cx` (`@target::os("windows")`): private `c struct CredentialW` (x64/ARM64 layout pinned
+- `src/backend/win32/credman.agni` (`@target::os("windows")`): private `c struct CredentialW` (x64/ARM64 layout pinned
   by `static_assert`: 80 B, blob at 40, UserName at 72) + `extern C` Cred* / `GetLastError`. `advapi32` via
-  `[target.windows-x64|arm64] libraries` in `clynx.toml` (lock digest changed with it).
+  `[target.windows-x64|arm64] libraries` in `agni.toml` (lock digest changed with it).
 - No private `Backend` type (deviation from §7): the Windows backend is stateless, so `Store` keeps a `provider`
   field and dispatches with `@target::os("windows") { .. }` blocks; other targets fall through to `unavailable`
   (never constructed: `open_with` refuses `.native` there). Revisit when M2 needs per-store `Library` state.
@@ -774,7 +774,7 @@ S4 Windows Credential Manager (2026-12-08):
   not the documented `ERROR_INVALID_FLAGS`; `Persist = 0` gives 87; both leave the old value readable. A
   PowerShell P/Invoke `CredReadW` (other process, same user) read a Syn blob in clear plus UserName / Comment /
   Persist = 2 — no per-app isolation, as §6.2 says.
-- Lost updates (verifier, Insider build 26300): `clynx test` runs test blocks in parallel, so the three live
+- Lost updates (verifier, Insider build 26300): `agni test` runs test blocks in parallel, so the three live
   inline tests (failed write, identity, replace) overlapped on different keys. Credential Manager then lost
   updates: `remove` TRUE and the entry came back, `put` ok and the value lost, `get` null for an existing key.
   Overlap explained the `remove` → false right after a successful `get`, and was first suspected for the
@@ -794,35 +794,35 @@ S4 Windows Credential Manager (2026-12-08):
 - Probe parity: `write_raw` writes `Type = CRED_TYPE_GENERIC`, `Persist = CRED_PERSIST_LOCAL_MACHINE`,
   `CredWriteW` flags 0 — the same Type / Persist the verifier's C# probe used (per its report; the probe source
   in `C:/repos/tmp/s4v` was deleted, so its flags / Comment / UserName could not be compared). Syn also sets
-  `Comment = "clynx-syn/1"` and `UserName = key`, no attributes, no alias.
+  `Comment = "agni-syn/1"` and `UserName = key`, no attributes, no alias.
 - TODO: move the replace test back to `std::thread` (out of raw `CreateThread`) once the cairn thread E0102
   bug below is fixed (tracked by the F3 builder).
 - Not verified: `ERROR_NO_SUCH_LOGON_SESSION` under a service / S4U logon (§12): needs elevation. Manual check:
   register an S4U scheduled task (elevated) running a program that does `put` + `remove`; expect `unavailable`
   and no hang. ROADMAP S4 second acceptance line stays open for that run.
-- Tests: inline (`credman.cx`: map, blob copy + wipe, oversize refused + wiped, NULL blob, failed write keeps
-  old value, raw identity read-back per §5.2) and `tests/native_store.cx` (random namespace
-  `dev.clynx.syn-test.r<hex>`, every key removed + confirmed absent at the end). Wipe and cap guards shown to
+- Tests: inline (`credman.agni`: map, blob copy + wipe, oversize refused + wiped, NULL blob, failed write keeps
+  old value, raw identity read-back per §5.2) and `tests/native_store.agni` (random namespace
+  `org.agni.syn-test.r<hex>`, every key removed + confirmed absent at the end). Wipe and cap guards shown to
   fail on mutated code (wipe line removed → "source wiped" fails; cap check removed → "oversize blob refused"
   fails). Unicode names are outside §5.1 → `invalid_name` (keys and namespace), tested.
-- The `.native` → `unavailable` assertion moved from `tests/memory_store.cx` to `tests/native_store.cx`'s
+- The `.native` → `unavailable` assertion moved from `tests/memory_store.agni` to `tests/native_store.agni`'s
   posix branch.
 - Review fixes: success of `CredWriteW` / `CredDeleteW` is decided by the `BOOL` (`write_outcome` /
   `delete_outcome`), so FALSE with `GetLastError() == 0` is `native` code 0, not success (unit test fails on the
   old last-error logic). `credman::put` refuses > 2560 B itself (`too_large`, no `u32` truncation).
-  `native_store` sweeps `dev.clynx.syn-test.*` entries older than 10 min (`CredEnumerateW`, count capped at
+  `native_store` sweeps `org.agni.syn-test.*` entries older than 10 min (`CredEnumerateW`, count capped at
   100k) before its run; younger entries may be a concurrent run's. Manual: `cmdkey /delete:<target>`.
-- Toolchain bug (cairn `build-release/clynx.exe` of 2026-12-08 19:52): any `std::thread::start` / `scope`
-  closure in this package's tests fails to compile with `thread.cx:243:35` (or `:526:35` for `scope`) `E0102
+- Toolchain bug (cairn `build-release/agni.exe` of 2026-12-08 19:52): any `std::thread::start` / `scope`
+  closure in this package's tests fails to compile with `thread.agni:243:35` (or `:526:35` for `scope`) `E0102
   internal: a bounded &F as &Fn in a generic instance got std::thread::$closure0$env<R, F>` — reproduced with a
-  6-line `thread::start(fn [move x](): u64 { ... })` test; `clynx clean` / fresh cache dir do not help;
-  `--no-incremental` gets past it but then `tests/memory_store.cx` hits `E9000 internal error: negative local
-  symbol in borrow checking` (also with the newer `build/clynx.exe`). So the replacement test lives in
-  `credman.cx`'s inline tests and starts its two threads with raw `CreateThread` (`export C fn` bodies that only
+  6-line `thread::start(fn [move x](): u64 { ... })` test; `agni clean` / fresh cache dir do not help;
+  `--no-incremental` gets past it but then `tests/memory_store.agni` hits `E9000 internal error: negative local
+  symbol in borrow checking` (also with the newer `build/agni.exe`). So the replacement test lives in
+  `credman.agni`'s inline tests and starts its two threads with raw `CreateThread` (`export C fn` bodies that only
   count, never panic). Move it back to `std::thread` once cairn fixes the bug.
 
 S5 `DirectorySource` (2026-12-08):
-- `src/directory.cx`, portable (no per-OS file). `directory(path)` = `fs::canonical` + `fs::metadata` is-dir
+- `src/directory.agni`, portable (no per-OS file). `directory(path)` = `fs::canonical` + `fs::metadata` is-dir
   (else `io`, code 0; a missing path → `io` with the OS code). `get(name)`: `leaf_ok` (§5.4) before any file
   system call → open `regular_only` → `File.final_path` component-wise `starts_with` the canonical dir →
   `File.metadata` (`is_file`, size ≤ cap) → bounded read. `require` = `get` + `missing` (the brief's
@@ -832,7 +832,7 @@ S5 `DirectorySource` (2026-12-08):
   `final_path` `not_found` (file unlinked after open: kubelet deleting the old `..<ts>` dir; or no `/proc`)
   → the whole `get` is retried once, a second miss fails `untrusted` with the code (check never skipped).
 - Read: straight into the `SecretBytes` allocation (`pub(pkg)` `with_capacity` / `fill` / `grow_to` in
-  `secret.cx`). Capacity = handle size + 1 (not exactly the size, §4.5): the end-of-file read then needs no
+  `secret.agni`). Capacity = handle size + 1 (not exactly the size, §4.5): the end-of-file read then needs no
   grow. A file that grew since `metadata` grows the block (×2, capped at cap + 1); `grow_to` wipes the old
   block before freeing it. At cap + 1 bytes → `too_large`; the partial buffer is wiped on drop. No staging
   buffer exists outside `SecretBytes`.
@@ -840,7 +840,7 @@ S5 `DirectorySource` (2026-12-08):
   existing opt-in `SecretBytes.strip_final_newline`, which wipes the stripped bytes). Tested via `get`.
 - Cap fixed at 64 KiB (`with_max_len` stays out per §13). Extra public items: `DIRECTORY_MAX_LEN`,
   `DirectorySource.path()` (canonical dir view, diagnostics).
-- Tests `tests/directory.cx` (fresh temp dir; exit code = failing check): exact bytes (NUL, CRLF, 0xFF),
+- Tests `tests/directory.agni` (fresh temp dir; exit code = failing check): exact bytes (NUL, CRLF, 0xFF),
   empty file = present + empty, rewrite seen on next `get`, missing → `null` / `missing`, cap ok / cap + 1
   `too_large`, `strip_final_newline` LF + CRLF, 21 bad names (`..data`, `.hidden`, `a/b`, `a\b`, `C:token`,
   `CON`, `nul.txt`, `Com1.log`, `token.`, ..) → `invalid_name` with the target files present (on POSIX real
@@ -859,8 +859,8 @@ S5 `DirectorySource` (2026-12-08):
 - Compiler issues seen (cairn): a by-value non-`Copy` `Path` parameter borrowed (`&dir`) in a test helper
   → E9000 "missing local in borrow checking" (windows-x64); `thread::start` closure capturing a `Path` in a
   test program → E0102 "a bounded `&F` as `&Fn` in a generic instance" (linux-x64). Tests avoid both (the
-  race writer is a child process). Gate gap: `clynx check --test --target T` does not type-check
-  `tests/*.cx`, so POSIX-only test code is only compiled by a Linux `clynx test`.
+  race writer is a child process). Gate gap: `agni check --test --target T` does not type-check
+  `tests/*.agni`, so POSIX-only test code is only compiled by a Linux `agni test`.
 - Not tested here: Windows junctions (std has no junction constructor; a junction can only be a
   directory, which `regular_only` already refuses); Windows `CON` open behaviour itself (never reached).
 - Review fixes (2026-12-08):

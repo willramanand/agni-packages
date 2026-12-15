@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Weft CI gate.
 
-1. `crux/clynx check --target T` (with and without `--test`) for all six target profiles.
-2. Compile-fail fixtures `tests/reject/*.cx`: each must fail with the code named on line 1
+1. `crux/agni check --target T` (with and without `--test`) for all six target profiles.
+2. Compile-fail fixtures `tests/reject/*.agni`: each must fail with the code named on line 1
    (`// expect-error: E####`), paired with a compiling control program.
 3. `@build::embed_dir` + `StaticAssets.from_embedded` fixture in `tests/fixtures/embed_dir/`.
-4. `crux/clynx test` (host target) with optional symlink probe dir, unless `--no-test`.
+4. `crux/agni test` (host target) with optional symlink probe dir, unless `--no-test`.
 
-Usage: python tools/check.py [--clynx PATH] [--no-test]
+Usage: python tools/check.py [--agni PATH] [--no-test]
 """
 import argparse
 import os
@@ -42,7 +42,7 @@ def toml_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def plan(weft_root: Path, fixture_dir: Path, entry: str = "main.cx") -> str:
+def plan(weft_root: Path, fixture_dir: Path, entry: str = "main.agni") -> str:
     return "\n".join([
         "schema_version = 2",
         'entry_package = "weft_fixture"',
@@ -63,7 +63,7 @@ def plan(weft_root: Path, fixture_dir: Path, entry: str = "main.cx") -> str:
         'version = "0.1.0"',
         f'root = "{toml_escape(str(weft_root.resolve()))}"',
         'source_root = "src"',
-        'entry = "src/lib.cx"',
+        'entry = "src/lib.agni"',
         "",
     ])
 
@@ -72,11 +72,11 @@ def check_source(compiler: str, weft_root: Path, text: str) -> tuple[int, str]:
     exe_ext = ".exe" if os.name == "nt" else ""
     with tempfile.TemporaryDirectory(prefix="weft-reject-") as td:
         tdp = Path(td)
-        (tdp / "main.cx").write_text(text, encoding="utf-8")
+        (tdp / "main.agni").write_text(text, encoding="utf-8")
         (tdp / "plan.toml").write_text(plan(weft_root, tdp), encoding="utf-8")
         proc = subprocess.run(
             [compiler, "build", "--color=never", "--source-plan", str(tdp / "plan.toml"),
-             str(tdp / "main.cx"), "-o", str(tdp / f"out{exe_ext}")],
+             str(tdp / "main.agni"), "-o", str(tdp / f"out{exe_ext}")],
             capture_output=True, text=True,
         )
         return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -105,14 +105,14 @@ def run_embed_fixture(compiler: str, weft_root: Path) -> tuple[bool, str]:
         tdp = Path(td)
         pkg = tdp / "pkg"
         pkg.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(fx_src / "embed_dir_static_assets.cx", pkg / "main.cx")
+        shutil.copy2(fx_src / "embed_dir_static_assets.agni", pkg / "main.agni")
         shutil.copytree(fx_src / "dist", pkg / "dist")
         (pkg / "empty").mkdir(exist_ok=True)
         (pkg / "plan.toml").write_text(plan(weft_root, pkg), encoding="utf-8")
         exe = pkg / f"embed_app{exe_ext}"
         b = subprocess.run(
             [compiler, "build", "--color=never", "--source-plan", str(pkg / "plan.toml"),
-             str(pkg / "main.cx"), "-o", str(exe)],
+             str(pkg / "main.agni"), "-o", str(exe)],
             capture_output=True, text=True,
         )
         if b.returncode != 0:
@@ -142,25 +142,25 @@ def setup_symlink_dir(base: Path) -> str | None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
-        "--clynx",
-        default=os.environ.get("CLYNX") or os.environ.get("CRUX") or shutil.which("clynx") or shutil.which("crux"),
+        "--agni",
+        default=os.environ.get("AGNI") or os.environ.get("CRUX") or shutil.which("agni") or shutil.which("crux"),
     )
     ap.add_argument("--no-test", action="store_true")
     args = ap.parse_args()
-    if not args.clynx:
-        print("clynx/crux not found: pass --clynx or set CLYNX/CRUX", file=sys.stderr)
+    if not args.agni:
+        print("agni/crux not found: pass --agni or set AGNI/CRUX", file=sys.stderr)
         return 2
-    cli_path = Path(args.clynx).resolve()
-    clynx = str(cli_path)
-    exe = ".exe" if clynx.lower().endswith(".exe") else ""
-    compiler_name = ("cruxc" if cli_path.stem.lower() == "crux" else "clynxc") + exe
+    cli_path = Path(args.agni).resolve()
+    agni = str(cli_path)
+    exe = ".exe" if agni.lower().endswith(".exe") else ""
+    compiler_name = ("cruxc" if cli_path.stem.lower() == "crux" else "agnic") + exe
     compiler = str(cli_path.with_name(compiler_name))
     weft_root = Path(__file__).resolve().parent.parent
     failed = 0
 
     for t in TARGETS:
         for extra in ([], ["--test"]):
-            p = subprocess.run([clynx, "check", "--target", t, "--color=never", *extra], cwd=weft_root,
+            p = subprocess.run([agni, "check", "--target", t, "--color=never", *extra], cwd=weft_root,
                                capture_output=True, text=True)
             ok = p.returncode == 0
             failed += 0 if ok else 1
@@ -168,7 +168,7 @@ def main() -> int:
             if not ok:
                 print(p.stdout + p.stderr)
 
-    fixtures = sorted((weft_root / "tests" / "reject").glob("*.cx"))
+    fixtures = sorted((weft_root / "tests" / "reject").glob("*.agni"))
     if fixtures:
         code, out = check_source(compiler, weft_root, CONTROL)
         if code != 0:
@@ -193,7 +193,7 @@ def main() -> int:
             sym_dir = setup_symlink_dir(Path(sym_tmp))
             if sym_dir:
                 env["CRUX_THOTH_SYMLINK_DIR"] = sym_dir
-            p = subprocess.run([clynx, "test", "--color=never"], cwd=weft_root, env=env)
+            p = subprocess.run([agni, "test", "--color=never"], cwd=weft_root, env=env)
             ok = p.returncode == 0
             failed += 0 if ok else 1
             print(f"[test]   {'ok  ' if ok else 'FAIL'} {cli_path.stem} test")
@@ -201,7 +201,7 @@ def main() -> int:
     sample_dir = weft_root / "samples" / "todo_api"
     if sample_dir.is_dir():
         for extra in ([], ["--test"]):
-            p = subprocess.run([clynx, "check", "--color=never", *extra], cwd=sample_dir,
+            p = subprocess.run([agni, "check", "--color=never", *extra], cwd=sample_dir,
                                capture_output=True, text=True)
             ok = p.returncode == 0
             failed += 0 if ok else 1
@@ -211,7 +211,7 @@ def main() -> int:
         if not args.no_test:
             env = dict(os.environ)
             env.setdefault("CRUX_TEST_SCALE_PCT", "200")
-            p = subprocess.run([clynx, "test", "--color=never"], cwd=sample_dir, env=env,
+            p = subprocess.run([agni, "test", "--color=never"], cwd=sample_dir, env=env,
                                capture_output=True, text=True)
             ok = p.returncode == 0
             failed += 0 if ok else 1

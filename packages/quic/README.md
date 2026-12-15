@@ -1,6 +1,6 @@
 # quic
 
-QUIC v1 (RFC 9000 / 9001 / 9221) transport engine and UDP endpoint for Clynx, powered by vendored `ngtcp2` and `aws-lc` (TLS 1.3).
+QUIC v1 (RFC 9000 / 9001 / 9221) transport engine and UDP endpoint for Agni, powered by vendored `ngtcp2` and `aws-lc` (TLS 1.3).
 
 Provides both:
 - **Sans-I/O `Engine`**: deterministic packet processing, stream/datagram multiplexing, timers, and connection migration with zero socket assumptions.
@@ -10,7 +10,7 @@ Use `quic` to build custom QUIC protocols, multiplexed RPC/game transports, or a
 
 ## Installation
 
-Add `quic` to your `clynx.toml`:
+Add `quic` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -21,14 +21,14 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-quic = { path = "../clynx-packages/packages/quic" }
+quic = { path = "../agni-packages/packages/quic" }
 ```
 
 ## Quick Start
 
 ### Server & Client Config with Self-Signed TLS 1.3 + Certificate Pinning
 
-```clynx
+```agni
 module main;
 
 import quic;
@@ -57,7 +57,7 @@ fn setup_endpoints() fails quic::QuicError {
 
 ### Transport Limits, Stream IDs, and Transmit Buffers
 
-```clynx
+```agni
 import quic;
 
 fn inspect_types(): bool {

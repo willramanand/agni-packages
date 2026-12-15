@@ -1,19 +1,19 @@
 # rhift
 
-Thin, zero-overhead GPU hardware abstraction layer for **Clynx**, targeting **Direct3D 12** (Windows), **Vulkan 1.3** (Windows & Linux), and a deterministic headless **Null** backend for testing. Also exports a panic-free **C11 ABI** ([`capi/include/rhift.h`](capi/include/rhift.h)) and header-only **C++20 / C++23 RAII** wrapper ([`capi/include/rhift.hpp`](capi/include/rhift.hpp)).
+Thin, zero-overhead GPU hardware abstraction layer for **Agni**, targeting **Direct3D 12** (Windows), **Vulkan 1.3** (Windows & Linux), and a deterministic headless **Null** backend for testing. Also exports a panic-free **C11 ABI** ([`capi/include/rhift.h`](capi/include/rhift.h)) and header-only **C++20 / C++23 RAII** wrapper ([`capi/include/rhift.hpp`](capi/include/rhift.hpp)).
 
 Use `rhift` when building custom 2D/3D renderers, compute pipelines, or desktop UI engines (such as `veyl`) that require explicit GPU lifetime control without virtual-dispatch overhead.
 
 ## Key Characteristics
 
-- **Static monomorphization**: Backends implement [`hal::backend::Backend`](src/hal/backend.cx) (`D3d12`, `Vulkan`, `Null`, plus opt-in decorators `Validated<B>`, `Faulty<B>`, `Profiled<B>`, `Traced<B>`, `Budgeted<B>`) with zero virtual dispatch on hot draw/dispatch loops.
+- **Static monomorphization**: Backends implement [`hal::backend::Backend`](src/hal/backend.agni) (`D3d12`, `Vulkan`, `Null`, plus opt-in decorators `Validated<B>`, `Faulty<B>`, `Profiled<B>`, `Traced<B>`, `Budgeted<B>`) with zero virtual dispatch on hot draw/dispatch loops.
 - **Compile-time resource safety**: `Buffer`, `Texture`, `TextureView`, `Sampler`, pipelines, `CommandList`, and `FrameImage` are `linear` — dropping them without retiring (`retire_*` + fence serial) or calling `.abandon()` fails compilation. Active passes and acquired swapchain images prevent overlapping operations via mutable borrows.
-- **Explicit control + opt-in conveniences**: Core types never hide synchronization or allocation. Opt in to [`FrameRing`](src/frame.cx), [`UploadRing`](src/frame.cx) + [`WriteSlice`](src/frame.cx), [`FrameGraph`](src/graph.cx), [`TransferBatch`](src/transfer.cx), [`GpuAllocator`](src/gpu_alloc.cx), [`PipelineCache`](src/cache.cx), and async waits ([`FenceWait`](src/async_wait.cx) / [`PresentWait`](src/async_wait.cx)).
-- **Audited C/C++ FFI**: Exported `rhift_*` functions validate pointers, descriptor `size_bytes`, bounds, and generation-tagged handles, verified by `clynxc --deny-panic-from` and a 1M-iteration C ABI fuzzer.
+- **Explicit control + opt-in conveniences**: Core types never hide synchronization or allocation. Opt in to [`FrameRing`](src/frame.agni), [`UploadRing`](src/frame.agni) + [`WriteSlice`](src/frame.agni), [`FrameGraph`](src/graph.agni), [`TransferBatch`](src/transfer.agni), [`GpuAllocator`](src/gpu_alloc.agni), [`PipelineCache`](src/cache.agni), and async waits ([`FenceWait`](src/async_wait.agni) / [`PresentWait`](src/async_wait.agni)).
+- **Audited C/C++ FFI**: Exported `rhift_*` functions validate pointers, descriptor `size_bytes`, bounds, and generation-tagged handles, verified by `agnic --deny-panic-from` and a 1M-iteration C ABI fuzzer.
 
 ## Installation
 
-Add `rhift` to your `clynx.toml`:
+Add `rhift` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -24,14 +24,14 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-rhift = { path = "../clynx-packages/packages/rhift" }
+rhift = { path = "../agni-packages/packages/rhift" }
 ```
 
 ## Quick Start
 
 ### Adapter Discovery & Backend Selection
 
-```clynx
+```agni
 module main;
 
 import rhift;
@@ -73,18 +73,18 @@ fn main(): i32 {
 
 ```powershell
 # Inspect available backends & adapters
-clynx build --offline --locked --manifest-path samples/tutorials/clynx.toml
-.\samples\tutorials\.clynx\build\dev\rhift_tutorials.exe
+agni build --offline --locked --manifest-path samples/tutorials/agni.toml
+.\samples\tutorials\.agni\build\dev\rhift_tutorials.exe
 
 # Run interactive GPU tutorials (Triangle, Compute, FrameGraph, Async)
-clynx test --offline --locked --manifest-path samples/tutorials/clynx.toml
+agni test --offline --locked --manifest-path samples/tutorials/agni.toml
 
 # Run the full Windows verification suite
 pwsh -NoProfile -File tools/check.ps1 -SkipLinux
 
 # Run the windowed 3D lit shadow demo
-clynx build --offline --locked --manifest-path samples/lit_shadow_3d/clynx.toml
-.\samples\lit_shadow_3d\.clynx\build\dev\lit_shadow_3d.exe
+agni build --offline --locked --manifest-path samples/lit_shadow_3d/agni.toml
+.\samples\lit_shadow_3d\.agni\build\dev\lit_shadow_3d.exe
 ```
 
 ## API Quick Reference
@@ -119,17 +119,17 @@ Follow the guides in order alongside the runnable tutorials in [`samples/tutoria
 
 | Guide | Topic | Companion Example |
 |---|---|---|
-| [01. Getting Started](docs/guide/01-getting-started.md) | Package setup, instances, adapters, devices, capability tokens, linear resource retirement | [`samples/tutorials/src/main.cx`](samples/tutorials/src/main.cx) |
-| [02. Graphics & Compute](docs/guide/02-graphics-and-compute.md) | Render passes, push constants, bind groups, compute dispatches, vertex layouts | [`01_hello_triangle.cx`](samples/tutorials/tests/01_hello_triangle.cx), [`02_compute_buffer.cx`](samples/tutorials/tests/02_compute_buffer.cx) |
-| [03. Frames, Swapchains & Async](docs/guide/03-frames-swapchains-and-async.md) | `FrameRing` + `WriteSlice`, swapchain resize/occlusion/dirty rects, async waits | [`04_async_frame_loop.cx`](samples/tutorials/tests/04_async_frame_loop.cx), [`tests/swapchain_render.cx`](tests/swapchain_render.cx) |
-| [04. FrameGraph & Opt-In Helpers](docs/guide/04-frame-graph-and-helpers.md) | `FrameGraph`, `TransferBatch`, `GpuAllocator`, `PipelineCache`, HAL decorators | [`03_frame_graph_and_uploads.cx`](samples/tutorials/tests/03_frame_graph_and_uploads.cx), [`samples/vortex_demo/src/main.cx`](samples/vortex_demo/src/main.cx) |
+| [01. Getting Started](docs/guide/01-getting-started.md) | Package setup, instances, adapters, devices, capability tokens, linear resource retirement | [`samples/tutorials/src/main.agni`](samples/tutorials/src/main.agni) |
+| [02. Graphics & Compute](docs/guide/02-graphics-and-compute.md) | Render passes, push constants, bind groups, compute dispatches, vertex layouts | [`01_hello_triangle.agni`](samples/tutorials/tests/01_hello_triangle.agni), [`02_compute_buffer.agni`](samples/tutorials/tests/02_compute_buffer.agni) |
+| [03. Frames, Swapchains & Async](docs/guide/03-frames-swapchains-and-async.md) | `FrameRing` + `WriteSlice`, swapchain resize/occlusion/dirty rects, async waits | [`04_async_frame_loop.agni`](samples/tutorials/tests/04_async_frame_loop.agni), [`tests/swapchain_render.agni`](tests/swapchain_render.agni) |
+| [04. FrameGraph & Opt-In Helpers](docs/guide/04-frame-graph-and-helpers.md) | `FrameGraph`, `TransferBatch`, `GpuAllocator`, `PipelineCache`, HAL decorators | [`03_frame_graph_and_uploads.agni`](samples/tutorials/tests/03_frame_graph_and_uploads.agni), [`samples/vortex_demo/src/main.agni`](samples/vortex_demo/src/main.agni) |
 | [05. Shaders, C11/C++ & Debugging](docs/guide/05-shaders-c-cpp-and-debugging.md) | Slang workflow & reflection, `rhift.h` (C11) & `rhift.hpp` (C++20/23), validation & diagnostics | [`capi/tests/test_c11.c`](capi/tests/test_c11.c), [`capi/tests/test_cpp.cpp`](capi/tests/test_cpp.cpp) |
-| [06. 3D Lighting, Shadows & Camera](docs/guide/06-3d-lighting-shadows-and-camera.md) | Windowed 3D cube & mesh, moving point light, `d32_float` PCF shadow mapping, orbiting camera | [`samples/lit_shadow_3d/src/main.cx`](samples/lit_shadow_3d/src/main.cx), [`shaders/lit_shadow.slang`](shaders/lit_shadow.slang) |
+| [06. 3D Lighting, Shadows & Camera](docs/guide/06-3d-lighting-shadows-and-camera.md) | Windowed 3D cube & mesh, moving point light, `d32_float` PCF shadow mapping, orbiting camera | [`samples/lit_shadow_3d/src/main.agni`](samples/lit_shadow_3d/src/main.agni), [`shaders/lit_shadow.slang`](shaders/lit_shadow.slang) |
 
 ## Repository Layout
 
-- [`src/`](src/) — Core Clynx library (`lib.cx`, `core/`, `types/`, `graph/`, `hal/{null_backend,d3d12,vulkan}/`, `frame.cx`, `transfer.cx`, `gpu_alloc.cx`, `cache.cx`, `async_wait.cx`, `retire.cx`).
-- [`shaders/`](shaders/) — Precompiled Slang DXIL/SPIR-V shaders (`out/`), Clynx reflection modules (`src/gen_*.cx`), and lockfile (`shaders.lock.json`).
+- [`src/`](src/) — Core Agni library (`lib.agni`, `core/`, `types/`, `graph/`, `hal/{null_backend,d3d12,vulkan}/`, `frame.agni`, `transfer.agni`, `gpu_alloc.agni`, `cache.agni`, `async_wait.agni`, `retire.agni`).
+- [`shaders/`](shaders/) — Precompiled Slang DXIL/SPIR-V shaders (`out/`), Agni reflection modules (`src/gen_*.agni`), and lockfile (`shaders.lock.json`).
 - [`bindings/`](bindings/) — Generated `rhift_d3d12` (`bind-c --com`) and `rhift_vulkan` bindings.
 - [`samples/`](samples/) — Runnable samples (`tutorials/`, `lit_shadow_3d/`, `consumer_smoke/`, `triangle/`, `vortex_demo/`).
 - [`capi/`](capi/) — Shared library (`rhift.dll` / `librhift.so`), C11 header (`include/rhift.h`), C++20/23 RAII header (`include/rhift.hpp`), and C/C++/fuzz tests.

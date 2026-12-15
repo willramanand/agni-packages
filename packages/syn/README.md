@@ -1,12 +1,12 @@
 # syn
 
-Cross-platform secrets for Clynx: one API over OS credential stores (Windows Credential Manager, Linux Secret Service via `libsecret-1` with `GCancellable`) and read-only mounted secret directories (systemd credentials, Docker / Kubernetes secrets).
+Cross-platform secrets for Agni: one API over OS credential stores (Windows Credential Manager, Linux Secret Service via `libsecret-1` with `GCancellable`) and read-only mounted secret directories (systemd credentials, Docker / Kubernetes secrets).
 
 Design reference: [docs/architecture/syn.md](docs/architecture/syn.md).
 
 ## Capabilities
 
-- **OS credential stores (`Store`)** — Windows Credential Manager (`advapi32`) and Linux Secret Service (`libsecret-1` loaded via `std::dylib` with `dev.clynx.syn` schema and non-interactive lock preflight). macOS native Keychain currently returns `ErrorKind.unavailable` (macOS targets compile/type-check in CI).
+- **OS credential stores (`Store`)** — Windows Credential Manager (`advapi32`) and Linux Secret Service (`libsecret-1` loaded via `std::dylib` with `org.agni.syn` schema and non-interactive lock preflight). macOS native Keychain currently returns `ErrorKind.unavailable` (macOS targets compile/type-check in CI).
 - **Mounted secret directories (`DirectorySource`)** — Read-only file source with leaf-name validation, `regular_only` opens, canonical containment checks (supporting Kubernetes `..data` atomic symlink swaps), and `directory_within(path, root)` for sibling-linked mounts.
 - **Unified `Source` interface** — Both `Store` and `DirectorySource` implement `syn::Source`, enabling shared helpers (`syn::require`, `syn::require_text`, and `*_with_context` variants).
 - **Zero-leak secret types** — Re-exports `SecretBytes` and `SecretString` from `std::memory::secret` (move-only, redacted `$"{secret}"` formatting, constant-time `.matches()` / `==`, `std::memory::secure_zero` wipe on drop).
@@ -14,7 +14,7 @@ Design reference: [docs/architecture/syn.md](docs/architecture/syn.md).
 
 ## Quickstart
 
-Add `syn` to `clynx.toml`:
+Add `syn` to `agni.toml`:
 
 ```toml
 [dependencies]
@@ -25,14 +25,14 @@ syn = { path = "../syn" }
 
 ### OS Credential Store (`open`, `probe`, `get_text`, `Source`)
 
-```cx
+```agni
 import syn;
 
 fn demo(): i32 fails syn::Error {
     let store = try syn::open("com.vortex.launcher");
     try store.probe();                                   // verify daemon / logon availability once
 
-    let key = try syn::key_for("registry.clynx.dev", "Alice");
+    let key = try syn::key_for("registry.agnilang.org", "Alice");
     let k = key.view();
     try store.put(k, "token".bytes());
 
@@ -51,7 +51,7 @@ fn demo(): i32 fails syn::Error {
 
 For GUI apps where an OS unlock prompt is acceptable, pass `Interaction.allow` via `syn::open_with`:
 
-```cx
+```agni
 import syn;
 
 fn open_interactive(): syn::Store fails syn::Error {
@@ -62,7 +62,7 @@ fn open_interactive(): syn::Store fails syn::Error {
 
 ### Mounted Secret Directory (`DirectorySource`)
 
-```cx
+```agni
 import syn;
 
 fn read_server_secret(dir_path: StringView) fails syn::Error {
@@ -76,7 +76,7 @@ fn read_server_secret(dir_path: StringView) fails syn::Error {
 
 ### Headless Testing (`open_memory`)
 
-```cx
+```agni
 import syn;
 
 fn test_in_memory() fails syn::Error {
@@ -108,8 +108,8 @@ fn test_in_memory() fails syn::Error {
 ## Checks
 
 ```text
-clynx test                                   # inline tests + tests/*.cx
-python tools/check.py --clynx PATH/clynx     # all 6 target profiles + tests/reject compile-fail + clynx test
+agni test                                   # inline tests + tests/*.agni
+python tools/check.py --agni PATH/agni     # all 6 target profiles + tests/reject compile-fail + agni test
 ```
 
 ## License

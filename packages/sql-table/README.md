@@ -6,7 +6,7 @@ Use `sql-table` when you want dialect-aware identifier quoting, compile/metadata
 
 ## Installation
 
-Add `sql-table` to your `clynx.toml`:
+Add `sql-table` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -17,14 +17,14 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-sql-table = { path = "../clynx-packages/packages/sql-table" }
+sql-table = { path = "../agni-packages/packages/sql-table" }
 ```
 
-Import as `sql_table` in Clynx source files.
+Import as `sql_table` in Agni source files.
 
 ## Quick Start
 
-```clynx
+```agni
 module main;
 
 import sql_table;

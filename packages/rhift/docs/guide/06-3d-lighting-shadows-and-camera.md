@@ -1,12 +1,12 @@
 # 06. 3D Lighting, Point-Light Shadows & Orbiting Camera
 
-This guide walks through a complete real-time **windowed 3D sample** ([`samples/lit_shadow_3d/src/main.cx`](../../samples/lit_shadow_3d/src/main.cx)) that renders:
+This guide walks through a complete real-time **windowed 3D sample** ([`samples/lit_shadow_3d/src/main.agni`](../../samples/lit_shadow_3d/src/main.agni)) that renders:
 - A resting **3D cube** and a spinning **faceted octahedron crystal** over an **8x8 checkerboard floor**
 - A **moving point light** (shown as a glowing bulb marker mesh) that casts real-time **shadow-mapped shadows** onto the floor and nearby surfaces
 - An **orbiting perspective camera** animating around the scene inside a resizable desktop window
 
 Companion files:
-- Application & tests: [`samples/lit_shadow_3d/src/main.cx`](../../samples/lit_shadow_3d/src/main.cx)
+- Application & tests: [`samples/lit_shadow_3d/src/main.agni`](../../samples/lit_shadow_3d/src/main.agni)
 - Two-pass shadow shader (`shadow_vs` + `vs_main` + `ps_main`): [`shaders/lit_shadow.slang`](../../shaders/lit_shadow.slang)
 
 ---
@@ -16,8 +16,8 @@ Companion files:
 Build and launch `lit_shadow_3d.exe` with no extra flags to open an `800x600` desktop window immediately (uses D3D12 by default on Windows and Vulkan 1.3 on Linux):
 
 ```powershell
-clynx build --offline --locked --manifest-path samples/lit_shadow_3d/clynx.toml
-.\samples\lit_shadow_3d\.clynx\build\dev\lit_shadow_3d.exe
+agni build --offline --locked --manifest-path samples/lit_shadow_3d/agni.toml
+.\samples\lit_shadow_3d\.agni\build\dev\lit_shadow_3d.exe
 ```
 
 Useful CLI flags:
@@ -31,7 +31,7 @@ Useful CLI flags:
 You can also run its automated verification suite (Null + D3D12 WARP vs Vulkan pixel parity + shadow contrast assertions + hidden-window swapchain smoke test):
 
 ```powershell
-clynx test --offline --locked --manifest-path samples/lit_shadow_3d/clynx.toml
+agni test --offline --locked --manifest-path samples/lit_shadow_3d/agni.toml
 ```
 
 ---
@@ -40,7 +40,7 @@ clynx test --offline --locked --manifest-path samples/lit_shadow_3d/clynx.toml
 
 Each vertex stores position, outward surface normal, and RGBA albedo (`40` bytes total). Notice how `lit_shadow_3d` derives byte stride and attribute offsets at compile time using `const fn`, `memory::size_of`, `memory::offset_of`, and `static_assert`:
 
-```crux
+```agni
 struct LitVertex {
     pos: f32[3];
     normal: f32[3];

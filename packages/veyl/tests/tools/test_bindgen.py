@@ -122,7 +122,7 @@ class BindgenTest(unittest.TestCase):
     def test_determinism_lf_and_no_derived_setters(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = pathlib.Path(tmp)
-            for lang, ext in (("c", "veyl.h"), ("cpp", "veyl.hpp"), ("crux", "veyl.cx"), ("csharp", "cs")):
+            for lang, ext in (("c", "veyl.h"), ("cpp", "veyl.hpp"), ("crux", "veyl.agni"), ("csharp", "cs")):
                 out1 = tdir / f"first.{ext}"
                 out2 = tdir / f"second.{ext}"
                 r1 = self._run_gen(META_SAMPLE, lang, out1)
@@ -215,7 +215,7 @@ class BindgenTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, f"smoke binary failed: {run.stderr}")
 
     def test_crux_veneer_isolated_and_typechecks_with_cruxc(self) -> None:
-        crux_veneer = REPO_ROOT / "bindings" / "crux" / "veyl.cx"
+        crux_veneer = REPO_ROOT / "bindings" / "crux" / "veyl.agni"
         veneer_src = crux_veneer.read_text(encoding="utf-8")
         # External veneer MUST NEVER import engine internals
         for line in veneer_src.splitlines():
@@ -228,11 +228,11 @@ class BindgenTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = pathlib.Path(tmp)
-            (tdir / "veyl.cx").write_text(veneer_src, encoding="utf-8")
-            r = self._run_gen(META_SAMPLE, "crux", tdir / "demo_counter.cx")
+            (tdir / "veyl.agni").write_text(veneer_src, encoding="utf-8")
+            r = self._run_gen(META_SAMPLE, "crux", tdir / "demo_counter.agni")
             self.assertEqual(r.returncode, 0, r.stderr)
 
-            host = tdir / "host_smoke.cx"
+            host = tdir / "host_smoke.agni"
             host.write_text(
                 "module host_smoke;\n\n"
                 "import demo_counter::Counter;\n"

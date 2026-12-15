@@ -11,7 +11,7 @@ Rule for builders: any commit that removes / renames / changes a public std API 
 
 ## 1. HTTP framework → `weft` package (weft M0, design `packages/weft/docs/architecture/weft.md` §2)
 
-Add dep `weft = { path = ".../clynx-packages/packages/weft" }` in `clynx.toml`. Same names and signatures unless noted.
+Add dep `weft = { path = ".../agni-packages/packages/weft" }` in `agni.toml`. Same names and signatures unless noted.
 
 | Old | New | Status |
 |---|---|---|

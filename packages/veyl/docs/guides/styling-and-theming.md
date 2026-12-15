@@ -1,6 +1,6 @@
 # Styling, Layout & Theming Reference
 
-Veyl uses a deterministic, strictly validated CSS subset compiled straight into `.uib` style programs (`src/uix/compiler.cx`).
+Veyl uses a deterministic, strictly validated CSS subset compiled straight into `.uib` style programs (`src/uix/compiler.agni`).
 
 ---
 
@@ -104,7 +104,7 @@ Define tokens in `:root` and `[data-theme="..."]`:
 
 At runtime, switch themes in $O(1)$ without recompiling `.uib`:
 
-```crux
+```agni
 discard scene.comp.set_theme_by_name("dark", 0, &mut scene.store);
 scene.needs_paint = true;
 ```

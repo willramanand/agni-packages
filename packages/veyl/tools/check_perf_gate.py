@@ -119,8 +119,8 @@ def main() -> int:
         cache_dir = tmp / ".cache"
         bench_exe = tmp / "veyl-bench.exe"
         cli_exe = tmp / "veyl-cli.exe"
-        _build_release(REPO_ROOT / "tools" / "veyl-bench" / "main.cx", bench_exe, cache_dir)
-        _build_release(REPO_ROOT / "tools" / "veyl-cli" / "main.cx", cli_exe, cache_dir)
+        _build_release(REPO_ROOT / "tools" / "veyl-bench" / "main.agni", bench_exe, cache_dir)
+        _build_release(REPO_ROOT / "tools" / "veyl-cli" / "main.agni", cli_exe, cache_dir)
 
         run = subprocess.run([str(bench_exe)], capture_output=True, text=True, timeout=30, check=False)
         if run.returncode != 0:
@@ -132,7 +132,7 @@ def main() -> int:
             "veyl_cli_exe": cli_exe.stat().st_size,
         }
 
-    gpu_manifest = REPO_ROOT / "tools" / "veyl-gpu-bench" / "clynx.toml"
+    gpu_manifest = REPO_ROOT / "tools" / "veyl-gpu-bench" / "agni.toml"
     gpu_build = subprocess.run(
         [CRUX, "build", "--offline", "--release", "--manifest-path", str(gpu_manifest)],
         capture_output=True,
@@ -141,7 +141,7 @@ def main() -> int:
     )
     if gpu_build.returncode != 0:
         raise RuntimeError(f"crux build --release {gpu_manifest} failed:\n{gpu_build.stdout}\n{gpu_build.stderr}")
-    gpu_exe = REPO_ROOT / "tools" / "veyl-gpu-bench" / ".clynx" / "build" / "release" / "veyl_gpu_bench.exe"
+    gpu_exe = REPO_ROOT / "tools" / "veyl-gpu-bench" / ".agni" / "build" / "release" / "veyl_gpu_bench.exe"
     gpu_run = subprocess.run([str(gpu_exe)], capture_output=True, text=True, timeout=60, check=False)
     if gpu_run.returncode != 0:
         print(gpu_run.stderr, file=sys.stderr)

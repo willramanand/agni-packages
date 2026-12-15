@@ -3,7 +3,7 @@
 Design specification for Milestone 3 (**Platform**) of `packages/weft`, building directly on M0 (`router`, `controller`), M1 (`config`, `di`, `host`), and M2 (`filter`, `advice`, `binding`, `negotiate`, `testkit`).
 
 **Target Audience & Constraints**:
-- All public APIs, signatures, and invariants are written in **pure Clynx** (no macros, no `const if`, no overlapping generic `impl`, no `Type.implements<Trait>()`).
+- All public APIs, signatures, and invariants are written in **pure Agni** (no macros, no `const if`, no overlapping generic `impl`, no `Type.implements<Trait>()`).
 - Cryptographic, observability, and WebSocket primitives map strictly to verified `cairn` stdlib modules (`std::crypto`, `std::encoding::base64`, `std::diag`, `std::log`, `std::http::websocket`, `std::json::writer`, `std::context`, `std::time`).
 - **E0806 reflection safety**: Any compile-time `const for` over `meta::fields<T>()` with a `<F: Trait>` bound enforces `Trait` on *every* field of `T`. Wherever mixed fields can coexist (`@FromServices`, `@FromPrincipal`, `@FromMultipart`, `Response`), M3 either uses unbounded `const for (f in meta::fields<T>())` with annotation/type-identity dispatch or isolates `Trait`-bounded schema walks to pure data DTOs.
 
@@ -15,12 +15,12 @@ Design specification for Milestone 3 (**Platform**) of `packages/weft`, building
 
 | Module / Pillar | File(s) | Responsibility | Verified Stdlib / M2 Dependencies |
 |---|---|---|---|
-| **D11 — Auth** | `src/auth.cx` | `Principal`, `AuthScheme`, `JwtVerifier`/`JwtSigner` (`HS*`/`EdDSA`/`ES256`/`RS*`), `ApiKeyAuth`, `BasicAuth`, `CookieSessionManager` + CSRF, `@AllowAnonymous`/`@Authorize`/`@RequireRole`/`@RequirePolicy`/`@RequireScope`/`@FromPrincipal`, `AuthFilter` (`401`/`403` RFC 9457) | `std::crypto::{hmac,ed25519,ecdsa,rsa,aead,password,constant_time_eq,cleanse}`, `std::encoding::base64`, `std::time::SystemTime`, `std::random::os`, `std::http::cookie`, `weft::{advice,filter,router}` |
-| **D12 — Ops** | `src/ops.cx` | `OpsMiddleware` (W3C `traceparent` + `X-Request-Id` span propagation, `std::diag::metric`, redacted `JsonLogger` access log), `PrometheusMetricStore` (`/metrics`), `HealthRegistry` (`/health/live`, `/health/ready` with shutdown drain awareness & bounded `Context` timeouts) | `std::diag::{metric,trace,listener,value}`, `std::log::JsonLogger`, `std::context::Context`, `std::time::{Instant,Duration}`, `weft::{router,advice,di}` |
-| **WebSocket Helpers** | `src/ws.cx` | `WsRouteConfig`, `WsSession`, `WsSessionError`, `WsHandshakeInfo`, `ws_route` bridging `App.ws` (`H1 GET` + `H2 RFC 8441 CONNECT`) with `Principal`, path/query params, scoped DI (`create`/`shared`), JSON frame helpers, D12 metrics, and `1001` graceful close on host shutdown | `std::http::websocket::{server,conn,error}`, `std::json::typed`, `std::context::Context`, `weft::{router,auth,di,ops,advice}` |
-| **D10 — OpenAPI 3.1** | `src/openapi.cx` | `OpenApiDoc`, `OpenApiRegistry`, `OpenApiField`, `OpenApiSchema`, `SchemaRegistry` (`$ref` + cycle detection), `@Summary`/`@Description`/`@OpenApiTag`/`@Deprecated`/`@OperationId`/`@HideFromDocs`, controller/binding/validation/auth metadata collector, `/openapi.json` + hardened `/docs` UI endpoints, deterministic JSON output | `std::json::writer::Writer`, `std::meta`, `std::reflect::{type_id,type_name}`, `std::validate::*`, `weft::{router,binding,auth,negotiate}` |
-| **Wiring** | `src/{binding,controller,host,router,lib}.cx` | `@FromPrincipal` in `binding.cx`; auth/openapi metadata collection in `controller.cx` (`register_unified*`); fluent `HostBuilder` builders in `host.cx`; WS route meta variant in `router.cx`; re-exports in `lib.cx` | Existing M0–M2 modules |
-| **Reference App & Tests** | `samples/todo_api/` + `tests/m3_*.cx` | End-to-end showcase (JWT + cookie session auth, `/openapi.json`, `/health/*`, `/metrics`, live `/ws/todos`) + dedicated unit/integration suites | `weft::testkit`, `std::http::{client,websocket}` |
+| **D11 — Auth** | `src/auth.agni` | `Principal`, `AuthScheme`, `JwtVerifier`/`JwtSigner` (`HS*`/`EdDSA`/`ES256`/`RS*`), `ApiKeyAuth`, `BasicAuth`, `CookieSessionManager` + CSRF, `@AllowAnonymous`/`@Authorize`/`@RequireRole`/`@RequirePolicy`/`@RequireScope`/`@FromPrincipal`, `AuthFilter` (`401`/`403` RFC 9457) | `std::crypto::{hmac,ed25519,ecdsa,rsa,aead,password,constant_time_eq,cleanse}`, `std::encoding::base64`, `std::time::SystemTime`, `std::random::os`, `std::http::cookie`, `weft::{advice,filter,router}` |
+| **D12 — Ops** | `src/ops.agni` | `OpsMiddleware` (W3C `traceparent` + `X-Request-Id` span propagation, `std::diag::metric`, redacted `JsonLogger` access log), `PrometheusMetricStore` (`/metrics`), `HealthRegistry` (`/health/live`, `/health/ready` with shutdown drain awareness & bounded `Context` timeouts) | `std::diag::{metric,trace,listener,value}`, `std::log::JsonLogger`, `std::context::Context`, `std::time::{Instant,Duration}`, `weft::{router,advice,di}` |
+| **WebSocket Helpers** | `src/ws.agni` | `WsRouteConfig`, `WsSession`, `WsSessionError`, `WsHandshakeInfo`, `ws_route` bridging `App.ws` (`H1 GET` + `H2 RFC 8441 CONNECT`) with `Principal`, path/query params, scoped DI (`create`/`shared`), JSON frame helpers, D12 metrics, and `1001` graceful close on host shutdown | `std::http::websocket::{server,conn,error}`, `std::json::typed`, `std::context::Context`, `weft::{router,auth,di,ops,advice}` |
+| **D10 — OpenAPI 3.1** | `src/openapi.agni` | `OpenApiDoc`, `OpenApiRegistry`, `OpenApiField`, `OpenApiSchema`, `SchemaRegistry` (`$ref` + cycle detection), `@Summary`/`@Description`/`@OpenApiTag`/`@Deprecated`/`@OperationId`/`@HideFromDocs`, controller/binding/validation/auth metadata collector, `/openapi.json` + hardened `/docs` UI endpoints, deterministic JSON output | `std::json::writer::Writer`, `std::meta`, `std::reflect::{type_id,type_name}`, `std::validate::*`, `weft::{router,binding,auth,negotiate}` |
+| **Wiring** | `src/{binding,controller,host,router,lib}.agni` | `@FromPrincipal` in `binding.agni`; auth/openapi metadata collection in `controller.agni` (`register_unified*`); fluent `HostBuilder` builders in `host.agni`; WS route meta variant in `router.agni`; re-exports in `lib.agni` | Existing M0–M2 modules |
+| **Reference App & Tests** | `samples/todo_api/` + `tests/m3_*.agni` | End-to-end showcase (JWT + cookie session auth, `/openapi.json`, `/health/*`, `/metrics`, live `/ws/todos`) + dedicated unit/integration suites | `weft::testkit`, `std::http::{client,websocket}` |
 
 ### 1.2 Acyclic Module Import DAG
 
@@ -95,9 +95,9 @@ Client Request (HTTP/1.1, HTTPS, H2, H3)
 
 ## 2. D11 — Authentication & Authorization (`weft::auth`)
 
-### 2.1 Core Identity & Context Extensions (`src/auth.cx`)
+### 2.1 Core Identity & Context Extensions (`src/auth.agni`)
 
-```clynx
+```agni
 module auth;
 
 /// Single verified JWT or identity claim stored on `Principal`.
@@ -133,26 +133,26 @@ pub fn Principal.claim(self: &Self, key: StringView): StringView? from self;
 ```
 
 **`RequestContext` Helpers** (free functions in `weft::auth` backed by `ctx.set<Principal>` / `ctx.get<Principal>` — no foreign inherent methods on `router::RequestContext`):
-```clynx
+```agni
 pub fn set_principal(ctx: &mut RequestContext, p: Principal);
 pub fn principal(ctx: &RequestContext): &Principal? from ctx;
 pub fn require_principal(ctx: &RequestContext): &Principal fails AuthError from ctx;
 ```
 
-**`@FromPrincipal` Field Binding (`binding.cx` integration)**:
-```clynx
+**`@FromPrincipal` Field Binding (`binding.agni` integration)**:
+```agni
 @meta::annotation("field")
 pub struct FromPrincipal {}
 ```
 - Supported field types inside `Input: BindFromRequest` / `meta::Record` structs: `Principal` (fails with `401 Unauthorized` `ProblemDetails` if unauthenticated) and `Principal?` (`null` if anonymous route or no principal attached).
 - `Principal` clones into the input struct cleanly (owning `subject`, `roles`, `claims`, etc.) so `&RequestContext` borrow is released immediately before the handler runs.
-- Excluded from D10 OpenAPI parameter inspection (`f.has<FromPrincipal>()` skipped in `openapi.cx`), avoiding both doc noise and `E0806`.
+- Excluded from D10 OpenAPI parameter inspection (`f.has<FromPrincipal>()` skipped in `openapi.agni`), avoiding both doc noise and `E0806`.
 
 ### 2.2 Declarative Annotations & Route Metadata
 
-Every annotation follows Clynx's singular `annotation<A>()` rule (`struct` + `fn` targets):
+Every annotation follows Agni's singular `annotation<A>()` rule (`struct` + `fn` targets):
 
-```clynx
+```agni
 /// Exempts a controller or specific action from class/global `@Authorize` requirements.
 /// Action-level `@AllowAnonymous` overrides controller-level `@Authorize` / `@RequireRole`.
 @meta::annotation("struct", "fn")
@@ -190,7 +190,7 @@ pub ref struct RequirePolicy {
 }
 ```
 
-- `controller.cx` reads auth annotations from both controller struct `C` and method `m` (plus `ControllerGroup` group-level auth defaults) and normalizes them into structured route tag entries:
+- `controller.agni` reads auth annotations from both controller struct `C` and method `m` (plus `ControllerGroup` group-level auth defaults) and normalizes them into structured route tag entries:
   - **Conflict Rule (Fail-Fast D7)**: Combining `@AllowAnonymous` with ANY `@Authorize` / `@RequireRole` / `@RequireAnyRole` / `@RequireScope` / `@RequirePolicy` on the **same target** (same controller struct `C`, or same action method `m`) is an ambiguity error rejected at `HostBuilder.build()` / `validate_routes()` with `ConfigError(.policy_violation, ...)`. (Action-level `@AllowAnonymous` on `m` overriding controller-level `@Authorize` on `C` remains valid across distinct targets.)
   - Normalized tags:
     - `auth.anonymous = "true"` (when `@AllowAnonymous` applies cleanly)
@@ -199,7 +199,7 @@ pub ref struct RequirePolicy {
     - `auth.roles_all = "..."`, `auth.roles_any = "..."`, `auth.scopes = "..."`, `auth.policy = "..."`
     - `auth.conflict = "<reason>"` (captured when same-target conflict detected, rejected by `validate_routes()`)
 - Functional/closure routes attach the exact same requirements via free functions in `weft::auth`:
-```clynx
+```agni
 pub fn allow_anonymous(meta: &mut RouteMeta);
 pub fn require_auth(meta: &mut RouteMeta, schemes: StringView);
 pub fn require_role(meta: &mut RouteMeta, role: StringView);
@@ -210,7 +210,7 @@ pub fn require_policy(meta: &mut RouteMeta, policy: StringView);
 
 ### 2.3 Error Classification (`AuthError` + RFC 9457 Mapping)
 
-```clynx
+```agni
 pub enum AuthErrorKind: u8 impl Eq, fmt::Describe {
     missing_credentials = 0,
     invalid_token = 1,
@@ -240,13 +240,13 @@ pub struct AuthError impl fmt::Describe, unsafe Share, unsafe Transfer {
 - **HTTP / ProblemDetails Invariants**:
   - Authentication failures (`401 Unauthorized`) emit `Content-Type: application/problem+json` AND header `WWW-Authenticate` (e.g. `Bearer realm="weft", error="invalid_token"` or `Basic realm="..."`).
   - Authorization failures (`403 Forbidden`) emit `ProblemDetails` with `403`, never leak secret claim expectations or internal policy predicates.
-  - Pre-registered automatically in `HostBuilder.build()` (`host.cx`) onto `advice_reg` (keeping `advice.cx` acyclic and independent of `auth.cx`), so handlers calling `auth::require_principal(ctx)` propagate `AuthError` into clean RFC 9457 responses with `WWW-Authenticate` automatically.
+  - Pre-registered automatically in `HostBuilder.build()` (`host.agni`) onto `advice_reg` (keeping `advice.agni` acyclic and independent of `auth.agni`), so handlers calling `auth::require_principal(ctx)` propagate `AuthError` into clean RFC 9457 responses with `WWW-Authenticate` automatically.
 
 ### 2.4 JWT (JWS) Verification & Signing (`JwtVerifier` / `JwtSigner`)
 
 Strictly built on verified `std::crypto` primitives (`hmac`, `ed25519`, `ecdsa`, `rsa`, `constant_time_eq`, `cleanse`) and `std::encoding::base64::{encode_url_nopad, decode_url_nopad}`:
 
-```clynx
+```agni
 /// Supported JWS signature algorithms matching `std::crypto` capabilities.
 /// Note: `alg: "none"` is NEVER represented and is unconditionally rejected.
 pub enum JwsAlg: u8 impl Eq, fmt::Describe {
@@ -264,7 +264,7 @@ pub enum JwsAlg: u8 impl Eq, fmt::Describe {
 > [!IMPORTANT]
 > **Stdlib Verification Note**: `std::crypto::ecdsa` and `std::crypto::rsa` provide asymmetric **verification** (`P256PublicKey.verify_es256` with raw 64-byte IEEE P1363 `r||s`, `RsaPublicKey.verify_pkcs1v15`) with no asymmetric private-key signing API yet. Therefore `JwtVerifier` supports all 8 algorithms (`HS*`, `EdDSA`, `ES256`, `RS*`), while `JwtSigner` supports `HS256`, `HS384`, `HS512`, and `EdDSA` (`ed25519::SigningKey`).
 
-```clynx
+```agni
 /// Verifying key entry bound to an algorithm and optional JWS header `kid`.
 /// Keys drop sensitive HMAC material through `std::crypto::cleanse`.
 pub enum JwtVerifyKey impl unsafe Share, unsafe Transfer {
@@ -330,7 +330,7 @@ pub fn JwtVerifier.verify(self: &Self, token: StringView): Principal fails AuthE
    - Extract `sub`, `jti`, `roles`, `scopes`, and scalar custom claims into `Principal`.
 
 **`JwtSigner`** (for token issuance endpoints & deterministic auth tests):
-```clynx
+```agni
 pub enum JwtSigningKey impl unsafe Share, unsafe Transfer {
     hmac { alg: JwsAlg, secret: ArrayList<u8> },
     ed25519 { key: ed25519::SigningKey },
@@ -368,7 +368,7 @@ pub fn JwtSigner.sign(self: &Self, claims: &Principal, ttl: Duration): String fa
 
 ### 2.6 `AuthRegistry` & `AuthFilter` (`ActionFilter` + D7 Startup Validation)
 
-```clynx
+```agni
 pub enum AuthResult {
     authenticated { principal: Principal },
     absent,                         // credentials for this scheme not present on request
@@ -421,7 +421,7 @@ pub struct AuthRegistry impl unsafe Share, unsafe Transfer {
 
 ### 3.1 `OpsConfig` & `OpsMiddleware` (`std::diag::trace` + `std::diag::metric` + `std::log::JsonLogger`)
 
-```clynx
+```agni
 pub struct OpsConfig impl unsafe Share, unsafe Transfer {
     pub service_name: String;                // e.g. "todo-api"
     pub service_version: String;             // e.g. "0.3.0"
@@ -446,14 +446,14 @@ pub struct OpsConfig impl unsafe Share, unsafe Transfer {
 ```
 
 **Request Trace & Span Propagation**:
-```clynx
+```agni
 /// Returns the active W3C `SpanContext` stored on `ctx` by `OpsMiddleware`, if any.
 pub fn span_context(ctx: &RequestContext): &trace::SpanContext? from ctx;
 ```
 1. **Incoming Context**:
    - If `trust_incoming_traceparent`, read `ctx.req.header("traceparent")` and parse via `trace::SpanContext.parse_traceparent(...)` (rejects malformed/uppercase/all-zero IDs safely).
    - Start `Span` via `Tracer.start_span_with_tags(span_name, &parent_opt, SpanKind.server, &tags)` (`parent` parameter before `kind`) where `span_name` is low-cardinality `"<METHOD> <route_template>"`.
-     - Note: in `std::diag::trace`, `Tracer.start_span` takes the span name at start, whereas `route_pattern` becomes known inside `dispatch_ctx` right before middleware runs! Look at `router.cx#L1798`: `dispatch_ctx` sets `ctx.route_pattern` **before** calling `next.run(ctx)`! That means Stage 0 `OpsMiddleware` ALREADY sees `ctx.route_pattern` (or empty if unmatched)! Zero two-phase name hack needed!
+     - Note: in `std::diag::trace`, `Tracer.start_span` takes the span name at start, whereas `route_pattern` becomes known inside `dispatch_ctx` right before middleware runs! Look at `router.agni#L1798`: `dispatch_ctx` sets `ctx.route_pattern` **before** calling `next.run(ctx)`! That means Stage 0 `OpsMiddleware` ALREADY sees `ctx.route_pattern` (or empty if unmatched)! Zero two-phase name hack needed!
    - Populate `ctx.trace_id`: prefer sanitized `X-Request-Id` if provided and valid; otherwise set `ctx.trace_id = span.context().trace_id.to_hex()` (so `ProblemDetails.traceId` and JSON logs correlate directly with distributed traces!).
 2. **Response Headers & Span Finalization**:
    - Stamp `X-Request-Id` on `resp.headers` (always sanitized ASCII `1..=128` printable bytes).
@@ -488,7 +488,7 @@ pub fn span_context(ctx: &RequestContext): &trace::SpanContext? from ctx;
 
 ### 3.3 Health Checks (`HealthRegistry`, `/health/live`, `/health/ready`)
 
-```clynx
+```agni
 pub enum HealthStatus: u8 impl Eq, fmt::Describe {
     healthy = 0,
     degraded = 1,
@@ -536,7 +536,7 @@ pub fn HealthRegistry.evaluate_ready(self: &Self, parent_ctx: &Context): HealthR
 3. **Drain Grace** (audit #8): `HostBuilder.with_drain_grace(d)` (default `0`) keeps listeners accepting and serving for `d` after the run context is done while readiness already returns `503`; then the listener scope is cancelled and `with_drain_timeout` applies. `TestServer.begin_shutdown()` starts shutdown without joining. Kubernetes: set `terminationGracePeriodSeconds` >= `drain_grace` + `drain_timeout` (plus preStop time), else kubelet SIGKILLs mid-drain.
    - **Request Context** (audit #6, A2): `App.handle` keeps the serving `Context` from std `Exchange.into_parts` (cairn A0); `RequestContext.context()` hands it to handlers, filters, controller actions (via `&mut RequestContext`) and health probes, so they see server shutdown and deadlines. In-memory dispatch: `App.dispatch` = `Context.none()`, `App.dispatch_with_context(req, ctx)` for tests / embedding.
    - **OS service** (audit #26, A2; ASP.NET `UseWindowsService` / `UseSystemd` parity): `Host.run_as_service(name)` runs under the Windows SCM via std `service::run_service_with_options` (SCM stop / shutdown / preshutdown cancels the run context -> drain grace + drain timeout -> stop hooks -> `SERVICE_STOPPED`; `ServiceOptions.stop_wait_hint` and `preshutdown_timeout` = `Host.stop_budget()` = grace + drain + stop-hook budget (drain) + 2 s, std advances the `STOP_PENDING` checkpoint until the main returns, ASP.NET `RequestAdditionalTime` parity); outside the SCM (console, Linux, macOS) it is `run_until_signal`. `Host.run` always speaks systemd `sd_notify` (std `std::os::systemd`, no-op without `NOTIFY_SOCKET`): `READY=1` after start hooks (listeners bound at build), `STOPPING=1` when the run context ends, `WATCHDOG=1` every `WatchdogSec / 2` (at least 1 ms) from a `weft-sd-watchdog` thread. Unit: `Type=notify`, `NotifyAccess=main`, optional `WatchdogSec=`; set `TimeoutStopSec` >= drain grace + 2 x drain timeout + 2 s.
-4. **Trusted Proxies** (audit #27, `src/proxy.cx`): opt-in `HostBuilder.with_trusted_proxies(TrustedProxyConfig)` installs an outermost middleware. Only when the transport peer is inside a trusted CIDR is a forwarding header read.
+4. **Trusted Proxies** (audit #27, `src/proxy.agni`): opt-in `HostBuilder.with_trusted_proxies(TrustedProxyConfig)` installs an outermost middleware. Only when the transport peer is inside a trusted CIDR is a forwarding header read.
    - **One header source**: `TrustedProxyConfig.header: ForwardedHeader` = `.x_forwarded_for` (default) or `.forwarded` (RFC 7239, opt-in). Exactly that header read, never other one, never preference / fallback between them (attacker could inject whichever header the proxy does not strip). Multiple header lines of chosen name concatenated in order.
    - **Walk**: right to left; header lines split into element byte ranges up front (no allocation per element), each element parsed only when reached; at most `max_hops` (32) elements examined. Trusted hops skipped, first untrusted hop = client. Unknown / obfuscated / malformed element = unknown hop -> walk stops, client = last trusted hop. `Forwarded` element without `for=`, with duplicate `for=`, or with broken quoted-string in any parameter = malformed.
    - **`Forwarded` parsing**: one strict RFC 7239 / 9110 tokenizer (`scan_forwarded_element`) both splits elements and finds `for=`, so split + parse never disagree. Grammar: `element = [pair] *(OWS ";" OWS [pair])`, `pair = token "=" (token / quoted-string)`, keys + token values `tchar` only (no OWS around `=`), `quoted-string = DQUOTE *(qdtext / quoted-pair) DQUOTE` (no bare `"` inside), after a value only OWS then `;` / `,` / end. `,` / `;` inside quoted-string not separators. Error recovery: error outside quotes in element with no `"` -> that element malformed, resync at next `,` (`nonsense, for=x` still works); error inside quoted-string or any `"` in element -> rest of line = one malformed element (dangling client quote could otherwise swallow the element a proxy appended to same line -> spoof). Walk stops at it -> client never chooses result. Guarded by exhaustive table: every <= 4-byte mix of `"` `\` `,` `;` `=` SP `a` `6` before proxy-appended elements -> result in {peer, trusted hop, appended IP}. `[v6]` node must be followed by end or `:port` (1-5 digits); junk after `]` = malformed. Unquoted `for=` values must be tokens: `for=1.2.3.4:80` (`:` not tchar) = malformed, RFC requires quoting.
@@ -554,15 +554,15 @@ pub fn HealthRegistry.evaluate_ready(self: &Self, parent_ctx: &Context): HealthR
 
 ---
 
-## 4. WebSocket Route Helpers (`weft::ws`, `src/ws.cx`)
+## 4. WebSocket Route Helpers (`weft::ws`, `src/ws.agni`)
 
-`App.ws` (`src/router.cx#L1575`) already registers matching `GET` (HTTP/1.1 `Upgrade: websocket`) and `CONNECT` (HTTP/2 RFC 8441 `:protocol: websocket`) routes. `src/ws.cx` provides the high-level `weft` ergonomics, DI scope lifecycle, D11 auth bridge, D12 observability, and graceful shutdown close semantics on top of `std::http::websocket::server` (`WsServerConfig`, `upgrade`, `upgrade_or_reject`).
+`App.ws` (`src/router.agni#L1575`) already registers matching `GET` (HTTP/1.1 `Upgrade: websocket`) and `CONNECT` (HTTP/2 RFC 8441 `:protocol: websocket`) routes. `src/ws.agni` provides the high-level `weft` ergonomics, DI scope lifecycle, D11 auth bridge, D12 observability, and graceful shutdown close semantics on top of `std::http::websocket::server` (`WsServerConfig`, `upgrade`, `upgrade_or_reject`).
 
 ### 4.1 Types & Pre-Upgrade State Bridging (`WsHandshakeInfo` + `WsSession`)
 
-Because `RequestContext` is a non-storable `ref struct` tied to the dispatch stack frame while `std::http::websocket::server::upgrade` invokes `FnMut(&mut WebSocket, &Context): void + Share + Transfer` on the upgraded transport stream, `ws.cx` bridges all request context cleanly into an owned snapshot + optional scoped DI scope **before** returning `Response.upgrade(...)`:
+Because `RequestContext` is a non-storable `ref struct` tied to the dispatch stack frame while `std::http::websocket::server::upgrade` invokes `FnMut(&mut WebSocket, &Context): void + Share + Transfer` on the upgraded transport stream, `ws.agni` bridges all request context cleanly into an owned snapshot + optional scoped DI scope **before** returning `Response.upgrade(...)`:
 
-```clynx
+```agni
 module ws;
 
 /// Owned request metadata captured during HTTP dispatch prior to protocol switch.
@@ -621,11 +621,11 @@ pub fn WsSession.pong(self: &mut Self, ctx: &Context, payload: Slice<u8>) fails 
 pub fn WsSession.close(self: &mut Self, ctx: &Context, code: u16, reason: StringView) fails WsSessionError;
 ```
 
-**Borrows, not raw pointers (S3, audit #25)**: `WsSession` holds `conn: &mut WebSocket` and `info: &WsHandshakeInfo` borrowed from the upgrade callback frame; no `unsafe` remains in `src/ws.cx`. Compiler note: calling a `&mut` method directly through a `&mut` field of a `&mut Self` ref struct (`self.conn.read_message(ctx)`) fails with `E0902: reference liveness could not be established`; an explicit reborrow (`let conn = &mut *self.conn; conn.read_message(ctx)`) compiles. Field writes (`self.conn.n += 1`) are fine. Tracked as roadmap row G0.6 (cairn borrowck), not a blocker.
+**Borrows, not raw pointers (S3, audit #25)**: `WsSession` holds `conn: &mut WebSocket` and `info: &WsHandshakeInfo` borrowed from the upgrade callback frame; no `unsafe` remains in `src/ws.agni`. Compiler note: calling a `&mut` method directly through a `&mut` field of a `&mut Self` ref struct (`self.conn.read_message(ctx)`) fails with `E0902: reference liveness could not be established`; an explicit reborrow (`let conn = &mut *self.conn; conn.read_message(ctx)`) compiles. Field writes (`self.conn.n += 1`) are fine. Tracked as roadmap row G0.6 (cairn borrowck), not a blocker.
 
 ### 4.2 `WsRouteConfig` & Route Registration
 
-```clynx
+```agni
 /// `Fn`, not `FnMut`: one handler instance serves every concurrent connection of the route
 /// (shared via `AtomicShared`), so it cannot take `&mut self`. Per-connection state lives in
 /// handler locals or the session's DI scope; shared mutable state needs `Atomic` / `Mutex`.
@@ -663,8 +663,8 @@ pub fn WsRouteConfig.require_policy(self: Self, policy: StringView): Self;
 pub fn WsRouteConfig.allow_anonymous(self: Self, allow: bool): Self;
 ```
 
-**Registration APIs (`ws.cx` & `host.cx`, no foreign inherent methods on `router::App`)**:
-```clynx
+**Registration APIs (`ws.agni` & `host.agni`, no foreign inherent methods on `router::App`)**:
+```agni
 pub fn ws_route<F: Fn(&mut WsSession, &Context): void + Share + Transfer>(
     app: &mut App,
     pattern: StringView,
@@ -689,9 +689,9 @@ pub fn HostBuilder.ws_with<F: Fn(&mut WsSession, &Context): void + Share + Trans
 **`App.ws_route` Execution & Safety Invariants**:
 1. **D11 Auth Before `101` Upgrade**: Attaches `RouteMeta` tags (`auth.*`, `openapi.*`) and mounts both `.get` and `.connect` routes via `app.route_with_meta(...)` (instead of bare `app.route`, so `global_filter_runner` -> `AuthFilter` executes **before** handshake validation!). Missing credentials reject with `401` / `403` `ProblemDetails`, never returning `101 Switching Protocols`.
 2. **DI Scope Lifecycle**: When registering via `HostBuilder.ws*`, captures the `ServiceProvider` clone (`sp.clone()`). Upon upgrade, calls `sp.create_scope()` to create a dedicated connection-lifetime `ServiceScope` for `WsSession`, dropped cleanly when the WS handler exits (note: HTTP dispatch's short-lived `DiScopeHandle` drops separately when HTTP `dispatch_ctx` unwinds!).
-3. **Graceful Shutdown Close**: After `handler(&mut session, ctx)` returns, if `ctx.is_done()` and `!ws.is_closed()` and `cfg.close_on_shutdown`: sends `ws.close(&Context.timeout(cfg.shutdown_close_grace), 1001, "server shutting down")`. **std gap (S3)**: delivered over HTTP/2 only. On HTTP/1.1 (TCP and TLS) the cancelled read fires `std::net`'s stream abort hook (`stream_abort_hook`: `CancelIoEx` + `shutdown(SD_BOTH)` / `shutdown(fd, SHUT_RDWR)`), so the write half is gone before weft can send Close; the peer sees EOF. H2 upgraded streams only wake waiters on cancel, so Close(1001) arrives. Std follow-up (roadmap G3.5): keep the write half of an upgraded stream open after a cancelled read (or let the server send Close(1001) itself). `tests/m3_ws.cx` asserts 1001 over H2 and prompt session end over H1; the H1 1001 check is gated by `STD_H1_CANCEL_KEEPS_WRITE_HALF`.
+3. **Graceful Shutdown Close**: After `handler(&mut session, ctx)` returns, if `ctx.is_done()` and `!ws.is_closed()` and `cfg.close_on_shutdown`: sends `ws.close(&Context.timeout(cfg.shutdown_close_grace), 1001, "server shutting down")`. **std gap (S3)**: delivered over HTTP/2 only. On HTTP/1.1 (TCP and TLS) the cancelled read fires `std::net`'s stream abort hook (`stream_abort_hook`: `CancelIoEx` + `shutdown(SD_BOTH)` / `shutdown(fd, SHUT_RDWR)`), so the write half is gone before weft can send Close; the peer sees EOF. H2 upgraded streams only wake waiters on cancel, so Close(1001) arrives. Std follow-up (roadmap G3.5): keep the write half of an upgraded stream open after a cancelled read (or let the server send Close(1001) itself). `tests/m3_ws.agni` asserts 1001 over H2 and prompt session end over H1; the H1 1001 check is gated by `STD_H1_CANCEL_KEEPS_WRITE_HALF`.
 4. **D12 Observability**: Increments `http_server_ws_active_connections` on entering the upgrade callback, decrements on exit (including early error), logs session open/close events (route, `trace_id`, close code, bytes/reason sanitized, no payload contents), and links an internal `Span` (`parent = &info.span_context`)!
-5. **`Router.cx` Minor Fix**: Allow `App.ws` / `App.ws_route` to share one `RouteMeta` helper and enforce `App.validate_routes()` error capture identically to `.route_with_meta`.
+5. **`Router.agni` Minor Fix**: Allow `App.ws` / `App.ws_route` to share one `RouteMeta` helper and enforce `App.validate_routes()` error capture identically to `.route_with_meta`.
 
 ### 4.3 Origin Policy (CSWSH, S3 audit #2)
 
@@ -716,9 +716,9 @@ Browsers attach cookies to cross-site WebSocket handshakes, so a cookie-authenti
 
 ## 5. D10 — OpenAPI 3.1 Schema Generation & Docs UI (`weft::openapi`)
 
-### 5.1 Metadata Annotations (`src/openapi.cx`)
+### 5.1 Metadata Annotations (`src/openapi.agni`)
 
-```clynx
+```agni
 @meta::annotation("struct", "fn")
 pub ref struct OpenApiTag {
     pub name: StringView;
@@ -758,7 +758,7 @@ pub ref struct ResponseDoc {
 
 ### 5.2 Core Types & `OpenApiSchema` Interface
 
-```clynx
+```agni
 /// JSON Schema 2020-12 / OpenAPI 3.1 schema node.
 pub struct SchemaNode impl unsafe Share, unsafe Transfer { ... }
 
@@ -805,7 +805,7 @@ pub fn default_record_schema<T: meta::Record>(reg: &mut SchemaRegistry): SchemaN
 
 ### 5.3 Route & Controller Discovery (`OpenApiRegistry`)
 
-```clynx
+```agni
 pub enum DocsUi: u8 impl Eq {
     none = 0,
     builtin_html = 1,     // self-contained CSP-safe HTML/CSS/JS interactive explorer (zero CDN/network needed)
@@ -843,13 +843,13 @@ pub struct OpenApiConfig impl unsafe Share, unsafe Transfer {
 **`/openapi.json` serving** (S4, audit #15): spec built once at mount (after every route is registered, `HostBuilder.build` step 6.3), held as `SpecPayload { json, etag }` (strong ETag = `std::http::conditional::etag_from_bytes`: quoted body length + FNV-1a 64 hash, hex; a cache validator, not a security digest). Per request: `If-None-Match` match -> `304` (empty body); else `200 application/json`, `ETag`, `Cache-Control: no-cache`, `X-Content-Type-Options: nosniff`. One memcpy per request: `ResponseBody` has no shared-bytes variant (std gap). Routes added after mount are not in the spec (none can be: build is the last registration point). Bare `App` (no `HostBuilder`): call `openapi::mount_openapi_endpoints(&mut app)` after the last route **and** after the auth registry install (`auth::install_auth_registry` / `install_shared_auth_registry`); routes or schemes added later are missing from the frozen spec / `securitySchemes`. Both endpoints carry `openapi.hide`; `allow_anonymous` unless `OpenApiConfig.require_auth` -> served under `require_auth_by_default` (tested).
 
 **Automatic Capture During Controller & Route Registration**:
-1. **`Input` Parameter Extraction (`binding.cx` + `controller.cx` acyclic handoff)**:
-   - Shared controller parameter annotations (`@Path`, `@PathAs`, `@Query`, `@QueryAs`, `@Header`, `@Body`) live in `binding.cx` and are `pub import`ed in `controller.cx` (100% backward-compatible with `weft::controller::Path` etc.) so `openapi.cx` NEVER imports `controller.cx`!
+1. **`Input` Parameter Extraction (`binding.agni` + `controller.agni` acyclic handoff)**:
+   - Shared controller parameter annotations (`@Path`, `@PathAs`, `@Query`, `@QueryAs`, `@Header`, `@Body`) live in `binding.agni` and are `pub import`ed in `controller.agni` (100% backward-compatible with `weft::controller::Path` etc.) so `openapi.agni` NEVER imports `controller.agni`!
    - `collect_input_openapi<Input: meta::Record>` skips `f.has<FromServices>()` and `f.has<FromPrincipal>()` (server-side only!), and inspects `@FromRoute`/`@Path`, `@FromQuery`/`@Query`, `@FromHeader`/`@Header`, `@FromCookie*`, `@FromForm*`, `@FromMultipart`, and `@FromBody` cleanly.
    - Notice: `collect_input_openapi` inspects `Input` via unbounded `const for` (skipping `@FromServices` / `@FromPrincipal`) so arbitrary DI/principal fields never emit schema noise or hit `E0806`.
-2. **Action Body & Return Mapping (`controller.cx` integration)**:
+2. **Action Body & Return Mapping (`controller.agni` integration)**:
    - For 4-arg controller methods `(self, ctx, input, body)`, automatically records `B: meta::Record + Decode` as `"application/json"` `requestBody` (`required: true`) and promotes its schema into `components.schemas`.
-   - Return type `R` describes itself statically (S4, audit #24; `src/describe.cx`): `IntoResponse.describe_response(out: &mut ResponseShapes)` / `IntoActionResult.describe_action_result(out)` — defaulted static interface methods (default: untyped `200 OK`), called as `R.describe_*` from controller registration (`describe_res<R>` / `describe_act<R>`). A defaulted method, not a separate `DescribeResponse` bound: no specialization / impl query, an unmet `const for` bound is a hard E0806, so an extra bound would break every user `IntoResponse` type. User types override the method to document themselves. Built-ins:
+   - Return type `R` describes itself statically (S4, audit #24; `src/describe.agni`): `IntoResponse.describe_response(out: &mut ResponseShapes)` / `IntoActionResult.describe_action_result(out)` — defaulted static interface methods (default: untyped `200 OK`), called as `R.describe_*` from controller registration (`describe_res<R>` / `describe_act<R>`). A defaulted method, not a separate `DescribeResponse` bound: no specialization / impl query, an unmet `const for` bound is a hard E0806, so an extra bound would break every user `IntoResponse` type. User types override the method to document themselves. Built-ins:
      - `NoContent` -> `204` (no content).
      - `Created<T>` -> `201` + `Location` header + `application/json` typed `T`.
      - `Json<T>` -> `200` `application/json` typed `T`.
@@ -871,9 +871,9 @@ pub struct OpenApiConfig impl unsafe Share, unsafe Transfer {
 
 ## 6. `HostBuilder`, `App`, `Binding`, & `Controller` Integration Plan
 
-### 6.1 Fluent `HostBuilder` API Additions (`src/host.cx`)
+### 6.1 Fluent `HostBuilder` API Additions (`src/host.agni`)
 
-```clynx
+```agni
 // D11 Auth
 pub fn HostBuilder.enable_auth(self: &mut Self, reg: AuthRegistry): &mut Self from self;
 pub fn HostBuilder.add_jwt_auth(self: &mut Self, cfg: JwtVerifyConfig): &mut Self from self;
@@ -907,7 +907,7 @@ pub fn HostBuilder.ws_with<F: Fn(&mut WsSession, &Context): void + Share + Trans
 ): &mut Self from self;
 ```
 
-### 6.2 `HostBuilder.build()` Exact Ordering Invariants (`src/host.cx`)
+### 6.2 `HostBuilder.build()` Exact Ordering Invariants (`src/host.agni`)
 
 1. Snapshot config & build `ServiceProvider` (including `HealthRegistry`, `AuthRegistry`, `OpsConfig`, `PrometheusMetricStore`, `CookieSessionManager` / `JwtSigner` singletons if configured so controllers can inject them via `@Inject`!).
 2. Install `ErrorAdviceRegistry` (with `AuthError`, `WsError` pre-registered), `FilterRegistry` (adding `AuthFilter` automatically if `AuthRegistry` enabled!), and `CodecRegistry`.
@@ -925,29 +925,29 @@ pub fn HostBuilder.ws_with<F: Fn(&mut WsSession, &Context): void + Share + Trans
 
 | File | M3 Addition |
 |---|---|
-| `src/config.cx` | Add `jwt_secret: String` (`@Secret`), `cookie_key_hex: String` (`@Secret`), `ops_metrics: bool` to `TodoSettings` |
-| `src/auth_setup.cx` | Replace M2 stub token check with real `JwtVerifier` (`HS256`) + `JwtSigner` + `CookieSessionManager` (`XChaCha20-Poly1305`) + `todo.writer` policy |
-| `src/controller.cx` | Annotate with `@OpenApiTag`, `@Summary`, `@Description`, `@Authorize`, `@RequireRole` / `@RequirePolicy`, `@AllowAnonymous` on `POST /api/v1/session/login` issuing signed JWT + encrypted `HttpOnly` cookie + CSRF token |
-| `src/ops_setup.cx` | Add `TodoRepoHealthCheck` (`HealthCheck` verifying repo lock/state under `Context` timeout) + enable `OpsConfig` (`/health/live`, `/health/ready`, `/metrics`) |
-| `src/ws_events.cx` | Add `/ws/todos` `WsRouteConfig` route broadcasting/echoing live todo notifications (`@RequireRole("reader")` / query/header bearer token) |
-| `tests/todo_api_test.cx` | Extend `TestServer` suite to verify real JWT (`401`/`403`/`200` + expired/tampered/`alg:none`), AEAD cookie session + CSRF rejection, `/openapi.json` 3.1 schema snapshot, `/health/live` + `/health/ready` (`200` -> `503` on simulated failure/drain), `/metrics` Prometheus counter/histogram output, `traceparent` echo, and live WebSocket loopback handshake + message exchange + clean close |
+| `src/config.agni` | Add `jwt_secret: String` (`@Secret`), `cookie_key_hex: String` (`@Secret`), `ops_metrics: bool` to `TodoSettings` |
+| `src/auth_setup.agni` | Replace M2 stub token check with real `JwtVerifier` (`HS256`) + `JwtSigner` + `CookieSessionManager` (`XChaCha20-Poly1305`) + `todo.writer` policy |
+| `src/controller.agni` | Annotate with `@OpenApiTag`, `@Summary`, `@Description`, `@Authorize`, `@RequireRole` / `@RequirePolicy`, `@AllowAnonymous` on `POST /api/v1/session/login` issuing signed JWT + encrypted `HttpOnly` cookie + CSRF token |
+| `src/ops_setup.agni` | Add `TodoRepoHealthCheck` (`HealthCheck` verifying repo lock/state under `Context` timeout) + enable `OpsConfig` (`/health/live`, `/health/ready`, `/metrics`) |
+| `src/ws_events.agni` | Add `/ws/todos` `WsRouteConfig` route broadcasting/echoing live todo notifications (`@RequireRole("reader")` / query/header bearer token) |
+| `tests/todo_api_test.agni` | Extend `TestServer` suite to verify real JWT (`401`/`403`/`200` + expired/tampered/`alg:none`), AEAD cookie session + CSRF rejection, `/openapi.json` 3.1 schema snapshot, `/health/live` + `/health/ready` (`200` -> `503` on simulated failure/drain), `/metrics` Prometheus counter/histogram output, `traceparent` echo, and live WebSocket loopback handshake + message exchange + clean close |
 
 ### 7.2 Incremental Implementation Slices & Acceptance Gates
 
-1. **S1 (`src/auth.cx` + `binding.cx` `@FromPrincipal` + `tests/m3_auth_test.cx`)**:
+1. **S1 (`src/auth.agni` + `binding.agni` `@FromPrincipal` + `tests/m3_auth_test.agni`)**:
    - `Principal`, `AuthError`, `JwtVerifier` (`HS*`/`EdDSA`/`ES256`/`RS*`), `JwtSigner`, `ApiKeyAuth`, `BasicAuth`, `CookieSessionManager` + CSRF, `@AllowAnonymous`/`@Authorize`/`@Require*`, `AuthFilter`, D7 policy/scheme check.
    - Tests: RFC 7515/7519 vectors, `alg:none` rejection, key-confusion rejection, expired/nbf skew, `kid` rotation, AEAD cookie tamper + wrong-cookie AAD transplant rejection, `401` `WWW-Authenticate` + `403` `ProblemDetails` without body read, D7 unknown-policy failure.
-2. **S2 (`src/ops.cx` + `src/proxy.cx` + `host.cx` drain grace + `tests/m3_ops.cx`)**:
+2. **S2 (`src/ops.agni` + `src/proxy.agni` + `host.agni` drain grace + `tests/m3_ops.agni`)**:
    - `OpsMiddleware`, `SpanContext.parse_traceparent`/`format_traceparent`, `JsonLogger` access log redaction, `PrometheusMetricStore` (`MetricListener` + series cap + bucket histograms), `HealthRegistry` (`/health/live`, `/health/ready` + timeout + drain).
    - Tests: `traceparent` propagation + invalid header sanitization, route-template metric label invariance (`404` -> `"_unmatched"`, `/todos/1` -> `"/api/v1/todos/{id}"`), sensitive header redaction, `503` on unhealthy/draining readiness & timeout check cancellation; hung ctx-ignoring check bounded, single-flight + TTL cache, series cap overflow, exposition grammar, `drain_grace` live window, trusted-proxy hop walk.
-3. **S3 (`src/ws.cx` + `router.cx` WS meta + `tests/m3_ws_test.cx`)**:
+3. **S3 (`src/ws.agni` + `router.agni` WS meta + `tests/m3_ws_test.agni`)**:
    - `WsSession`, `WsHandshakeInfo`, `WsRouteConfig`, `App.ws_route`, D11 auth gate pre-upgrade, DI `ServiceScope` per WS session, `1001` shutdown close, D12 active-connection gauge.
    - Tests: HTTP/1.1 + H2 CONNECT upgrade, path/query/principal access, `401`/`403` rejection before `101`, JSON frame round-trip, graceful host shutdown triggers `Close(1001)`.
-4. **S4 (`src/openapi.cx` + `tests/m3_openapi_test.cx`)**:
+4. **S4 (`src/openapi.agni` + `tests/m3_openapi_test.agni`)**:
    - Annotations, `OpenApiSchema`, cycle-safe `SchemaRegistry` (`$ref`), validation/binding/auth extraction, `OpenApiDoc.to_json`, `/openapi.json`, `/docs`.
    - Tests: OpenAPI 3.1.0 validity, `@Length`/`@Range`/`@Positive`/`@OneOf`/`@Pattern` schema output, recursive struct `$ref` termination, `@FromServices`/`@FromPrincipal`/`@HideFromDocs` omission, `@AllowAnonymous` vs `@Authorize` security emission, deterministic output across runs.
-   - Done (`tests/m3_openapi.cx`): above + securitySchemes for bearer JWT / apiKey header / apiKey query (custom scheme) / basic / cookie session, typed response shapes (audit #24), `/openapi.json` + `/docs` anonymous under `require_auth_by_default`, lossless docs escaping + `</script>` injection + CSP hashes (audit #9), prebuilt spec bytes + ETag / 304 (audit #15). Same slice: S3 follow-ups — App-wide WS secure origin on TLS-only hosts, `AuthSchemeInfo.ambient` (§4.3). Review 1: router precedence is order-independent (static > `{param}` > `{*wildcard}` per segment, same-shape same-method -> `ConfigError(.ambiguous_route)`; M2 doc §1.2), so controller fixtures keep natural static siblings (`/items/hello`, `/items/secret` beside `/items/{id}`).
-5. **S5 (`src/controller.cx` + `src/host.cx` + `src/lib.cx` + `samples/todo_api/`)**:
+   - Done (`tests/m3_openapi.agni`): above + securitySchemes for bearer JWT / apiKey header / apiKey query (custom scheme) / basic / cookie session, typed response shapes (audit #24), `/openapi.json` + `/docs` anonymous under `require_auth_by_default`, lossless docs escaping + `</script>` injection + CSP hashes (audit #9), prebuilt spec bytes + ETag / 304 (audit #15). Same slice: S3 follow-ups — App-wide WS secure origin on TLS-only hosts, `AuthSchemeInfo.ambient` (§4.3). Review 1: router precedence is order-independent (static > `{param}` > `{*wildcard}` per segment, same-shape same-method -> `ConfigError(.ambiguous_route)`; M2 doc §1.2), so controller fixtures keep natural static siblings (`/items/hello`, `/items/secret` beside `/items/{id}`).
+5. **S5 (`src/controller.agni` + `src/host.agni` + `src/lib.agni` + `samples/todo_api/`)**:
    - Full `HostBuilder` wiring, `todo_api` M3 showcase, and `python packages/weft/tools/check.py` (compile check across targets + full `crux test` green).
 
 ### 7.3 Failure Modes & Edge-Case Checklist
@@ -973,11 +973,11 @@ pub fn HostBuilder.ws_with<F: Fn(&mut WsSession, &Context): void + Share + Trans
 
 | Slice | Code | Tests |
 |---|---|---|
-| S1 D11 auth | `src/auth.cx` (Principal, AuthError, JwtVerifier / JwtSigner, ApiKeyAuth, BasicAuth, CookieSessionManager + CSRF, AuthRegistry, AuthFilter, handler auth gate, D7 checks), `binding.cx` `@FromPrincipal`, `host.cx` `add_*_auth` | `tests/m3_auth.cx` |
-| S2 D12 ops | `src/ops.cx` (OpsMiddleware, PrometheusMetricStore, HealthRegistry single-flight + TTL), `src/proxy.cx` (trusted proxies), `host.cx` drain grace / logger | `tests/m3_ops.cx` |
-| S3 WebSocket | `src/ws.cx` (WsSession borrows, WsRouteConfig, origin policy, DI scope per session, 1001 close), `router.cx` WS meta | `tests/m3_ws.cx` |
-| S4 D10 OpenAPI | `src/openapi.cx`, `src/describe.cx` (typed response shapes), `router.cx` precedence | `tests/m3_openapi.cx`, `tests/route_precedence.cx` |
-| S5 showcase | `samples/todo_api` (below) | `samples/todo_api/tests/todo_api_test.cx` |
+| S1 D11 auth | `src/auth.agni` (Principal, AuthError, JwtVerifier / JwtSigner, ApiKeyAuth, BasicAuth, CookieSessionManager + CSRF, AuthRegistry, AuthFilter, handler auth gate, D7 checks), `binding.agni` `@FromPrincipal`, `host.agni` `add_*_auth` | `tests/m3_auth.agni` |
+| S2 D12 ops | `src/ops.agni` (OpsMiddleware, PrometheusMetricStore, HealthRegistry single-flight + TTL), `src/proxy.agni` (trusted proxies), `host.agni` drain grace / logger | `tests/m3_ops.agni` |
+| S3 WebSocket | `src/ws.agni` (WsSession borrows, WsRouteConfig, origin policy, DI scope per session, 1001 close), `router.agni` WS meta | `tests/m3_ws.agni` |
+| S4 D10 OpenAPI | `src/openapi.agni`, `src/describe.agni` (typed response shapes), `router.agni` precedence | `tests/m3_openapi.agni`, `tests/route_precedence.agni` |
+| S5 showcase | `samples/todo_api` (below) | `samples/todo_api/tests/todo_api_test.agni` |
 
 **S5 `samples/todo_api`** (kept minimal, not the full §7.1 plan): one `ApiKeyAuth` scheme, key principal holds role
 `writer`, `@auth::RequireRole { roles: "writer" }` on every write, reads anonymous (no auth tags,
@@ -1006,7 +1006,7 @@ could log in as writer) and the `/session` endpoint are gone.
 - **Route precedence** (S4 review): order-independent, most specific wins per segment, static > `{param}` >
   `{*wildcard}`; same-shape same-method routes -> `ConfigError(.ambiguous_route)`. Specificity is compared before
   method, so a more specific `GET` reached by the `HEAD` -> `GET` fallback beats a less specific explicit `HEAD`
-  route (M2 doc §1.2, `tests/route_precedence.cx`).
+  route (M2 doc §1.2, `tests/route_precedence.agni`).
 - **Ambient default true**: `AuthScheme.security_info`'s default (custom schemes) sets `ambient: true`, fail closed;
   custom header-token schemes override with `ambient: false` (§4.3).
 - **SRI required for CDN docs**: `.swagger_cdn` / `.scalar_cdn` without `with_cdn_integrity` pins fail the build unless
@@ -1015,7 +1015,7 @@ could log in as writer) and the `/session` endpoint are gone.
   empty are a D7 `ConfigError`; at runtime (hand-wired `App`) they fail closed 401 / 403 (§2.6).
 - **Handler auth gate + registry ⇒ filter** invariants (S1 fix rounds, §2.6) and **`AuthSchemeInfo.ambient`** are
   additions, not in the original plan.
-- **todo_api scope**: no JWT / cookie session / policy in the sample (covered by `tests/m3_*.cx`); pull feed (8.1).
+- **todo_api scope**: no JWT / cookie session / policy in the sample (covered by `tests/m3_*.agni`); pull feed (8.1).
 
 ### 8.3 Follow-ups
 

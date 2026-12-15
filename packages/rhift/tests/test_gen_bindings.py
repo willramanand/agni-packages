@@ -81,7 +81,7 @@ pub fn ID3D12Device.CreateCommandList(
 ): i32 { return 0; }
 """
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "d3d12.cx"
+            p = Path(td) / "d3d12.agni"
             p.write_text(bad_cx, encoding="utf-8")
             with self.assertRaises(SystemExit):
                 GB.check_d3d12_safety_invariants(p, REPO / "bindings" / "com-overlay.toml")
@@ -106,7 +106,7 @@ pub c struct D3D12_VERTEX_BUFFER_VIEW { BufferLocation: D3D12_GPU_VIRTUAL_ADDRES
 pub fn ID3D12GraphicsCommandList.IASetVertexBuffers(self: &ID3D12GraphicsCommandList, v: &D3D12_VERTEX_BUFFER_VIEW) {}
 """
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "d3d12.cx"
+            p = Path(td) / "d3d12.agni"
             p.write_text(bad_cx, encoding="utf-8")
             with self.assertRaises(SystemExit):
                 GB.check_d3d12_safety_invariants(p, REPO / "bindings" / "com-overlay.toml")

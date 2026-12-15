@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated compile-fail rejection test runner for `tests/reject/*.cx`.
+"""Automated compile-fail rejection test runner for `tests/reject/*.agni`.
 
 Verifies that every safety invariant enforced by Crux's type/linearity/borrow checker
 (E0208 unconsumed linear resources/command lists/frame images, E0202 aliased `&mut`
@@ -47,7 +47,7 @@ def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
         'version = "0.1.0"',
         f'root = "{toml_escape(str(rhift_root))}"',
         'source_root = "src"',
-        'entry = "src/lib.cx"',
+        'entry = "src/lib.agni"',
         'dependencies = { rhift_d3d12 = "rhift_d3d12", rhift_vulkan = "rhift_vulkan" }',
         "",
         "[[packages]]",
@@ -56,7 +56,7 @@ def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
         'version = "0.1.0"',
         f'root = "{toml_escape(str(vk_root))}"',
         'source_root = "src"',
-        'entry = "src/lib.cx"',
+        'entry = "src/lib.agni"',
         "",
         "[[packages]]",
         'id = "rhift_d3d12"',
@@ -64,7 +64,7 @@ def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
         'version = "0.1.0"',
         f'root = "{toml_escape(str(d3d_root))}"',
         'source_root = "src"',
-        'entry = "src/lib.cx"',
+        'entry = "src/lib.agni"',
         "",
     ])
 
@@ -80,10 +80,10 @@ def _run_fixture(repo_root: Path, cruxc: str, fx: Path) -> tuple[str, str, bool,
 
     with tempfile.TemporaryDirectory(prefix="rhift-reject-") as td:
         td_path = Path(td)
-        src_copy = td_path / "main.cx"
+        src_copy = td_path / "main.agni"
         src_copy.write_bytes(fx.read_bytes())
         plan_path = td_path / "source-plan.toml"
-        plan_path.write_text(build_plan(repo_root, td_path, "main.cx"), encoding="utf-8")
+        plan_path.write_text(build_plan(repo_root, td_path, "main.agni"), encoding="utf-8")
 
         proc = subprocess.run(
             [cruxc, "check", "--source-plan", str(plan_path), str(src_copy)],
@@ -112,7 +112,7 @@ def main() -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
     reject_dir = repo_root / "tests" / "reject"
-    fixtures = sorted(reject_dir.glob("*.cx"))
+    fixtures = sorted(reject_dir.glob("*.agni"))
     if not fixtures:
         print(f"[reject] no fixtures found in {reject_dir}", file=sys.stderr)
         return 2

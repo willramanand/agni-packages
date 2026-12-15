@@ -1,7 +1,7 @@
 # `weft` M2 Architecture — MVC Ergonomics (`D4`, `D5`, `D6`, `D8`, `D9`, `samples/todo_api`)
 
 > **Status**: Phase A Architecture & Design Specification (M2 — Revised for Review Parity)
-> **Scope**: `packages/weft` (`src/filter.cx`, `src/advice.cx`, `src/binding.cx`, `src/negotiate.cx`, `src/testkit.cx`, integration into `router.cx`, `controller.cx`, `host.cx`, `lib.cx`, and `samples/todo_api/`)
+> **Scope**: `packages/weft` (`src/filter.agni`, `src/advice.agni`, `src/binding.agni`, `src/negotiate.agni`, `src/testkit.agni`, integration into `router.agni`, `controller.agni`, `host.agni`, `lib.agni`, and `samples/todo_api/`)
 > **Prerequisites**: M0 Foundation (`router`, `controller`, `middleware`, `static_files`, `ws`, `h3`, `metrics`) + M1 App Model (`config`, `di`, `host`, D1/D2/D3/D7)
 
 ---
@@ -14,15 +14,15 @@ M2 completes the ergonomic MVC application stack on top of M1's `Config` / `DI` 
 
 | Module / File | Pillar | Responsibility | Status |
 |---|---|---|---|
-| `src/filter.cx` | **D4** | Route-aware & controller/action-aware filter pipeline (`ActionFilter`, `FilterContext`, `FilterNext`, `RouteMetadata`, deterministic ordering, short-circuiting, `@UseFilter` / `@UseFilters` / `@Tags`) | New |
-| `src/advice.cx` | **D5** | Typed `ErrorAdviceRegistry` keyed by `std::reflect::TypeId`, RFC 9457 `ProblemDetails`, `IntoActionResult`, dev/prod redaction, trace/request ID propagation, default framework error mappers | New |
-| `src/binding.cx` | **D6** | Unified multi-source extractor (`BindField`, `BindFromRequest`), `@FromRoute`, `@FromQuery`, `@FromHeader`, `@FromCookie`, `@FromForm`, `@FromBody`, `@FromServices`, `@FromMultipart`, `@Required`, `@Default*`, `@Pattern` (startup-cached `Regex`), `std::validate::Validate`, full multi-field error accumulation | New |
-| `src/negotiate.cx` | **D8** | Bounded RFC 9110 `Accept` quality-factor & specificity parser, `Content-Type` matching (`415`), `Negotiable` + `TypeMap` `CodecRegistry` (JSON, Problem+JSON, PlainText, HTML, custom), `Vary: Accept`, `406 Not Acceptable`, `Negotiated<T>` | New |
-| `src/testkit.cx` | **D9** | `TestServer` (`Host?` + `ServiceProvider` + split lifecycle hooks for zero-socket `in_memory` & ephemeral `127.0.0.1:0` `live_http`), `TestClient`, `TestRequestBuilder`, `TestResponse` assertions, DI/config overrides, RFC 6265 `CookieJar` | New |
-| `src/router.cx` | Integration | `RouteMetadata` capture, `ErrorAdviceRegistry` + `CodecRegistry` attachment on `App` / `RequestContext`, normalized `404`/`405` through `ErrorAdvice`, trace ID extraction/propagation | Modified |
-| `src/controller.cx` | Integration | `IntoActionResult` dispatch after M0 `IntoResponse`, `BindFromRequest` + legacy `Bindable`, `@UseFilter`/`@UseFilters`/`@Tags` discovery, D4 filter wrapping around Stage 3 + Stage 4, startup-cached `@Pattern` regex plans | Modified |
-| `src/host.cx` | Integration | `HostBuilder` ergonomic methods (`add_filter*`, `add_named_filter*`, `on_error*`, `add_codec*`, `with_problem_config`), split `Host.run_start_hooks` / `Host.run_listeners` / `Host.run_stop_hooks` for `TestServer` | Modified |
-| `src/lib.cx` | Facade | Public modules & re-exports (`filter`, `advice`, `binding`, `negotiate`, `testkit`, annotations, core types) | Modified |
+| `src/filter.agni` | **D4** | Route-aware & controller/action-aware filter pipeline (`ActionFilter`, `FilterContext`, `FilterNext`, `RouteMetadata`, deterministic ordering, short-circuiting, `@UseFilter` / `@UseFilters` / `@Tags`) | New |
+| `src/advice.agni` | **D5** | Typed `ErrorAdviceRegistry` keyed by `std::reflect::TypeId`, RFC 9457 `ProblemDetails`, `IntoActionResult`, dev/prod redaction, trace/request ID propagation, default framework error mappers | New |
+| `src/binding.agni` | **D6** | Unified multi-source extractor (`BindField`, `BindFromRequest`), `@FromRoute`, `@FromQuery`, `@FromHeader`, `@FromCookie`, `@FromForm`, `@FromBody`, `@FromServices`, `@FromMultipart`, `@Required`, `@Default*`, `@Pattern` (startup-cached `Regex`), `std::validate::Validate`, full multi-field error accumulation | New |
+| `src/negotiate.agni` | **D8** | Bounded RFC 9110 `Accept` quality-factor & specificity parser, `Content-Type` matching (`415`), `Negotiable` + `TypeMap` `CodecRegistry` (JSON, Problem+JSON, PlainText, HTML, custom), `Vary: Accept`, `406 Not Acceptable`, `Negotiated<T>` | New |
+| `src/testkit.agni` | **D9** | `TestServer` (`Host?` + `ServiceProvider` + split lifecycle hooks for zero-socket `in_memory` & ephemeral `127.0.0.1:0` `live_http`), `TestClient`, `TestRequestBuilder`, `TestResponse` assertions, DI/config overrides, RFC 6265 `CookieJar` | New |
+| `src/router.agni` | Integration | `RouteMetadata` capture, `ErrorAdviceRegistry` + `CodecRegistry` attachment on `App` / `RequestContext`, normalized `404`/`405` through `ErrorAdvice`, trace ID extraction/propagation | Modified |
+| `src/controller.agni` | Integration | `IntoActionResult` dispatch after M0 `IntoResponse`, `BindFromRequest` + legacy `Bindable`, `@UseFilter`/`@UseFilters`/`@Tags` discovery, D4 filter wrapping around Stage 3 + Stage 4, startup-cached `@Pattern` regex plans | Modified |
+| `src/host.agni` | Integration | `HostBuilder` ergonomic methods (`add_filter*`, `add_named_filter*`, `on_error*`, `add_codec*`, `with_problem_config`), split `Host.run_start_hooks` / `Host.run_listeners` / `Host.run_stop_hooks` for `TestServer` | Modified |
+| `src/lib.agni` | Facade | Public modules & re-exports (`filter`, `advice`, `binding`, `negotiate`, `testkit`, annotations, core types) | Modified |
 | `samples/todo_api/` | Sample | Multi-file production-style sample exercising D1–D9 end-to-end + `TestKit` suite | New |
 
 ### 1.2 End-to-End Request Pipeline Order
@@ -75,7 +75,7 @@ Request arrives
 [Stage 5] After-Hooks (RouteMeta.after_hooks, then App.after_hooks)
 ```
 
-**Stage 0 route precedence** (M3 S4 review S7, `router.cx`): among routes matching the path and method, the most specific wins, independent of registration order. Templates compare segment by segment, left to right, static > `{param}` > `{*wildcard}`; the first differing segment decides (`/items/hello` beats `/items/{id}` in either order; for `/a/b`, `/a/{*rest}` beats `/{x}/b`). If every shared segment ties, a route without a catch-all beats one with it (`/files` over `/files/{*rest}` for `/files`). Same shape across methods: an exact method match beats the `HEAD` -> `GET` fallback. Specificity is compared before method, so for `HEAD /h/static` a more specific `GET /h/static` (via the fallback) beats an explicit `HEAD /h/{y}`. Two same-method routes of one shape (equal length, same segment kinds, equal static text; parameter names ignored, e.g. `/items/{id}` + `/items/{name}`) -> `ConfigError(.ambiguous_route)` from `route_with_meta`, or deferred to `validate_routes()` for shorthand registration; an identical pattern stays `.invalid_route` ("duplicate route registration"). `405 Allow` is unchanged. Tests: `tests/route_precedence.cx`.
+**Stage 0 route precedence** (M3 S4 review S7, `router.agni`): among routes matching the path and method, the most specific wins, independent of registration order. Templates compare segment by segment, left to right, static > `{param}` > `{*wildcard}`; the first differing segment decides (`/items/hello` beats `/items/{id}` in either order; for `/a/b`, `/a/{*rest}` beats `/{x}/b`). If every shared segment ties, a route without a catch-all beats one with it (`/files` over `/files/{*rest}` for `/files`). Same shape across methods: an exact method match beats the `HEAD` -> `GET` fallback. Specificity is compared before method, so for `HEAD /h/static` a more specific `GET /h/static` (via the fallback) beats an explicit `HEAD /h/{y}`. Two same-method routes of one shape (equal length, same segment kinds, equal static text; parameter names ignored, e.g. `/items/{id}` + `/items/{name}`) -> `ConfigError(.ambiguous_route)` from `route_with_meta`, or deferred to `validate_routes()` for shorthand registration; an identical pattern stays `.invalid_route` ("duplicate route registration"). `405 Allow` is unchanged. Tests: `tests/route_precedence.agni`.
 
 > **Invariant**: `PreAuth` policies (Stage 1c) and `FilterPhase.authorization` (Stage 2) ALWAYS run before body read/binding. `FilterPhase.resource` truly wraps Stage 3 (Binding + Validation) AND Stage 4 (Action Filters + Handler), so outer resource filters observe and can transform `400`/`415`/`422`/`500` responses produced during binding or action execution.
 
@@ -89,9 +89,9 @@ Request arrives
 - **Stage 1 Policies (`RouteMeta.add_policy`)** are pre-auth allow/deny gates without around-execution or response mutation hooks.
 - **D4 Filters (`ActionFilter`)** execute **only after route match**, carry `RouteMetadata`, support **Before / Around / After** interception and clean **short-circuiting**, resolve DI services safely via owned `AtomicShared<F>` handles, and attach at **Global**, **Group**, **Controller**, or **Action** scope.
 
-### 2.2 Core Types & Interfaces (`src/filter.cx`, Pure Clynx Syntax)
+### 2.2 Core Types & Interfaces (`src/filter.agni`, Pure Agni Syntax)
 
-```clynx
+```agni
 module filter;
 
 /// Scope tier determining filter precedence when multiple scopes attach filters.
@@ -125,7 +125,7 @@ pub fn RouteMetadata.has_tag(self: &Self, key: StringView): bool;
 
 **Execution Context & Onion Continuation (`ref struct` borrowing `RequestContext`)**:
 
-```clynx
+```agni
 /// Ephemeral filter invocation state borrowing the active `RequestContext`.
 pub ref struct FilterContext {
     pub http: &mut RequestContext;
@@ -150,7 +150,7 @@ pub fn FilterNext.run(self: &mut Self, fctx: &mut FilterContext): Response;
 
 **Filter Interface (`ActionFilter`)**:
 
-```clynx
+```agni
 /// Action/resource/authorization filter interface. Default methods pass through so
 /// implementations only override the hook(s) they require.
 pub interface ActionFilter {
@@ -187,11 +187,11 @@ pub interface ActionFilter {
 
 > **Borrow Safety Fix**: A scoped filter CANNOT use `ctx.resolve_service<F>()` (which borrows `&RequestContext` immutably and would conflict with `&mut FilterContext` passed into `F.around(&mut fctx, next)`!). Instead, scoped filter wrappers call **`ctx.http.shared_service<F>()`**, obtaining an owned `AtomicShared<F>` that immediately releases the immutable borrow on `RequestContext`. Calling `shared.get().around(fctx, next)` then compiles cleanly with zero borrow conflict!
 
-> **Clynx Compiler Constraint**: `meta::Method.annotation<A>()` returns at most one `A?` per annotation type, and annotation fields cannot hold closures or `Type` objects.
+> **Agni Compiler Constraint**: `meta::Method.annotation<A>()` returns at most one `A?` per annotation type, and annotation fields cannot hold closures or `Type` objects.
 
 **Built-in Annotations (`weft::filter`, re-exported from `weft`)**:
 
-```clynx
+```agni
 /// Attaches one named filter with optional argument and explicit order override.
 @meta::annotation("struct", "fn")
 pub ref struct UseFilter {
@@ -240,7 +240,7 @@ When filter `B` returns `Response` from `before`: `B` sets `fctx.http.cancelled 
 
 ### 3.1 RFC 9457 `ProblemDetails` Model
 
-```clynx
+```agni
 module advice;
 
 pub struct ProblemFieldError {
@@ -276,7 +276,7 @@ pub struct ProblemDetails impl IntoResponse, IntoActionResult {
 ```
 
 **Builder API**:
-```clynx
+```agni
 pub fn ProblemDetails.new(status: u16, title: StringView): Self;
 pub fn ProblemDetails.of(status: u16, type_uri: StringView, title: StringView, detail: StringView): Self;
 pub fn ProblemDetails.with_detail(self: Self, detail: StringView): Self;
@@ -298,7 +298,7 @@ pub fn ProblemDetails.into_response(self: Self): Response;
 
 ### 3.2 Redaction & Environment Policy (`ProblemConfig`)
 
-```clynx
+```agni
 pub struct ProblemConfig impl unsafe Share, unsafe Transfer {
     pub expose_internal_details: bool; // false in production (default), true in dev/test
     pub include_trace_id: bool;        // true by default
@@ -313,7 +313,7 @@ pub struct ProblemConfig impl unsafe Share, unsafe Transfer {
 
 ### 3.3 `ErrorAdviceRegistry` (Typed Error Dispatch via `std::reflect::TypeMap`)
 
-```clynx
+```agni
 pub type AdviceHandlerFn = own Fn(const u8*, &RequestContext): ProblemDetails;
 pub type AdviceResponseFn = own Fn(const u8*, &RequestContext): Response;
 pub type AdviceFallbackFn = own Fn(TypeId, StringView, &RequestContext): ProblemDetails;
@@ -326,7 +326,7 @@ pub struct ErrorAdviceRegistry impl unsafe Share, unsafe Transfer {
 ```
 
 **Registration & Dispatch APIs**:
-```clynx
+```agni
 pub fn ErrorAdviceRegistry.new(cfg: ProblemConfig): Self;
 pub fn ErrorAdviceRegistry.with_defaults(cfg: ProblemConfig): Self;
 
@@ -352,21 +352,21 @@ pub fn ErrorAdviceRegistry.dispatch<E>(self: &Self, err: &E, ctx: &RequestContex
 
 ### 3.4 Action Result Dispatch & Coherence with M0 `IntoHttpError`
 
-In `controller.cx`, define `IntoActionResult`:
-```clynx
+In `controller.agni`, define `IntoActionResult`:
+```agni
 pub interface IntoActionResult {
     fn into_action_result(self: Self, ctx: &mut RequestContext): Response;
 }
 ```
 Implemented by concrete response types (`Response`, `NoContent`, `Json<T>`, `Created<T>`, `String`, `StringView`, `ProblemDetails`, `Negotiated<T>`) plus **one** generic impl:
-```clynx
+```agni
 Result<T: IntoActionResult, E> impl IntoActionResult;
 ```
 Inside `Result<T: IntoActionResult, E>.into_action_result(self: Self, ctx: &mut RequestContext): Response`:
 - `ok(v)` => `(move v).into_action_result(ctx)`
 - `err(e)` => `ctx.advise_error<E>(&e)` (queries `ErrorAdviceRegistry` by `reflect::type_id<E>()`, applies `ProblemConfig` normalization + `traceId` + `instance` + redaction, returns RFC 9457 `Response`).
 
-**Dispatch in `controller.cx` (`m.match_fn2`)**:
+**Dispatch in `controller.agni` (`m.match_fn2`)**:
 1. M0 `ctrl::register` / `ctrl::register_scoped` match `const for <R: IntoResponse>` — preserving 100% of M0/M1 `Result<T, E: IntoHttpError>` and custom `IntoResponse` structs while still running D4 filters and `finalize_error_trace` (`trace_header` stamping).
 2. `ctrl::register_v2`, `ctrl::register_v2_scoped`, and `HostBuilder.add_controller` (`register_unified*`) match `const for <R: IntoActionResult>` (because Crux `match_fn2` enforces loop-type bounds at compile time across all methods of `C`): built-in `HttpProblem` is pre-registered in `ErrorAdviceRegistry.with_defaults()`, domain errors route through `ErrorAdviceRegistry`, and `Negotiated<T>` resolves via `CodecRegistry`.
 3. Additionally, any plain handler or filter can call `ctx.advise_error<E>(&err): Response`.
@@ -391,9 +391,9 @@ Inside `Result<T: IntoActionResult, E>.into_action_result(self: Self, ctx: &mut 
 3. Support `@FromRoute`, `@FromQuery`, `@FromHeader`, `@FromCookie`, `@FromForm`, `@FromBody`, `@FromServices`, `@FromMultipart` + `@Required`, `@Default*`, `@Pattern` + `std::validate::*` + `std::validate::Validate`.
 4. Reject `>1` body-consuming field (`@FromBody` / `@FromForm` / `@FromMultipart`) on a single request struct at startup (`validate_input_bindings` / D7), handle zero-field structs cleanly, and cache compiled `@Pattern` `Regex` instances at route mount time.
 
-### 4.2 Annotations & Core Interfaces (`src/binding.cx`)
+### 4.2 Annotations & Core Interfaces (`src/binding.agni`)
 
-```clynx
+```agni
 module binding;
 
 @meta::annotation("field") pub ref struct FromRoute { pub name: StringView; }
@@ -420,7 +420,7 @@ pub ref struct Pattern {
 
 **`BindField` & `BindFromRequest` Interfaces**:
 
-```clynx
+```agni
 /// Field-level binder implemented for scalars, Option<T>, ArrayList<T>, AtomicShared<T>,
 /// MultipartForm, and JSON body DTOs (`Decode` via `JsonBody<T>` or `bind_body_field`).
 pub interface BindField {
@@ -478,7 +478,7 @@ In `validate_input_bindings<T>()` (invoked during `App.validate_routes()` for ev
 - **Bounded Multipart (`MultipartPolicy`, `MultipartForm`, `with_multipart`)**:
   > **Lifetime Safety Fix**: `BodyStream` borrows `&mut RequestContext`, so `MultipartReader<BodyStream>` cannot be returned from a helper that owns `BodyStream` by value. Instead, provide BOTH:
   > 1. **Callback-scoped streaming helper (`with_multipart`)**:
-  ```clynx
+  ```agni
   pub fn with_multipart<R, F: Fn(&mut MultipartReader<BodyStream>): Result<R, BindingError>>(
       ctx: &mut RequestContext,
       policy: &MultipartPolicy,
@@ -507,7 +507,7 @@ In `validate_input_bindings<T>()` (invoked during `App.validate_routes()` for ev
 1. **Field Extraction Errors** (`missing`, `parse_single` failure, `required`) append `BindingIssue { field, code, message }` and continue scanning all remaining fields.
 2. **`std::validate::validate_fields<T>(&bound)`** runs all `@Length`, `@TrimmedLength`, `@NonBlank`, `@OneOf`, `@Email`, `@Positive`, `@Range`, `@FloatRange` rules.
 3. **Cached `@Pattern` + `@Required`** rules run against all fields using the pre-compiled `Regex` cache.
-4. **`std::validate::Validate`**: In `controller.cx`, `match_fn2` checks `<Input: BindFromRequest + Validate>` before `<Input: BindFromRequest>`, and `<B: Decode + Validate>` before `<B: Decode>` (mirroring `std::validate::validate<T>()`), invoking `validate_struct(&mut errs)` when implemented! (Also preserved for M0 `Bindable` + `Decode + Validate`!)
+4. **`std::validate::Validate`**: In `controller.agni`, `match_fn2` checks `<Input: BindFromRequest + Validate>` before `<Input: BindFromRequest>`, and `<B: Decode + Validate>` before `<B: Decode>` (mirroring `std::validate::validate<T>()`), invoking `validate_struct(&mut errs)` when implemented! (Also preserved for M0 `Bindable` + `Decode + Validate`!)
 5. All issues aggregate into `BindingError` / `ValidationErrors` and are formatted by **D5 ErrorAdvice** (`422` RFC 9457 `ProblemDetails` with field map).
 
 ---
@@ -516,7 +516,7 @@ In `validate_input_bindings<T>()` (invoked during `App.validate_routes()` for ev
 
 ### 5.1 Bounded RFC 9110 `Accept` & `Content-Type` Parsing
 
-```clynx
+```agni
 module negotiate;
 
 pub const MAX_ACCEPT_BYTES: usize = 2048;
@@ -556,7 +556,7 @@ pub fn parse_media_type(header: StringView): MediaType fails NegotiationError;
 
 ### 5.2 `Negotiable` & `CodecRegistry` (`TypeMap` + Built-in Formatters)
 
-```clynx
+```agni
 /// Domain/view payload capable of multi-format rendering beyond `json::Encode`.
 /// Default methods cover `application/json` (when using `NegotiatedJson`) and structured text/HTML fallbacks.
 pub interface Negotiable {
@@ -602,7 +602,7 @@ pub struct CodecRegistry impl unsafe Share, unsafe Transfer {
 
 ### 6.1 Lifecycle Ownership & Dual-Mode `TestServer`
 
-> **Ownership & Lifecycle Fix**: In `host.cx`, `HostBuilder.build()` creates a single `Host` owning listeners and `ServiceProvider`. To support both `in_memory` and `live_http` without borrow conflicts or moving a live `Host` out from under hooks, `host.cx` splits lifecycle execution cleanly:
+> **Ownership & Lifecycle Fix**: In `host.agni`, `HostBuilder.build()` creates a single `Host` owning listeners and `ServiceProvider`. To support both `in_memory` and `live_http` without borrow conflicts or moving a live `Host` out from under hooks, `host.agni` splits lifecycle execution cleanly:
 > - `Host.run_start_hooks(self: &mut Self, ctx: &Context) fails ConfigError` (runs forward hooks with rollback on failure)
 > - `Host.run_stop_hooks(self: &mut Self)` (runs reverse stop hooks under `self.drain` timeout; idempotent once per start)
 > - `Host.run_listeners_only(self: &mut Self, ctx: &Context) fails ConfigError` (serves listeners without hooks, or `Host.run` composes all 3!)
@@ -611,7 +611,7 @@ pub struct CodecRegistry impl unsafe Share, unsafe Transfer {
 > - **`in_memory` mode**: keeps `host` directly in `self.host`, runs `run_start_hooks` on `start()`, dispatches directly via `self.app_shared.get().dispatch(req)`, runs `run_stop_hooks` on `shutdown()`/`drop`.
 > - **`live_http` mode**: binds `127.0.0.1:0` synchronously inside `HostBuilder.build()`, records `base_url = "http://127.0.0.1:<port>"`, clones `sp` & `app_shared`, calls `run_start_hooks` on the test thread, moves `Host` into the `weft-test-server` thread to run `run_listeners_only(&child_ctx)`, and on `shutdown()`/`drop` cancels `cancel_src`, joins the thread, receives `Host` back (or triggers `run_stop_hooks` on teardown)! Zero dangling borrows, zero socket races, deterministic cleanup!
 
-```clynx
+```agni
 module testkit;
 
 pub enum TestServerMode impl ops::Eq {
@@ -639,7 +639,7 @@ pub struct TestServer {
 ```
 
 **Builder & Override API**:
-```clynx
+```agni
 pub fn TestServer.new(): TestHostBuilder;
 pub fn TestServer.from_host_builder(hb: HostBuilder): TestHostBuilder;
 pub fn TestServer.configure<F: Fn(&mut HostBuilder): void>(f: F): TestHostBuilder;
@@ -672,7 +672,7 @@ pub fn TestServer.shutdown(self: &mut Self);
    - Sorts matching cookies longest `path` first (RFC 6265 §5.4) and merges with any per-request `.cookie(k, v)` overrides into `Cookie: k1=v1; k2=v2`.
 
 **`TestClient` & `TestRequestBuilder` API**:
-```clynx
+```agni
 pub ref struct TestClient {
     server: &TestServer;
     http_client: client::Client?;
@@ -705,8 +705,8 @@ pub fn TestRequestBuilder.multipart_bytes(self: Self, boundary: StringView, raw_
 pub fn TestRequestBuilder.send(self: Self): TestResponse;
 ```
 
-**`TestResponse` Assertions** (pure Clynx signatures — no Rust `::<>` syntax):
-```clynx
+**`TestResponse` Assertions** (pure Agni signatures — no Rust `::<>` syntax):
+```agni
 pub struct TestResponse {
     pub status: u16;
     pub headers: Headers;
@@ -737,28 +737,28 @@ pub fn TestResponse.assert_validation_error(self: &Self, field: StringView): &Se
 
 ```
 packages/weft/samples/todo_api/
-├── clynx.toml                 # path dependency on weft = "../.."
+├── agni.toml                 # path dependency on weft = "../.."
 ├── config.toml                # non-secret defaults
 ├── src/
-│   ├── main.cx                # calls configure_host, builds & runs until OS signal
-│   ├── app.cx                 # shared configure_host(&mut HostBuilder)
-│   ├── config.cx              # @weft::Section TodoSettings (with @Secret api_key)
-│   ├── domain.cx              # Todo, TodoListView (impl Negotiable), TodoError enum
-│   ├── repo.cx                # Clock + TodoRepoState (thread-safe Mutex singleton)
-│   ├── service.cx             # Scoped TodoService (impl InjectField, @Inject repo/clock/options)
-│   ├── filters.cx             # RequestIdFilter, AuthFilter, scoped AuditFilter
-│   ├── advice.cx              # Domain TodoError -> RFC 9457 ProblemDetails handlers
-│   └── controller.cx          # @weft::Controller("/api/v1/todos") CRUD, negotiated list, multipart upload
+│   ├── main.agni                # calls configure_host, builds & runs until OS signal
+│   ├── app.agni                 # shared configure_host(&mut HostBuilder)
+│   ├── config.agni              # @weft::Section TodoSettings (with @Secret api_key)
+│   ├── domain.agni              # Todo, TodoListView (impl Negotiable), TodoError enum
+│   ├── repo.agni                # Clock + TodoRepoState (thread-safe Mutex singleton)
+│   ├── service.agni             # Scoped TodoService (impl InjectField, @Inject repo/clock/options)
+│   ├── filters.agni             # RequestIdFilter, AuthFilter, scoped AuditFilter
+│   ├── advice.agni              # Domain TodoError -> RFC 9457 ProblemDetails handlers
+│   └── controller.agni          # @weft::Controller("/api/v1/todos") CRUD, negotiated list, multipart upload
 └── tests/
-    └── todo_api_test.cx       # TestKit suite: CRUD, validation 422, 404/409 ProblemDetails,
+    └── todo_api_test.agni       # TestKit suite: CRUD, validation 422, 404/409 ProblemDetails,
                                # auth filter 401/403, Accept JSON vs text/plain, CookieJar, multipart,
                                # DI Clock mock, and live_http loopback test
 ```
 
-### 7.2 Sample Composition Sketch (`app.cx`, `controller.cx`, `todo_api_test.cx`)
+### 7.2 Sample Composition Sketch (`app.agni`, `controller.agni`, `todo_api_test.agni`)
 
-```clynx
-// samples/todo_api/src/app.cx
+```agni
+// samples/todo_api/src/app.agni
 pub fn configure_host(hb: &mut HostBuilder) {
     discard hb.add_toml_file("config.toml", false)
       .add_env("TODO_")
@@ -782,8 +782,8 @@ pub fn configure_host(hb: &mut HostBuilder) {
 }
 ```
 
-```clynx
-// samples/todo_api/src/controller.cx
+```agni
+// samples/todo_api/src/controller.agni
 @weft::Controller { prefix: "/api/v1/todos" }
 @weft::UseFilters { specs: "auth,audit@10" }
 pub struct TodoController {
@@ -839,8 +839,8 @@ pub fn TodoController.create(
 }
 ```
 
-```clynx
-// samples/todo_api/tests/todo_api_test.cx
+```agni
+// samples/todo_api/tests/todo_api_test.agni
 test "todo_api CRUD, validation, negotiation, filter auth, and DI override" {
     var srv = match TestServer.configure(configure_host)
         .override_toml("[todo]\npage_limit = 50\n")
@@ -886,20 +886,20 @@ test "todo_api CRUD, validation, negotiation, filter auth, and DI override" {
 
 ---
 
-## 8. Implementation Slices & Clynx Verification Matrix
+## 8. Implementation Slices & Agni Verification Matrix
 
 ### 8.1 Build Order
 
-1. **S1 (`src/advice.cx`)**: `ProblemDetails`, `ProblemConfig`, `ErrorAdviceRegistry` (`TypeMap` keyed by `TypeId`), default mappers, `IntoActionResult` base.
-2. **S2 (`src/filter.cx`)**: `RouteMetadata`, `FilterScope`/`FilterPhase`, `FilterContext`/`FilterNext`, `ActionFilter`, `@UseFilter`/`@UseFilters`/`@Tags`, deterministic sorter & nested `FilterNext` executor.
-3. **S3 (`src/binding.cx`)**: `BindField`, `BindFromRequest` (`memory::Uninit` + `FieldMask` rollback), all `@From*`/`@Default*`/`@Required`/`@Pattern`, startup `CompiledBindingPlan`, form & bounded `with_multipart` / `MultipartForm`.
-4. **S4 (`src/negotiate.cx`)**: Bounded `parse_accept` / `parse_media_type`, `Negotiable`, `Negotiated<T>`, `CodecRegistry` (`TypeMap`), `406`/`415`, `Vary: Accept` merge.
-5. **S5 (`router.cx` + `controller.cx` + `host.cx` + `lib.cx`)**: Wire D4/D5/D6/D8 cleanly into `App`, `RequestContext`, `Next.run`, `ControllerGroup`, `HostBuilder`, split `Host` lifecycle hooks for D9.
-6. **S6 (`src/testkit.cx` + `samples/todo_api/` + `tests/m2_*.cx` + `tools/check.py`)**: `TestServer` (`in_memory` + `live_http`), `TestClient`, RFC 6265 `CookieJar`, `TestResponse`, full sample app + tests, CI check gate.
+1. **S1 (`src/advice.agni`)**: `ProblemDetails`, `ProblemConfig`, `ErrorAdviceRegistry` (`TypeMap` keyed by `TypeId`), default mappers, `IntoActionResult` base.
+2. **S2 (`src/filter.agni`)**: `RouteMetadata`, `FilterScope`/`FilterPhase`, `FilterContext`/`FilterNext`, `ActionFilter`, `@UseFilter`/`@UseFilters`/`@Tags`, deterministic sorter & nested `FilterNext` executor.
+3. **S3 (`src/binding.agni`)**: `BindField`, `BindFromRequest` (`memory::Uninit` + `FieldMask` rollback), all `@From*`/`@Default*`/`@Required`/`@Pattern`, startup `CompiledBindingPlan`, form & bounded `with_multipart` / `MultipartForm`.
+4. **S4 (`src/negotiate.agni`)**: Bounded `parse_accept` / `parse_media_type`, `Negotiable`, `Negotiated<T>`, `CodecRegistry` (`TypeMap`), `406`/`415`, `Vary: Accept` merge.
+5. **S5 (`router.agni` + `controller.agni` + `host.agni` + `lib.agni`)**: Wire D4/D5/D6/D8 cleanly into `App`, `RequestContext`, `Next.run`, `ControllerGroup`, `HostBuilder`, split `Host` lifecycle hooks for D9.
+6. **S6 (`src/testkit.agni` + `samples/todo_api/` + `tests/m2_*.agni` + `tools/check.py`)**: `TestServer` (`in_memory` + `live_http`), `TestClient`, RFC 6265 `CookieJar`, `TestResponse`, full sample app + tests, CI check gate.
 
-### 8.2 Clynx Language & Stdlib Compatibility Audit
+### 8.2 Agni Language & Stdlib Compatibility Audit
 
-| Design Element | Verified Clynx / Stdlib Backing | Constraint / Invariant Checked |
+| Design Element | Verified Agni / Stdlib Backing | Constraint / Invariant Checked |
 |---|---|---|
 | Typed `ErrorAdviceRegistry` | `std::reflect::{TypeId, type_id<T>(), TypeMap<V>}` | Pointer cast gated strictly by `TypeId` lookup; `const u8*` pointer parameter (`&err` view) |
 | Action return dispatch (`fails TodoError`) | `const for <R: IntoResponse>` then fallback `const for <R: IntoActionResult>` | Zero overlapping impls; preserves 100% M0/M1 `IntoHttpError` |

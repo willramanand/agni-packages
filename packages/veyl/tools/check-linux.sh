@@ -18,27 +18,27 @@ printf '[check-linux] crux: %s\n' "$("$crux_bin" --version 2>/dev/null || echo 0
 printf '[check-linux] cruxc: %s\n' "$("$cruxc_bin" --version 2>/dev/null || echo 0.4.1-prototype)"
 
 printf '[check-linux] crux check --offline --locked\n'
-"$crux_bin" check --offline --locked --manifest-path "$repo_root/clynx.toml"
+"$crux_bin" check --offline --locked --manifest-path "$repo_root/agni.toml"
 
 printf '[check-linux] crux test --offline --locked (includes rhift::Vulkan + xvfb XCB + Wayland DesktopHost)\n'
 if [[ -n "${WAYLAND_DISPLAY:-}" && -S "/mnt/wslg/runtime-dir/${WAYLAND_DISPLAY}" ]]; then
-  XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/clynx.toml"
+  XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/agni.toml"
 else
-  xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/clynx.toml"
+  xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/agni.toml"
 fi
 
 work_dir="$(mktemp -d /tmp/veyl_linux_check.XXXXXX)"
 trap 'rm -rf "$work_dir"' EXIT
 
 printf '[check-linux] building & running P6.1 + P6.2 suite (Debug)\n'
-"$cruxc_bin" build "$repo_root/tools/veyl-linux-tests/main.cx" \
+"$cruxc_bin" build "$repo_root/tools/veyl-linux-tests/main.agni" \
   --module-root "$repo_root/src" \
   --cache-root "$work_dir/cache-dbg" \
   -o "$work_dir/veyl_linux_dbg"
 xvfb-run -a dbus-run-session -- "$work_dir/veyl_linux_dbg"
 
 printf '[check-linux] building & running P6.1 + P6.2 suite (Release)\n'
-"$cruxc_bin" build "$repo_root/tools/veyl-linux-tests/main.cx" \
+"$cruxc_bin" build "$repo_root/tools/veyl-linux-tests/main.agni" \
   --module-root "$repo_root/src" \
   --cache-root "$work_dir/cache-rel" \
   --release \
@@ -53,7 +53,7 @@ if [[ -n "${WAYLAND_DISPLAY:-}" && -S "/mnt/wslg/runtime-dir/${WAYLAND_DISPLAY}"
 fi
 
 printf '[check-linux] building & running live cross-process D-Bus AT-SPI2 Lumen probe\n'
-"$cruxc_bin" build "$repo_root/tools/veyl-atspi-probe/main.cx" \
+"$cruxc_bin" build "$repo_root/tools/veyl-atspi-probe/main.agni" \
   --module-root "$repo_root/src" \
   --cache-root "$work_dir/cache-probe" \
   -o "$work_dir/veyl_atspi_probe"

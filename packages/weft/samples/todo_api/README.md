@@ -16,13 +16,13 @@ WebSocket change feed (M3).
 
 `auth.api_key` (min 16 chars, no built-in default: missing -> the host refuses to build). Layers:
 `config.toml` < env `TODO_AUTH__API_KEY`. The value in `config.toml` is a **demo key, not a secret**;
-it only serves the loopback listener in `src/main.cx`. Set a random key through the env var for
+it only serves the loopback listener in `src/main.agni`. Set a random key through the env var for
 anything else. Send it as `X-API-Key: <key>` or `Authorization: ApiKey <key>`.
 
 ## Run
 
 ```sh
-clynx run                     # from this directory; listens on 127.0.0.1:8080
+agni run                     # from this directory; listens on 127.0.0.1:8080
 curl -i localhost:8080/api/v1/todos
 curl -i -X POST localhost:8080/api/v1/todos -H 'Content-Type: application/json' \
      -d '{"title":"Milk","priority":"low","slug":null}'                       # 401
@@ -39,4 +39,4 @@ Open <http://localhost:8080/docs> for the explorer. WebSocket handshakes from an
 
 ## Test
 
-`clynx test` (in-memory + live HTTP; no fixed ports).
+`agni test` (in-memory + live HTTP; no fixed ports).

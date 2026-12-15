@@ -1,0 +1,2233 @@
+/// D12 Observability, Metrics & Health Checks (`weft::ops`):
+/// - `OpsConfig`, `OpsMetrics`, `span_context(ctx)`, `ops_middleware` (W3C `traceparent`, `X-Request-Id`,
+///   `std::diag::trace::Tracer`, `std::diag::metric::Meter`, structured `std::log::JsonLogger` with secret redaction)
+/// - `PrometheusMetricStore` (`MetricListener`, bounded `max_metric_series` cardinality cap, deterministic exposition)
+/// - `HealthStatus`, `HealthKind`, `HealthCheck`, `HealthRegistry`, `mount_health_endpoints`, `mount_metrics_endpoint`.
+module ops;
+
+import auth;
+import di::InjectField;
+import loom::HealthRegistry as LoomHealthRegistry;
+import loom::HealthStatus as LoomHealthStatus;
+import loom::LoomError;
+import router::App;
+import router::ConfigError;
+import router::Next;
+import router::RequestContext;
+import router::RouteMeta;
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::collection::Map;
+import std::context::CancelSource;
+import std::context::Context;
+import std::context::Reason as ContextReason;
+import std::encoding::hex;
+import std::diag::listener;
+import std::diag::metric;
+import std::diag::trace;
+import std::diag::value::Tag;
+import std::diag::value::Value as DiagValue;
+import std::fmt;
+import std::hint;
+import std::http::message::Response;
+import std::http::message::ResponseBody;
+import std::http::types::Headers;
+import std::http::types::Method;
+import std::http::types::QueryParam;
+import std::http::types::Status;
+import std::http::types::is_valid_header_value;
+import std::io::buffered::ByteWriter;
+import std::io::error::IoError;
+import std::json::Error as JsonError;
+import std::json::writer::Format;
+import std::json::writer::Writer;
+import std::log::json_logger as jlog;
+import std::math;
+import std::ops;
+import std::ops::Eq;
+import std::ops::Ordering;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+import std::string::float as sfloat;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::sync::RwLock;
+import std::test;
+import std::thread;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+fn push_u64_dec(dst: &mut String, value: u64) {
+    var digits: u8[24] = [0; 24];
+    let start = u64_digits(value, &mut digits);
+    dst.push_utf8_lossy((&digits)[start..24]);
+}
+
+fn format_f64_compact_buf(value: f64, buf: &mut u8[48]): StringView from buf {
+    if (value != value) {
+        return "NaN";
+    }
+    if (value > 1.7976931348623157e308) {
+        return "+Inf";
+    }
+    if (value < -1.7976931348623157e308) {
+        return "-Inf";
+    }
+    var n = sfloat::format_f64(value, (&mut *buf)[0..48]);
+    // Integral values render like Go's FormatFloat('g') / client_golang ("10", not "10.0"), so
+    // `le` labels match what other Prometheus exporters emit for the same bounds.
+    if (n > 2 && (*buf)[n - 2] == 0x2E && (*buf)[n - 1] == 0x30) {
+        n -= 2;
+    }
+    unsafe {
+        return StringView.from_utf8_unchecked((&*buf)[0..n]);
+    }
+}
+
+fn format_f64_compact(value: f64): String {
+    var buf: u8[48] = [0; 48];
+    return String.from(format_f64_compact_buf(value, &mut buf));
+}
+
+/// D12 observability, metrics, access logging, and health endpoint configuration.
+///
+/// SAFETY: All fields are owned scalar configuration values (`String`, `ArrayList<String>`, enums, primitives).
+pub struct OpsConfig impl InjectField, unsafe Share, unsafe Transfer {
+    /// Logical service name emitted on traces/meters.
+    pub service_name: String;
+    /// Logical service version emitted on traces/meters.
+    pub service_version: String;
+    /// Enable server request tracing spans.
+    pub trace_requests: bool;
+    /// Honor valid incoming W3C `traceparent` headers.
+    pub trust_incoming_traceparent: bool;
+    /// Stamp `traceparent` header on outgoing HTTP responses.
+    pub emit_traceparent_header: bool;
+    /// Header name used for correlation / request IDs (default `"X-Request-Id"`).
+    pub request_id_header: String;
+    /// Emit structured JSON access log lines via `std::log::JsonLogger`.
+    pub log_requests: bool;
+    /// Minimum log level for request access logs.
+    pub log_min_level: jlog::Level;
+    /// Record built-in HTTP and WebSocket metrics on `std::diag::metric`.
+    pub metrics_enabled: bool;
+    /// Expose Prometheus `/metrics` endpoint (explicit opt-in; default `false`).
+    pub expose_metrics_endpoint: bool;
+    /// HTTP path for Prometheus metrics (default `"/metrics"`).
+    pub metrics_path: String;
+    /// Require D11 authentication on the metrics endpoint (default `false`).
+    pub metrics_require_auth: bool;
+    /// Maximum unique `(metric, labels)` series tracked before rolling new label sets into the
+    /// per-metric `otel_metric_overflow="true"` series.
+    pub max_metric_series: usize;
+    /// Expose `/health/live` and `/health/ready` endpoints (default `true`).
+    pub expose_health_endpoints: bool;
+    /// Liveness probe endpoint path (default `"/health/live"`).
+    pub live_path: String;
+    /// Readiness probe endpoint path (default `"/health/ready"`).
+    pub ready_path: String;
+    /// Include per-check names and details in health JSON responses (`false` in prod, `true` in dev/test).
+    pub expose_health_details: bool;
+    /// Return HTTP 503 for `.degraded` health status (default `false`: 200 unless `.unhealthy`).
+    pub degraded_returns_503: bool;
+    /// Overall deadline budget for running health checks on a probe request (default `5s`).
+    pub max_probe_budget: Duration;
+    /// Reuse a finished health check result for this long across probes (default `1s`; zero = no cache).
+    pub health_cache_ttl: Duration;
+    /// Case-insensitive header names whose values are always masked `[REDACTED]` in diagnostic dumps.
+    pub redacted_headers: ArrayList<String>;
+}
+
+/// Returns hardened default D12 `OpsConfig`.
+pub fn OpsConfig.default(): Self {
+    var redacted = ArrayList<String>.new();
+    redacted.push(String.from("authorization"));
+    redacted.push(String.from("cookie"));
+    redacted.push(String.from("set-cookie"));
+    redacted.push(String.from("x-api-key"));
+    redacted.push(String.from("proxy-authorization"));
+    return OpsConfig {
+        service_name: String.from("weft-service"),
+        service_version: String.from("0.1.0"),
+        trace_requests: true,
+        trust_incoming_traceparent: true,
+        emit_traceparent_header: true,
+        request_id_header: String.from("X-Request-Id"),
+        log_requests: true,
+        log_min_level: .info,
+        metrics_enabled: true,
+        expose_metrics_endpoint: false,
+        metrics_path: String.from("/metrics"),
+        metrics_require_auth: false,
+        max_metric_series: 4096,
+        expose_health_endpoints: true,
+        live_path: String.from("/health/live"),
+        ready_path: String.from("/health/ready"),
+        expose_health_details: false,
+        degraded_returns_503: false,
+        max_probe_budget: Duration.from_secs(5),
+        health_cache_ttl: Duration.from_secs(1),
+        redacted_headers: move redacted,
+    };
+}
+
+/// Constructs an `OpsConfig` with `service_name` and `service_version`.
+pub fn OpsConfig.with_service(service_name: StringView, service_version: StringView): Self {
+    var cfg = OpsConfig.default();
+    cfg.service_name = String.from(service_name);
+    cfg.service_version = String.from(service_version);
+    return move cfg;
+}
+
+/// Returns true if header `name` matches a redacted sensitive header.
+pub fn OpsConfig.is_redacted_header(self: &Self, name: StringView): bool {
+    var i: usize = 0;
+    while (i < self.redacted_headers.len()) {
+        if (self.redacted_headers[i].view().eq_ignore_ascii_case(name)) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Masks sensitive header values using `[REDACTED]`.
+pub fn redact_headers(headers: &Headers, cfg: &OpsConfig): ArrayList<QueryParam> {
+    var out = ArrayList<QueryParam>.new();
+    let slice = headers.as_slice();
+    var i: usize = 0;
+    while (i < slice.len()) {
+        let name = slice[i].name.view();
+        if (cfg.is_redacted_header(name)) {
+            out.push(QueryParam { key: String.from(name), value: String.from("[REDACTED]") });
+        } else {
+            out.push(
+                QueryParam { key: String.from(name), value: String.from(slice[i].value.view()) }
+            );
+        }
+        i += 1;
+    }
+    return move out;
+}
+
+/// Clones `OpsConfig`.
+pub fn OpsConfig.clone(self: &Self): Self {
+    return clone_ops_config(self);
+}
+
+fn clone_ops_config(src: &OpsConfig): OpsConfig {
+    var redacted = ArrayList<String>.new();
+    var i: usize = 0;
+    while (i < src.redacted_headers.len()) {
+        redacted.push(String.from(src.redacted_headers[i].view()));
+        i += 1;
+    }
+    return OpsConfig {
+        service_name: String.from(src.service_name.view()),
+        service_version: String.from(src.service_version.view()),
+        trace_requests: src.trace_requests,
+        trust_incoming_traceparent: src.trust_incoming_traceparent,
+        emit_traceparent_header: src.emit_traceparent_header,
+        request_id_header: String.from(src.request_id_header.view()),
+        log_requests: src.log_requests,
+        log_min_level: src.log_min_level,
+        metrics_enabled: src.metrics_enabled,
+        expose_metrics_endpoint: src.expose_metrics_endpoint,
+        metrics_path: String.from(src.metrics_path.view()),
+        metrics_require_auth: src.metrics_require_auth,
+        max_metric_series: src.max_metric_series,
+        expose_health_endpoints: src.expose_health_endpoints,
+        live_path: String.from(src.live_path.view()),
+        ready_path: String.from(src.ready_path.view()),
+        expose_health_details: src.expose_health_details,
+        degraded_returns_503: src.degraded_returns_503,
+        max_probe_budget: src.max_probe_budget,
+        health_cache_ttl: src.health_cache_ttl,
+        redacted_headers: move redacted,
+    };
+}
+
+/// Returns the active W3C `SpanContext` stored on `ctx` by `ops_middleware`, if any.
+pub fn span_context(ctx: &RequestContext): &trace::SpanContext? from ctx {
+    return ctx.get<trace::SpanContext>();
+}
+
+/// Built-in D12 server metrics and lock-free concurrency gauges.
+///
+/// SAFETY: All metric handles wrap `AtomicShared<InstrumentInfo>` and counters use `Atomic<i64>`.
+pub struct OpsMetrics impl unsafe Share, unsafe Transfer {
+    /// OTel semconv `http.server.request.duration` (unit `s`; tags `http.request.method`,
+    /// `http.route`, `http.response.status_code`). Its `_count` is the request counter.
+    pub request_duration: metric::Histogram;
+    /// OTel semconv `http.server.active_requests`.
+    pub active_requests_gauge: metric::Gauge;
+    pub ws_active_connections_gauge: metric::Gauge;
+    pub active_requests: AtomicShared<Atomic<i64>>;
+    pub ws_active_connections: AtomicShared<Atomic<i64>>;
+}
+
+/// Creates `OpsMetrics` registered against `Meter.new("weft.http.server", service_version)`.
+pub fn OpsMetrics.new(service_version: StringView): Self {
+    let meter = metric::Meter.new("weft.http.server", service_version);
+    return OpsMetrics {
+        request_duration: meter.histogram(
+            "http.server.request.duration",
+            "s",
+            "Duration of HTTP server requests"
+        ),
+        active_requests_gauge: meter.gauge(
+            "http.server.active_requests",
+            "{request}",
+            "Number of active HTTP server requests"
+        ),
+        ws_active_connections_gauge: meter.gauge(
+            "http_server_ws_active_connections",
+            "1",
+            "Currently open WebSocket connections"
+        ),
+        active_requests: AtomicShared.new(Atomic<i64>.new(0)),
+        ws_active_connections: AtomicShared.new(Atomic<i64>.new(0)),
+    };
+}
+
+/// Clones handle references sharing the same instruments and atomic gauges.
+pub fn OpsMetrics.clone(self: &Self): Self {
+    return OpsMetrics {
+        request_duration: self.request_duration.clone(),
+        active_requests_gauge: self.active_requests_gauge.clone(),
+        ws_active_connections_gauge: self.ws_active_connections_gauge.clone(),
+        active_requests: self.active_requests.clone(),
+        ws_active_connections: self.ws_active_connections.clone(),
+    };
+}
+
+/// Counts one open WebSocket connection (published by `observe_gauges`).
+pub fn OpsMetrics.ws_opened(self: &Self) {
+    self.ws_active_connections.get().fetch_add_wrapping_explicit(1, .acq_rel);
+}
+
+/// Counts one closed WebSocket connection (published by `observe_gauges`).
+pub fn OpsMetrics.ws_closed(self: &Self) {
+    self.ws_active_connections.get().fetch_sub_wrapping_explicit(1, .acq_rel);
+}
+
+/// Publishes the current `active_requests` / `ws_active_connections` counts to their gauges.
+///
+/// The counts live in atomics; the gauges are set only here, from a fresh load, right before a
+/// scrape renders (the `/metrics` endpoint calls this). Setting them on every increment raced:
+/// two threads could load in one order and `set` in the other, leaving a stale value until the
+/// next change. Call this before exporting from another `MetricListener` too.
+pub fn OpsMetrics.observe_gauges(self: &Self) {
+    let empty: Tag[0] = [];
+    self.active_requests_gauge.set(self.active_requests.get().load_explicit(.acquire), empty[..]);
+    self.ws_active_connections_gauge.set(self.ws_active_connections.get().load_explicit(.acquire), empty[..]);
+}
+
+fn is_valid_request_id(raw: StringView): bool {
+    let b = raw.bytes();
+    if (b.len() == 0 || b.len() > 128) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch <= 0x20 || ch >= 0x7F) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn sv_unchecked(b: Slice<u8>): StringView from b {
+    unsafe {
+        return StringView.from_utf8_unchecked(b);
+    }
+}
+
+fn format_span_name_buf(
+    method_label: StringView,
+    route_label: StringView,
+    buf: &mut u8[256]
+): usize? {
+    let ml = method_label.byte_len();
+    let rl = route_label.byte_len();
+    if (ml + 1 + rl > 256) {
+        return null;
+    }
+    slice::copy_from((&mut *buf)[0..ml], method_label.bytes());
+    (*buf)[ml] = b' ';
+    slice::copy_from((&mut *buf)[(ml + 1)..(ml + 1 + rl)], route_label.bytes());
+    return ml + 1 + rl;
+}
+
+fn format_traceparent_buf(sc: &trace::SpanContext, buf: &mut u8[55]): StringView from buf {
+    (*buf)[0] = b'0';
+    (*buf)[1] = b'0';
+    (*buf)[2] = b'-';
+    discard hex::encode_to((*sc).trace_id.as_bytes(), (&mut *buf)[3..35]);
+    (*buf)[35] = b'-';
+    discard hex::encode_to((*sc).span_id.as_bytes(), (&mut *buf)[36..52]);
+    (*buf)[52] = b'-';
+    let flags_byte: u8[1] = [(*sc).trace_flags];
+    discard hex::encode_to(flags_byte[..], (&mut *buf)[53..55]);
+    unsafe {
+        return StringView.from_utf8_unchecked((&*buf)[0..55]);
+    }
+}
+
+fn is_valid_route_path_match(route_label: StringView, cfg_path: StringView): bool {
+    if (cfg_path.byte_len() == 0) {
+        return false;
+    }
+    return route_label == cfg_path;
+}
+
+fn start_ops_span(
+    tracer: &trace::Tracer,
+    cfg: &OpsConfig,
+    method_label: StringView,
+    route_pre: StringView,
+    parent_ref: &trace::SpanContext?
+): trace::Span {
+    if (!cfg.trace_requests) {
+        return tracer.start_span("", parent_ref, .server);
+    }
+    var span_tags: Tag[2] = [
+        Tag.str("http.request.method", method_label),
+        Tag.str("http.route", route_pre),
+    ];
+    var span_buf: u8[256] = [0; 256];
+    if let slen = format_span_name_buf(method_label, route_pre, &mut span_buf) {
+        return tracer.start_span_with_tags(sv_unchecked((&span_buf)[0..slen]), parent_ref, .server, span_tags[..]);
+    }
+    var span_heap = String.with_capacity(method_label.byte_len() + 1 + route_pre.byte_len());
+    span_heap.push_str(method_label);
+    span_heap.push_str(" ");
+    span_heap.push_str(route_pre);
+    return tracer.start_span_with_tags(span_heap.view(), parent_ref, .server, span_tags[..]);
+}
+
+fn run_ops_middleware(
+    ctx: &mut RequestContext,
+    next: &mut Next,
+    cfg: &OpsConfig,
+    metrics: &OpsMetrics,
+    tracer: &trace::Tracer,
+    logger: &jlog::JsonLogger?
+): Response {
+    var parent_sc: trace::SpanContext? = null;
+    if (cfg.trace_requests && cfg.trust_incoming_traceparent) {
+        if let tp = ctx.req.headers.get("traceparent") {
+            match trace::SpanContext.parse_traceparent(tp) {
+                ok(parsed) => {
+                    parent_sc = parsed;
+                },
+                err(_) => {},
+            }
+        }
+    }
+
+    let req_method = ctx.req.method;
+    let method_label = req_method.as_str();
+
+    let route_pre = if (ctx.route_pattern.is_empty()) { "_unmatched" } else { ctx.route_pattern.view() };
+    let parent_ref: &trace::SpanContext? = if let p = &parent_sc { p } else { null };
+    var span = start_ops_span(
+        tracer,
+        cfg,
+        method_label,
+        route_pre,
+        parent_ref
+    );
+
+    var active_sc = *span.context();
+    if (cfg.trace_requests && !span.is_recording()) {
+        // No trace listener: the inert span just carries the parent context. The server hop
+        // still gets its own span id (same trace) so the echoed traceparent and the access
+        // log never claim the caller's span as ours.
+        if (active_sc.is_valid()) {
+            active_sc = trace::SpanContext.new(
+                active_sc.trace_id,
+                trace::SpanId.random(),
+                // Only the sampled bit is defined (W3C trace-context level 1); unknown bits a
+                // caller set are not echoed back.
+                active_sc.trace_flags & trace::TRACE_FLAG_SAMPLED,
+                false
+            );
+        } else {
+            active_sc = trace::SpanContext.new(
+                trace::TraceId.random(),
+                trace::SpanId.random(),
+                trace::TRACE_FLAG_SAMPLED,
+                false
+            );
+        }
+    }
+    if (active_sc.is_valid()) {
+        ctx.set(active_sc);
+    }
+
+    var have_incoming_id = false;
+    if (!cfg.request_id_header.is_empty()) {
+        if let incoming_id = ctx.req.headers.get(cfg.request_id_header.view()) {
+            if (is_valid_request_id(incoming_id)) {
+                ctx.trace_id = String.from(incoming_id);
+                have_incoming_id = true;
+            }
+        }
+    }
+    if (!have_incoming_id) {
+        var tid_hex: u8[32] = [0; 32];
+        let tid = if (active_sc.is_valid()) {
+            active_sc.trace_id
+        } else {
+            trace::TraceId.random()
+        };
+        discard hex::encode_to(tid.as_bytes(), (&mut tid_hex)[0..32]);
+        ctx.trace_id = String.from(sv_unchecked((&tid_hex)[0..32]));
+    }
+
+    if (cfg.metrics_enabled) {
+        // Gauge published at scrape time (`observe_gauges`), never per request.
+        metrics.active_requests.get().fetch_add_wrapping_explicit(1, .acq_rel);
+    }
+
+    let t0 = Instant.now();
+    var resp = next.run(ctx);
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    let elapsed_ms = elapsed_secs * 1000.0;
+    let status_code = resp.status.code;
+    let route_label = if (ctx.route_pattern.is_empty()) {
+        "_unmatched"
+    } else {
+        ctx.route_pattern.view()
+    };
+
+    if (cfg.metrics_enabled) {
+        metrics.active_requests.get().fetch_sub_wrapping_explicit(1, .acq_rel);
+        // OTel semconv http.server.request.duration: seconds, bounded label set.
+        // Unknown methods collapse to "_OTHER" so arbitrary verbs cannot mint series.
+        let metric_method = if (method_label == "OTHER") { "_OTHER" } else { method_label };
+        var mtags: Tag[3] = [
+            Tag.str("http.request.method", metric_method),
+            Tag.str("http.route", route_label),
+            Tag.i64("http.response.status_code", status_code as i64),
+        ];
+        metrics.request_duration.record(elapsed_secs, mtags[..]);
+    }
+
+    if (!cfg.request_id_header.is_empty() && is_valid_header_value(ctx.trace_id.view())) {
+        discard resp.headers.set(cfg.request_id_header.view(), ctx.trace_id.view());
+    }
+    if (cfg.emit_traceparent_header && active_sc.is_valid()) {
+        var tp_buf: u8[55] = [0; 55];
+        let tp_out = format_traceparent_buf(&active_sc, &mut tp_buf);
+        discard resp.headers.set("traceparent", tp_out);
+    }
+
+    if (cfg.trace_requests) {
+        span.set_tag(Tag.i64("http.response.status_code", status_code as i64));
+        if (status_code >= 500) {
+            span.set_error("server error");
+        } else {
+            span.set_ok();
+        }
+        (move span).end();
+    }
+
+    if (cfg.log_requests) {
+        if let lg = logger {
+            let is_health = is_valid_route_path_match(route_label, cfg.live_path.view()) || is_valid_route_path_match(route_label, cfg.ready_path.view());
+            var lvl = jlog::Level.info;
+            if (status_code >= 500) {
+                lvl = .error;
+            } else if (status_code >= 400) {
+                lvl = .warn;
+            } else if (is_health) {
+                lvl = .debug;
+            }
+            var status_digits: u8[24] = [0; 24];
+            let status_start = u64_digits(status_code as u64, &mut status_digits);
+            let status_sv = sv_unchecked((&status_digits)[status_start..24]);
+            var dur_buf: u8[48] = [0; 48];
+            let dur_sv = format_f64_compact_buf(elapsed_ms, &mut dur_buf);
+            var span_hex_buf: u8[16] = [0; 16];
+            let span_hex = if (active_sc.is_valid()) {
+                discard hex::encode_to(active_sc.span_id.as_bytes(), (&mut span_hex_buf)[0..16]);
+                sv_unchecked((&span_hex_buf)[0..16])
+            } else {
+                "0000000000000000"
+            };
+            let ran_str = if (ctx.handler_ran) { "true" } else { "false" };
+            var has_subject = false;
+            var subj_sv: StringView = "";
+            if let p = auth::principal(&*ctx) {
+                subj_sv = p.subject.view();
+                has_subject = true;
+            }
+            if (has_subject) {
+                var fields: jlog::Field[9] = [
+                    jlog::Field.of("method", method_label),
+                    jlog::Field.of("route", route_label),
+                    jlog::Field.of("status", status_sv),
+                    jlog::Field.of("duration_ms", dur_sv),
+                    jlog::Field.of("trace_id", ctx.trace_id.view()),
+                    jlog::Field.of("span_id", span_hex),
+                    jlog::Field.of("remote_addr", ctx.req.remote_addr.view()),
+                    jlog::Field.of("handler_ran", ran_str),
+                    jlog::Field.of("subject", subj_sv),
+                ];
+                lg.log(lvl, "http.request", fields[..]);
+            } else {
+                var fields: jlog::Field[8] = [
+                    jlog::Field.of("method", method_label),
+                    jlog::Field.of("route", route_label),
+                    jlog::Field.of("status", status_sv),
+                    jlog::Field.of("duration_ms", dur_sv),
+                    jlog::Field.of("trace_id", ctx.trace_id.view()),
+                    jlog::Field.of("span_id", span_hex),
+                    jlog::Field.of("remote_addr", ctx.req.remote_addr.view()),
+                    jlog::Field.of("handler_ran", ran_str),
+                ];
+                lg.log(lvl, "http.request", fields[..]);
+            }
+        }
+    }
+
+    return move resp;
+}
+
+/// Installs D12 `OpsConfig`, `OpsMetrics`, and outermost `OpsMiddleware` on `app`.
+/// Prepends middleware so it wraps Stage 1 policies, D11 auth, filters, and handlers.
+pub fn install_ops(app: &mut App, cfg: OpsConfig) {
+    let metrics = OpsMetrics.new(cfg.service_version.view());
+    let logger: jlog::JsonLogger? = if (cfg.log_requests) {
+        jlog::JsonLogger.to_stderr(cfg.log_min_level)
+    } else {
+        null
+    };
+    install_ops_with_logger(app, move cfg, move metrics, move logger);
+}
+
+/// App extension holding the logger installed with ops, shared by the access log and the
+/// WebSocket open/close log so every request-path log line goes to one configured sink.
+///
+/// SAFETY: `JsonLogger` is `Share + Transfer`.
+pub struct OpsLogger impl unsafe Share, unsafe Transfer {
+    pub logger: jlog::JsonLogger;
+}
+
+/// The logger installed by `install_ops` / `install_ops_with_logger`, or null when request
+/// logging is off.
+pub fn installed_logger(ctx: &RequestContext): jlog::JsonLogger? {
+    if let ol = ctx.app_extension<OpsLogger>() {
+        return ol.logger.clone();
+    }
+    return null;
+}
+
+/// Installs D12 `OpsConfig`, `OpsMetrics`, and outermost `OpsMiddleware` with explicit `logger`.
+pub fn install_ops_with_logger(
+    app: &mut App,
+    cfg: OpsConfig,
+    metrics: OpsMetrics,
+    logger: jlog::JsonLogger?
+) {
+    let cfg_shared = AtomicShared.new(clone_ops_config(&cfg));
+    let metrics_shared = AtomicShared.new(metrics.clone());
+    app.set_extension(move cfg);
+    app.set_extension(move metrics);
+    if let installed = &logger {
+        app.set_extension(OpsLogger { logger: installed.clone() });
+    }
+    let tracer = trace::Tracer.new("weft.http.server", cfg_shared.get().service_version.view());
+    app.prepend_middleware(
+        fn [move cfg_shared, move metrics_shared, move tracer, move logger](
+            ctx: &mut RequestContext,
+            next: &mut Next
+        ): Response {
+            let logger_ref: &jlog::JsonLogger? = if let lg = &logger { lg } else { null };
+            return run_ops_middleware(
+                ctx,
+                next,
+                cfg_shared.get(),
+                metrics_shared.get(),
+                &tracer,
+                logger_ref
+            );
+        }
+    );
+}
+
+// ----------------------------------------------------------------------------
+// PrometheusMetricStore & MetricListener Lifecycle
+// ----------------------------------------------------------------------------
+
+/// OTel semantic-convention bucket bounds for `http.server.request.duration` (seconds).
+const SECONDS_BOUNDS: f64[14] = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
+
+/// Bucket bounds for histograms recorded in milliseconds (unit `"ms"`).
+const MS_BOUNDS: f64[12] = [1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0];
+
+/// Label key of the single per-family overflow series (OTel cardinality-limit convention).
+const OVERFLOW_LABEL_KEY: StringView = "otel_metric_overflow=\"true\"";
+
+/// Most tags ordered on the stack when building a label key; more fall back to a heap index list.
+const MAX_STACK_TAGS: usize = 16;
+
+/// OTel SDK default explicit bucket bounds, for histograms in any other unit (bytes, counts...).
+const DEFAULT_BOUNDS: f64[15] = [0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0];
+
+fn histogram_bounds_for_unit(unit: StringView): ArrayList<f64> {
+    var out = ArrayList<f64>.new();
+    if (unit == "s") {
+        out.extend_from_slice(SECONDS_BOUNDS[..]);
+    } else if (unit == "ms") {
+        out.extend_from_slice(MS_BOUNDS[..]);
+    } else {
+        out.extend_from_slice(DEFAULT_BOUNDS[..]);
+    }
+    return move out;
+}
+
+fn is_prom_name_byte(ch: u8, allow_colon: bool): bool {
+    return ch.is_ascii_alphanumeric() || ch == b'_' || (allow_colon && ch == b':');
+}
+
+fn sanitize_prom_name(raw: StringView, allow_colon: bool, fallback: StringView): String {
+    var out = String.with_capacity(raw.byte_len() + 1);
+    let b = raw.bytes();
+    if (b.len() == 0) {
+        out.push_str(fallback);
+        return move out;
+    }
+    if (b[0].is_ascii_digit()) {
+        out.push_str("_");
+    }
+    var i: usize = 0;
+    var run_start: usize = 0;
+    while (i < b.len()) {
+        if (!is_prom_name_byte(b[i], allow_colon)) {
+            if (i > run_start) {
+                out.push_utf8_lossy(b[run_start..i]);
+            }
+            out.push_str("_");
+            run_start = i + 1;
+        }
+        i += 1;
+    }
+    if (b.len() > run_start) {
+        out.push_utf8_lossy(b[run_start..b.len()]);
+    }
+    return move out;
+}
+
+fn sanitize_prom_metric_name(raw: StringView): String {
+    return sanitize_prom_name(raw, true, "weft_metric");
+}
+
+fn sanitize_prom_label_name(raw: StringView): String {
+    return sanitize_prom_name(raw, false, "label");
+}
+
+/// Prometheus family name for an instrument: sanitized name + unit suffix (`s` -> `_seconds`,
+/// `ms` -> `_milliseconds`, `By` -> `_bytes`) + `_total` for counters (OpenMetrics naming).
+fn prom_family_name(info: &metric::InstrumentInfo): String {
+    var name = sanitize_prom_metric_name(info.name.view());
+    let unit = info.unit.view();
+    let suffix: StringView = if (unit == "s") {
+        "_seconds"
+    } else if (unit == "ms") {
+        "_milliseconds"
+    } else if (unit == "By") {
+        "_bytes"
+    } else {
+        ""
+    };
+    if (suffix.byte_len() > 0 && !name.view().ends_with(suffix)) {
+        name.push_str(suffix);
+    }
+    let is_counter = info.kind == metric::InstrumentKind.counter_u64 || info.kind == metric::InstrumentKind.counter_f64;
+    if (is_counter && !name.view().ends_with("_total")) {
+        name.push_str("_total");
+    }
+    return move name;
+}
+
+const LABEL_STACK_BYTES: usize = 192;
+
+/// Label-key scratch buffer: stack bytes first, spilling to the heap only for long label sets, so the
+/// `on_metric` hot path builds its lookup key without allocating.
+struct LabelBuf {
+    stack: u8[192];
+    len: usize;
+    heap: ArrayList<u8>;
+    spilled: bool;
+}
+
+fn LabelBuf.new(): Self {
+    return LabelBuf { stack: [0; 192], len: 0, heap: ArrayList<u8>.new(), spilled: false };
+}
+
+fn LabelBuf.push_bytes(self: &mut Self, b: Slice<u8>) {
+    if (!self.spilled) {
+        if (self.len + b.len() <= LABEL_STACK_BYTES) {
+            slice::copy_from((&mut self.stack)[self.len..self.len + b.len()], b);
+            self.len += b.len();
+            return;
+        }
+        self.heap = ArrayList<u8>.with_capacity(self.len + b.len() + 64);
+        self.heap.extend_from_slice((&self.stack)[0..self.len]);
+        self.spilled = true;
+    }
+    self.heap.extend_from_slice(b);
+}
+
+fn LabelBuf.push_str(self: &mut Self, s: StringView) {
+    self.push_bytes(s.bytes());
+}
+
+/// The built key. Every byte came from a `StringView` (UTF-8) or ASCII escapes / digits.
+fn LabelBuf.view(self: &Self): StringView from self {
+    let bytes = if (self.spilled) { self.heap.as_slice() } else { (&self.stack)[0..self.len] };
+    unsafe {
+        return StringView.from_utf8_unchecked(bytes);
+    }
+}
+
+fn push_prom_escaped_value(dst: &mut LabelBuf, val: StringView) {
+    let b = val.bytes();
+    var i: usize = 0;
+    var run_start: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == b'\\' || ch == b'"' || ch == b'\n') {
+            if (i > run_start) {
+                dst.push_bytes(b[run_start..i]);
+            }
+            if (ch == b'\\') {
+                dst.push_str("\\\\");
+            } else if (ch == b'"') {
+                dst.push_str("\\\"");
+            } else {
+                dst.push_str("\\n");
+            }
+            run_start = i + 1;
+        }
+        i += 1;
+    }
+    if (i > run_start) {
+        dst.push_bytes(b[run_start..i]);
+    }
+}
+
+fn push_prom_help_escaped(dst: &mut String, val: StringView) {
+    let b = val.bytes();
+    var i: usize = 0;
+    var run_start: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == b'\\' || ch == b'\n') {
+            if (i > run_start) {
+                dst.push_utf8_lossy(b[run_start..i]);
+            }
+            if (ch == b'\\') {
+                dst.push_str("\\\\");
+            } else {
+                dst.push_str("\\n");
+            }
+            run_start = i + 1;
+        }
+        i += 1;
+    }
+    if (i > run_start) {
+        dst.push_utf8_lossy(b[run_start..i]);
+    }
+}
+
+fn push_i64_dec(dst: &mut String, value: i64) {
+    if (value < 0) {
+        dst.push_str("-");
+        push_u64_dec(dst, ((0 - (value + 1)) as u64) + 1);
+    } else {
+        push_u64_dec(dst, value as u64);
+    }
+}
+
+/// Writes `value` in decimal into `out` (right-aligned); returns the first digit's index.
+fn u64_digits(value: u64, out: &mut u8[24]): usize {
+    var pos: usize = 24;
+    var v = value;
+    while (true) {
+        pos -= 1;
+        out[pos] = b'0' + ((v % 10) as u8);
+        v = v / 10;
+        if (v == 0) {
+            break;
+        }
+    }
+    return pos;
+}
+
+fn label_push_u64(dst: &mut LabelBuf, value: u64) {
+    var digits: u8[24] = [0; 24];
+    let start = u64_digits(value, &mut digits);
+    dst.push_bytes((&digits)[start..24]);
+}
+
+fn push_diag_value(dst: &mut LabelBuf, v: &DiagValue) {
+    match *v {
+        .i64 { value } => {
+            if (value < 0) {
+                dst.push_str("-");
+                label_push_u64(dst, ((0 - (value + 1)) as u64) + 1);
+            } else {
+                label_push_u64(dst, value as u64);
+            }
+        },
+        .u64 { value } => {
+            label_push_u64(dst, value);
+        },
+        .f64 { value } => {
+            dst.push_str(format_f64_compact(value).view());
+        },
+        .bool { value } => {
+            dst.push_str(if (value) { "true" } else { "false" });
+        },
+        .str { value } => {
+            push_prom_escaped_value(dst, value);
+        },
+    }
+}
+
+fn push_prom_label_name(dst: &mut LabelBuf, raw: StringView) {
+    // Same mapping as `sanitize_prom_label_name` (OTel `http.route` -> `http_route`), written in
+    // place so semconv dotted keys cost no allocation.
+    let b = raw.bytes();
+    if (b.len() == 0) {
+        dst.push_str("label");
+        return;
+    }
+    if (b[0].is_ascii_digit()) {
+        dst.push_str("_");
+    }
+    var i: usize = 0;
+    var run_start: usize = 0;
+    while (i < b.len()) {
+        if (!is_prom_name_byte(b[i], false)) {
+            if (i > run_start) {
+                dst.push_bytes(b[run_start..i]);
+            }
+            dst.push_str("_");
+            run_start = i + 1;
+        }
+        i += 1;
+    }
+    if (b.len() > run_start) {
+        dst.push_bytes(b[run_start..b.len()]);
+    }
+}
+
+fn push_label_pair(dst: &mut LabelBuf, tag: &Tag, first: bool) {
+    if (!first) {
+        dst.push_str(",");
+    }
+    push_prom_label_name(dst, tag.key);
+    dst.push_str("=\"");
+    push_diag_value(dst, &tag.value);
+    dst.push_str("\"");
+}
+
+/// Byte `i` of the sanitized Prometheus label name of `raw` (see `push_prom_label_name`), whose
+/// length is `raw.len() + lead` (`lead` = 1 when a `_` is prepended before a leading digit).
+fn prom_label_byte(raw: Slice<u8>, lead: usize, i: usize): u8 {
+    if (i < lead) {
+        return b'_';
+    }
+    let ch = raw[i - lead];
+    return if (is_prom_name_byte(ch, false)) { ch } else { b'_' };
+}
+
+/// True when two tag keys sanitize to the same Prometheus label name (`a.b` and `a_b`, or a
+/// repeated key), without building either name.
+fn same_prom_label_name(a: StringView, b: StringView): bool {
+    let ab = if (a.byte_len() == 0) { "label".bytes() } else { a.bytes() };
+    let bb = if (b.byte_len() == 0) { "label".bytes() } else { b.bytes() };
+    let al: usize = if (ab[0].is_ascii_digit()) { 1 } else { 0 };
+    let bl: usize = if (bb[0].is_ascii_digit()) { 1 } else { 0 };
+    let n = ab.len() + al;
+    if (n != bb.len() + bl) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if (prom_label_byte(ab, al, i) != prom_label_byte(bb, bl, i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Writes the tags in `order` as label pairs, skipping any tag whose sanitized label name was
+/// already written: a label name may appear once per sample (text format 0.0.4), so the first
+/// tag in key order wins and the set stays valid and deterministic.
+fn push_label_pairs(dst: &mut LabelBuf, tags: Slice<Tag>, order: Slice<usize>) {
+    var emitted: usize = 0;
+    var i: usize = 0;
+    while (i < order.len()) {
+        var dup = false;
+        var j: usize = 0;
+        while (j < i) {
+            if (same_prom_label_name(tags[order[j]].key, tags[order[i]].key)) {
+                dup = true;
+                break;
+            }
+            j += 1;
+        }
+        if (!dup) {
+            push_label_pair(dst, &tags[order[i]], emitted == 0);
+            emitted += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Writes the canonical Prometheus label set (`k="v",...`, keys sorted, values escaped) for `tags`
+/// into `dst`. Allocation-free for <= 16 tags with valid label names and short values.
+fn build_label_key(tags: Slice<Tag>, dst: &mut LabelBuf) {
+    let n = tags.len();
+    if (n == 0) {
+        return;
+    }
+    if (n <= MAX_STACK_TAGS) {
+        // Stable insertion sort: equal keys keep their record order.
+        var order: usize[16] = [0; 16];
+        var i: usize = 0;
+        while (i < n) {
+            var j = i;
+            while (j > 0 && tags[order[j - 1]].key.compare(&tags[i].key).is_gt()) {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[j] = i;
+            i += 1;
+        }
+        push_label_pairs(dst, tags, (&order)[0..n]);
+        return;
+    }
+    var order = ArrayList<usize>.with_capacity(n);
+    var i: usize = 0;
+    while (i < n) {
+        order.push(i);
+        i += 1;
+    }
+    order.as_mut_slice().sort_unstable_by(
+        fn(a: &usize, b: &usize): Ordering {
+            let c = tags[*a].key.compare(&tags[*b].key);
+            if (!c.is_eq()) {
+                return c;
+            }
+            // Equal keys: record order, so which duplicate wins is deterministic.
+            return if (*a < *b) { .less } else if (*a > *b) { .greater } else { .equal };
+        }
+    );
+    push_label_pairs(dst, tags, order.as_slice());
+}
+
+/// One `(family, label set)` time series. Every value is an atomic so the hot path updates it under
+/// the store's shared read lock; only series / family creation takes the write lock.
+struct PromSeries {
+    label_key: String;
+    /// `counter_u64` value.
+    count: Atomic<u64>;
+    /// `f64` bits: `counter_f64` / `gauge_f64` value or histogram sum.
+    bits: Atomic<u64>;
+    /// `gauge_i64` value.
+    gauge: Atomic<i64>;
+    /// Histogram: non-cumulative counts per bound plus a trailing `+Inf` slot.
+    buckets: ArrayList<Atomic<u64>>;
+}
+
+fn PromSeries.new(label_key: String, bucket_slots: usize): Self {
+    var buckets = ArrayList<Atomic<u64>>.with_capacity(bucket_slots);
+    var i: usize = 0;
+    while (i < bucket_slots) {
+        buckets.push(Atomic<u64>.new(0));
+        i += 1;
+    }
+    return PromSeries {
+        label_key: move label_key,
+        count: Atomic<u64>.new(0),
+        bits: Atomic<u64>.new(0.0.to_bits()),
+        gauge: Atomic<i64>.new(0),
+        buckets: move buckets,
+    };
+}
+
+fn atomic_f64_add(a: &Atomic<u64>, delta: f64) {
+    var cur = a.load_explicit(.relaxed);
+    while (true) {
+        let next = (f64.from_bits(cur) + delta).to_bits();
+        match a.compare_exchange_weak_explicit(cur, next, .acq_rel, .relaxed) {
+            ok(_old) => {
+                return;
+            },
+            err(actual) => {
+                cur = actual;
+            },
+        }
+    }
+}
+
+fn PromSeries.record(self: &Self, bounds: &ArrayList<f64>, value: metric::MetricValue) {
+    match value {
+        .counter_u64 { delta } => {
+            self.count.fetch_add_wrapping_explicit(delta, .relaxed);
+        },
+        .counter_f64 { delta } => {
+            // A NaN delta would poison the running total forever.
+            if (!delta.is_nan()) {
+                atomic_f64_add(&self.bits, delta);
+            }
+        },
+        .gauge_i64 { value: gv } => {
+            self.gauge.store_explicit(gv, .relaxed);
+        },
+        .gauge_f64 { value: gv } => {
+            self.bits.store_explicit(gv.to_bits(), .relaxed);
+        },
+        .histogram_f64 { value: sample } => {
+            var bi: usize = 0;
+            while (bi < bounds.len() && !(sample <= bounds[bi])) {
+                bi += 1;
+            }
+            if (bi < self.buckets.len()) {
+                discard self.buckets[bi].fetch_add_wrapping_explicit(1, .relaxed);
+            }
+            // NaN still counts (in `+Inf`, as `!(NaN <= b)`) but is kept out of `_sum`, which it
+            // would otherwise turn into NaN for the life of the series.
+            if (!sample.is_nan()) {
+                atomic_f64_add(&self.bits, sample);
+            }
+        },
+    }
+}
+
+struct PromFamily {
+    /// Exposition name (sanitized, unit / `_total` suffixed).
+    name: String;
+    description: String;
+    kind: metric::InstrumentKind;
+    /// Histogram upper bounds (empty for other kinds).
+    bounds: ArrayList<f64>;
+    index: Map<String, usize>;
+    series: ArrayList<PromSeries>;
+    overflow: usize?;
+}
+
+/// Binds an instrument's `InstrumentInfo` address to its family; `raw_name` + `kind` guard against
+/// a freed instrument's address being reused by a different one.
+struct InfoBinding {
+    addr: usize;
+    raw_name: String;
+    kind: metric::InstrumentKind;
+    family: usize;
+}
+
+/// SAFETY: plain owned data; shared through `RwLock` (readers only touch `Atomic` series fields).
+struct PromStoreInner impl unsafe Share, unsafe Transfer {
+    max_series: usize;
+    total_series: usize;
+    families: ArrayList<PromFamily>;
+    /// Instrument bindings; instruments are few (created at setup), so a linear address scan beats
+    /// hashing on the hot path.
+    by_info: ArrayList<InfoBinding>;
+    by_name: Map<String, usize>;
+}
+
+fn info_addr(info: &metric::InstrumentInfo): usize {
+    return (&raw *info).addr();
+}
+
+fn PromStoreInner.binding_slot(self: &Self, addr: usize): usize? {
+    var i: usize = 0;
+    while (i < self.by_info.len()) {
+        if (self.by_info[i].addr == addr) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn PromStoreInner.lookup_family(self: &Self, info: &metric::InstrumentInfo): usize? {
+    if let bi = self.binding_slot(info_addr(info)) {
+        let b = &self.by_info[bi];
+        if (b.kind == info.kind && b.raw_name.view() == info.name.view()) {
+            return b.family;
+        }
+    }
+    return null;
+}
+
+/// Family index for `info`, creating it; `null` when the exposition name is already taken by an
+/// instrument of a different kind (the observation is dropped rather than corrupting a family).
+fn PromStoreInner.ensure_family(self: &mut Self, info: &metric::InstrumentInfo): usize? {
+    if let fi = self.lookup_family(info) {
+        return fi;
+    }
+    let name = prom_family_name(info);
+    var fam_idx: usize = 0;
+    if let existing = self.by_name.get_str(name.view()) {
+        fam_idx = *existing;
+        if (self.families[fam_idx].kind != info.kind) {
+            return null;
+        }
+    } else {
+        let bounds = if (info.kind == metric::InstrumentKind.histogram_f64) {
+            histogram_bounds_for_unit(info.unit.view())
+        } else {
+            ArrayList<f64>.new()
+        };
+        fam_idx = self.families.len();
+        self.by_name.insert(String.from(name.view()), fam_idx);
+        self.families.push(
+            PromFamily {
+                name: move name,
+                description: String.from(info.description.view()),
+                kind: info.kind,
+                bounds: move bounds,
+                index: Map<String, usize>.new(),
+                series: ArrayList<PromSeries>.new(),
+                overflow: null,
+            }
+        );
+    }
+    let addr = info_addr(info);
+    let binding = InfoBinding {
+        addr: addr,
+        raw_name: String.from(info.name.view()),
+        kind: info.kind,
+        family: fam_idx,
+    };
+    if let bi = self.binding_slot(addr) {
+        // A freed instrument's address was reused by a different instrument: rebind.
+        self.by_info[bi] = move binding;
+    } else {
+        self.by_info.push(move binding);
+    }
+    return fam_idx;
+}
+
+fn PromStoreInner.ensure_series(self: &mut Self, fi: usize, key: String): usize {
+    if let si = self.families[fi].index.get_str(key.view()) {
+        return *si;
+    }
+    let slots = if (self.families[fi].kind == metric::InstrumentKind.histogram_f64) {
+        self.families[fi].bounds.len() + 1
+    } else {
+        0 as usize
+    };
+    if (self.total_series < self.max_series) {
+        let fam = &mut self.families[fi];
+        let si = fam.series.len();
+        fam.index.insert(String.from(key.view()), si);
+        fam.series.push(PromSeries.new(move key, slots));
+        self.total_series += 1;
+        return si;
+    }
+    let fam = &mut self.families[fi];
+    if let ov = fam.overflow {
+        return ov;
+    }
+    // One overflow series per family beyond `max_series`; it is not counted in `total_series`.
+    let si = fam.series.len();
+    fam.series.push(PromSeries.new(String.from(OVERFLOW_LABEL_KEY), slots));
+    fam.overflow = si;
+    return si;
+}
+
+/// Bounded thread-safe Prometheus `MetricListener` with `max_metric_series` cardinality cap.
+///
+/// Hot path (`on_metric` on an existing series): one label-key build, a shared read lock, two hash
+/// lookups and atomic updates; the write lock is taken only to create a family or series. Once
+/// `max_series` label sets exist, new label sets of a family collapse into one
+/// `otel_metric_overflow="true"` series.
+///
+/// SAFETY: family / series structure is guarded by `lock`; series values are atomics.
+pub struct PrometheusMetricStore impl listener::MetricListener, InjectField, unsafe Share, unsafe Transfer {
+    lock: RwLock<PromStoreInner>;
+}
+
+/// Creates a `PrometheusMetricStore` enforcing `max_series` unique label sets (default `4096` if 0).
+pub fn PrometheusMetricStore.new(max_series: usize): Self {
+    let cap = if (max_series == 0) { 4096 as usize } else { max_series };
+    return PrometheusMetricStore {
+        lock: RwLock<PromStoreInner>.new(
+            PromStoreInner {
+                max_series: cap,
+                total_series: 0,
+                families: ArrayList<PromFamily>.new(),
+                by_info: ArrayList<InfoBinding>.new(),
+                by_name: Map<String, usize>.new(),
+            }
+        ),
+    };
+}
+
+/// Returns the number of distinct (non-overflow) metric series currently tracked.
+pub fn PrometheusMetricStore.series_count(self: &Self): usize {
+    let g = self.lock.read();
+    return g.get().total_series;
+}
+
+/// Records one `std::diag::metric` observation with cardinality capping.
+pub fn PrometheusMetricStore.on_metric(
+    self: &Self,
+    info: &metric::InstrumentInfo,
+    value: metric::MetricValue,
+    tags: Slice<Tag>
+) {
+    var key = LabelBuf.new();
+    build_label_key(tags, &mut key);
+    {
+        let g = self.lock.read();
+        let st = g.get();
+        if let fi = st.lookup_family(info) {
+            let fam = &st.families[fi];
+            if let si = fam.index.get_str(key.view()) {
+                fam.series[*si].record(&fam.bounds, value);
+                return;
+            }
+            if (st.total_series >= st.max_series) {
+                if let ov = fam.overflow {
+                    fam.series[ov].record(&fam.bounds, value);
+                    return;
+                }
+            }
+        }
+    }
+    var wg = self.lock.write();
+    let st = wg.get_mut();
+    if let fi = st.ensure_family(info) {
+        let si = st.ensure_series(fi, String.from(key.view()));
+        let fam = &st.families[fi];
+        fam.series[si].record(&fam.bounds, value);
+    }
+}
+
+fn append_prom_series_name_with_labels(
+    dst: &mut String,
+    name: StringView,
+    suffix: StringView,
+    labels: StringView,
+    extra_le: StringView?
+) {
+    dst.push_str(name);
+    dst.push_str(suffix);
+    let has_l = labels.byte_len() > 0;
+    if let le = extra_le {
+        dst.push_str("{");
+        if (has_l) {
+            dst.push_str(labels);
+            dst.push_str(",");
+        }
+        dst.push_str("le=\"");
+        dst.push_str(le);
+        dst.push_str("\"}");
+    } else if (has_l) {
+        dst.push_str("{");
+        dst.push_str(labels);
+        dst.push_str("}");
+    }
+}
+
+fn render_series(out: &mut String, fam: &PromFamily, ser: &PromSeries) {
+    let labels = ser.label_key.view();
+    match fam.kind {
+        .counter_u64 => {
+            append_prom_series_name_with_labels(out, fam.name.view(), "", labels, null);
+            out.push_str(" ");
+            push_u64_dec(out, ser.count.load_explicit(.relaxed));
+            out.push_str("\n");
+        },
+        .counter_f64 => {
+            append_prom_series_name_with_labels(out, fam.name.view(), "", labels, null);
+            out.push_str(" ");
+            out.push_str(format_f64_compact(f64.from_bits(ser.bits.load_explicit(.relaxed))).view());
+            out.push_str("\n");
+        },
+        .gauge_i64 => {
+            append_prom_series_name_with_labels(out, fam.name.view(), "", labels, null);
+            out.push_str(" ");
+            push_i64_dec(out, ser.gauge.load_explicit(.relaxed));
+            out.push_str("\n");
+        },
+        .gauge_f64 => {
+            append_prom_series_name_with_labels(out, fam.name.view(), "", labels, null);
+            out.push_str(" ");
+            out.push_str(format_f64_compact(f64.from_bits(ser.bits.load_explicit(.relaxed))).view());
+            out.push_str("\n");
+        },
+        .histogram_f64 => {
+            // Cumulative buckets; `_count` is the `+Inf` bucket so the two always agree.
+            var cumulative: u64 = 0;
+            var bi: usize = 0;
+            while (bi < fam.bounds.len()) {
+                cumulative += ser.buckets[bi].load_explicit(.relaxed);
+                let le = format_f64_compact(fam.bounds[bi]);
+                append_prom_series_name_with_labels(out, fam.name.view(), "_bucket", labels, le.view());
+                out.push_str(" ");
+                push_u64_dec(out, cumulative);
+                out.push_str("\n");
+                bi += 1;
+            }
+            if (bi < ser.buckets.len()) {
+                cumulative += ser.buckets[bi].load_explicit(.relaxed);
+            }
+            append_prom_series_name_with_labels(out, fam.name.view(), "_bucket", labels, "+Inf");
+            out.push_str(" ");
+            push_u64_dec(out, cumulative);
+            out.push_str("\n");
+
+            append_prom_series_name_with_labels(out, fam.name.view(), "_sum", labels, null);
+            out.push_str(" ");
+            out.push_str(format_f64_compact(f64.from_bits(ser.bits.load_explicit(.relaxed))).view());
+            out.push_str("\n");
+
+            append_prom_series_name_with_labels(out, fam.name.view(), "_count", labels, null);
+            out.push_str(" ");
+            push_u64_dec(out, cumulative);
+            out.push_str("\n");
+        },
+    }
+}
+
+/// Renders all collected metrics in deterministic sorted Prometheus text exposition format (`0.0.4`).
+/// Holds only the shared read lock, so recording continues while a scrape renders.
+pub fn PrometheusMetricStore.render_prometheus(self: &Self): String {
+    let g = self.lock.read();
+    let st = g.get();
+    var fam_order = ArrayList<usize>.with_capacity(st.families.len());
+    var fi: usize = 0;
+    while (fi < st.families.len()) {
+        fam_order.push(fi);
+        fi += 1;
+    }
+    fam_order.as_mut_slice().sort_unstable_by(
+        fn(a: &usize, b: &usize): Ordering {
+            return st.families[*a].name.view().compare(&st.families[*b].name.view());
+        }
+    );
+
+    var out = String.new();
+    var oi: usize = 0;
+    while (oi < fam_order.len()) {
+        let fam = &st.families[fam_order[oi]];
+        oi += 1;
+        if (fam.series.is_empty()) {
+            continue;
+        }
+        if (!fam.description.is_empty()) {
+            out.push_str("# HELP ");
+            out.push_str(fam.name.view());
+            out.push_str(" ");
+            push_prom_help_escaped(&mut out, fam.description.view());
+            out.push_str("\n");
+        }
+        let type_str = match fam.kind {
+            .counter_u64 => "counter",
+            .counter_f64 => "counter",
+            .gauge_i64 => "gauge",
+            .gauge_f64 => "gauge",
+            .histogram_f64 => "histogram",
+        };
+        out.push_str("# TYPE ");
+        out.push_str(fam.name.view());
+        out.push_str(" ");
+        out.push_str(type_str);
+        out.push_str("\n");
+
+        var ser_order = ArrayList<usize>.with_capacity(fam.series.len());
+        var si: usize = 0;
+        while (si < fam.series.len()) {
+            ser_order.push(si);
+            si += 1;
+        }
+        ser_order.as_mut_slice().sort_unstable_by(
+            fn(a: &usize, b: &usize): Ordering {
+                return fam.series[*a].label_key.view().compare(&fam.series[*b].label_key.view());
+            }
+        );
+        var k: usize = 0;
+        while (k < ser_order.len()) {
+            render_series(&mut out, fam, &fam.series[ser_order[k]]);
+            k += 1;
+        }
+    }
+    return move out;
+}
+
+/// Lifecycle owner holding `ListenerGuard?` for `PrometheusMetricStore` (`on_start`/`on_stop`).
+/// Drops the guard cleanly on stop (never detaches).
+///
+/// SAFETY: Protected by `Mutex<listener::ListenerGuard?>` and immutable `AtomicShared`.
+pub struct OpsMetricsListenerState impl unsafe Share, unsafe Transfer {
+    pub store: AtomicShared<PrometheusMetricStore>;
+    guard: Mutex<listener::ListenerGuard?>;
+}
+
+/// Creates a new `OpsMetricsListenerState` wrapping `store`.
+pub fn OpsMetricsListenerState.new(store: AtomicShared<PrometheusMetricStore>): Self {
+    return OpsMetricsListenerState {
+        store: move store,
+        guard: Mutex<listener::ListenerGuard?>.new(null),
+    };
+}
+
+/// Registers the metric listener with `std::diag::listener` if not already active.
+pub fn OpsMetricsListenerState.start(self: &Self) {
+    var g = self.guard.lock();
+    let slot = g.get_mut();
+    if (*slot == null) {
+        let lg = listener::register_metric_listener_shared(self.store.clone());
+        *slot = move lg;
+    }
+}
+
+/// Unregisters the metric listener by dropping `ListenerGuard`.
+pub fn OpsMetricsListenerState.stop(self: &Self) {
+    var g = self.guard.lock();
+    let slot = g.get_mut();
+    *slot = null;
+}
+
+// ----------------------------------------------------------------------------
+// Health Checks & Probes
+// ----------------------------------------------------------------------------
+
+/// Health probe outcome status.
+pub enum HealthStatus: u8 impl Copy, Eq, fmt::Describe {
+    healthy = 0,
+    degraded = 1,
+    unhealthy = 2,
+}
+
+/// Structural equality for `HealthStatus`.
+pub fn HealthStatus.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Lowercase status string (`"healthy"`, `"degraded"`, `"unhealthy"`).
+pub fn HealthStatus.as_str(self: &Self): StringView {
+    return match *self {
+        .healthy => "healthy",
+        .degraded => "degraded",
+        .unhealthy => "unhealthy",
+    };
+}
+
+/// Maps `loom::HealthStatus` to `weft::ops::HealthStatus`.
+pub fn HealthStatus.from_loom(s: LoomHealthStatus): Self {
+    return match s {
+        .healthy => .healthy,
+        .degraded => .degraded,
+        .unhealthy => .unhealthy,
+    };
+}
+
+/// Maps `weft::ops::HealthStatus` to `loom::HealthStatus`.
+pub fn HealthStatus.to_loom(self: Self): LoomHealthStatus {
+    return match self {
+        .healthy => .healthy,
+        .degraded => .degraded,
+        .unhealthy => .unhealthy,
+    };
+}
+
+/// Health check applicability (`liveness`, `readiness`, or `both`).
+pub enum HealthKind: u8 impl Copy, Eq {
+    liveness = 0,
+    readiness = 1,
+    both = 2,
+}
+
+/// Structural equality for `HealthKind`.
+pub fn HealthKind.eq(self: &Self, other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Result returned by a `HealthCheck` implementation.
+///
+/// SAFETY: Owned status scalar, `String`, and `u64`.
+pub struct HealthCheckResult impl unsafe Share, unsafe Transfer {
+    pub status: HealthStatus;
+    pub detail: String;
+    pub duration_ms: u64;
+}
+
+/// Constructs a `.healthy` `HealthCheckResult`.
+pub fn HealthCheckResult.healthy(detail: StringView): Self {
+    return HealthCheckResult { status: .healthy, detail: String.from(detail), duration_ms: 0 };
+}
+
+/// Constructs a `.degraded` `HealthCheckResult`.
+pub fn HealthCheckResult.degraded(detail: StringView): Self {
+    return HealthCheckResult { status: .degraded, detail: String.from(detail), duration_ms: 0 };
+}
+
+/// Constructs an `.unhealthy` `HealthCheckResult`.
+pub fn HealthCheckResult.unhealthy(detail: StringView): Self {
+    return HealthCheckResult { status: .unhealthy, detail: String.from(detail), duration_ms: 0 };
+}
+
+/// Interface for liveness and readiness dependency checks.
+pub interface HealthCheck {
+    fn name(self: &Self): StringView;
+    fn kind(self: &Self): HealthKind {
+        return .readiness;
+    }
+    fn timeout(self: &Self): Duration {
+        return Duration.from_secs(2);
+    }
+    fn check(self: &Self, ctx: &Context): HealthCheckResult;
+}
+
+fn clone_health_result(r: &HealthCheckResult): HealthCheckResult {
+    return HealthCheckResult { status: r.status, detail: String.from(r.detail.view()), duration_ms: r.duration_ms };
+}
+
+type HealthCheckFn = own Fn(&Context): HealthCheckResult;
+
+/// Boxed check closure shared with runner threads.
+///
+/// SAFETY: Built only from `C: HealthCheck + Share + Transfer` / `F: Fn + Share + Transfer`
+/// (see `HealthCheckBox.from_check`, `add_ready_fn`, `add_live_fn`).
+struct SharedCheckFn impl unsafe Share, unsafe Transfer {
+    f: HealthCheckFn;
+}
+
+/// Per-check runner state: last finished result (TTL cache) and the in-flight run, if any.
+///
+/// SAFETY: Owned result, scalars, and a `Context` handle (shared cancel state is `Share + Transfer`).
+struct CheckState impl unsafe Share, unsafe Transfer {
+    last: HealthCheckResult?;
+    last_at: Instant?;
+    /// Done-signal of the running check (cancelled by the runner thread when it finishes).
+    /// Non-null = a run is in flight; probes join it instead of spawning another thread, so a
+    /// check that ignores its `Context` pins at most one thread instead of one per probe.
+    inflight: Context?;
+    /// When the in-flight run started: a probe that joins a run already past its timeout
+    /// reports "check timed out" at once instead of waiting a fresh timeout.
+    started_at: Instant?;
+}
+
+/// Type-erased `HealthCheck` entry stored in `HealthRegistry`.
+///
+/// SAFETY: Constructed solely from `C: HealthCheck + Share + Transfer` or `F: Share + Transfer`.
+pub struct HealthCheckBox impl unsafe Share, unsafe Transfer {
+    pub name: String;
+    pub kind: HealthKind;
+    pub timeout: Duration;
+    run: AtomicShared<SharedCheckFn>;
+    state: AtomicShared<Mutex<CheckState>>;
+}
+
+fn HealthCheckBox.make(name: StringView, kind: HealthKind, timeout: Duration, fn_box: HealthCheckFn): Self {
+    return HealthCheckBox {
+        name: String.from(name),
+        kind: kind,
+        timeout: timeout,
+        run: AtomicShared.new(SharedCheckFn { f: move fn_box }),
+        state: AtomicShared.new(Mutex<CheckState>.new(CheckState { last: null, last_at: null, inflight: null, started_at: null })),
+    };
+}
+
+/// Boxes a `HealthCheck` implementation into a shareable `HealthCheckBox`.
+pub fn HealthCheckBox.from_check<C: HealthCheck + Share + Transfer>(chk: C): Self {
+    let name = String.from(chk.name());
+    let kind = chk.kind();
+    let timeout = chk.timeout();
+    let shared_c = AtomicShared.new(move chk);
+    let fn_box: HealthCheckFn = new fn [move shared_c](ctx: &Context): HealthCheckResult {
+        return shared_c.get().check(ctx);
+    };
+    return HealthCheckBox.make(name.view(), kind, timeout, move fn_box);
+}
+
+/// Single check entry inside a `HealthReport`.
+///
+/// SAFETY: Owned string fields and scalars only.
+pub struct HealthCheckReportEntry impl unsafe Share, unsafe Transfer {
+    pub name: String;
+    pub status: HealthStatus;
+    pub duration_ms: u64;
+    pub detail: String;
+}
+
+/// Aggregated health report produced by `HealthRegistry.evaluate_live` / `evaluate_ready`.
+///
+/// SAFETY: Owned list of `HealthCheckReportEntry` and scalar status flags.
+pub struct HealthReport impl unsafe Share, unsafe Transfer {
+    pub status: HealthStatus;
+    pub draining: bool;
+    pub total_duration_ms: u64;
+    pub entries: ArrayList<HealthCheckReportEntry>;
+}
+
+/// Computes the HTTP status code (`200` or `503`) for `self` under `cfg`.
+pub fn HealthReport.http_status(self: &Self, cfg: &OpsConfig): u16 {
+    if (self.status == HealthStatus.unhealthy) {
+        return 503;
+    }
+    if (self.status == HealthStatus.degraded && cfg.degraded_returns_503) {
+        return 503;
+    }
+    return 200;
+}
+
+fn write_health_report_json(
+    w: &mut Writer,
+    report: &HealthReport,
+    expose_details: bool
+) fails JsonError {
+    try w.begin_object();
+    try w.key_view("status");
+    try w.string_view(report.status.as_str());
+    try w.key_view("duration_ms");
+    try w.uint(report.total_duration_ms);
+    if (expose_details) {
+        try w.key_view("draining");
+        try w.boolean(report.draining);
+        try w.key_view("checks");
+        try w.begin_array();
+        var i: usize = 0;
+        while (i < report.entries.len()) {
+            let e = &report.entries[i];
+            try w.begin_object();
+            try w.key_view("name");
+            try w.string_view(e.name.view());
+            try w.key_view("status");
+            try w.string_view(e.status.as_str());
+            try w.key_view("duration_ms");
+            try w.uint(e.duration_ms);
+            if (!e.detail.is_empty()) {
+                try w.key_view("detail");
+                try w.string_view(e.detail.view());
+            }
+            try w.end_object();
+            i += 1;
+        }
+        try w.end_array();
+    }
+    try w.end_object();
+    return w.finish();
+}
+
+/// Serializes `HealthReport` to JSON (`Cache-Control: no-store`, redacting details if disabled).
+pub fn HealthReport.to_response(self: &Self, cfg: &OpsConfig): Response {
+    let code = self.http_status(cfg);
+    var sink = ByteWriter.new();
+    var ok_json = true;
+    {
+        var w = Writer.new(&mut sink, Format.compact());
+        match write_health_report_json(&mut w, self, cfg.expose_health_details) {
+            ok() => {},
+            err(_) => {
+                ok_json = false;
+            },
+        }
+    }
+    var resp = if (ok_json) {
+        let bytes = (move sink).into_bytes();
+        let json_str = String.from_utf8_lossy(bytes.as_slice());
+        Response.json_raw(code, json_str.view())
+    } else {
+        Response.json_raw(code, "{\"status\":\"unhealthy\"}")
+    };
+    discard resp.headers.set("Cache-Control", "no-store");
+    return move resp;
+}
+
+/// Thread-safe registry of liveness and readiness health checks with atomic shutdown drain state.
+///
+/// SAFETY: `checks` are registered before serving and accessed read-only across worker threads;
+/// `draining` is an `Atomic<bool>`.
+pub struct HealthRegistry impl InjectField, unsafe Share, unsafe Transfer {
+    checks: ArrayList<HealthCheckBox>;
+    draining: Atomic<bool>;
+    max_probe_budget: Duration;
+    cache_ttl: Duration;
+}
+
+/// Creates an empty `HealthRegistry` with a 5-second overall probe budget and 1-second result cache.
+pub fn HealthRegistry.new(): Self {
+    return HealthRegistry {
+        checks: ArrayList<HealthCheckBox>.new(),
+        draining: Atomic<bool>.new(false),
+        max_probe_budget: Duration.from_secs(5),
+        cache_ttl: Duration.from_secs(1),
+    };
+}
+
+/// Updates the maximum aggregate time budget for a probe request.
+pub fn HealthRegistry.set_probe_budget(self: &mut Self, budget: Duration) {
+    self.max_probe_budget = budget;
+}
+
+/// Sets how long a finished check result is reused by later probes (zero = always re-run).
+/// Bounds dependency load from aggressive probers (k8s, load balancers) to one run per check per TTL.
+pub fn HealthRegistry.set_cache_ttl(self: &mut Self, ttl: Duration) {
+    self.cache_ttl = ttl;
+}
+
+/// Registers a typed `HealthCheck` implementation.
+pub fn HealthRegistry.add_check<C: HealthCheck + Share + Transfer>(self: &mut Self, chk: C) {
+    self.checks.push(HealthCheckBox.from_check<C>(move chk));
+}
+
+/// Registers a functional readiness check.
+pub fn HealthRegistry.add_ready_fn<F: Fn(&Context): HealthCheckResult + Share + Transfer>(
+    self: &mut Self,
+    name: StringView,
+    timeout: Duration,
+    f: F
+) {
+    let fn_box: HealthCheckFn = new fn [move f](ctx: &Context): HealthCheckResult {
+        return f(ctx);
+    };
+    self.checks.push(HealthCheckBox.make(name, .readiness, timeout, move fn_box));
+}
+
+/// Human-readable description for `fmt::Describe`.
+pub fn HealthStatus.description(self: &Self): StringView {
+    return self.as_str();
+}
+
+/// Registers a functional liveness check.
+pub fn HealthRegistry.add_live_fn<F: Fn(&Context): HealthCheckResult + Share + Transfer>(
+    self: &mut Self,
+    name: StringView,
+    timeout: Duration,
+    f: F
+) {
+    let fn_box: HealthCheckFn = new fn [move f](ctx: &Context): HealthCheckResult {
+        return f(ctx);
+    };
+    self.checks.push(HealthCheckBox.make(name, .liveness, timeout, move fn_box));
+}
+
+/// Bridges an existing `loom::HealthRegistry` into `self` as both `loom.liveness` and
+/// `loom.readiness` probes.
+pub fn HealthRegistry.import_loom(self: &mut Self, reg: AtomicShared<LoomHealthRegistry>) {
+    let r_live = reg.clone();
+    self.add_live_fn(
+        "loom.liveness",
+        self.max_probe_budget,
+        fn [move r_live](_ctx: &Context): HealthCheckResult {
+            let rep = r_live.get().check_liveness();
+            return HealthCheckResult {
+                status: HealthStatus.from_loom(rep.status),
+                detail: String.from(rep.status.description()),
+                duration_ms: 0,
+            };
+        }
+    );
+    self.add_ready_fn(
+        "loom.readiness",
+        self.max_probe_budget,
+        fn [move reg](_ctx: &Context): HealthCheckResult {
+            let rep = reg.get().check_readiness();
+            return HealthCheckResult {
+                status: HealthStatus.from_loom(rep.status),
+                detail: String.from(rep.status.description()),
+                duration_ms: 0,
+            };
+        }
+    );
+}
+
+/// Flips the atomic draining flag so readiness probes immediately return `503 Service Unavailable`.
+pub fn HealthRegistry.mark_draining(self: &Self) {
+    self.draining.store_explicit(true, .release);
+}
+
+/// Clears the draining flag.
+pub fn HealthRegistry.clear_draining(self: &Self) {
+    self.draining.store_explicit(false, .release);
+}
+
+/// Returns true if graceful shutdown draining has started.
+pub fn HealthRegistry.is_draining(self: &Self): bool {
+    return self.draining.load_explicit(.acquire);
+}
+
+fn kind_matches(entry_kind: HealthKind, target_kind: HealthKind): bool {
+    if (entry_kind == HealthKind.both) {
+        return true;
+    }
+    return entry_kind == target_kind;
+}
+
+fn worst_status(a: HealthStatus, b: HealthStatus): HealthStatus {
+    if (b.raw() > a.raw()) {
+        return b;
+    }
+    return a;
+}
+
+/// One matching check of a probe: a ready result (TTL cache hit / spawn failure) or the
+/// done-signal of the run to wait for.
+struct PendingCheck {
+    index: usize;
+    result: HealthCheckResult?;
+    done: Context?;
+    /// Start of the run being waited for (its deadline is `started + timeout`).
+    started: Instant;
+}
+
+fn timed_out_result(elapsed: Duration): HealthCheckResult {
+    var res = HealthCheckResult.unhealthy("check timed out");
+    res.duration_ms = elapsed.as_millis();
+    return move res;
+}
+
+fn begin_check(chk: &HealthCheckBox, ttl: Duration, index: usize): PendingCheck {
+    let now = Instant.now();
+    var g = chk.state.get().lock();
+    let st = g.get_mut();
+    if let at = st.last_at {
+        if (!ttl.is_zero() && at.elapsed() < ttl) {
+            if let last = &st.last {
+                return PendingCheck { index: index, result: clone_health_result(last), done: null, started: now };
+            }
+        }
+    }
+    if let running = &st.inflight {
+        let started = if let s = st.started_at { s } else { now };
+        let ran = started.elapsed();
+        if (ran >= chk.timeout) {
+            // Joining a run that already missed its deadline (a check ignoring its Context):
+            // answer now rather than wait another full timeout for it.
+            return PendingCheck { index: index, result: timed_out_result(ran), done: null, started: started };
+        }
+        return PendingCheck { index: index, result: null, done: running.clone(), started: started };
+    }
+    let done_src = CancelSource.new();
+    let done_ctx = done_src.context();
+    st.inflight = done_ctx.clone();
+    st.started_at = now;
+    let f = chk.run.clone();
+    let state = chk.state.clone();
+    let timeout = chk.timeout;
+    let spawned = thread::Builder.new().name("weft-health").start(
+        fn [move f, move state, move done_src, move timeout](): i32 {
+            let run_ctx = Context.timeout(timeout);
+            let t0 = Instant.now();
+            let check = &f.get().f;
+            var res = (*check)(&run_ctx);
+            if (res.duration_ms == 0) {
+                res.duration_ms = t0.elapsed().as_millis();
+            }
+            if (run_ctx.is_done() && res.status != HealthStatus.unhealthy) {
+                res.status = .unhealthy;
+                res.detail = String.from("check timed out");
+            }
+            {
+                var sg = state.get().lock();
+                let s = sg.get_mut();
+                s.last = move res;
+                s.last_at = Instant.now();
+                s.inflight = null;
+                s.started_at = null;
+            }
+            done_src.cancel();
+            return 0;
+        }
+    );
+    match move spawned {
+        ok(handle) => {
+            // Detached: a check that ignores its Context must not pin the probing worker.
+            discard move handle;
+            return PendingCheck { index: index, result: null, done: move done_ctx, started: now };
+        },
+        err(_) => {
+            st.inflight = null;
+            st.started_at = null;
+            return PendingCheck {
+                index: index,
+                result: HealthCheckResult.unhealthy("health check runner unavailable"),
+                done: null,
+                started: now,
+            };
+        },
+    }
+}
+
+fn wait_check(
+    chk: &HealthCheckBox,
+    d: &Context,
+    started: Instant,
+    budget_ctx: &Context,
+    probe_start: Instant
+): HealthCheckResult {
+    // Per-check deadline counts from the run's start (a joined run may predate this probe;
+    // checks run in parallel), capped by the probe budget.
+    var limit = chk.timeout.saturating_sub(started.elapsed());
+    if let rem = budget_ctx.remaining() {
+        if (rem < limit) {
+            limit = rem;
+        }
+    }
+    // Wake on the run finishing or on the probe's own scope ending (request cancelled, server
+    // shutdown, probe budget), whichever comes first; the run itself keeps going (single-flight).
+    let waker = CancelSource.child_of(budget_ctx);
+    let wake = waker.canceller();
+    let hook = d.on_done(fn [move wake](_r: ContextReason) {
+        wake.cancel();
+    });
+    waker.context().wait(limit);
+    discard move hook;
+    if (d.is_done()) {
+        var g = chk.state.get().lock();
+        let st = g.get();
+        if let last = &st.last {
+            return clone_health_result(last);
+        }
+    }
+    let cancelled = (budget_ctx.reason() ?? ContextReason.deadline_exceeded) == ContextReason.cancelled;
+    var res = HealthCheckResult.unhealthy(if (cancelled) { "probe cancelled" } else { "check timed out" });
+    res.duration_ms = probe_start.elapsed().as_millis();
+    return move res;
+}
+
+fn evaluate_kind(
+    reg: &HealthRegistry,
+    parent_ctx: &Context,
+    target_kind: HealthKind
+): HealthReport {
+    var overall = HealthStatus.healthy;
+    var entries = ArrayList<HealthCheckReportEntry>.new();
+    let draining = reg.is_draining();
+    if (target_kind == HealthKind.readiness && draining) {
+        entries.push(
+            HealthCheckReportEntry {
+                name: String.from("drain"),
+                status: .unhealthy,
+                duration_ms: 0,
+                detail: String.from("server is shutting down"),
+            }
+        );
+        return HealthReport {
+            status: .unhealthy,
+            draining: true,
+            total_duration_ms: 0,
+            entries: move entries,
+        };
+    }
+
+    let probe_start = Instant.now();
+    // The probe endpoints pass the request Context (audit #7): server shutdown or a cancelled
+    // request ends the wait early; the budget bounds it otherwise.
+    let budget_ctx = parent_ctx.with_timeout(reg.max_probe_budget);
+
+    // Phase 1: start (or join) one run per stale check so checks run in parallel and the probe
+    // costs max(check) instead of sum(check).
+    var pending = ArrayList<PendingCheck>.new();
+    var i: usize = 0;
+    while (i < reg.checks.len()) {
+        let chk = &reg.checks[i];
+        if (kind_matches(chk.kind, target_kind)) {
+            pending.push(begin_check(chk, reg.cache_ttl, i));
+        }
+        i += 1;
+    }
+
+    // Phase 2: wait for each run up to min(check timeout, probe budget); a run that misses its
+    // deadline reports unhealthy while the runner thread keeps going (single-flight).
+    var k: usize = 0;
+    while (k < pending.len()) {
+        let p = &mut pending[k];
+        let chk = &reg.checks[p.index];
+        var res = HealthCheckResult.unhealthy("check timed out");
+        if let cached = &p.result {
+            res = clone_health_result(cached);
+        } else if let d = &p.done {
+            res = wait_check(chk, d, p.started, &budget_ctx, probe_start);
+        }
+        if (res.duration_ms == 0) {
+            res.duration_ms = probe_start.elapsed().as_millis();
+        }
+        overall = worst_status(overall, res.status);
+        entries.push(
+            HealthCheckReportEntry {
+                name: String.from(chk.name.view()),
+                status: res.status,
+                duration_ms: res.duration_ms,
+                detail: move res.detail,
+            }
+        );
+        k += 1;
+    }
+    let total_ms = probe_start.elapsed().as_millis();
+    return HealthReport {
+        status: overall,
+        draining: draining,
+        total_duration_ms: total_ms,
+        entries: move entries,
+    };
+}
+
+/// Evaluates all `.liveness` and `.both` checks under `parent_ctx` and `max_probe_budget`.
+pub fn HealthRegistry.evaluate_live(self: &Self, parent_ctx: &Context): HealthReport {
+    return evaluate_kind(self, parent_ctx, .liveness);
+}
+
+/// Evaluates draining state and all `.readiness` and `.both` checks under `parent_ctx` and `max_probe_budget`.
+pub fn HealthRegistry.evaluate_ready(self: &Self, parent_ctx: &Context): HealthReport {
+    return evaluate_kind(self, parent_ctx, .readiness);
+}
+
+/// Registers `@AllowAnonymous` `GET` health probe endpoints (`live_path`, `ready_path`) on `app`.
+pub fn mount_health_endpoints(
+    app: &mut App,
+    registry: AtomicShared<HealthRegistry>,
+    cfg: &OpsConfig
+) fails ConfigError {
+    if (!cfg.expose_health_endpoints) {
+        return ok();
+    }
+    let cfg_live = AtomicShared.new(clone_ops_config(cfg));
+    let reg_live = registry.clone();
+    var meta_live = RouteMeta.new();
+    auth::allow_anonymous(&mut meta_live);
+    auth::skip_csrf(&mut meta_live);
+    meta_live.set_tag("openapi.hide", "true");
+    try app.route_with_meta(
+        .get,
+        cfg.live_path.view(),
+        move meta_live,
+        fn [move reg_live, move cfg_live](rc: &mut RequestContext): Response {
+            // Request Context (server shutdown / deadline) bounded by the probe budget.
+            let ctx = rc.context().with_timeout(cfg_live.get().max_probe_budget);
+            let rep = reg_live.get().evaluate_live(&ctx);
+            return rep.to_response(cfg_live.get());
+        }
+    );
+
+    let cfg_ready = AtomicShared.new(clone_ops_config(cfg));
+    let reg_ready = move registry;
+    var meta_ready = RouteMeta.new();
+    auth::allow_anonymous(&mut meta_ready);
+    auth::skip_csrf(&mut meta_ready);
+    meta_ready.set_tag("openapi.hide", "true");
+    try app.route_with_meta(
+        .get,
+        cfg.ready_path.view(),
+        move meta_ready,
+        fn [move reg_ready, move cfg_ready](rc: &mut RequestContext): Response {
+            // Request Context, as for the liveness probe above.
+            let ctx = rc.context().with_timeout(cfg_ready.get().max_probe_budget);
+            let rep = reg_ready.get().evaluate_ready(&ctx);
+            return rep.to_response(cfg_ready.get());
+        }
+    );
+    return ok();
+}
+
+/// Registers Prometheus text exposition `GET` endpoint at `cfg.metrics_path` (honoring `metrics_require_auth`).
+pub fn mount_metrics_endpoint(
+    app: &mut App,
+    store: AtomicShared<PrometheusMetricStore>,
+    cfg: &OpsConfig
+) fails ConfigError {
+    if (!cfg.expose_metrics_endpoint) {
+        return ok();
+    }
+    var meta = RouteMeta.new();
+    if (cfg.metrics_require_auth) {
+        auth::require_auth(&mut meta, "");
+    } else {
+        auth::allow_anonymous(&mut meta);
+    }
+    auth::skip_csrf(&mut meta);
+    meta.set_tag("openapi.hide", "true");
+    try app.route_with_meta(
+        .get,
+        cfg.metrics_path.view(),
+        move meta,
+        fn [move store](ctx: &mut RequestContext): Response {
+            // Scrape-time gauge values: loaded from the atomics just before rendering.
+            if let om = ctx.app_extension<OpsMetrics>() {
+                om.observe_gauges();
+            }
+            let body_text = store.get().render_prometheus();
+            var bytes = ArrayList<u8>.new();
+            bytes.extend_from_slice(body_text.view().bytes());
+            var resp = Response.bytes(200, "text/plain; version=0.0.4; charset=utf-8", move bytes);
+            discard resp.headers.set("Cache-Control", "no-store");
+            return move resp;
+        }
+    );
+    return ok();
+}
+
+// ----------------------------------------------------------------------------
+// Micro-benchmarks (`agni bench on_metric`)
+// ----------------------------------------------------------------------------
+
+const BENCH_ROUTES: usize = 16;
+
+fn bench_route(i: usize): StringView {
+    return match i % BENCH_ROUTES {
+        0 => "/api/v1/todos",
+        1 => "/api/v1/todos/{id}",
+        2 => "/api/v1/users",
+        3 => "/api/v1/users/{id}",
+        4 => "/api/v1/orders",
+        5 => "/api/v1/orders/{id}",
+        6 => "/api/v1/orders/{id}/items",
+        7 => "/api/v1/items/{id}",
+        8 => "/health/live",
+        9 => "/health/ready",
+        10 => "/metrics",
+        11 => "/api/v1/login",
+        12 => "/api/v1/logout",
+        13 => "/api/v1/search",
+        14 => "/api/v1/upload",
+        _ => "_unmatched",
+    };
+}
+
+bench "on_metric histogram 3 tags 16 routes" (b: &mut test::Bencher) {
+    let store = PrometheusMetricStore.new(4096);
+    let meter = metric::Meter.new("bench", "1");
+    let hist = meter.histogram("http.server.request.duration", "s", "bench");
+    var i: usize = 0;
+    while (b.next()) {
+        var tags: Tag[3] = [
+            Tag.str("http.request.method", "GET"),
+            Tag.str("http.route", bench_route(i)),
+            Tag.i64("http.response.status_code", 200),
+        ];
+        store.on_metric(hist.info(), metric::MetricValue.histogram_f64 { value: 0.0042 }, tags[..]);
+        i += 1;
+    }
+    hint::black_box(store.series_count());
+}
+
+bench "on_metric gauge no tags" (b: &mut test::Bencher) {
+    let store = PrometheusMetricStore.new(4096);
+    let meter = metric::Meter.new("bench", "1");
+    let g = meter.gauge("http.server.active_requests", "1", "bench");
+    var v: i64 = 0;
+    while (b.next()) {
+        let empty: Tag[0] = [];
+        store.on_metric(g.info(), metric::MetricValue.gauge_i64 { value: v }, empty[..]);
+        v += 1;
+    }
+    hint::black_box(store.series_count());
+}

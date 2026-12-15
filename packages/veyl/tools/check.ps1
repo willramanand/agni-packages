@@ -16,8 +16,8 @@ if (-not (Test-Path -LiteralPath $CruxBin)) {
     throw "crux binary not found: $CruxBin (set CRUX_BIN or pass -CruxBin)"
 }
 
-$manifest = Join-Path $repoRoot 'clynx.toml'
-$lockFile = Join-Path $repoRoot 'clynx.lock'
+$manifest = Join-Path $repoRoot 'agni.toml'
+$lockFile = Join-Path $repoRoot 'agni.lock'
 $lockArgs = @('--offline')
 if (Test-Path -LiteralPath $lockFile) {
     $lockArgs += '--locked'

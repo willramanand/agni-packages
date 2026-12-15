@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Publish one or all first-party packages from clynx-packages to the Clynx Registry.
+"""Publish one or all first-party packages from agni-packages to the Agni Registry.
 
 Usage:
-  CLYNX_REGISTRY_TOKEN=clynx_... python scripts/publish_package.py weft
-  CLYNX_REGISTRY_TOKEN=clynx_... python scripts/publish_package.py all
+  AGNI_REGISTRY_TOKEN=agni_... python scripts/publish_package.py weft
+  AGNI_REGISTRY_TOKEN=agni_... python scripts/publish_package.py all
 """
 import gzip
 import hashlib
@@ -19,21 +19,21 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGES_ROOT = REPO_ROOT / "packages"
-API_BASE = os.environ.get("CLYNX_REGISTRY_URL", "https://pkg.willram.dev").rstrip("/")
+API_BASE = os.environ.get("AGNI_REGISTRY_URL", "https://pkg.agnilang.org").rstrip("/")
 
-SKIP_DIRS = {".git", ".clynx", ".crux", "target", "build", "node_modules", "__pycache__", ".vs"}
-SKIP_FILES = {"clynx.lock"}
+SKIP_DIRS = {".git", ".agni", ".crux", "target", "build", "node_modules", "__pycache__", ".vs"}
+SKIP_FILES = {"agni.lock"}
 
 
 def discover_packages() -> tuple[dict[str, Path], dict[str, str]]:
     dirs: dict[str, Path] = {}
     versions: dict[str, str] = {}
-    candidates = sorted(p for p in PACKAGES_ROOT.iterdir() if p.is_dir() and (p / "clynx.toml").is_file())
+    candidates = sorted(p for p in PACKAGES_ROOT.iterdir() if p.is_dir() and (p / "agni.toml").is_file())
     for extra in (PACKAGES_ROOT / "rhift" / "bindings" / "d3d12", PACKAGES_ROOT / "rhift" / "bindings" / "vulkan"):
-        if (extra / "clynx.toml").is_file():
+        if (extra / "agni.toml").is_file():
             candidates.append(extra)
     for pdir in candidates:
-        doc = tomllib.loads((pdir / "clynx.toml").read_text(encoding="utf-8"))
+        doc = tomllib.loads((pdir / "agni.toml").read_text(encoding="utf-8"))
         name = doc["package"]["name"]
         ver = doc["package"]["version"]
         dirs[name] = pdir
@@ -51,7 +51,7 @@ def rewrite_manifest(raw_toml: str, pkg_versions: dict[str, str]) -> str:
     def extra_meta() -> list[str]:
         extra = []
         if "repository" not in pkg:
-            extra.append('repository = "https://github.com/willramanand/clynx-packages"')
+            extra.append('repository = "https://github.com/willramanand/agni-packages"')
         if "license" not in pkg:
             extra.append('license = "MIT"')
         return extra
@@ -106,7 +106,7 @@ def build_tarball(pkg_dir: Path, pkg_versions: dict[str, str]) -> bytes:
                     rel = fpath.relative_to(pkg_dir).as_posix()
                     data = (
                         rewrite_manifest(fpath.read_text(encoding="utf-8"), pkg_versions).encode("utf-8")
-                        if rel == "clynx.toml"
+                        if rel == "agni.toml"
                         else fpath.read_bytes()
                     )
                     info = tarfile.TarInfo(name=rel)
@@ -118,9 +118,9 @@ def build_tarball(pkg_dir: Path, pkg_versions: dict[str, str]) -> bytes:
 
 
 def main() -> int:
-    token = os.environ.get("CLYNX_REGISTRY_TOKEN", "").strip()
+    token = os.environ.get("AGNI_REGISTRY_TOKEN", "").strip()
     if not token:
-        print("error: CLYNX_REGISTRY_TOKEN environment variable is required", file=sys.stderr)
+        print("error: AGNI_REGISTRY_TOKEN environment variable is required", file=sys.stderr)
         return 2
     if len(sys.argv) < 2:
         print("usage: publish_package.py <package-name|all>", file=sys.stderr)
@@ -146,7 +146,7 @@ def main() -> int:
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/gzip",
                 "X-Archive-Sha256": sha,
-                "User-Agent": "clynx-packages-ci/0.1",
+                "User-Agent": "agni-packages-ci/0.1",
             },
         )
         try:

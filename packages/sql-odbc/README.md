@@ -1,12 +1,12 @@
 # sql-odbc
 
-Dynamic ODBC 3.8 SQL driver bridge for Clynx implementing the `std::sql` connection, statement, cursor, transaction, and pooling contracts. Loads the OS ODBC driver manager at runtime (`odbc32.dll` on Windows, `libodbc.so.2`/`libodbc.so` on Linux, `libodbc.2.dylib` on macOS) via `std::dylib` with zero compile-time ODBC link dependencies.
+Dynamic ODBC 3.8 SQL driver bridge for Agni implementing the `std::sql` connection, statement, cursor, transaction, and pooling contracts. Loads the OS ODBC driver manager at runtime (`odbc32.dll` on Windows, `libodbc.so.2`/`libodbc.so` on Linux, `libodbc.2.dylib` on macOS) via `std::dylib` with zero compile-time ODBC link dependencies.
 
 Use `sql-odbc` to connect to SQL Server, PostgreSQL, MySQL, MariaDB, or any enterprise database that provides an ODBC 3.8 driver.
 
 ## Installation
 
-Add `sql-odbc` to your `clynx.toml`:
+Add `sql-odbc` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -17,14 +17,14 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-sql-odbc = { path = "../clynx-packages/packages/sql-odbc" }
+sql-odbc = { path = "../agni-packages/packages/sql-odbc" }
 ```
 
-Import as `sql_odbc` in Clynx source files.
+Import as `sql_odbc` in Agni source files.
 
 ## Quick Start
 
-```clynx
+```agni
 module main;
 
 import sql_odbc;
@@ -56,7 +56,7 @@ fn connect_odbc() fails SqlError {
 
 ### Wide-String & Dialect Utilities
 
-```clynx
+```agni
 import sql_odbc;
 import std::sql::dialect::Dialect;
 

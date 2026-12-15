@@ -1,6 +1,6 @@
 # skein
 
-Auto-escaped HTML & text template engine for Clynx with template inheritance (`extends`/`block`/`super()`), partials (`include`), built-in & custom filters, resource limits, JSON input, and zero-boilerplate `std::meta` struct binding.
+Auto-escaped HTML & text template engine for Agni with template inheritance (`extends`/`block`/`super()`), partials (`include`), built-in & custom filters, resource limits, JSON input, and zero-boilerplate `std::meta` struct binding.
 
 ## Features
 
@@ -13,7 +13,7 @@ Auto-escaped HTML & text template engine for Clynx with template inheritance (`e
 
 ## Quickstart
 
-```clynx
+```agni
 import skein::Context;
 import skein::render_html;
 import std::io;
@@ -32,7 +32,7 @@ fn main() {
 
 ## Template Inheritance & Partials
 
-```clynx
+```agni
 import skein::Context;
 import skein::Engine;
 
@@ -49,9 +49,9 @@ try engine.add_template(
 let html = try engine.render("home.html", &ctx);
 ```
 
-## Binding Clynx Structs (`std::meta`) & JSON
+## Binding Agni Structs (`std::meta`) & JSON
 
-```clynx
+```agni
 import skein::Context;
 import skein::render_html;
 import std::collection::array_list::ArrayList;

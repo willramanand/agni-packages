@@ -164,21 +164,21 @@ TRACKED_LOCK_FILES = (
     "shaders/out/lit_shadow_ps.dxil",
     "shaders/out/lit_shadow_vs.spv",
     "shaders/out/lit_shadow_ps.spv",
-    "shaders/src/gen_triangle.cx",
-    "shaders/src/gen_mesh.cx",
-    "shaders/src/gen_textured_quad.cx",
-    "shaders/src/gen_compute_fill.cx",
-    "shaders/src/gen_ro_storage_quad.cx",
-    "shaders/src/gen_mrt_quad.cx",
-    "shaders/src/gen_dual_blend_quad.cx",
-    "shaders/src/gen_storage_tex.cx",
-    "shaders/src/gen_array_sample.cx",
-    "shaders/src/gen_shadow_cmp.cx",
-    "shaders/src/gen_bindless_quad.cx",
-    "shaders/src/gen_bindless_fill.cx",
-    "shaders/src/gen_mesh_tri.cx",
-    "shaders/src/gen_rayquery_hit.cx",
-    "shaders/src/gen_lit_shadow.cx",
+    "shaders/src/gen_triangle.agni",
+    "shaders/src/gen_mesh.agni",
+    "shaders/src/gen_textured_quad.agni",
+    "shaders/src/gen_compute_fill.agni",
+    "shaders/src/gen_ro_storage_quad.agni",
+    "shaders/src/gen_mrt_quad.agni",
+    "shaders/src/gen_dual_blend_quad.agni",
+    "shaders/src/gen_storage_tex.agni",
+    "shaders/src/gen_array_sample.agni",
+    "shaders/src/gen_shadow_cmp.agni",
+    "shaders/src/gen_bindless_quad.agni",
+    "shaders/src/gen_bindless_fill.agni",
+    "shaders/src/gen_mesh_tri.agni",
+    "shaders/src/gen_rayquery_hit.agni",
+    "shaders/src/gen_lit_shadow.agni",
 )
 
 
@@ -701,7 +701,7 @@ def compile_all(work: Path) -> dict[str, bytes]:
 
     for prog_name, src_rel, entry_names in PROGRAMS:
         docs = [refl_by_entry[e] for e in entry_names]
-        built[f"shaders/src/gen_{prog_name}.cx"] = generate_crux_reflection(prog_name, src_rel, docs)
+        built[f"shaders/src/gen_{prog_name}.agni"] = generate_crux_reflection(prog_name, src_rel, docs)
 
     return built
 

@@ -3,20 +3,20 @@
 This guide walks through creating a new Crux project that uses Rhift, discovering GPUs, opening a device safely, and understanding Rhift's ownership rules.
 
 See runnable code for this chapter in:
-- [`samples/tutorials/src/main.cx`](../../samples/tutorials/src/main.cx) (adapter discovery)
-- [`samples/tutorials/tests/01_hello_triangle.cx`](../../samples/tutorials/tests/01_hello_triangle.cx) (first device & resource lifecycle)
+- [`samples/tutorials/src/main.agni`](../../samples/tutorials/src/main.agni) (adapter discovery)
+- [`samples/tutorials/tests/01_hello_triangle.agni`](../../samples/tutorials/tests/01_hello_triangle.agni) (first device & resource lifecycle)
 
 ---
 
 ## 1. Create a New Package Using Rhift
 
-Create a `clynx.toml` manifest next to your `src/main.cx`:
+Create a `agni.toml` manifest next to your `src/main.agni`:
 
 ```toml
 [package]
 name = "my_app"
 version = "0.1.0"
-entry = "src/main.cx"
+entry = "src/main.agni"
 
 [dependencies]
 rhift = { path = "../path/to/rhift", version = "0.1.0" }
@@ -26,15 +26,15 @@ rhift_shaders = { path = "../path/to/rhift/shaders", version = "0.1.0" }
 Before building offline with `--locked`, generate your package lockfile once:
 
 ```powershell
-clynx fetch --manifest-path clynx.toml
-clynx build --offline --locked --manifest-path clynx.toml
+agni fetch --manifest-path agni.toml
+agni build --offline --locked --manifest-path agni.toml
 ```
 
 ---
 
 ## 2. Backends and Cross-Platform Imports
 
-Backends implement [`hal::backend::Backend`](../../src/hal/backend.cx). You pick the backend via a generic type parameter `B: Backend` on your renderer functions:
+Backends implement [`hal::backend::Backend`](../../src/hal/backend.agni). You pick the backend via a generic type parameter `B: Backend` on your renderer functions:
 
 - `rhift::Null` — Software/mock backend available everywhere. Ideal for fast CI, unit tests, and deterministic fault/timeline testing without GPU drivers.
 - `rhift::Vulkan` — Vulkan 1.3 backend (Windows & Linux).
@@ -42,7 +42,7 @@ Backends implement [`hal::backend::Backend`](../../src/hal/backend.cx). You pick
 
 Guard `D3d12` imports so your code stays portable to Linux:
 
-```crux
+```agni
 import rhift;
 import rhift::Backend;
 import rhift::Null;
@@ -60,7 +60,7 @@ You can also ask Rhift which native backend it recommends at runtime using `rhif
 
 Every Rhift program starts by creating an `Instance<B>` and listing available `AdapterInfo` entries:
 
-```crux
+```agni
 let inst = try Instance<B>.create(InstanceDesc {
     debug: DebugLevel.validation, // Enable D3D12 debug layer / Vulkan validation in dev
     allow_software: true,         // Include WARP / SwiftShader / llvmpipe adapters
@@ -79,7 +79,7 @@ for (var i: usize = 0; i < adapters.len(); i += 1) {
 
 `AdapterInfo.supported` is a `FeatureSet` bitmask (`Flags<Feature>`). T0 core features (buffers, 2D textures, views, samplers, graphics pipelines, basic queues) are enabled by default in `DeviceDesc { .. }`. For optional capabilities, request them explicitly:
 
-```crux
+```agni
 var req = rhift::feature_set_t0();
 req.insert(.compute);    // Optional: compute queues/pipelines
 req.insert(.swapchain);  // Optional: window presentation
@@ -102,7 +102,7 @@ When `inst.open` succeeds, it mints unforgeable capability tokens on `dev.featur
 
 1. **Struct literals passed by reference need a `let` binding first (`E0106`)**:
    In Crux, `&GraphicsPipelineDesc { .. }` fails with `E0106: a borrow requires an addressable place`. Always assign the descriptor to a local variable first:
-   ```crux
+   ```agni
    let desc = GraphicsPipelineDesc { ... };
    let pso = try dev.core.create_graphics_pipeline(&desc);
    ```
@@ -122,7 +122,7 @@ Rhift makes both **compile-time errors (`E0208`)**:
 - Resource types (`Buffer`, `Texture`, `TextureView`, `Sampler`, `BindGroupLayout`, `BindGroup`, `GraphicsPipeline`, `ComputePipeline`, `CommandList<B>`, `FrameImage<B>`, `FrameRing<B>`) are `linear` structs. You **cannot** silently drop them or fall off the end of a scope with them still in variables.
 - Instead, you consume every resource by either:
   1. **Retiring it with the last `Submission` that used it** (normal path):
-     ```crux
+     ```agni
      let sub = try dev.graphics.submit(&dev.core, move cl);
 
      try dev.core.retire_graphics_pipeline(move pso, sub);
@@ -141,7 +141,7 @@ Rhift makes both **compile-time errors (`E0208`)**:
 
 Always wait for work (or retire & collect all resources) and close the device cleanly at shutdown:
 
-```crux
+```agni
 try dev.wait_idle();
 discard try dev.core.collect_retired(dev.graphics.id());
 (move dev).close();

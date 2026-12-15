@@ -4,20 +4,20 @@ Design: `docs/architecture/weft.md`. Steps gate on build + touched tests; networ
 
 ## M0 — Extraction from std::http (pure move, no behaviour change)
 - [x] E0 Baseline: cairn http test pass list + bench numbers on cairn `main` (doc §4, §8)
-- [x] E1 cairn: `std::http::server` (Exchange, Server, transport from router.cx §a), `std::http::conditional`, h3 handler API; `App` runs on top; no public change (doc §3)
+- [x] E1 cairn: `std::http::server` (Exchange, Server, transport from router.agni §a), `std::http::conditional`, h3 handler API; `App` runs on top; no public change (doc §3)
 - [x] E2 weft skeleton + move router b–f, controller, middleware, static_files, h3 wrappers; port tests + bench; green vs E1 cairn (doc §2, §5.2)
 - [x] E3 cairn: delete moved code + facade lines, split/duplicate tests, regen std-index, docs (doc §4, §5.3) (cairn `87e8a2307`)
-- [x] E4 Sign-off: pass list parity (42 cairn + 27 weft + 6x2 check), `clynx check` clean
+- [x] E4 Sign-off: pass list parity (42 cairn + 27 weft + 6x2 check), `agni check` clean
 
 ## std follow-ups (found during M0, cairn)
 - [ ] F1 503-on-saturation path closes with unread request → Windows RST, client loses 503 (pre-existing; flakes
   `test_http_concurrent_shutdown_wildcard_stream` exit 22, base 2/120). Fix: shutdown(write) + bounded drain
-  (≤4 KiB / ≤50 ms) off accept thread before close (server.cx ~2539).
+  (≤4 KiB / ≤50 ms) off accept thread before close (server.agni ~2539).
 - [ ] F2 cairn `main` doesn't build on Linux (`src/daemon.cpp:1865` waitpid, `src/codegen/pool.cpp:137` parse_count)
   → blocks Linux runs for weft + syn.
 - [ ] F3 compiler ICE E9000 "unchecked resource copy reached lowering": `if let v = found` (found: non-Copy `T?` from
   `ok(found)` match) nested in `for` over arrays; plain fn gives E0205 correctly. Repro
-  `C:/repos/tmp/syn-ice/names_e9000_repro.cx` (found by syn S3).
+  `C:/repos/tmp/syn-ice/names_e9000_repro.agni` (found by syn S3).
 
 ## M1 — App model
 - [x] D7 eager route validation via Host
@@ -42,12 +42,12 @@ Design: `docs/architecture/weft.md`. Steps gate on build + touched tests; networ
 
 ### M3 sign-off
 Automated (from `packages/weft`):
-- [x] `python tools/check.py --clynx <clynx>`: 6 targets x (check, check --test), reject fixtures, embed fixture,
-      `clynx test`, todo_api check + test
-Manual (user, from `samples/todo_api`, `clynx run`):
+- [x] `python tools/check.py --agni <agni>`: 6 targets x (check, check --test), reject fixtures, embed fixture,
+      `agni test`, todo_api check + test
+Manual (user, from `samples/todo_api`, `agni run`):
 - [ ] `curl -i localhost:8080/api/v1/todos` -> 200 without a key
 - [ ] `POST /api/v1/todos` without key -> 401 `WWW-Authenticate: ApiKey`; with `X-API-Key: demo-only-insecure-todo-key` -> 201
-- [ ] `TODO_AUTH__API_KEY=<new key> clynx run`: demo key now 401, new key 201
+- [ ] `TODO_AUTH__API_KEY=<new key> agni run`: demo key now 401, new key 201
 - [ ] Browser `http://localhost:8080/docs`: explorer loads, no console CSP errors, lists `todos` ops, lock on writes
 - [ ] `curl localhost:8080/health/ready` -> 200; `curl localhost:8080/metrics` -> `http_server_request_duration_seconds`
       with `http_route="/api/v1/todos/{id}"` labels
@@ -98,6 +98,6 @@ Manual (user, from `samples/todo_api`, `clynx run`):
       actions + filters + ws handlers on the single reworked std server (plain fn = ready future); Context through
       every await; port weft router / host / testkit off the old sync API. Starts after M3 + A.
 - [ ] D15 Native TypeScript + Zod client codegen (`weft::openapi` / `weft::codegen`): emit typed TS interfaces,
-      Zod v4 schemas, and path/method/request/response bindings directly from `OpenApiDoc` / Clynx `@jtyped`
+      Zod v4 schemas, and path/method/request/response bindings directly from `OpenApiDoc` / Agni `@jtyped`
       reflection (deterministic output, honors `@jtyped::Rename`, `Option<T>`, `int64` safe bounds, `x-*`
-      extensions) so Clynx+TS apps avoid frontend/backend contract drift without Node OpenAPI codegen deps.
+      extensions) so Agni+TS apps avoid frontend/backend contract drift without Node OpenAPI codegen deps.

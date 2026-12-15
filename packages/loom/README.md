@@ -1,6 +1,6 @@
 # loom
 
-Dependency Injection, layered typed configuration, and graceful application host lifecycle for Clynx.
+Dependency Injection, layered typed configuration, and graceful application host lifecycle for Agni.
 
 ## Capabilities
 
@@ -11,7 +11,7 @@ Dependency Injection, layered typed configuration, and graceful application host
 
 ## Quickstart
 
-Add `loom` to `clynx.toml`:
+Add `loom` to `agni.toml`:
 
 ```toml
 [dependencies]
@@ -22,7 +22,7 @@ loom = { path = "../loom" }
 
 ### Dependency Injection (`ServiceCollection`, `get`/`shared`/`create`, `@Inject`)
 
-```cx
+```agni
 import loom;
 import loom::LoomError;
 import std::string::String;
@@ -75,7 +75,7 @@ fn di_demo() fails LoomError {
 
 ### Layered Configuration (`ConfigBuilder`, Native Defaults, `SecretString`)
 
-```cx
+```agni
 import loom;
 import loom::LoomError;
 import std::memory::secret::SecretString;
@@ -88,7 +88,7 @@ struct ApiConfig {
     @loom::DefaultStr { value: "127.0.0.1" }
     pub host: String;
 
-    // Native Clynx field defaults work directly
+    // Native Agni field defaults work directly
     pub port: u16 = 8080;
     pub tls: bool = false;
 
@@ -122,7 +122,7 @@ fn load_config() fails LoomError {
 
 ### Application Host & Health Probes (`HostBuilder` + `HealthRegistry`)
 
-```cx
+```agni
 import loom;
 import loom::LoomError;
 import std::context::Context;

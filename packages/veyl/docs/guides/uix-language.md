@@ -1,6 +1,6 @@
 # `.uix` Language & Reactivity Reference
 
-`.uix` is Veyl's Razor-flavored declarative UI format. The compiler (`src/uix/parser.cx` and `src/uix/compiler.cx`) validates markup, types, CSS, and accessibility at compile time and emits deterministic `.uib` bytecode.
+`.uix` is Veyl's Razor-flavored declarative UI format. The compiler (`src/uix/parser.agni` and `src/uix/compiler.agni`) validates markup, types, CSS, and accessibility at compile time and emits deterministic `.uib` bytecode.
 
 ---
 

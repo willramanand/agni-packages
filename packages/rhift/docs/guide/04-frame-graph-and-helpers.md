@@ -3,32 +3,32 @@
 Rhift keeps its core low-level, and provides zero-cost opt-in utilities layered cleanly on top of `DeviceCore<B>`, `CommandList<B>`, and `Backend`.
 
 Follow along with:
-- [`samples/tutorials/tests/03_frame_graph_and_uploads.cx`](../../samples/tutorials/tests/03_frame_graph_and_uploads.cx)
-- [`samples/vortex_demo/src/main.cx`](../../samples/vortex_demo/src/main.cx)
-- [`tests/p3_nextgen_helpers.cx`](../../tests/p3_nextgen_helpers.cx)
+- [`samples/tutorials/tests/03_frame_graph_and_uploads.agni`](../../samples/tutorials/tests/03_frame_graph_and_uploads.agni)
+- [`samples/vortex_demo/src/main.agni`](../../samples/vortex_demo/src/main.agni)
+- [`tests/p3_nextgen_helpers.agni`](../../tests/p3_nextgen_helpers.agni)
 
 ---
 
-## 1. Declarative Passes with `FrameGraph` (`src/graph.cx`)
+## 1. Declarative Passes with `FrameGraph` (`src/graph.agni`)
 
-[`FrameGraph`](../../src/graph.cx) compiles pass dependencies inside a frame-local bump `Arena`, culls unused passes, aliases transient GPU heaps via `OffsetAllocator`, inserts optimal pipeline/resource barriers (including UAV-to-UAV write hazards), and records all live passes into your `CommandList<B>`.
+[`FrameGraph`](../../src/graph.agni) compiles pass dependencies inside a frame-local bump `Arena`, culls unused passes, aliases transient GPU heaps via `OffsetAllocator`, inserts optimal pipeline/resource barriers (including UAV-to-UAV write hazards), and records all live passes into your `CommandList<B>`.
 
-### Step-by-Step Usage (`03_frame_graph_and_uploads.cx`)
+### Step-by-Step Usage (`03_frame_graph_and_uploads.agni`)
 
 1. **Create an `Arena` and begin the graph**:
-   ```crux
+   ```agni
    var arena = Arena.new(AllocRef.heap());
    var fg = FrameGraph<B>.begin(&arena);
    ```
 2. **Declare resources**:
    - **Transient textures/buffers** (allocated & aliased automatically during `execute`):
-     ```crux
+     ```agni
      let rt_id = try_or_record(fg.transient_texture(TextureDesc {
          width: 64, height: 64, format: Format.rgba8_unorm, usage: rt_usage, ..
      }));
      ```
    - **Imported textures/buffers** (existing linear resources, specifying `(initial_state, final_state)`):
-     ```crux
+     ```agni
      let rb_id = fg.import_buffer(&readback, ResourceState.common, ResourceState.common);
      let tex_id = fg.import_texture(&tex, &view, ResourceState.undefined, ResourceState.present);
      ```
@@ -40,7 +40,7 @@ Follow along with:
    - `fg.add_command_pass(name, side_effect, tex_uses, buf_uses, &*cb)` -> `GraphCommandPass<B>` (copies)
 
    Inside a `GraphCommandPass<B>`, access transient resources by ID through `resolved: &Resolved`:
-   ```crux
+   ```agni
    let p_copy = arena.create(fn(p: &mut GraphCommandPass<B>, r: &Resolved) {
        p.copy_graph_texture_to_buffer(rt_id, r, &readback, 64, 64, 256, 0);
    });
@@ -49,7 +49,7 @@ Follow along with:
    Set `side_effect = true` on final output/present/readback passes so dead-pass culling keeps them alive (together with everything they depend on).
 
 4. **Compile, execute, and retire `GraphExecution`**:
-   ```crux
+   ```agni
    match fg.execute(&dev.core, &mut cl) {
        ok(exec) => {
            let sub = try dev.graphics.submit(&dev.core, move cl);
@@ -64,11 +64,11 @@ You can also inspect graphs via `fg.last_aliasing_report()`, `fg.export_dot()`, 
 
 ---
 
-## 2. Coalesced Uploads (`TransferBatch`, `src/transfer.cx`)
+## 2. Coalesced Uploads (`TransferBatch`, `src/transfer.agni`)
 
-[`TransferBatch`](../../src/transfer.cx) accumulates multiple buffer and texture (whole or sub-rect) uploads into **one** upload staging buffer, automatically pads D3D12/Vulkan 256-byte row pitches and 512-byte offsets, emits barriers, and flushes everything in a single command submission:
+[`TransferBatch`](../../src/transfer.agni) accumulates multiple buffer and texture (whole or sub-rect) uploads into **one** upload staging buffer, automatically pads D3D12/Vulkan 256-byte row pitches and 512-byte offsets, emits barriers, and flushes everything in a single command submission:
 
-```crux
+```agni
 var tb = TransferBatch.new();
 try tb.stage_buffer(&gpu_buf, 0, data_slice, ResourceState.common, ResourceState.vertex_buffer);
 try tb.stage_texture(&tex, w, h, Format.rgba8_unorm, rgba_slice, ResourceState.shader_read);
@@ -77,11 +77,11 @@ let opt_sub = try tb.flush(&dev.core, &mut dev.graphics, &mut pool);
 
 ---
 
-## 3. Pooled Multi-Slab Sub-Allocator (`GpuAllocator`, `src/gpu_alloc.cx`)
+## 3. Pooled Multi-Slab Sub-Allocator (`GpuAllocator`, `src/gpu_alloc.agni`)
 
-Creating hundreds of individual D3D12 committed resources or `VkDeviceMemory` allocations hits driver limits cleanly solved by [`GpuAllocator`](../../src/gpu_alloc.cx):
+Creating hundreds of individual D3D12 committed resources or `VkDeviceMemory` allocations hits driver limits cleanly solved by [`GpuAllocator`](../../src/gpu_alloc.agni):
 
-```crux
+```agni
 var alloc = GpuAllocator.new(GpuAllocatorConfig {
     default_slab_bytes: 16 * 1024 * 1024,
     max_allocs_per_slab: 1024,
@@ -101,11 +101,11 @@ When shutting down, retire all remaining slabs with `(move alloc).retire_all(&de
 
 ---
 
-## 4. Pipeline Caching (`PipelineCache`, `src/cache.cx`)
+## 4. Pipeline Caching (`PipelineCache`, `src/cache.agni`)
 
 Save driver PSO cache blobs across runs with automatic SHA-256 integrity headers tied to the active GPU adapter (`dev.core.pipeline_cache_fingerprint()`):
 
-```crux
+```agni
 let loaded = try dev.core.create_pipeline_cache_from_file(cache_file_path); // Safe fallback on corrupt/stale files
 let status = loaded.status();
 let cache = loaded.into_cache();
@@ -127,10 +127,10 @@ Because Rhift parameterizes `Instance<B>` and `Device<B>` over `B: Backend`, you
 
 | Wrapper | Purpose | Module |
 |---|---|---|
-| `Validated<B>` | Tracks resource states, uninitialized reads, write-without-barrier hazards, and unclosed passes before driver submission | [`src/hal/validated.cx`](../../src/hal/validated.cx) |
-| `Faulty<B>` | Injects deterministic OOM (`faulty_arm_oom_at`) and device lost (`faulty_arm_device_lost_at_serial`) + leak counter checks | [`src/hal/faulty.cx`](../../src/hal/faulty.cx) |
-| `Profiled<B>` | Atomic counters (`profiled_stats()`): calls, submits, draws, dispatches, barriers, creations | [`src/hal/decorators.cx`](../../src/hal/decorators.cx) |
-| `Traced<B>` | Bounded call trace ring (`traced_snapshot()`) | [`src/hal/decorators.cx`](../../src/hal/decorators.cx) |
-| `Budgeted<B>` | Simulates/enforces custom device memory budgets (`budgeted_set_limit(bytes)`) returning `out_of_memory` above cap | [`src/hal/decorators.cx`](../../src/hal/decorators.cx) |
+| `Validated<B>` | Tracks resource states, uninitialized reads, write-without-barrier hazards, and unclosed passes before driver submission | [`src/hal/validated.agni`](../../src/hal/validated.agni) |
+| `Faulty<B>` | Injects deterministic OOM (`faulty_arm_oom_at`) and device lost (`faulty_arm_device_lost_at_serial`) + leak counter checks | [`src/hal/faulty.agni`](../../src/hal/faulty.agni) |
+| `Profiled<B>` | Atomic counters (`profiled_stats()`): calls, submits, draws, dispatches, barriers, creations | [`src/hal/decorators.agni`](../../src/hal/decorators.agni) |
+| `Traced<B>` | Bounded call trace ring (`traced_snapshot()`) | [`src/hal/decorators.agni`](../../src/hal/decorators.agni) |
+| `Budgeted<B>` | Simulates/enforces custom device memory budgets (`budgeted_set_limit(bytes)`) returning `out_of_memory` above cap | [`src/hal/decorators.agni`](../../src/hal/decorators.agni) |
 
 You can compose wrappers directly: e.g., `Instance<Validated<Vulkan>>` or `Instance<Faulty<Null>>`.

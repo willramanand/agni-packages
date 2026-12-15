@@ -119,7 +119,7 @@ Each subsystem records: **(a) Crux design**, **(b) C3 / GPUI choice kept or repl
 No global mutable state (`Crux Spec §1 T11`): `App` is an owned root object bound to the thread that created it (guarded
 by thread ID on C ABI calls and `MainThread` semantics in Crux).
 
-```crux
+```agni
 module veyl::core;
 
 pub struct AppDesc {
@@ -192,7 +192,7 @@ pub struct WindowDesc {
 #### (a) Crux Design
 Every UI element in a window is a persistent entry in `NodeStore`, addressed by a `Copy` generational `NodeId`:
 
-```crux
+```agni
 module veyl::tree;
 
 pub distinct NodeId: u64;                   // [B] index:32 | gen:32; 0 = invalid
@@ -277,7 +277,7 @@ A pure-Crux CSS Flexbox + CSS Grid + Block/Absolute layout engine (`veyl::layout
 a zero-cost `LayoutTree` interface (so unit tests can also run `veyl::layout` on tiny standalone trees without creating
 a `Window`):
 
-```crux
+```agni
 module veyl::layout;
 
 pub struct AvailableSpace { pub width: AvailDim; pub height: AvailDim; } // .definite { px } | .min_content | .max_content
@@ -337,7 +337,7 @@ Text sits behind a clean `TextBackend` interface so **Windows ships fast in P1�
 while keeping the exact architectural seam needed for **F15 cross-OS Chromium-model sameness** (HarfBuzz/HarfRust +
 ICU4X line-break/bidi + native OS rasterizer) before P6 Linux:
 
-```crux
+```agni
 module veyl::text;
 
 pub distinct FontId: u32;
@@ -459,7 +459,7 @@ tests, or the `surface_input` C ABI hook (`os-shell.md R-16` for Vortex/VeryaOS)
 Rendering is strictly decoupled from `NodeStore` and the framework via a **Display List (`PaintList`)** and a narrow
 `RenderBackend` interface:
 
-```crux
+```agni
 module veyl::render;
 
 pub interface RenderBackend {
@@ -625,7 +625,7 @@ Preserves the exact versioned, component-agnostic C ABI contract from `engine-ab
     2. **C++17 (`bindings/cpp/veyl.hpp` + `*.veyl.hpp`)**: header-only, move-only RAII handles, `veyl::Result<T>` (no
        exceptions required; callback trampolines `catch(...)` → `CALLBACK_FAILED`), `std::string_view` in / `std::string`
        out, callable lambdas boxed with `drop`, derived slots omit setters at compile time.
-    3. **Crux (`bindings/crux/veyl.cx` + `*.veyl.cx`)**: **replaces C3 as the "host proves the ABI" language** —
+    3. **Crux (`bindings/crux/veyl.agni` + `*.veyl.agni`)**: **replaces C3 as the "host proves the ABI" language** —
        distinct handle wrappers with `drop`, `fails VeylStatus`, `StringView` in / `String` out, `[move]` closures,
        linking strictly against the C ABI (`veyl_get_api`), never importing engine internals!
     4. **Future languages (C#, Rust, Python, Zig, optional C3):** Same metadata JSON + `veyl.abi.json` inputs; zero ABI
@@ -737,7 +737,7 @@ Follows `docs/architecture/accessibility.md` faithfully, simplified by the retai
      10k-row virtual list lazy pulls, hot reload slot preservation.
    - `veyl::a11y`: `a11y-dump/1` deterministic text/JSON goldens + semantic action dispatch tests.
    - `NullRenderer`: clip balance, layer/backdrop caps, damage-rect accuracy, batch count assertions.
-2. **Compile-Fail Rejection Tests (`tests/reject/*.cx`):**
+2. **Compile-Fail Rejection Tests (`tests/reject/*.agni`):**
    - Proves linear protocol violations (`BatchTxn` not committed/aborted, `FrameScope` unclosed), borrow conflicts, and
      distinct-ID mixups fail at compile time with expected Crux diagnostic codes.
 3. **C ABI & Multi-Host Tests (P2+):**
@@ -785,7 +785,7 @@ packages/veyl/
 │   ├── veyl_framework.h            # C11 framework ABI ground truth
 │   └── *.abi.json                  # Machine-readable ABI manifests
 ├── src/
-│   ├── lib.cx                      # Public Crux crate root
+│   ├── lib.agni                      # Public Crux crate root
 │   ├── core/                       # App, Window, EventLoop, TimerHeap, Clock, Poster, Scale
 │   ├── tree/                       # NodeStore SoA, NodeId, DirtyBits, Style, Transitions
 │   ├── layout/                     # Crux-native Flex + Grid + Block + LayoutCache

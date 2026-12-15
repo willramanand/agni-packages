@@ -1,12 +1,12 @@
 # validate
 
-Declarative field-level validation annotations (`@validate::*`), struct-level cross-field validation (`Validate`), and RFC 7807 Problem Details JSON serialization for Clynx.
+Declarative field-level validation annotations (`@validate::*`), struct-level cross-field validation (`Validate`), and RFC 7807 Problem Details JSON serialization for Agni.
 
 Use `validate` to validate request DTOs, configuration structs, CLI inputs, or domain models with zero HTTP framework coupling.
 
 ## Installation
 
-Add `validate` to your `clynx.toml`:
+Add `validate` to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -17,12 +17,12 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-validate = { path = "../clynx-packages/packages/validate" }
+validate = { path = "../agni-packages/packages/validate" }
 ```
 
 ## Quick Start
 
-```clynx
+```agni
 module main;
 
 import std::string::String;

@@ -1,6 +1,6 @@
 # weft
 
-Opinionated HTTP/1.1, HTTP/2, HTTP/3, and WebSocket web framework for Clynx, backed by `knot` (JWT/JWS/JWKS), `loom` (lifecycle/health), `validate`, and `http_conditional`.
+Opinionated HTTP/1.1, HTTP/2, HTTP/3, and WebSocket web framework for Agni, backed by `knot` (JWT/JWS/JWKS), `loom` (lifecycle/health), `validate`, and `http_conditional`.
 
 ## Capabilities
 
@@ -12,7 +12,7 @@ Opinionated HTTP/1.1, HTTP/2, HTTP/3, and WebSocket web framework for Clynx, bac
 
 ## Quickstart
 
-Add `weft` to `clynx.toml`:
+Add `weft` to `agni.toml`:
 
 ```toml
 [dependencies]
@@ -21,7 +21,7 @@ weft = { path = "../weft" }
 
 ### 5-Line Hello World
 
-```cx
+```agni
 import std::http::message::Response;
 import weft;
 
@@ -36,7 +36,7 @@ fn main(): i32 {
 
 ### Typed Controller (`binding::Route<T>` & `binding::JsonBody<T>`)
 
-```cx
+```agni
 import std::json::typed::Decode;
 import std::json::typed::Encode;
 import std::string::String;
@@ -86,7 +86,7 @@ fn mount_items(hb: &mut HostBuilder) {
 
 ### CORS, Static / SPA Files, Security Headers & Ops Middleware
 
-```cx
+```agni
 import loom;
 import std::context::Context;
 import std::sync::AtomicShared;
@@ -122,7 +122,7 @@ fn configure_platform() {
 
 ### `knot`-Backed JWT Authentication
 
-```cx
+```agni
 import std::http::message::Response;
 import weft::auth;
 import weft::controller as ctrl;
@@ -162,7 +162,7 @@ fn configure_jwt(hb: &mut HostBuilder, jwks: auth::JwksCache) {
 
 ### WebSockets (`WsRouteConfig` & `WsSession`)
 
-```cx
+```agni
 import std::context::Context;
 import weft::host::HostBuilder;
 import weft::ws::WsRouteConfig;
@@ -196,7 +196,7 @@ fn configure_ws(hb: &mut HostBuilder) {
 
 ### OpenAPI Vendor Extensions (`x-*`)
 
-```cx
+```agni
 @ctrl::Get { path: "/admin" }
 @openapi::Extension { key: "x-required-capability", value: "\"admin\"" }
 pub fn AdminController.show(self: &Self, _ctx: &mut RequestContext): Response {
@@ -206,7 +206,7 @@ pub fn AdminController.show(self: &Self, _ctx: &mut RequestContext): Response {
 
 ### Integration Testing (`testkit`)
 
-```cx
+```agni
 import weft::host::HostBuilder;
 import weft::testkit::TestServer;
 
@@ -244,9 +244,9 @@ For a full multi-file application showcase (config, DI, filters, error advice, a
 ## Check & Test
 
 ```sh
-clynx check --target windows-x64 --test --lint
-clynx check --target linux-x64 --test --lint
-clynx test --test-jobs 4
+agni check --target windows-x64 --test --lint
+agni check --target linux-x64 --test --lint
+agni test --test-jobs 4
 ```
 
 ## License

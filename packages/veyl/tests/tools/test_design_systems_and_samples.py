@@ -37,7 +37,7 @@ class DesignSystemsAndSamplesTest(unittest.TestCase):
             [
                 CRUXC,
                 "build",
-                str(REPO_ROOT / "tools" / "veyl-cli" / "main.cx"),
+                str(REPO_ROOT / "tools" / "veyl-cli" / "main.agni"),
                 "--module-root",
                 str(REPO_ROOT / "src"),
                 "--cache-root",

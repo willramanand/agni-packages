@@ -1,6 +1,6 @@
 # redis
 
-Pure-Clynx Redis client supporting RESP2 & RESP3, pipelining, `MULTI`/`EXEC`/`WATCH` transactions, Pub/Sub, TLS (`rediss://`), `std::context` cancellation, `std::diag` observability, and thread-safe connection pooling.
+Pure-Agni Redis client supporting RESP2 & RESP3, pipelining, `MULTI`/`EXEC`/`WATCH` transactions, Pub/Sub, TLS (`rediss://`), `std::context` cancellation, `std::diag` observability, and thread-safe connection pooling.
 
 ## Features
 
@@ -13,7 +13,7 @@ Pure-Clynx Redis client supporting RESP2 & RESP3, pipelining, `MULTI`/`EXEC`/`WA
 
 ## Quickstart
 
-Add `redis` to `clynx.toml`:
+Add `redis` to `agni.toml`:
 
 ```toml
 [dependencies]
@@ -22,7 +22,7 @@ redis = { path = "../redis" }
 
 ### Basic KV, Pipeline, and Lua
 
-```cx
+```agni
 import redis;
 import std::string::StringView;
 
@@ -52,7 +52,7 @@ fn demo() fails redis::RedisError {
 
 ### Connection Pool & Pub/Sub
 
-```cx
+```agni
 import redis;
 import std::context::Context;
 import std::string::StringView;

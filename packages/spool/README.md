@@ -1,6 +1,6 @@
 # spool
 
-Durable SQL-backed background job queues, retries with exponential backoff and jitter, UTC cron scheduling, stale-lease recovery, and dead-letter queue management for Clynx.
+Durable SQL-backed background job queues, retries with exponential backoff and jitter, UTC cron scheduling, stale-lease recovery, and dead-letter queue management for Agni.
 
 ## Features
 
@@ -13,7 +13,7 @@ Durable SQL-backed background job queues, retries with exponential backoff and j
 
 ## Quickstart
 
-Add `spool` to `clynx.toml`:
+Add `spool` to `agni.toml`:
 
 ```toml
 [dependencies]
@@ -22,7 +22,7 @@ spool = { path = "../spool" }
 
 ### Enqueue, Schedule, and Process Jobs
 
-```cx
+```agni
 import spool;
 import std::context::CancelSource;
 import std::json;
@@ -87,7 +87,7 @@ fn demo() fails spool::SpoolError {
 
 ### Dead-Letter Replay
 
-```cx
+```agni
 let dead = try sp.dead_letters(50);
 if (!dead.is_empty()) {
     let replayed_job = try sp.replay(dead[0].id.view());

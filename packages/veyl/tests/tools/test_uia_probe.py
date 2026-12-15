@@ -24,7 +24,7 @@ class WindowsUiaProbeTest(unittest.TestCase):
                 [
                     CRUXC,
                     "build",
-                    str(REPO_ROOT / "tools" / "veyl-uia-probe" / "main.cx"),
+                    str(REPO_ROOT / "tools" / "veyl-uia-probe" / "main.agni"),
                     "--module-root",
                     str(REPO_ROOT / "src"),
                     "--cache-root",

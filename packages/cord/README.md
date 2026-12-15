@@ -1,6 +1,6 @@
 # cord
 
-Zero-friction CLI framework, `@meta`-driven typed argument parser, shell completion generator, and terminal TUI widget toolkit for Clynx (`std::term`).
+Zero-friction CLI framework, `@meta`-driven typed argument parser, shell completion generator, and terminal TUI widget toolkit for Agni (`std::term`).
 
 ## Features
 
@@ -12,7 +12,7 @@ Zero-friction CLI framework, `@meta`-driven typed argument parser, shell complet
 
 ## Quickstart (Builder API)
 
-```clynx
+```agni
 import cord::App;
 import cord::Arg;
 import cord::Command;
@@ -55,7 +55,7 @@ fn main() {
 
 ## Typed `@meta` Derive
 
-```clynx
+```agni
 import cord;
 import std::string::String;
 
@@ -88,7 +88,7 @@ fn main() {
 
 ## Shell Completions
 
-```clynx
+```agni
 import cord::Shell;
 import cord::generate_completions;
 
@@ -100,7 +100,7 @@ let ps_script = generate_completions(&app, Shell.powershell);
 
 ## TUI Widgets (`std::term`)
 
-```clynx
+```agni
 import cord::Alignment;
 import cord::BorderStyle;
 import cord::Buffer;

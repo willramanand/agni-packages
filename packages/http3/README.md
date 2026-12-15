@@ -1,12 +1,12 @@
 # http3
 
-RFC 9114 HTTP/3 (`h3`) multiplexed server and client for Clynx, built on `quic` (`ngtcp2` + `aws-lc`) and RFC 9204 static-table QPACK (`std::http::qpack`).
+RFC 9114 HTTP/3 (`h3`) multiplexed server and client for Agni, built on `quic` (`ngtcp2` + `aws-lc`) and RFC 9204 static-table QPACK (`std::http::qpack`).
 
 Use `http3` to serve HTTP/3 traffic from any `Fn(Request): Response` handler or `std::http::server::Service` (including `weft` / `std::http::Server`), or to issue multiplexed HTTP/3 requests with `H3Client` and graceful `GOAWAY` draining.
 
 ## Installation
 
-Add `http3` (and `quic` when configuring TLS `Identity` / `Trust`) to your `clynx.toml`:
+Add `http3` (and `quic` when configuring TLS `Identity` / `Trust`) to your `agni.toml`:
 
 ```toml
 [dependencies]
@@ -18,15 +18,15 @@ Or reference a local checkout:
 
 ```toml
 [dependencies]
-http3 = { path = "../clynx-packages/packages/http3" }
-quic = { path = "../clynx-packages/packages/quic" }
+http3 = { path = "../agni-packages/packages/http3" }
+quic = { path = "../agni-packages/packages/quic" }
 ```
 
 ## Quick Start
 
 ### Serve HTTP/3 with a Handler Function
 
-```clynx
+```agni
 module main;
 
 import http3;
@@ -60,7 +60,7 @@ fn run_server(ctx: &Context) fails quic::QuicError {
 
 ### Multiplexed HTTP/3 Client
 
-```clynx
+```agni
 import http3;
 import quic;
 import std::context::Context;
