@@ -113,7 +113,7 @@ import std::string::StringView;
 import std::string::utf8;
 import std::string::view::Text;
 import std::sync::arc::AtomicShared;
-import std::sync::mutex::Mutex;
+@build::test import std::sync::mutex::Mutex;
 import std::time::duration::Duration;
 import std::time::instant::Instant;
 
@@ -2042,14 +2042,32 @@ extern C fn pg_wake(wait_addr: usize) {
     }
 }
 
-type PgTraceFn = fn(usize, StringView);
-type PgFakeWaitFn = fn(usize, Interest, Instant?): WaitOutcome fails io_error_::IoError;
+// Real connections use the native socket unchanged. Test builds can attach
+// the same scripted state as FakePgStream without exposing raw pointers.
+@target::not(build::test)
+type PgSocket = usize;
+
+@target::not(build::test)
+fn pg_socket(handle: usize): PgSocket {
+    return handle;
+}
+
+@build::test
+struct PgSocket {
+    handle: usize;
+    trace: AtomicShared<Mutex<PgTraceState>>?;
+}
+
+@build::test
+fn pg_socket(handle: usize): PgSocket {
+    return PgSocket { handle: handle, trace: null };
+}
 
 /// Live native PostgreSQL connection (accessible via `Connection.as_pg()`).
 pub struct PgConn impl WireDriver {
     cfg: PgConfig;
     transport: Transport;
-    raw_sock: usize;
+    socket: PgSocket;
     tls_active: bool;
     waiter: Waiter;
     interrupter: Interrupter;
@@ -2087,10 +2105,6 @@ pub struct PgConn impl WireDriver {
     cancel_dispatched: bool;
     cancel_drain_deadline: Instant?;
     call_registered: bool;
-    trace_hook: PgTraceFn?;
-    trace_ctx: usize;
-    fake_wait_hook: PgFakeWaitFn?;
-    fake_wait_ctx: usize;
 }
 
 drop fn PgConn(self: &mut PgConn) {
@@ -2245,9 +2259,15 @@ fn PgConn.send_cancel_packet(self: &Self) {
     }
 }
 
-fn PgConn.emit_trace(self: &Self, event: StringView) {
-    if let h = self.trace_hook {
-        h(self.trace_ctx, event);
+fn PgConn.wait_ready(self: &mut Self, interest: Interest, deadline: Instant?): WaitOutcome fails io_error_::IoError {
+    @build::test {
+        if let trace = &self.socket.trace {
+            return test_pg_wait(trace, interest);
+        }
+        return self.waiter.wait(self.socket.handle, interest, deadline);
+    }
+    @target::not(build::test) {
+        return self.waiter.wait(self.socket, interest, deadline);
     }
 }
 
@@ -2269,7 +2289,7 @@ fn PgConn.begin_call(self: &mut Self): Instant? {
     unsafe {
         ctl.begin_wire_call(addr, pg_wake);
     }
-    self.emit_trace("register");
+    @build::test { self.emit_trace("register"); }
     let limit = ctl.timeout_limit_ns();
     if (limit == 0) {
         return null;
@@ -2281,7 +2301,7 @@ fn PgConn.end_call(self: &mut Self) {
     assert(self.call_registered, "PgConn.end_call: unregister without active registration");
     self.call_registered = false;
     self.ctl.get().end_wire_call();
-    self.emit_trace("unregister");
+    @build::test { self.emit_trace("unregister"); }
 }
 
 fn PgConn.wait_socket(self: &mut Self, interest: Interest, deadline: Instant?) fails SqlError {
@@ -2289,11 +2309,7 @@ fn PgConn.wait_socket(self: &mut Self, interest: Interest, deadline: Instant?) f
     if (self.cancel_dispatched) {
         eff_deadline = self.cancel_drain_deadline;
     }
-    let wait_res = if let fw = self.fake_wait_hook {
-        fw(self.fake_wait_ctx, interest, eff_deadline)
-    } else {
-        self.waiter.wait(self.raw_sock, interest, eff_deadline)
-    };
+    let wait_res = self.wait_ready(interest, eff_deadline);
     let outcome = match move wait_res {
         ok(o) => o,
         err(e) => {
@@ -2306,7 +2322,7 @@ fn PgConn.wait_socket(self: &mut Self, interest: Interest, deadline: Instant?) f
             return ok();
         },
         .cancelled => {
-            self.emit_trace("wait_cancelled");
+            @build::test { self.emit_trace("wait_cancelled"); }
             self.call_cancelled = true;
             if (!self.cancel_dispatched) {
                 self.cancel_dispatched = true;
@@ -2318,7 +2334,7 @@ fn PgConn.wait_socket(self: &mut Self, interest: Interest, deadline: Instant?) f
             return ok();
         },
         .timed_out => {
-            self.emit_trace("wait_timed_out");
+            @build::test { self.emit_trace("wait_timed_out"); }
             if (self.cancel_dispatched) {
                 self.mark_broken();
                 if (self.call_cancelled) {
@@ -2696,7 +2712,7 @@ pub fn PgConn.connect(cfg: &PgConfig): PgConn fails SqlError {
     var conn = PgConn {
         cfg: cfg.clone(),
         transport: move transport,
-        raw_sock: raw_sock,
+        socket: pg_socket(raw_sock),
         tls_active: tls_active,
         waiter: move waiter,
         interrupter: move interrupter,
@@ -2731,10 +2747,6 @@ pub fn PgConn.connect(cfg: &PgConfig): PgConn fails SqlError {
         cancel_dispatched: false,
         cancel_drain_deadline: null,
         call_registered: false,
-        trace_hook: null,
-        trace_ctx: 0,
-        fake_wait_hook: null,
-        fake_wait_ctx: 0,
     };
     try conn.run_startup(cb_slice);
     return ok(conn);
@@ -2768,7 +2780,7 @@ fn PgConn.drain_until_ready(self: &mut Self, deadline: Instant?, first_err: SqlE
                 let err_val = self.adjust_error_cause(fields.to_sql_error());
                 if (fields.breaks_connection()) {
                     self.mark_broken();
-                    self.emit_trace("drain_done");
+                    @build::test { self.emit_trace("drain_done"); }
                     if let prev = move err_out {
                         return err(prev);
                     }
@@ -2779,7 +2791,7 @@ fn PgConn.drain_until_ready(self: &mut Self, deadline: Instant?, first_err: SqlE
                 }
             },
             .ready_for_query { status: _ } => {
-                self.emit_trace("drain_done");
+                @build::test { self.emit_trace("drain_done"); }
                 if let e = move err_out {
                     return err(e);
                 }
@@ -3182,7 +3194,7 @@ fn should_retry_cached_stmt(e: &SqlError): bool {
 }
 
 fn PgConn.invalidate_cached_stmt(self: &mut Self, wire_sql: StringView) {
-    self.emit_trace("invalidate_cached_stmt");
+    @build::test { self.emit_trace("invalidate_cached_stmt"); }
     if let removed = self.stmt_cache.remove(wire_sql) {
         if (!removed.name.is_empty()) {
             self.pending_closes.push(move removed.name);
@@ -4571,7 +4583,7 @@ fn PgConn.execute_batch_pipeline(
                 if let fail_pair = move opt {
                     call_active = false;
                     self.end_call();
-                    self.emit_trace("batch_build_fail_array");
+                    @build::test { self.emit_trace("batch_build_fail_array"); }
                     let fail_op = fail_pair.0;
                     let fail_err = move fail_pair.1;
                     var out = ArrayList<BatchResult>.with_capacity(ops.len());
@@ -4773,7 +4785,7 @@ fn PgConn.execute_batch_pipeline(
             try self.read_more(deadline);
         }
     }
-    self.emit_trace("batch_drain_done");
+    @build::test { self.emit_trace("batch_drain_done"); }
     call_active = false;
     self.end_call();
     if let fe = move st.fatal_cancel_err {
@@ -6192,11 +6204,7 @@ fn PgConn.drain_async_frames(self: &mut Self, blocking_deadline: Instant?) fails
                         if (Instant.now() >= deadline) {
                             return ok();
                         }
-                        let wait_res = if let fw = self.fake_wait_hook {
-                            fw(self.fake_wait_ctx, .readable, deadline)
-                        } else {
-                            self.waiter.wait(self.raw_sock, .readable, deadline)
-                        };
+                        let wait_res = self.wait_ready(.readable, deadline);
                         let outcome = match move wait_res {
                             ok(o) => o,
                             err(we) => {
@@ -6207,11 +6215,11 @@ fn PgConn.drain_async_frames(self: &mut Self, blocking_deadline: Instant?) fails
                         match outcome {
                             .ready => {},
                             .timed_out => {
-                                self.emit_trace("wait_timed_out");
+                                @build::test { self.emit_trace("wait_timed_out"); }
                                 return ok();
                             },
                             .cancelled => {
-                                self.emit_trace("wait_cancelled");
+                                @build::test { self.emit_trace("wait_cancelled"); }
                                 var ce = SqlError.with_detail(
                                     .io_error,
                                     0,
@@ -6375,7 +6383,7 @@ pub fn PgConn.wait_notification(self: &mut Self, timeout: Duration): PgNotificat
     unsafe {
         self.ctl.get().begin_wire_call(addr, pg_wake);
     }
-    self.emit_trace("register");
+    @build::test { self.emit_trace("register"); }
     let res = self.drain_async_frames(deadline);
     self.end_call();
     try (move res);
@@ -6453,11 +6461,13 @@ pub fn open_pool(cfg: &PgConfig, pool_cfg: PoolConfig): Pool fails SqlError {
 // Deterministic AS-18 event-trace unit tests (fake waiter + controlled WireStream)
 // ---------------------------------------------------------------------------------------------
 
+@build::test
 enum PgFakeRxStep {
     data { bytes: ArrayList<u8> },
     would_block,
 }
 
+@build::test
 struct PgTraceState {
     events: ArrayList<String>;
     cancel_on_event: String;
@@ -6471,6 +6481,7 @@ struct PgTraceState {
     wait_interests: ArrayList<Interest>;
 }
 
+@build::test
 fn PgTraceState.new(ctl: AtomicShared<QueryControl>): PgTraceState {
     return PgTraceState {
         events: ArrayList<String>.new(),
@@ -6486,28 +6497,34 @@ fn PgTraceState.new(ctl: AtomicShared<QueryControl>): PgTraceState {
     };
 }
 
+@build::test
 fn PgTraceState.push_rx(self: &mut Self, bytes: ArrayList<u8>) {
     self.rx_queue.push(PgFakeRxStep.data { bytes: move bytes });
 }
 
+@build::test
 fn PgTraceState.push_rx_would_block(self: &mut Self) {
     self.rx_queue.push(PgFakeRxStep.would_block);
 }
 
+@build::test
 fn PgTraceState.push_wait(self: &mut Self, outcome: WaitOutcome, trigger_cancel: bool) {
     self.wait_steps.push(outcome);
     self.wait_cancel_steps.push(trigger_cancel);
 }
 
+@build::test
 fn PgTraceState.clear_events(self: &mut Self) {
     self.events.clear();
     self.wait_interests.clear();
 }
 
+@build::test
 struct FakePgStream impl WireStream {
     state: AtomicShared<Mutex<PgTraceState>>;
 }
 
+@build::test
 fn FakePgStream.read(self: &mut Self, buf: SliceMut<u8>): usize fails io_error_::IoError {
     var g = self.state.get().lock();
     let st = g.get_mut();
@@ -6540,6 +6557,7 @@ fn FakePgStream.read(self: &mut Self, buf: SliceMut<u8>): usize fails io_error_:
     }
 }
 
+@build::test
 fn FakePgStream.write(self: &mut Self, bytes: Slice<u8>): usize fails io_error_::IoError {
     var g = self.state.get().lock();
     let st = g.get_mut();
@@ -6551,28 +6569,21 @@ fn FakePgStream.write(self: &mut Self, bytes: Slice<u8>): usize fails io_error_:
     return ok(bytes.len());
 }
 
+@build::test
 fn FakePgStream.flush(self: &mut Self) fails io_error_::IoError {
     return ok();
 }
 
-type TraceBoxPtr = AtomicShared<Mutex<PgTraceState>>*;
-
-fn test_pg_trace_cb(ctx: usize, event: StringView) {
-    if (ctx == 0) {
-        return;
-    }
+@build::test
+fn PgConn.emit_trace(self: &Self, event: StringView) {
     var cancel_ctl: AtomicShared<QueryControl>? = null;
-    /// SAFETY(pun): `ctx` points to a live `AtomicShared<Mutex<PgTraceState>>` kept alive for the test scope.
-    unsafe {
-        let p = memory::with_exposed_provenance<Mutex<PgTraceState>>(ctx);
-        var g = (*p).lock();
+    if let trace = &self.socket.trace {
+        var g = trace.get().lock();
         let st = g.get_mut();
         st.events.push(String.from(event));
-        if (!st.cancel_on_event.is_empty() && st.cancel_on_event.view() == event) {
-            if (!st.cancel_once) {
-                st.cancel_once = true;
-                cancel_ctl = st.ctl.clone();
-            }
+        if (!st.cancel_once && !st.cancel_on_event.is_empty() && st.cancel_on_event.view() == event) {
+            st.cancel_once = true;
+            cancel_ctl = st.ctl.clone();
         }
     }
     if let c = move cancel_ctl {
@@ -6580,27 +6591,20 @@ fn test_pg_trace_cb(ctx: usize, event: StringView) {
     }
 }
 
-fn test_pg_wait_cb(ctx: usize, interest: Interest, _deadline: Instant?): WaitOutcome fails io_error_::IoError {
+@build::test
+fn test_pg_wait(trace: &AtomicShared<Mutex<PgTraceState>>, interest: Interest): WaitOutcome fails io_error_::IoError {
     var outcome = WaitOutcome.ready;
-    var trigger_cancel = false;
     var cancel_ctl: AtomicShared<QueryControl>? = null;
-    if (ctx != 0) {
-        /// SAFETY(pun): `ctx` points to a live `Mutex<PgTraceState>` kept alive for the test scope.
-        unsafe {
-            let p = memory::with_exposed_provenance<Mutex<PgTraceState>>(ctx);
-            var g = (*p).lock();
-            let st = g.get_mut();
-            st.events.push(String.from("wait"));
-            st.wait_interests.push(interest);
-            if (!st.wait_steps.is_empty()) {
-                outcome = st.wait_steps.remove(0);
-            }
-            if (!st.wait_cancel_steps.is_empty()) {
-                trigger_cancel = st.wait_cancel_steps.remove(0);
-            }
-            if (trigger_cancel) {
-                cancel_ctl = st.ctl.clone();
-            }
+    {
+        var g = trace.get().lock();
+        let st = g.get_mut();
+        st.events.push(String.from("wait"));
+        st.wait_interests.push(interest);
+        if (!st.wait_steps.is_empty()) {
+            outcome = st.wait_steps.remove(0);
+        }
+        if (!st.wait_cancel_steps.is_empty() && st.wait_cancel_steps.remove(0)) {
+            cancel_ctl = st.ctl.clone();
         }
     }
     if let c = move cancel_ctl {
@@ -6609,6 +6613,7 @@ fn test_pg_wait_cb(ctx: usize, interest: Interest, _deadline: Instant?): WaitOut
     return ok(outcome);
 }
 
+@build::test
 fn test_pg_frame(out: &mut ArrayList<u8>, tag: u8, body: Slice<u8>) {
     out.push(tag);
     let total = (4 + body.len()) as u32;
@@ -6619,31 +6624,37 @@ fn test_pg_frame(out: &mut ArrayList<u8>, tag: u8, body: Slice<u8>) {
     out.extend_from_slice(body);
 }
 
+@build::test
 fn test_push_ready(out: &mut ArrayList<u8>, status: u8) {
     let b: u8[1] = [status];
     test_pg_frame(out, b'Z', &b);
 }
 
+@build::test
 fn test_push_parse_complete(out: &mut ArrayList<u8>) {
     let b: u8[0] = [];
     test_pg_frame(out, b'1', &b);
 }
 
+@build::test
 fn test_push_bind_complete(out: &mut ArrayList<u8>) {
     let b: u8[0] = [];
     test_pg_frame(out, b'2', &b);
 }
 
+@build::test
 fn test_push_no_data(out: &mut ArrayList<u8>) {
     let b: u8[0] = [];
     test_pg_frame(out, b'n', &b);
 }
 
+@build::test
 fn test_push_param_desc_zero(out: &mut ArrayList<u8>) {
     let b: u8[2] = [0, 0];
     test_pg_frame(out, b't', &b);
 }
 
+@build::test
 fn test_push_cmd_complete(out: &mut ArrayList<u8>, tag_str: StringView) {
     var b = ArrayList<u8>.new();
     b.extend_from_slice(tag_str.bytes());
@@ -6651,6 +6662,7 @@ fn test_push_cmd_complete(out: &mut ArrayList<u8>, tag_str: StringView) {
     test_pg_frame(out, b'C', b.as_slice());
 }
 
+@build::test
 fn test_push_error(out: &mut ArrayList<u8>, sqlstate: StringView, msg: StringView) {
     var b = ArrayList<u8>.new();
     b.push(b'S');
@@ -6666,6 +6678,7 @@ fn test_push_error(out: &mut ArrayList<u8>, sqlstate: StringView, msg: StringVie
     test_pg_frame(out, b'E', b.as_slice());
 }
 
+@build::test
 fn test_push_row_desc_one_int(out: &mut ArrayList<u8>) {
     // 1 column "c", int4 (OID 23), format text (0)
     let b: u8[22] = [
@@ -6681,6 +6694,7 @@ fn test_push_row_desc_one_int(out: &mut ArrayList<u8>) {
     test_pg_frame(out, b'T', &b);
 }
 
+@build::test
 fn test_push_row_desc_one_text(out: &mut ArrayList<u8>) {
     // 1 column "c", text (OID 25), format text (0)
     let b: u8[22] = [
@@ -6696,6 +6710,7 @@ fn test_push_row_desc_one_text(out: &mut ArrayList<u8>) {
     test_pg_frame(out, b'T', &b);
 }
 
+@build::test
 fn test_push_data_row_text(out: &mut ArrayList<u8>, val: StringView) {
     var b = ArrayList<u8>.new();
     b.push(0);
@@ -6709,25 +6724,30 @@ fn test_push_data_row_text(out: &mut ArrayList<u8>, val: StringView) {
     test_pg_frame(out, b'D', b.as_slice());
 }
 
+@build::test
 fn test_push_copy_in_resp(out: &mut ArrayList<u8>) {
     let b: u8[3] = [0, 0, 0];
     test_pg_frame(out, b'G', &b);
 }
 
+@build::test
 fn test_push_copy_out_resp(out: &mut ArrayList<u8>) {
     let b: u8[3] = [0, 0, 0];
     test_pg_frame(out, b'H', &b);
 }
 
+@build::test
 fn test_push_copy_data(out: &mut ArrayList<u8>, payload: StringView) {
     test_pg_frame(out, b'd', payload.bytes());
 }
 
+@build::test
 fn test_push_copy_done(out: &mut ArrayList<u8>) {
     let b: u8[0] = [];
     test_pg_frame(out, b'c', &b);
 }
 
+@build::test
 fn test_push_prepare_ok(out: &mut ArrayList<u8>, with_row: bool) {
     test_push_parse_complete(out);
     test_push_param_desc_zero(out);
@@ -6739,12 +6759,14 @@ fn test_push_prepare_ok(out: &mut ArrayList<u8>, with_row: bool) {
     test_push_ready(out, b'I');
 }
 
+@build::test
 fn test_push_exec_ok(out: &mut ArrayList<u8>, tag_str: StringView) {
     test_push_bind_complete(out);
     test_push_cmd_complete(out, tag_str);
     test_push_ready(out, b'I');
 }
 
+@build::test
 fn test_assert_events(st: &AtomicShared<Mutex<PgTraceState>>, expected: Slice<StringView>) {
     var g = st.get().lock();
     let got = &g.get().events;
@@ -6756,6 +6778,7 @@ fn test_assert_events(st: &AtomicShared<Mutex<PgTraceState>>, expected: Slice<St
     }
 }
 
+@build::test
 fn test_assert_no_interrupt(conn: &mut PgConn) {
     match conn.waiter.take_interrupt() {
         ok(b) => {
@@ -6767,6 +6790,7 @@ fn test_assert_no_interrupt(conn: &mut PgConn) {
     }
 }
 
+@build::test
 fn make_test_pg_conn(): (PgConn, AtomicShared<Mutex<PgTraceState>>) {
     let ctl = QueryControl.new();
     let st = AtomicShared<Mutex<PgTraceState>>.new(Mutex<PgTraceState>.new(PgTraceState.new(ctl.clone())));
@@ -6778,18 +6802,13 @@ fn make_test_pg_conn(): (PgConn, AtomicShared<Mutex<PgTraceState>>) {
         },
     };
     let interrupter = waiter.interrupter();
-    var ctx_addr: usize = 0;
-    /// SAFETY(raw-rw): `st` is owned by `AtomicShared` returned alongside `PgConn` for the test lifetime.
-    unsafe {
-        ctx_addr = (&raw *st.get()).expose_provenance();
-    }
     var ps = ProtoState.new();
     ps.phase = .ready;
     ps.negotiated = true;
     let conn = PgConn {
         cfg: PgConfig.new("127.0.0.1", "u"),
         transport: Transport.of_stream(FakePgStream { state: st.clone() }),
-        raw_sock: 0,
+        socket: PgSocket { handle: 0, trace: st.clone() },
         tls_active: false,
         waiter: move waiter,
         interrupter: move interrupter,
@@ -6824,14 +6843,11 @@ fn make_test_pg_conn(): (PgConn, AtomicShared<Mutex<PgTraceState>>) {
         cancel_dispatched: false,
         cancel_drain_deadline: null,
         call_registered: false,
-        trace_hook: test_pg_trace_cb,
-        trace_ctx: ctx_addr,
-        fake_wait_hook: test_pg_wait_cb,
-        fake_wait_ctx: ctx_addr,
     };
     return (move conn, move st);
 }
 
+@build::test
 test "pg AS-18 trace: execute unregisters immediately after drain and ignores post-drain cancel" {
     var (conn, st) = make_test_pg_conn();
     {
@@ -6874,6 +6890,7 @@ test "pg AS-18 trace: execute unregisters immediately after drain and ignores po
     test_assert_no_interrupt(&mut conn);
 }
 
+@build::test
 test "pg AS-18 trace: execute unregisters before cache invalidation and retry (post-drain cancel safe)" {
     var (conn, st) = make_test_pg_conn();
     {
@@ -6933,6 +6950,7 @@ test "pg AS-18 trace: execute unregisters before cache invalidation and retry (p
     test_assert_events(&st, &exp);
 }
 
+@build::test
 test "pg AS-18 trace: cancel during retry wait fires wake and allows clean connection reuse" {
     var (conn, st) = make_test_pg_conn();
     {
@@ -7021,6 +7039,7 @@ test "pg AS-18 trace: cancel during retry wait fires wake and allows clean conne
     test_assert_events(&st, &exp_reuse);
 }
 
+@build::test
 test "pg AS-18 trace: execute_batch_pipeline unregisters before building failed result array" {
     var (conn, st) = make_test_pg_conn();
     {
@@ -7073,6 +7092,7 @@ test "pg AS-18 trace: execute_batch_pipeline unregisters before building failed 
     test_assert_events(&st, &exp);
 }
 
+@build::test
 test "pg AS-18 trace: execute_batch_pipeline cancel during drain and normal completion reuse" {
     var (conn, st) = make_test_pg_conn();
     // Pre-populate stmt_cache via prepare so batch skips preprepare and runs pipeline directly
@@ -7160,6 +7180,7 @@ test "pg AS-18 trace: execute_batch_pipeline cancel during drain and normal comp
     assert(n == 2);
 }
 
+@build::test
 test "pg AS-18 trace: copy_in and copy_out multiple chunks register and unregister cleanly per step" {
     var (conn, st) = make_test_pg_conn();
     {
@@ -7289,6 +7310,7 @@ test "pg AS-18 trace: copy_in and copy_out multiple chunks register and unregist
     test_assert_events(&st, &exp_cout);
 }
 
+@build::test
 test "pg AS-18 trace: open_cursor, fetch buffered vs armed, close_cursor, and wait_notification" {
     var (conn, st) = make_test_pg_conn();
     {
@@ -7371,7 +7393,7 @@ test "pg AS-18 trace: open_cursor, fetch buffered vs armed, close_cursor, and wa
     let exp_close: StringView[3] = ["register", "drain_done", "unregister"];
     test_assert_events(&st, &exp_close);
 
-    // wait_notification with timeout > 0 routes wait through fake_wait_hook and unregisters cleanly
+    // wait_notification with timeout > 0 routes wait through the scripted waiter and unregisters cleanly
     {
         var g = st.get().lock();
         g.get_mut().clear_events();

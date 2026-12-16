@@ -22,28 +22,37 @@ SKIP_DIRS = {
     "__pycache__",
     ".vs",
 }
-DEFAULT_AGNI = Path(r"C:\repos\cairn\build-release\agni.exe")
+# This example intentionally resolves against the enclosing Seam checkout on first use.
+LOCKLESS_PROJECTS = {"packages/seam/examples/notes_app"}
 
 
 def resolve_agni_bin(explicit: str | None) -> str | None:
-    if explicit is not None:
-        val = explicit.strip()
-        return val if val and (Path(val).is_file() or shutil.which(val)) else None
-    env = os.environ.get("AGNI_BIN", "").strip()
-    if env:
-        return env if (Path(env).is_file() or shutil.which(env)) else None
-    if DEFAULT_AGNI.is_file():
-        return str(DEFAULT_AGNI)
-    return shutil.which("agni")
+    candidate = explicit if explicit is not None else os.environ.get("AGNI_BIN", "agni")
+    return shutil.which(candidate.strip())
 
 
-def discover_manifests(root: Path) -> list[Path]:
+def discover_projects(root: Path) -> tuple[list[Path], set[Path]]:
     manifests: list[Path] = []
+    locks: set[Path] = set()
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         if "agni.toml" in filenames:
             manifests.append(Path(dirpath) / "agni.toml")
-    return sorted(manifests)
+        if "agni.lock" in filenames:
+            locks.add(Path(dirpath) / "agni.lock")
+    return sorted(manifests), locks
+
+
+def tracked_locks(root: Path) -> set[Path] | None:
+    # Source archives and standalone fixtures have no index. In a checkout, a
+    # locally generated lock must not hide a missing file in the next clone.
+    if not (root / ".git").exists():
+        return None
+    result = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--", "agni.lock", "*/agni.lock"],
+        capture_output=True, check=True,
+    )
+    return {root / os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
 
 
 def check_manifest_pins(manifest: Path, root: Path) -> list[str]:
@@ -79,12 +88,17 @@ def check_manifest_pins(manifest: Path, root: Path) -> list[str]:
 
 def check_lockfile(manifest: Path, root: Path, agni_bin: str | None) -> list[str]:
     lock_path = manifest.parent / "agni.lock"
-    if not lock_path.is_file():
-        return []
     errors: list[str] = []
     proj_rel = manifest.parent.relative_to(root).as_posix()
     lock_doc = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-    for pkg in lock_doc.get("packages", []):
+    packages = lock_doc.get("packages", [])
+    paths = {
+        row["id"]: (manifest.parent / row["path"]).resolve()
+        for row in packages if row.get("source") == "path"
+    }
+    if paths.get(lock_doc.get("root")) != manifest.parent.resolve():
+        errors.append(f"[LOCK] project={proj_rel} target=agni.lock: wrong or missing root")
+    for pkg in packages:
         if pkg.get("source") != "path" or "path" not in pkg:
             continue
         target_toml = (manifest.parent / pkg["path"] / "agni.toml").resolve()
@@ -95,7 +109,21 @@ def check_lockfile(manifest: Path, root: Path, agni_bin: str | None) -> list[str
             )
             continue
         target_doc = tomllib.loads(target_toml.read_text(encoding="utf-8"))
-        target_ver = target_doc.get("package", {}).get("version", "")
+        target = target_doc["package"]
+        if pkg_name != target["name"]:
+            errors.append(f"[LOCK] project={proj_rel} target={pkg_name}: wrong package name")
+        # Check resolved local edges by destination, not by spelling of an alias.
+        # Agni remains authoritative for declaration hashes and full graph validity.
+        edges = pkg.get("dependencies", {})
+        declared = target_doc.get("dependencies", {})
+        for alias in sorted(edges.keys() - declared.keys()):
+            errors.append(f"[LOCK] project={proj_rel} target=agni.lock: unexpected edge {pkg_name}.{alias}")
+        for alias, spec in declared.items():
+            if isinstance(spec, dict) and "path" in spec:
+                expected = (target_toml.parent / spec["path"]).resolve()
+                if paths.get(edges.get(alias)) != expected:
+                    errors.append(f"[LOCK] project={proj_rel} target=agni.lock: wrong edge {pkg_name}.{alias}")
+        target_ver = target["version"]
         lock_ver = pkg.get("version", "")
         if lock_ver != target_ver:
             errors.append(
@@ -110,7 +138,7 @@ def check_lockfile(manifest: Path, root: Path, agni_bin: str | None) -> list[str
             capture_output=True,
             text=True,
         )
-        after = lock_path.read_bytes()
+        after = lock_path.read_bytes() if lock_path.is_file() else None
         if res.returncode != 0 or after != before:
             if after != before:
                 lock_path.write_bytes(before)
@@ -121,11 +149,33 @@ def check_lockfile(manifest: Path, root: Path, agni_bin: str | None) -> list[str
 
 
 def check_tree(root: Path, agni_bin: str | None) -> list[str]:
-    manifests = discover_manifests(root)
+    manifests, locks = discover_projects(root)
+    if not manifests:
+        return [f"No agni.toml manifests found under {root}"]
+    tracked = tracked_locks(root)
     errors: list[str] = []
+    required = {
+        m.with_name("agni.lock") for m in manifests
+        if m.parent.relative_to(root).as_posix() not in LOCKLESS_PROJECTS
+    }
+    for path in sorted((locks | (tracked or set())) - required):
+        project = path.parent.relative_to(root).as_posix()
+        errors.append(f"[LOCK] project={project} target=agni.lock: unexpected lock")
     for manifest in manifests:
-        errors.extend(check_manifest_pins(manifest, root))
-        errors.extend(check_lockfile(manifest, root, agni_bin))
+        project = manifest.parent.relative_to(root).as_posix()
+        lock = manifest.with_name("agni.lock")
+        try:
+            errors.extend(check_manifest_pins(manifest, root))
+            if lock not in required:
+                continue
+            if lock not in locks:
+                errors.append(f"[LOCK] project={project} target=agni.lock: missing required lock")
+                continue
+            if tracked is not None and lock not in tracked:
+                errors.append(f"[LOCK] project={project} target=agni.lock: untracked required lock")
+            errors.extend(check_lockfile(manifest, root, agni_bin))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            errors.append(f"[PIN/LOCK] project={project}: {exc}")
     return errors
 
 
@@ -146,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_agni and not agni_bin:
         print("error: agni binary not found (pass --agni, set AGNI_BIN, or pass --no-agni)", file=sys.stderr)
         return 2
-    manifests = discover_manifests(root)
+    manifests, locks = discover_projects(root)
     if not manifests:
         print(f"error: no agni.toml manifests found under {root}", file=sys.stderr)
         return 2
@@ -158,8 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAILED: {len(errors)} pin/lock issue(s) across {len(manifests)} manifests", file=sys.stderr)
         return 1
 
-    locked_count = sum(1 for m in manifests if (m.parent / "agni.lock").is_file())
-    print(f"OK: {len(manifests)} manifests, {locked_count} tracked locks verified")
+    mode = "static + Agni locked/offline" if agni_bin else "static"
+    print(f"OK: {len(manifests)} manifests, {len(locks)} locks verified ({mode})")
     return 0
 
 

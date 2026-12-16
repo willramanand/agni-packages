@@ -2545,6 +2545,45 @@ pub fn OdbcConn.WireDriver.dialect(self: &Self): Dialect {
     return self.dialect_val;
 }
 
+// Server preparation changes session scope (e.g. SQL Server SET LOCK_TIMEOUT)
+// and breaks savepoints on MySQL and psqlODBC. Use SQLExecDirect for these
+// parameterless commands only. Leave parameter binding and batches unchanged.
+fn needs_direct_execution(sql: StringView): bool {
+    let b = sql.trim_ascii().bytes();
+    if (!(starts_with_keyword_ci(b, "set lock_timeout") || starts_with_keyword_ci(b, "savepoint")
+        || starts_with_keyword_ci(b, "release savepoint") || starts_with_keyword_ci(b, "rollback to savepoint"))) {
+        return false;
+    }
+    for (i in 0..b.len()) {
+        if (b[i] == b'?' || (b[i] == b';' && i + 1 < b.len())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+@build::test
+test "ODBC session and savepoint commands bypass server preparation" {
+    assert(needs_direct_execution("SET LOCK_TIMEOUT 300"));
+    assert(needs_direct_execution("SAVEPOINT sp_one"));
+    assert(needs_direct_execution(" rollback to savepoint sp_one; "));
+    assert(needs_direct_execution("RELEASE SAVEPOINT sp_two"));
+    assert(!needs_direct_execution("SAVEPOINT_extra"));
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT ?"));
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT 300; SELECT 1"));
+    assert(!needs_direct_execution("SELECT 1"));
+}
+
+fn OdbcConn.execute_direct_wire(self: &mut Self, idx: usize, args: &WireArgs): u64 fails SqlError {
+    if (args.len() != 0) {
+        return err(SqlError.with_detail(.invalid_argument, 0, "unexpected parameters for direct SQL"));
+    }
+    match exec_direct_odbc(&*self, self.wire_stmts[idx].cache_sql.view()) {
+        ok(n) => { return ok(n); },
+        err(e) => { return err(self.note_error(move e)); },
+    }
+}
+
 /// Prepares `sql` via ODBC (`WireDriver` seam).
 /// @fails SqlError if statement allocation or `SQLPrepare` fails.
 pub fn OdbcConn.WireDriver.prepare(self: &mut Self, sql: StringView): u32 fails SqlError {
@@ -2565,6 +2604,10 @@ pub fn OdbcConn.WireDriver.prepare(self: &mut Self, sql: StringView): u32 fails 
                 return err(self.note_error(move e));
             },
         }
+    } else if (needs_direct_execution(sql)) {
+        // A null handle owns direct SQL instead of a cache key. close_stmt
+        // only recycles non-null handles, so this never enters the DML cache.
+        cache_sql = String.from(sql);
     } else {
         match prepare_stmt_handle(&*self, sql) {
             ok(h) => {
@@ -2615,6 +2658,9 @@ pub fn OdbcConn.WireDriver.execute(self: &mut Self, id: u32, args: &WireArgs): u
         return err(SqlError.with_detail(.invalid_argument, 0, "invalid statement handle"));
     };
     let h = self.wire_stmts[idx].handle;
+    if (h == null) {
+        return self.execute_direct_wire(idx, args);
+    }
     match args {
         .params { p } => {
             match exec_prepared_odbc_raw(&self.api, h, *p) {
@@ -2655,6 +2701,11 @@ pub fn OdbcConn.WireDriver.open_cursor(self: &mut Self, id: u32, args: &WireArgs
         return err(SqlError.with_detail(.invalid_argument, 0, "invalid statement handle"));
     };
     let h = self.wire_stmts[idx].handle;
+    if (h == null) {
+        try self.execute_direct_wire(idx, args);
+        self.cur_header = RowHeader.new(ArrayList<String>.new());
+        return ok();
+    }
     var r: SqlError? = null;
     match args {
         .params { p } => {
@@ -2687,6 +2738,18 @@ pub fn OdbcConn.WireDriver.open_cursor(self: &mut Self, id: u32, args: &WireArgs
             self.wire_stmts[idx].failed = true;
             return err(self.note_error(move e));
         },
+    }
+    // SQL Server may end a cancelled batch with SQL_NO_DATA while
+    // SQLMoreResults is waiting for its first result set.
+    if (col_names.is_empty() && self.dialect_val == .mssql) {
+        if let ctl = &self.ctl {
+            if (ctl.get().cancel_was_sent()) {
+                self.wire_stmts[idx].failed = true;
+                var e = SqlError.with_detail(.odbc_error, 0, "ODBC result set interrupted");
+                e.cause = if (ctl.get().is_deadline_interrupt()) { .timeout } else { .cancelled };
+                return err(e);
+            }
+        }
     }
     self.cur_header = RowHeader.new(move col_names);
     self.cur_col_types = move col_types;
