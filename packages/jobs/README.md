@@ -12,7 +12,7 @@ Add `jobs` to your `agni.toml`:
 
 ```toml
 [dependencies]
-jobs = "0.1.0"
+jobs = "0.2.0"
 ```
 
 Or reference a local checkout:

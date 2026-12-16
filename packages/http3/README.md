@@ -10,8 +10,8 @@ Add `http3` (and `quic` when configuring TLS `Identity` / `Trust`) to your `agni
 
 ```toml
 [dependencies]
-http3 = "0.1.0"
-quic = "0.1.0"
+http3 = "0.2.0"
+quic = "0.2.0"
 ```
 
 Or reference a local checkout:

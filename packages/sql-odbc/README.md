@@ -10,7 +10,7 @@ Add `sql-odbc` to your `agni.toml`:
 
 ```toml
 [dependencies]
-sql-odbc = "0.1.0"
+sql-odbc = "0.2.0"
 ```
 
 Or reference a local checkout:

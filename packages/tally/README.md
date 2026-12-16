@@ -10,7 +10,7 @@ Add `tally` to your `agni.toml`:
 
 ```toml
 [dependencies]
-tally = "0.1.0"
+tally = "0.2.0"
 ```
 
 Or reference a local checkout:

@@ -43,7 +43,7 @@ Add any published package from [`https://pkg.agnilang.org`](https://pkg.agnilang
 ~~~text
 agni new my-app
 cd my-app
-agni add weft@^0.1
+agni add weft@^0.2
 agni check
 agni test
 agni build

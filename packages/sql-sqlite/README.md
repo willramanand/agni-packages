@@ -10,7 +10,7 @@ Add `sql-sqlite` to your `agni.toml`:
 
 ```toml
 [dependencies]
-sql-sqlite = "0.1.0"
+sql-sqlite = "0.2.0"
 ```
 
 Or reference a local checkout:

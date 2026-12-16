@@ -10,7 +10,7 @@ Add `smtp` to your `agni.toml`:
 
 ```toml
 [dependencies]
-smtp = "0.1.0"
+smtp = "0.2.0"
 ```
 
 Or reference a local checkout:

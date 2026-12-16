@@ -14,7 +14,7 @@ Add `quic` to your `agni.toml`:
 
 ```toml
 [dependencies]
-quic = "0.1.0"
+quic = "0.2.0"
 ```
 
 Or reference a local checkout:

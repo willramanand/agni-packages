@@ -10,7 +10,7 @@ Add `http-conditional` to your `agni.toml`:
 
 ```toml
 [dependencies]
-http-conditional = "0.1.0"
+http-conditional = "0.2.0"
 ```
 
 Or reference a local checkout:

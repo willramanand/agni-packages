@@ -15,8 +15,8 @@ Add `veyl` (and `rhift` when opening a GPU host directly) to your `agni.toml`:
 
 ```toml
 [dependencies]
-veyl = "0.1.0"
-rhift = "0.1.0"
+veyl = "0.2.0"
+rhift = "0.2.0"
 ```
 
 Or reference local checkouts:

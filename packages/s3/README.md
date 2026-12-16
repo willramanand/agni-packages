@@ -8,7 +8,7 @@ Add `s3` to your `agni.toml`:
 
 ```toml
 [dependencies]
-s3 = "0.1.0"
+s3 = "0.2.0"
 ```
 
 Or reference a local checkout:

@@ -10,7 +10,7 @@ Add `sql-wire` to your `agni.toml`:
 
 ```toml
 [dependencies]
-sql-wire = "0.1.0"
+sql-wire = "0.2.0"
 ```
 
 Or reference a local checkout:

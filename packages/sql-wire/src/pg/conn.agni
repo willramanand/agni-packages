@@ -33,6 +33,7 @@ import std::net::tls::TlsStream;
 import std::net::tls::Trust;
 import std::net::wait::Interest;
 import std::net::wait::Interrupter;
+import std::net::wait::WaitOutcome;
 import std::net::wait::Waiter;
 import std::sql::conn::Connection;
 import std::sql::control;
@@ -112,6 +113,7 @@ import std::string::StringView;
 import std::string::utf8;
 import std::string::view::Text;
 import std::sync::arc::AtomicShared;
+import std::sync::mutex::Mutex;
 import std::time::duration::Duration;
 import std::time::instant::Instant;
 
@@ -2040,6 +2042,9 @@ extern C fn pg_wake(wait_addr: usize) {
     }
 }
 
+type PgTraceFn = fn(usize, StringView);
+type PgFakeWaitFn = fn(usize, Interest, Instant?): WaitOutcome fails io_error_::IoError;
+
 /// Live native PostgreSQL connection (accessible via `Connection.as_pg()`).
 pub struct PgConn impl WireDriver {
     cfg: PgConfig;
@@ -2081,6 +2086,11 @@ pub struct PgConn impl WireDriver {
     cursor_cancelled: bool;
     cancel_dispatched: bool;
     cancel_drain_deadline: Instant?;
+    call_registered: bool;
+    trace_hook: PgTraceFn?;
+    trace_ctx: usize;
+    fake_wait_hook: PgFakeWaitFn?;
+    fake_wait_ctx: usize;
 }
 
 drop fn PgConn(self: &mut PgConn) {
@@ -2235,7 +2245,15 @@ fn PgConn.send_cancel_packet(self: &Self) {
     }
 }
 
+fn PgConn.emit_trace(self: &Self, event: StringView) {
+    if let h = self.trace_hook {
+        h(self.trace_ctx, event);
+    }
+}
+
 fn PgConn.begin_call(self: &mut Self): Instant? {
+    assert(!self.call_registered, "PgConn.begin_call: double wire call registration");
+    self.call_registered = true;
     self.call_timed_out = false;
     self.call_cancelled = false;
     self.cancel_dispatched = false;
@@ -2251,6 +2269,7 @@ fn PgConn.begin_call(self: &mut Self): Instant? {
     unsafe {
         ctl.begin_wire_call(addr, pg_wake);
     }
+    self.emit_trace("register");
     let limit = ctl.timeout_limit_ns();
     if (limit == 0) {
         return null;
@@ -2259,7 +2278,10 @@ fn PgConn.begin_call(self: &mut Self): Instant? {
 }
 
 fn PgConn.end_call(self: &mut Self) {
+    assert(self.call_registered, "PgConn.end_call: unregister without active registration");
+    self.call_registered = false;
     self.ctl.get().end_wire_call();
+    self.emit_trace("unregister");
 }
 
 fn PgConn.wait_socket(self: &mut Self, interest: Interest, deadline: Instant?) fails SqlError {
@@ -2267,7 +2289,12 @@ fn PgConn.wait_socket(self: &mut Self, interest: Interest, deadline: Instant?) f
     if (self.cancel_dispatched) {
         eff_deadline = self.cancel_drain_deadline;
     }
-    let outcome = match self.waiter.wait(self.raw_sock, interest, eff_deadline) {
+    let wait_res = if let fw = self.fake_wait_hook {
+        fw(self.fake_wait_ctx, interest, eff_deadline)
+    } else {
+        self.waiter.wait(self.raw_sock, interest, eff_deadline)
+    };
+    let outcome = match move wait_res {
         ok(o) => o,
         err(e) => {
             self.mark_broken();
@@ -2279,6 +2306,7 @@ fn PgConn.wait_socket(self: &mut Self, interest: Interest, deadline: Instant?) f
             return ok();
         },
         .cancelled => {
+            self.emit_trace("wait_cancelled");
             self.call_cancelled = true;
             if (!self.cancel_dispatched) {
                 self.cancel_dispatched = true;
@@ -2290,6 +2318,7 @@ fn PgConn.wait_socket(self: &mut Self, interest: Interest, deadline: Instant?) f
             return ok();
         },
         .timed_out => {
+            self.emit_trace("wait_timed_out");
             if (self.cancel_dispatched) {
                 self.mark_broken();
                 if (self.call_cancelled) {
@@ -2701,6 +2730,11 @@ pub fn PgConn.connect(cfg: &PgConfig): PgConn fails SqlError {
         cursor_cancelled: false,
         cancel_dispatched: false,
         cancel_drain_deadline: null,
+        call_registered: false,
+        trace_hook: null,
+        trace_ctx: 0,
+        fake_wait_hook: null,
+        fake_wait_ctx: 0,
     };
     try conn.run_startup(cb_slice);
     return ok(conn);
@@ -2734,6 +2768,7 @@ fn PgConn.drain_until_ready(self: &mut Self, deadline: Instant?, first_err: SqlE
                 let err_val = self.adjust_error_cause(fields.to_sql_error());
                 if (fields.breaks_connection()) {
                     self.mark_broken();
+                    self.emit_trace("drain_done");
                     if let prev = move err_out {
                         return err(prev);
                     }
@@ -2744,6 +2779,7 @@ fn PgConn.drain_until_ready(self: &mut Self, deadline: Instant?, first_err: SqlE
                 }
             },
             .ready_for_query { status: _ } => {
+                self.emit_trace("drain_done");
                 if let e = move err_out {
                     return err(e);
                 }
@@ -3146,6 +3182,7 @@ fn should_retry_cached_stmt(e: &SqlError): bool {
 }
 
 fn PgConn.invalidate_cached_stmt(self: &mut Self, wire_sql: StringView) {
+    self.emit_trace("invalidate_cached_stmt");
     if let removed = self.stmt_cache.remove(wire_sql) {
         if (!removed.name.is_empty()) {
             self.pending_closes.push(move removed.name);
@@ -3278,8 +3315,11 @@ pub fn PgConn.execute(self: &mut Self, id: u32, args: &WireArgs): u64 fails SqlE
     let was_in_tx = self.in_transaction();
     var attempt: i32 = 0;
     while (attempt < 2) {
+        var call_active = true;
         let deadline = self.begin_call();
-        defer self.end_call();
+        defer if (call_active) {
+            self.end_call();
+        }
         let (sname, param_oids, cols) = try self.ensure_prepared_for_handle(id, deadline);
         if (args.len() != param_oids.len() && param_oids.len() != 0) {
             return err(
@@ -3303,6 +3343,8 @@ pub fn PgConn.execute(self: &mut Self, id: u32, args: &WireArgs): u64 fails SqlE
         try self.write_all_nonblocking(self.write_buf.as_slice(), deadline);
         self.consume_pending_closes(close_n);
         let res = self.drain_until_ready(deadline, null);
+        call_active = false;
+        self.end_call();
         match move res {
             ok(n) => {
                 return ok(n);
@@ -4518,12 +4560,18 @@ fn PgConn.execute_batch_pipeline(
     ddl_flags: Slice<bool>,
     misses: Slice<PgBatchMiss>
 ): (ArrayList<BatchResult>, bool) fails SqlError {
+    var call_active = true;
     let deadline = self.begin_call();
-    defer self.end_call();
+    defer if (call_active) {
+        self.end_call();
+    }
     if (!misses.is_empty()) {
         match self.preprepare_batch_misses(misses, deadline) {
             ok(opt) => {
                 if let fail_pair = move opt {
+                    call_active = false;
+                    self.end_call();
+                    self.emit_trace("batch_build_fail_array");
                     let fail_op = fail_pair.0;
                     let fail_err = move fail_pair.1;
                     var out = ArrayList<BatchResult>.with_capacity(ops.len());
@@ -4725,6 +4773,9 @@ fn PgConn.execute_batch_pipeline(
             try self.read_more(deadline);
         }
     }
+    self.emit_trace("batch_drain_done");
+    call_active = false;
+    self.end_call();
     if let fe = move st.fatal_cancel_err {
         return err(fe);
     }
@@ -6141,11 +6192,12 @@ fn PgConn.drain_async_frames(self: &mut Self, blocking_deadline: Instant?) fails
                         if (Instant.now() >= deadline) {
                             return ok();
                         }
-                        let outcome = match self.waiter.wait(
-                            self.raw_sock,
-                            .readable,
-                            deadline
-                        ) {
+                        let wait_res = if let fw = self.fake_wait_hook {
+                            fw(self.fake_wait_ctx, .readable, deadline)
+                        } else {
+                            self.waiter.wait(self.raw_sock, .readable, deadline)
+                        };
+                        let outcome = match move wait_res {
                             ok(o) => o,
                             err(we) => {
                                 self.mark_broken();
@@ -6155,9 +6207,11 @@ fn PgConn.drain_async_frames(self: &mut Self, blocking_deadline: Instant?) fails
                         match outcome {
                             .ready => {},
                             .timed_out => {
+                                self.emit_trace("wait_timed_out");
                                 return ok();
                             },
                             .cancelled => {
+                                self.emit_trace("wait_cancelled");
                                 var ce = SqlError.with_detail(
                                     .io_error,
                                     0,
@@ -6315,10 +6369,13 @@ pub fn PgConn.wait_notification(self: &mut Self, timeout: Duration): PgNotificat
     unsafe {
         addr = (&raw self.interrupter).expose_provenance();
     }
+    assert(!self.call_registered, "PgConn.wait_notification: double wire call registration");
+    self.call_registered = true;
     /// SAFETY(sync): `self.interrupter` remains live until `end_call()` clears `wire_wait`.
     unsafe {
         self.ctl.get().begin_wire_call(addr, pg_wake);
     }
+    self.emit_trace("register");
     let res = self.drain_async_frames(deadline);
     self.end_call();
     try (move res);
@@ -6390,4 +6447,961 @@ pub fn as_pg(conn: &mut Connection): &mut PgConn? {
 /// @fails SqlError on initial connection failure.
 pub fn open_pool(cfg: &PgConfig, pool_cfg: PoolConfig): Pool fails SqlError {
     return Pool.connect_with(cfg, pool_cfg);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic AS-18 event-trace unit tests (fake waiter + controlled WireStream)
+// ---------------------------------------------------------------------------------------------
+
+enum PgFakeRxStep {
+    data { bytes: ArrayList<u8> },
+    would_block,
+}
+
+struct PgTraceState {
+    events: ArrayList<String>;
+    cancel_on_event: String;
+    cancel_once: bool;
+    ctl: AtomicShared<QueryControl>;
+    rx_queue: ArrayList<PgFakeRxStep>;
+    tx_bytes: ArrayList<u8>;
+    tx_would_block_budget: usize;
+    wait_steps: ArrayList<WaitOutcome>;
+    wait_cancel_steps: ArrayList<bool>;
+    wait_interests: ArrayList<Interest>;
+}
+
+fn PgTraceState.new(ctl: AtomicShared<QueryControl>): PgTraceState {
+    return PgTraceState {
+        events: ArrayList<String>.new(),
+        cancel_on_event: String.new(),
+        cancel_once: false,
+        ctl: move ctl,
+        rx_queue: ArrayList<PgFakeRxStep>.new(),
+        tx_bytes: ArrayList<u8>.new(),
+        tx_would_block_budget: 0,
+        wait_steps: ArrayList<WaitOutcome>.new(),
+        wait_cancel_steps: ArrayList<bool>.new(),
+        wait_interests: ArrayList<Interest>.new(),
+    };
+}
+
+fn PgTraceState.push_rx(self: &mut Self, bytes: ArrayList<u8>) {
+    self.rx_queue.push(PgFakeRxStep.data { bytes: move bytes });
+}
+
+fn PgTraceState.push_rx_would_block(self: &mut Self) {
+    self.rx_queue.push(PgFakeRxStep.would_block);
+}
+
+fn PgTraceState.push_wait(self: &mut Self, outcome: WaitOutcome, trigger_cancel: bool) {
+    self.wait_steps.push(outcome);
+    self.wait_cancel_steps.push(trigger_cancel);
+}
+
+fn PgTraceState.clear_events(self: &mut Self) {
+    self.events.clear();
+    self.wait_interests.clear();
+}
+
+struct FakePgStream impl WireStream {
+    state: AtomicShared<Mutex<PgTraceState>>;
+}
+
+fn FakePgStream.read(self: &mut Self, buf: SliceMut<u8>): usize fails io_error_::IoError {
+    var g = self.state.get().lock();
+    let st = g.get_mut();
+    if (st.rx_queue.is_empty()) {
+        return err(io_error_::IoError { kind: .would_block, code: 0 });
+    }
+    let front = st.rx_queue.remove(0);
+    match move front {
+        .would_block => {
+            return err(io_error_::IoError { kind: .would_block, code: 0 });
+        },
+        .data { bytes } => {
+            let n = if (bytes.len() <= buf.len()) { bytes.len() } else { buf.len() };
+            var i: usize = 0;
+            while (i < n) {
+                buf[i] = bytes[i];
+                i += 1;
+            }
+            if (n < bytes.len()) {
+                var rem = ArrayList<u8>.with_capacity(bytes.len() - n);
+                var j = n;
+                while (j < bytes.len()) {
+                    rem.push(bytes[j]);
+                    j += 1;
+                }
+                st.rx_queue.insert(0, PgFakeRxStep.data { bytes: move rem });
+            }
+            return ok(n);
+        },
+    }
+}
+
+fn FakePgStream.write(self: &mut Self, bytes: Slice<u8>): usize fails io_error_::IoError {
+    var g = self.state.get().lock();
+    let st = g.get_mut();
+    if (st.tx_would_block_budget > 0) {
+        st.tx_would_block_budget -= 1;
+        return err(io_error_::IoError { kind: .would_block, code: 0 });
+    }
+    st.tx_bytes.extend_from_slice(bytes);
+    return ok(bytes.len());
+}
+
+fn FakePgStream.flush(self: &mut Self) fails io_error_::IoError {
+    return ok();
+}
+
+type TraceBoxPtr = AtomicShared<Mutex<PgTraceState>>*;
+
+fn test_pg_trace_cb(ctx: usize, event: StringView) {
+    if (ctx == 0) {
+        return;
+    }
+    var cancel_ctl: AtomicShared<QueryControl>? = null;
+    /// SAFETY(pun): `ctx` points to a live `AtomicShared<Mutex<PgTraceState>>` kept alive for the test scope.
+    unsafe {
+        let p = memory::with_exposed_provenance<Mutex<PgTraceState>>(ctx);
+        var g = (*p).lock();
+        let st = g.get_mut();
+        st.events.push(String.from(event));
+        if (!st.cancel_on_event.is_empty() && st.cancel_on_event.view() == event) {
+            if (!st.cancel_once) {
+                st.cancel_once = true;
+                cancel_ctl = st.ctl.clone();
+            }
+        }
+    }
+    if let c = move cancel_ctl {
+        c.get().cancel();
+    }
+}
+
+fn test_pg_wait_cb(ctx: usize, interest: Interest, _deadline: Instant?): WaitOutcome fails io_error_::IoError {
+    var outcome = WaitOutcome.ready;
+    var trigger_cancel = false;
+    var cancel_ctl: AtomicShared<QueryControl>? = null;
+    if (ctx != 0) {
+        /// SAFETY(pun): `ctx` points to a live `Mutex<PgTraceState>` kept alive for the test scope.
+        unsafe {
+            let p = memory::with_exposed_provenance<Mutex<PgTraceState>>(ctx);
+            var g = (*p).lock();
+            let st = g.get_mut();
+            st.events.push(String.from("wait"));
+            st.wait_interests.push(interest);
+            if (!st.wait_steps.is_empty()) {
+                outcome = st.wait_steps.remove(0);
+            }
+            if (!st.wait_cancel_steps.is_empty()) {
+                trigger_cancel = st.wait_cancel_steps.remove(0);
+            }
+            if (trigger_cancel) {
+                cancel_ctl = st.ctl.clone();
+            }
+        }
+    }
+    if let c = move cancel_ctl {
+        c.get().cancel();
+    }
+    return ok(outcome);
+}
+
+fn test_pg_frame(out: &mut ArrayList<u8>, tag: u8, body: Slice<u8>) {
+    out.push(tag);
+    let total = (4 + body.len()) as u32;
+    out.push(((total >> 24) & 0xff) as u8);
+    out.push(((total >> 16) & 0xff) as u8);
+    out.push(((total >> 8) & 0xff) as u8);
+    out.push((total & 0xff) as u8);
+    out.extend_from_slice(body);
+}
+
+fn test_push_ready(out: &mut ArrayList<u8>, status: u8) {
+    let b: u8[1] = [status];
+    test_pg_frame(out, b'Z', &b);
+}
+
+fn test_push_parse_complete(out: &mut ArrayList<u8>) {
+    let b: u8[0] = [];
+    test_pg_frame(out, b'1', &b);
+}
+
+fn test_push_bind_complete(out: &mut ArrayList<u8>) {
+    let b: u8[0] = [];
+    test_pg_frame(out, b'2', &b);
+}
+
+fn test_push_no_data(out: &mut ArrayList<u8>) {
+    let b: u8[0] = [];
+    test_pg_frame(out, b'n', &b);
+}
+
+fn test_push_param_desc_zero(out: &mut ArrayList<u8>) {
+    let b: u8[2] = [0, 0];
+    test_pg_frame(out, b't', &b);
+}
+
+fn test_push_cmd_complete(out: &mut ArrayList<u8>, tag_str: StringView) {
+    var b = ArrayList<u8>.new();
+    b.extend_from_slice(tag_str.bytes());
+    b.push(0);
+    test_pg_frame(out, b'C', b.as_slice());
+}
+
+fn test_push_error(out: &mut ArrayList<u8>, sqlstate: StringView, msg: StringView) {
+    var b = ArrayList<u8>.new();
+    b.push(b'S');
+    b.extend_from_slice("ERROR".bytes());
+    b.push(0);
+    b.push(b'C');
+    b.extend_from_slice(sqlstate.bytes());
+    b.push(0);
+    b.push(b'M');
+    b.extend_from_slice(msg.bytes());
+    b.push(0);
+    b.push(0);
+    test_pg_frame(out, b'E', b.as_slice());
+}
+
+fn test_push_row_desc_one_int(out: &mut ArrayList<u8>) {
+    // 1 column "c", int4 (OID 23), format text (0)
+    let b: u8[22] = [
+        0, 1,
+        b'c', 0,
+        0, 0, 0, 0,
+        0, 0,
+        0, 0, 0, 23,
+        0, 4,
+        255, 255, 255, 255,
+        0, 0
+    ];
+    test_pg_frame(out, b'T', &b);
+}
+
+fn test_push_row_desc_one_text(out: &mut ArrayList<u8>) {
+    // 1 column "c", text (OID 25), format text (0)
+    let b: u8[22] = [
+        0, 1,
+        b'c', 0,
+        0, 0, 0, 0,
+        0, 0,
+        0, 0, 0, 25,
+        255, 255,
+        255, 255, 255, 255,
+        0, 0
+    ];
+    test_pg_frame(out, b'T', &b);
+}
+
+fn test_push_data_row_text(out: &mut ArrayList<u8>, val: StringView) {
+    var b = ArrayList<u8>.new();
+    b.push(0);
+    b.push(1);
+    let n = val.bytes().len() as u32;
+    b.push(((n >> 24) & 0xff) as u8);
+    b.push(((n >> 16) & 0xff) as u8);
+    b.push(((n >> 8) & 0xff) as u8);
+    b.push((n & 0xff) as u8);
+    b.extend_from_slice(val.bytes());
+    test_pg_frame(out, b'D', b.as_slice());
+}
+
+fn test_push_copy_in_resp(out: &mut ArrayList<u8>) {
+    let b: u8[3] = [0, 0, 0];
+    test_pg_frame(out, b'G', &b);
+}
+
+fn test_push_copy_out_resp(out: &mut ArrayList<u8>) {
+    let b: u8[3] = [0, 0, 0];
+    test_pg_frame(out, b'H', &b);
+}
+
+fn test_push_copy_data(out: &mut ArrayList<u8>, payload: StringView) {
+    test_pg_frame(out, b'd', payload.bytes());
+}
+
+fn test_push_copy_done(out: &mut ArrayList<u8>) {
+    let b: u8[0] = [];
+    test_pg_frame(out, b'c', &b);
+}
+
+fn test_push_prepare_ok(out: &mut ArrayList<u8>, with_row: bool) {
+    test_push_parse_complete(out);
+    test_push_param_desc_zero(out);
+    if (with_row) {
+        test_push_row_desc_one_text(out);
+    } else {
+        test_push_no_data(out);
+    }
+    test_push_ready(out, b'I');
+}
+
+fn test_push_exec_ok(out: &mut ArrayList<u8>, tag_str: StringView) {
+    test_push_bind_complete(out);
+    test_push_cmd_complete(out, tag_str);
+    test_push_ready(out, b'I');
+}
+
+fn test_assert_events(st: &AtomicShared<Mutex<PgTraceState>>, expected: Slice<StringView>) {
+    var g = st.get().lock();
+    let got = &g.get().events;
+    assert(got.len() == expected.len(), "event trace length mismatch");
+    var i: usize = 0;
+    while (i < expected.len()) {
+        assert(got[i].view() == expected[i], "event trace mismatch");
+        i += 1;
+    }
+}
+
+fn test_assert_no_interrupt(conn: &mut PgConn) {
+    match conn.waiter.take_interrupt() {
+        ok(b) => {
+            assert(!b, "unexpected pending waiter interrupt");
+        },
+        err(_) => {
+            assert(false, "waiter.take_interrupt failed");
+        },
+    }
+}
+
+fn make_test_pg_conn(): (PgConn, AtomicShared<Mutex<PgTraceState>>) {
+    let ctl = QueryControl.new();
+    let st = AtomicShared<Mutex<PgTraceState>>.new(Mutex<PgTraceState>.new(PgTraceState.new(ctl.clone())));
+    let waiter = match Waiter.new() {
+        ok(w) => move w,
+        err(_) => {
+            assert(false);
+            return make_test_pg_conn();
+        },
+    };
+    let interrupter = waiter.interrupter();
+    var ctx_addr: usize = 0;
+    /// SAFETY(raw-rw): `st` is owned by `AtomicShared` returned alongside `PgConn` for the test lifetime.
+    unsafe {
+        ctx_addr = (&raw *st.get()).expose_provenance();
+    }
+    var ps = ProtoState.new();
+    ps.phase = .ready;
+    ps.negotiated = true;
+    let conn = PgConn {
+        cfg: PgConfig.new("127.0.0.1", "u"),
+        transport: Transport.of_stream(FakePgStream { state: st.clone() }),
+        raw_sock: 0,
+        tls_active: false,
+        waiter: move waiter,
+        interrupter: move interrupter,
+        ctl: move ctl,
+        proto_state: ps,
+        server_params: ServerParams.new(),
+        pid_val: 0,
+        backend_secret: Secret.empty(),
+        write_buf: WriteBuf.new(4096),
+        row_reader: PgRowReader.new(),
+        cur_header: RowHeader.new(ArrayList<String>.new()),
+        cursor_open: false,
+        cursor_has_rows: false,
+        cursor_ready_seen: false,
+        broken: false,
+        stmt_cache: StmtCache<PgCachedStmt>.new(16),
+        pending_closes: ArrayList<String>.new(),
+        next_stmt_seq: 0,
+        handles: ArrayList<PgPreparedHandle>.new(),
+        notice_handler: null,
+        notifications: ArrayList<PgNotification>.new(),
+        notify_head: 0,
+        notify_bytes: 0,
+        notify_dropped: 0,
+        bulk_copy_active: false,
+        bulk_col_descs: ArrayList<ColumnDesc>.new(),
+        bulk_stage: WriteBuf.new(0),
+        call_timed_out: false,
+        call_cancelled: false,
+        cursor_timed_out: false,
+        cursor_cancelled: false,
+        cancel_dispatched: false,
+        cancel_drain_deadline: null,
+        call_registered: false,
+        trace_hook: test_pg_trace_cb,
+        trace_ctx: ctx_addr,
+        fake_wait_hook: test_pg_wait_cb,
+        fake_wait_ctx: ctx_addr,
+    };
+    return (move conn, move st);
+}
+
+test "pg AS-18 trace: execute unregisters immediately after drain and ignores post-drain cancel" {
+    var (conn, st) = make_test_pg_conn();
+    {
+        var prep_rx = ArrayList<u8>.new();
+        test_push_prepare_ok(&mut prep_rx, false);
+        var g = st.get().lock();
+        g.get_mut().push_rx(move prep_rx);
+    }
+    let sid = match conn.prepare("UPDATE t SET a = 1") {
+        ok(s) => s,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        var exec_rx = ArrayList<u8>.new();
+        test_push_exec_ok(&mut exec_rx, "UPDATE 3");
+        g.get_mut().push_rx(move exec_rx);
+    }
+    let empty_params: SqlParam[0] = [];
+    let args = WireArgs.params { p: &empty_params };
+    let n = match conn.execute(sid, &args) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(n == 3);
+    assert(!conn.call_registered);
+    let exp: StringView[3] = ["register", "drain_done", "unregister"];
+    test_assert_events(&st, &exp);
+
+    // Post-drain cancel must be a no-op (no stale wake, no cancel_was_sent).
+    conn.ctl.get().cancel();
+    assert(!conn.ctl.get().cancel_was_sent());
+    test_assert_no_interrupt(&mut conn);
+}
+
+test "pg AS-18 trace: execute unregisters before cache invalidation and retry (post-drain cancel safe)" {
+    var (conn, st) = make_test_pg_conn();
+    {
+        var prep_rx = ArrayList<u8>.new();
+        test_push_prepare_ok(&mut prep_rx, false);
+        var g = st.get().lock();
+        g.get_mut().push_rx(move prep_rx);
+    }
+    let sid = match conn.prepare("UPDATE t SET a = 2") {
+        ok(s) => s,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        // Trigger ctl.cancel() right when invalidate_cached_stmt runs after attempt 0 drains!
+        // Because end_call() already unregistered before invalidate_cached_stmt, this cancel MUST NOT wake or poison attempt 1.
+        g.get_mut().cancel_on_event = String.from("invalidate_cached_stmt");
+
+        var rx0 = ArrayList<u8>.new();
+        test_push_bind_complete(&mut rx0);
+        test_push_error(&mut rx0, "26000", "prepared statement does not exist");
+        test_push_ready(&mut rx0, b'I');
+        g.get_mut().push_rx(move rx0);
+
+        var rx1 = ArrayList<u8>.new();
+        test_push_prepare_ok(&mut rx1, false);
+        test_push_exec_ok(&mut rx1, "UPDATE 1");
+        g.get_mut().push_rx(move rx1);
+    }
+    let empty_params: SqlParam[0] = [];
+    let args = WireArgs.params { p: &empty_params };
+    let n = match conn.execute(sid, &args) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(n == 1);
+    assert(!conn.call_registered);
+    assert(!conn.ctl.get().cancel_was_sent());
+    test_assert_no_interrupt(&mut conn);
+
+    let exp: StringView[7] = [
+        "register",
+        "drain_done",
+        "unregister",
+        "invalidate_cached_stmt",
+        "register",
+        "drain_done",
+        "unregister",
+    ];
+    test_assert_events(&st, &exp);
+}
+
+test "pg AS-18 trace: cancel during retry wait fires wake and allows clean connection reuse" {
+    var (conn, st) = make_test_pg_conn();
+    {
+        var prep_rx = ArrayList<u8>.new();
+        test_push_prepare_ok(&mut prep_rx, false);
+        var g = st.get().lock();
+        g.get_mut().push_rx(move prep_rx);
+    }
+    let sid = match conn.prepare("UPDATE t SET a = 3") {
+        ok(s) => s,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+
+        // Attempt 0 fails with 26000 -> retry
+        var rx0 = ArrayList<u8>.new();
+        test_push_bind_complete(&mut rx0);
+        test_push_error(&mut rx0, "26000", "stale plan");
+        test_push_ready(&mut rx0, b'I');
+        g.get_mut().push_rx(move rx0);
+
+        // Attempt 1 prepares ok, then blocks before Execute response; fake waiter triggers ctl.cancel()!
+        var rx1_prep = ArrayList<u8>.new();
+        test_push_prepare_ok(&mut rx1_prep, false);
+        g.get_mut().push_rx(move rx1_prep);
+        g.get_mut().push_rx_would_block();
+        g.get_mut().push_wait(WaitOutcome.cancelled, true);
+
+        var rx1_cancel = ArrayList<u8>.new();
+        test_push_error(&mut rx1_cancel, "57014", "canceling statement due to user request");
+        test_push_ready(&mut rx1_cancel, b'I');
+        g.get_mut().push_rx(move rx1_cancel);
+    }
+    let empty_params: SqlParam[0] = [];
+    let args = WireArgs.params { p: &empty_params };
+    match conn.execute(sid, &args) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.cause == .cancelled);
+        },
+    }
+    assert(!conn.call_registered);
+    // Interrupt from pg_wake was consumed/waiter clear on reuse; post-unregister cancel is a no-op.
+    discard conn.waiter.take_interrupt();
+    conn.ctl.get().cancel();
+    test_assert_no_interrupt(&mut conn);
+
+    let exp: StringView[9] = [
+        "register",
+        "drain_done",
+        "unregister",
+        "invalidate_cached_stmt",
+        "register",
+        "wait",
+        "wait_cancelled",
+        "drain_done",
+        "unregister",
+    ];
+    test_assert_events(&st, &exp);
+
+    // Successful reuse on same PgConn
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        var reuse_rx = ArrayList<u8>.new();
+        test_push_exec_ok(&mut reuse_rx, "UPDATE 7");
+        g.get_mut().push_rx(move reuse_rx);
+    }
+    let reused = match conn.execute(sid, &args) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(reused == 7);
+    assert(!conn.ctl.get().cancel_was_sent());
+    let exp_reuse: StringView[3] = ["register", "drain_done", "unregister"];
+    test_assert_events(&st, &exp_reuse);
+}
+
+test "pg AS-18 trace: execute_batch_pipeline unregisters before building failed result array" {
+    var (conn, st) = make_test_pg_conn();
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        // Cancel fires right when building the failed result array: must NOT wake because unregister ran first!
+        g.get_mut().cancel_on_event = String.from("batch_build_fail_array");
+
+        var rx = ArrayList<u8>.new();
+        // Pipelined pre-prepare: ParseComplete + ParamDesc + NoData for op 0, ErrorResponse + ReadyForQuery for op 1
+        test_push_parse_complete(&mut rx);
+        test_push_param_desc_zero(&mut rx);
+        test_push_no_data(&mut rx);
+        test_push_error(&mut rx, "42601", "syntax error");
+        test_push_ready(&mut rx, b'I');
+        g.get_mut().push_rx(move rx);
+    }
+    var ops = ArrayList<BatchOp>.new();
+    ops.push(BatchOp { sql: String.from("INSERT INTO t VALUES (1)"), params: ArrayList<SqlParam>.new(), is_query: false });
+    ops.push(BatchOp { sql: String.from("BAD SQL"), params: ArrayList<SqlParam>.new(), is_query: false });
+
+    let results = match conn.execute_batch(ops.as_slice()) {
+        ok(r) => move r,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(!conn.call_registered);
+    assert(!conn.ctl.get().cancel_was_sent());
+    test_assert_no_interrupt(&mut conn);
+    assert(results.len() == 2);
+    match &results[0] {
+        .failed { err: e } => {
+            assert(e.kind == .batch_aborted);
+        },
+        _ => {
+            assert(false);
+        },
+    }
+    match &results[1] {
+        .failed { err: e } => {
+            assert(e.sqlstate_is("42601"));
+        },
+        _ => {
+            assert(false);
+        },
+    }
+    let exp: StringView[3] = ["register", "unregister", "batch_build_fail_array"];
+    test_assert_events(&st, &exp);
+}
+
+test "pg AS-18 trace: execute_batch_pipeline cancel during drain and normal completion reuse" {
+    var (conn, st) = make_test_pg_conn();
+    // Pre-populate stmt_cache via prepare so batch skips preprepare and runs pipeline directly
+    {
+        var prep_rx = ArrayList<u8>.new();
+        test_push_prepare_ok(&mut prep_rx, false);
+        var g = st.get().lock();
+        g.get_mut().push_rx(move prep_rx);
+    }
+    let sid = match conn.prepare("INSERT INTO t VALUES (9)") {
+        ok(s) => s,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        // 2 try_read_nonblocking calls during write+flush, then read_more hits would_block -> wait!
+        g.get_mut().push_rx_would_block();
+        g.get_mut().push_rx_would_block();
+        g.get_mut().push_rx_would_block();
+        g.get_mut().push_wait(WaitOutcome.cancelled, true);
+
+        var rx_cancel = ArrayList<u8>.new();
+        test_push_bind_complete(&mut rx_cancel);
+        test_push_error(&mut rx_cancel, "57014", "canceling batch");
+        test_push_ready(&mut rx_cancel, b'I');
+        g.get_mut().push_rx(move rx_cancel);
+    }
+    var ops = ArrayList<BatchOp>.new();
+    ops.push(BatchOp { sql: String.from("INSERT INTO t VALUES (9)"), params: ArrayList<SqlParam>.new(), is_query: false });
+    match conn.execute_batch(ops.as_slice()) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.cause == .cancelled);
+        },
+    }
+    assert(!conn.call_registered);
+    discard conn.waiter.take_interrupt();
+    let exp_cancel: StringView[5] = ["register", "wait", "wait_cancelled", "batch_drain_done", "unregister"];
+    test_assert_events(&st, &exp_cancel);
+
+    // Normal batch pipeline unregisters before returning results
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        var rx_ok = ArrayList<u8>.new();
+        test_push_exec_ok(&mut rx_ok, "INSERT 0 1");
+        g.get_mut().push_rx(move rx_ok);
+    }
+    let res = match conn.execute_batch(ops.as_slice()) {
+        ok(r) => move r,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(res.len() == 1);
+    assert(!conn.call_registered);
+    assert(!conn.ctl.get().cancel_was_sent());
+    let exp_ok: StringView[3] = ["register", "batch_drain_done", "unregister"];
+    test_assert_events(&st, &exp_ok);
+
+    // Reuse prepared statement cleanly after batch
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        var rx_exec = ArrayList<u8>.new();
+        test_push_exec_ok(&mut rx_exec, "INSERT 0 2");
+        g.get_mut().push_rx(move rx_exec);
+    }
+    let empty_params: SqlParam[0] = [];
+    let args = WireArgs.params { p: &empty_params };
+    let n = match conn.execute(sid, &args) {
+        ok(v) => v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(n == 2);
+}
+
+test "pg AS-18 trace: copy_in and copy_out multiple chunks register and unregister cleanly per step" {
+    var (conn, st) = make_test_pg_conn();
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        var rx_in = ArrayList<u8>.new();
+        test_push_copy_in_resp(&mut rx_in);
+        g.get_mut().push_rx(move rx_in);
+    }
+    {
+        var cin = match conn.copy_in("COPY t FROM STDIN") {
+            ok(c) => move c,
+            err(_) => {
+                assert(false);
+                return;
+            },
+        };
+        let exp_cin: StringView[2] = ["register", "unregister"];
+        test_assert_events(&st, &exp_cin);
+
+        // Send 2 chunks, each hitting would_block once on write so wait_socket runs per chunk
+        {
+            var g = st.get().lock();
+            g.get_mut().clear_events();
+            g.get_mut().tx_would_block_budget = 1;
+            g.get_mut().push_wait(WaitOutcome.ready, false);
+        }
+        match cin.write_data("row1\n".bytes()) {
+            ok() => {},
+            err(_) => { assert(false); },
+        }
+        {
+            var g = st.get().lock();
+            g.get_mut().tx_would_block_budget = 1;
+            g.get_mut().push_wait(WaitOutcome.ready, false);
+        }
+        match cin.write_data("row2\n".bytes()) {
+            ok() => {},
+            err(_) => { assert(false); },
+        }
+        let exp_chunks: StringView[6] = ["register", "wait", "unregister", "register", "wait", "unregister"];
+        test_assert_events(&st, &exp_chunks);
+
+        {
+            var g = st.get().lock();
+            g.get_mut().clear_events();
+            var rx_fin = ArrayList<u8>.new();
+            test_push_cmd_complete(&mut rx_fin, "COPY 2");
+            test_push_ready(&mut rx_fin, b'I');
+            g.get_mut().push_rx(move rx_fin);
+        }
+        let copied = match cin.finish() {
+            ok(n) => n,
+            err(_) => {
+                assert(false);
+                return;
+            },
+        };
+        assert(copied == 2);
+    }
+    assert(!conn.call_registered);
+    let exp_fin: StringView[3] = ["register", "drain_done", "unregister"];
+    test_assert_events(&st, &exp_fin);
+
+    // COPY OUT multiple chunks
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        var rx_out = ArrayList<u8>.new();
+        test_push_copy_out_resp(&mut rx_out);
+        g.get_mut().push_rx(move rx_out);
+
+        g.get_mut().push_rx_would_block();
+        g.get_mut().push_wait(WaitOutcome.ready, false);
+        var c1 = ArrayList<u8>.new();
+        test_push_copy_data(&mut c1, "a\n");
+        g.get_mut().push_rx(move c1);
+
+        var c2 = ArrayList<u8>.new();
+        test_push_copy_data(&mut c2, "b\n");
+        test_push_copy_done(&mut c2);
+        test_push_cmd_complete(&mut c2, "COPY 2");
+        test_push_ready(&mut c2, b'I');
+        g.get_mut().push_rx(move c2);
+    }
+    {
+        var cout = match conn.copy_out("COPY t TO STDOUT") {
+            ok(c) => move c,
+            err(_) => {
+                assert(false);
+                return;
+            },
+        };
+
+        let ch1 = match cout.next_chunk() {
+            ok(v) => move v,
+            err(_) => { assert(false); return; },
+        };
+        assert(ch1 != null);
+
+        let ch2 = match cout.next_chunk() {
+            ok(v) => move v,
+            err(_) => { assert(false); return; },
+        };
+        assert(ch2 != null);
+
+        let ch3 = match cout.next_chunk() {
+            ok(v) => move v,
+            err(_) => { assert(false); return; },
+        };
+        assert(ch3 == null);
+        assert(cout.rows_affected() == 2);
+    }
+    assert(!conn.call_registered);
+    let exp_cout: StringView[10] = [
+        "register",
+        "unregister",
+        "register",
+        "wait",
+        "unregister",
+        "register",
+        "unregister",
+        "register",
+        "drain_done",
+        "unregister",
+    ];
+    test_assert_events(&st, &exp_cout);
+}
+
+test "pg AS-18 trace: open_cursor, fetch buffered vs armed, close_cursor, and wait_notification" {
+    var (conn, st) = make_test_pg_conn();
+    {
+        var prep_rx = ArrayList<u8>.new();
+        test_push_prepare_ok(&mut prep_rx, true);
+        var g = st.get().lock();
+        g.get_mut().push_rx(move prep_rx);
+    }
+    let sid = match conn.prepare("SELECT c FROM t") {
+        ok(s) => s,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(!conn.call_registered);
+
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        var open_rx = ArrayList<u8>.new();
+        test_push_bind_complete(&mut open_rx);
+        test_push_data_row_text(&mut open_rx, "1");
+        g.get_mut().push_rx(move open_rx);
+    }
+    let empty_params: SqlParam[0] = [];
+    let args = WireArgs.params { p: &empty_params };
+    match conn.open_cursor(sid, &args) {
+        ok() => {},
+        err(_) => { assert(false); return; },
+    }
+    assert(!conn.call_registered);
+    let exp_open: StringView[2] = ["register", "unregister"];
+    test_assert_events(&st, &exp_open);
+
+    // First fetch(): buffered row -> zero register/unregister!
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+    }
+    let r1 = match conn.fetch() {
+        ok(b) => b,
+        err(_) => { assert(false); return; },
+    };
+    assert(r1);
+    assert(!conn.call_registered);
+    let exp_empty: StringView[0] = [];
+    test_assert_events(&st, &exp_empty);
+
+    // Second fetch(): hits would_block -> arms call -> reads DataRow -> unregisters!
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        g.get_mut().push_rx_would_block();
+        g.get_mut().push_wait(WaitOutcome.ready, false);
+        var row2 = ArrayList<u8>.new();
+        test_push_data_row_text(&mut row2, "2");
+        g.get_mut().push_rx(move row2);
+    }
+    let r2 = match conn.fetch() {
+        ok(b) => b,
+        err(_) => { assert(false); return; },
+    };
+    assert(r2);
+    assert(!conn.call_registered);
+    let exp_armed: StringView[3] = ["register", "wait", "unregister"];
+    test_assert_events(&st, &exp_armed);
+
+    // close_cursor() with unread frames drains to ReadyForQuery and unregisters
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        var close_rx = ArrayList<u8>.new();
+        test_push_cmd_complete(&mut close_rx, "SELECT 2");
+        test_push_ready(&mut close_rx, b'I');
+        g.get_mut().push_rx(move close_rx);
+    }
+    conn.close_cursor();
+    assert(!conn.call_registered);
+    let exp_close: StringView[3] = ["register", "drain_done", "unregister"];
+    test_assert_events(&st, &exp_close);
+
+    // wait_notification with timeout > 0 routes wait through fake_wait_hook and unregisters cleanly
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        g.get_mut().push_rx_would_block();
+        g.get_mut().push_wait(WaitOutcome.timed_out, false);
+    }
+    let note = match conn.wait_notification(Duration.from_millis(10)) {
+        ok(n) => move n,
+        err(_) => { assert(false); return; },
+    };
+    assert(note == null);
+    assert(!conn.call_registered);
+    let exp_wait_note: StringView[4] = ["register", "wait", "wait_timed_out", "unregister"];
+    test_assert_events(&st, &exp_wait_note);
+
+    // wait_notification cancel during wait fires wake and still unregisters cleanly
+    {
+        var g = st.get().lock();
+        g.get_mut().clear_events();
+        g.get_mut().push_rx_would_block();
+        g.get_mut().push_wait(WaitOutcome.cancelled, true);
+    }
+    match conn.wait_notification(Duration.from_millis(10)) {
+        ok(_) => { assert(false); },
+        err(e) => { assert(e.cause == .cancelled); },
+    }
+    assert(!conn.call_registered);
+    discard conn.waiter.take_interrupt();
+    conn.ctl.get().cancel();
+    test_assert_no_interrupt(&mut conn);
+    let exp_wait_cancel: StringView[4] = ["register", "wait", "wait_cancelled", "unregister"];
+    test_assert_events(&st, &exp_wait_cancel);
 }

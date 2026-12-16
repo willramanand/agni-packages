@@ -10,7 +10,7 @@ Add `validate` to your `agni.toml`:
 
 ```toml
 [dependencies]
-validate = "0.1.0"
+validate = "0.2.0"
 ```
 
 Or reference a local checkout:

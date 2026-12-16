@@ -10,7 +10,7 @@ Add `sql-table` to your `agni.toml`:
 
 ```toml
 [dependencies]
-sql-table = "0.1.0"
+sql-table = "0.2.0"
 ```
 
 Or reference a local checkout:
