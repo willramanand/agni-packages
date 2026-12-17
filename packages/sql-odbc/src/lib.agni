@@ -2545,21 +2545,135 @@ pub fn OdbcConn.WireDriver.dialect(self: &Self): Dialect {
     return self.dialect_val;
 }
 
-// Server preparation changes session scope (e.g. SQL Server SET LOCK_TIMEOUT)
-// and breaks savepoints on MySQL and psqlODBC. Use SQLExecDirect for these
-// parameterless commands only. Leave parameter binding and batches unchanged.
-fn needs_direct_execution(sql: StringView): bool {
-    let b = sql.trim_ascii().bytes();
-    if (!(starts_with_keyword_ci(b, "set lock_timeout") || starts_with_keyword_ci(b, "savepoint")
-        || starts_with_keyword_ci(b, "release savepoint") || starts_with_keyword_ci(b, "rollback to savepoint"))) {
+// SQLPrepare can scope SET LOCK_TIMEOUT to the prepared batch and lose a savepoint
+// across calls. Recognize only complete, parameterless commands. Send the original
+// SQL unchanged. Ambiguous or executable comments stay on the prepared path.
+fn skip_direct_trivia(b: Slice<u8>, start: usize): usize {
+    var i = start;
+    while (i < b.len()) {
+        if (b[i].is_ascii_whitespace()) {
+            i += 1;
+        } else if (i + 2 < b.len() && b[i] == b'-' && b[i + 1] == b'-' && b[i + 2].is_ascii_whitespace()) {
+            // MySQL requires whitespace after "--".
+            i += 2;
+            while (i < b.len() && b[i] != b'\n' && b[i] != b'\r') {
+                i += 1;
+            }
+        } else if (i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*') {
+            let open = i;
+            i += 2;
+            if ((i < b.len() && b[i] == b'!') ||
+                (i + 1 < b.len() && b[i].to_ascii_lowercase() == b'm' && b[i + 1] == b'!')) {
+                return open;
+            }
+            while (i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/')) {
+                if (b[i] == b'/' && b[i + 1] == b'*') {
+                    return open;
+                }
+                i += 1;
+            }
+            if (i + 1 >= b.len()) {
+                return open;
+            }
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+fn take_direct_keyword(b: Slice<u8>, pos: &mut usize, word: StringView): bool {
+    if (!starts_with_keyword_ci(b[*pos..], word)) {
         return false;
     }
-    for (i in 0..b.len()) {
-        if (b[i] == b'?' || (b[i] == b';' && i + 1 < b.len())) {
+    let end = *pos + word.byte_len();
+    // starts_with_keyword_ci checks ASCII word boundaries only.
+    if (end < b.len() && (b[end] == b'$' || b[end] >= 128)) {
+        return false;
+    }
+    *pos = skip_direct_trivia(b, end);
+    return true;
+}
+
+// Accept one simple name or one delimited identifier. PostgreSQL uses double quotes,
+// MySQL uses backticks. Doubling the delimiter escapes it in either dialect.
+fn take_savepoint_name(b: Slice<u8>, pos: &mut usize): bool {
+    var i = *pos;
+    if (i == b.len()) {
+        return false;
+    }
+    let first = b[i];
+    if (first == b'"' || first == b'`') {
+        i += 1;
+        while (i < b.len()) {
+            // Preserve the prepared fallback for ambiguous escapes, markers and batches.
+            if (b[i] == b'\\' || b[i] == b'?' || b[i] == b';' || b[i] == 0) {
+                return false;
+            }
+            if (b[i] == first) {
+                if (i + 1 == b.len() || b[i + 1] != first) {
+                    if (i == *pos + 1) {
+                        return false;
+                    }
+                    *pos = i + 1;
+                    return true;
+                }
+                i += 1;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    // Preserve UTF-8 identifiers and internal dollar signs. The server validates the name.
+    if (!(first.is_ascii_alphabetic() || first == b'_' || first >= 128)) {
+        return false;
+    }
+    while (i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 128)) {
+        i += 1;
+    }
+    *pos = i;
+    return true;
+}
+
+fn needs_direct_execution(sql: StringView): bool {
+    let b = sql.bytes();
+    var i = skip_direct_trivia(b, 0);
+    if (take_direct_keyword(b, &mut i, "set")) {
+        if (!take_direct_keyword(b, &mut i, "lock_timeout") || i == b.len()) {
+            return false;
+        }
+        if (i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'1') {
+            i += 2;
+        } else {
+            let start = i;
+            while (i < b.len() && b[i].is_ascii_digit()) {
+                i += 1;
+            }
+            if (i == start) {
+                return false;
+            }
+        }
+    } else {
+        if (take_direct_keyword(b, &mut i, "rollback")) {
+            if (!take_direct_keyword(b, &mut i, "to")) {
+                return false;
+            }
+        } else {
+            take_direct_keyword(b, &mut i, "release");
+        }
+        if (!take_direct_keyword(b, &mut i, "savepoint")) {
+            return false;
+        }
+        if (!take_savepoint_name(b, &mut i)) {
             return false;
         }
     }
-    return true;
+    i = skip_direct_trivia(b, i);
+    if (i < b.len() && b[i] == b';') {
+        i = skip_direct_trivia(b, i + 1);
+    }
+    return i == b.len();
 }
 
 @build::test
@@ -2572,6 +2686,53 @@ test "ODBC session and savepoint commands bypass server preparation" {
     assert(!needs_direct_execution("SET LOCK_TIMEOUT ?"));
     assert(!needs_direct_execution("SET LOCK_TIMEOUT 300; SELECT 1"));
     assert(!needs_direct_execution("SELECT 1"));
+}
+
+@build::test
+test "ODBC direct execution accepts whitespace and ordinary SQL comments" {
+    assert(needs_direct_execution(" /* session */ SeT\tLOCK_TIMEOUT\r\n419; -- next request\n"));
+    assert(needs_direct_execution("SET /* gap */ LOCK_TIMEOUT -1"));
+    assert(needs_direct_execution("SET LOCK_TIMEOUT 0; /* ? ; */"));
+    assert(needs_direct_execution("-- save\nSaVePoInT\tsp_1"));
+    assert(needs_direct_execution("SAVEPOINT sp$1"));
+    assert(needs_direct_execution("SAVEPOINT/**/é"));
+    assert(!needs_direct_execution("SAVEPOINTé"));
+    assert(needs_direct_execution("RELEASE SAVEPOINT sp_café"));
+    assert(needs_direct_execution("RELEASE/**/SAVEPOINT _ok; -- done"));
+    assert(needs_direct_execution("SAVEPOINT \"mixed name\""));
+    assert(needs_direct_execution("RELEASE SAVEPOINT \"two\"\"words\";"));
+    assert(needs_direct_execution("ROLLBACK TO SAVEPOINT `name``with gap`"));
+    assert(needs_direct_execution("ROLLBACK /* why */ TO\nSAVEPOINT sp_one"));
+}
+
+@build::test
+test "ODBC direct execution leaves parameters, batches and unrelated text prepared" {
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT /* gap */ ?"));
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT 3; ;"));
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT -10"));
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT 3; -- next\nSELECT ?"));
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT 3 --not_portable SELECT ?"));
+    assert(!needs_direct_execution("SAVEPOINT ?"));
+    assert(!needs_direct_execution("SAVEPOINT \"\""));
+    assert(!needs_direct_execution("SAVEPOINT \"bad"));
+    assert(!needs_direct_execution("SAVEPOINT \"abc\" extra"));
+    assert(!needs_direct_execution("SAVEPOINT \"abc\"; SELECT ?"));
+    assert(!needs_direct_execution("RELEASE SAVEPOINT `abc` ?"));
+    assert(!needs_direct_execution("SAVEPOINT 'not an identifier'"));
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT 42; /* gap */ SELECT ?"));
+    assert(!needs_direct_execution("SAVEPOINT s; -- next\nSELECT 1"));
+    assert(!needs_direct_execution("SAVEPOINT s; SELECT 1"));
+    assert(!needs_direct_execution("SELECT 'SAVEPOINT cmd; -- ?'"));
+    assert(!needs_direct_execution("/* SAVEPOINT cmd */ SELECT ?"));
+    assert(!needs_direct_execution("SET search_path TO public"));
+    assert(!needs_direct_execution("SAVEPOINT"));
+    assert(!needs_direct_execution("SAVEPOINT s extra"));
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT 42 + 1"));
+    assert(!needs_direct_execution("SET LOCK_TIMEOUT '/* ? */'"));
+    assert(!needs_direct_execution("ROLLBACK TO SAVEPOINT s /* unterminated"));
+    assert(!needs_direct_execution("SAVEPOINT s /*! SELECT 1 */"));
+    assert(!needs_direct_execution("SAVEPOINT s /*M! SELECT 1 */"));
+    assert(!needs_direct_execution("SAVEPOINT s /* nested /* marker */ text */"));
 }
 
 fn OdbcConn.execute_direct_wire(self: &mut Self, idx: usize, args: &WireArgs): u64 fails SqlError {

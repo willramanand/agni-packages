@@ -1,0 +1,231 @@
+// One observation per process. Setup, correctness checks and output are outside the timer.
+module sql_runtime;
+
+import sql_sqlite;
+import sql_wire;
+import sql_wire::async_sql::pg;
+import std::env;
+import std::hint;
+import std::io::stdio;
+import std::memory::core as memory;
+import std::sql;
+import std::sql::value::ParamSink;
+import std::sql::wire::driver::WireArgs;
+import std::string::String;
+import std::string::StringView;
+import std::task;
+import std::task::reactor::OsReactor;
+import std::time::Instant;
+
+const PAYLOAD: StringView = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
+
+fn report(case_name: StringView, n: usize, start: Instant) {
+    let ns = start.elapsed().as_nanos() ?? 0;
+    let size = memory::size_of<sql_wire::PgConn>();
+    discard stdio::println($"ok workload={case_name} ops={n} ns={ns} pg_bytes={size}");
+}
+
+// Do not dereference or encode the packed values. The opaque barrier forces the
+// compiler to expose the actual slice storage, including the trait references.
+fn packed(params args: Slice<&sql::SqlEncode>): usize {
+    discard hint::black_box(&args);
+    return args.len();
+}
+
+struct Probe impl ParamSink {
+    ints: i64;
+    borrowed: usize;
+    copies: usize;
+}
+
+fn Probe.null_value(self: &mut Self) { assert(false); }
+fn Probe.double(self: &mut Self, value: f64) { assert(false); }
+fn Probe.blob(self: &mut Self, value: Slice<u8>) { assert(false); }
+fn Probe.int64(self: &mut Self, value: i64) { self.ints += value; }
+fn Probe.text(self: &mut Self, value: StringView) {
+    discard hint::black_box(&value);
+    self.borrowed += value.byte_len();
+}
+fn Probe.param_copied(self: &mut Self, value: &sql::SqlParam) { self.copies += 1; }
+
+fn packing(w: StringView, n: usize) fails sql::SqlError {
+    let id: i64 = 7;
+    let text = String.from(PAYLOAD);
+    let values: (&sql::SqlEncode)[2] = [&id, &text];
+    var total: usize = 0;
+    if (w == "borrow") {
+        var sink = Probe { ints: 0, borrowed: 0, copies: 0 };
+        let wire = WireArgs.args { a: &values };
+        let start = Instant.now();
+        for (i in 0..n) {
+            try wire.bind_all(&mut sink);
+        }
+        report(w, n, start);
+        assert(sink.ints == 7 * (n as i64) && sink.borrowed == n * 64 && sink.copies == 0);
+        return ok();
+    }
+    let start = Instant.now();
+    if (w == "empty") {
+        for (i in 0..n) {
+            total += packed();
+        }
+    } else if (w == "pack") {
+        for (i in 0..n) {
+            total += packed(&id, &text);
+        }
+    } else {
+        assert(w == "prebuilt");
+        for (i in 0..n) {
+            total += packed(&values);
+        }
+    }
+    report(w, n, start);
+    assert(total == if (w == "empty") { 0 } else { 2 * n });
+    return ok();
+}
+
+fn sqlite(w: StringView, n: usize) fails sql::SqlError {
+    var db = try sql_sqlite::open_memory();
+    try db.exec_args("CREATE TABLE t(x INTEGER, s TEXT)");
+    try db.exec_args("INSERT INTO t VALUES(0, '')");
+    let inc: i64 = 1;
+    let text = String.from(PAYLOAD);
+    let populated = w == "sqlite_args" || w == "stmt_args";
+    let query = if (populated) { "UPDATE t SET x=x+?, s=?" } else { "UPDATE t SET x=x+1, s='abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_'" };
+    var total: u64 = 0;
+    if (w == "stmt_empty" || w == "stmt_args") {
+        var st = try db.prepare(query);
+        let start = Instant.now();
+        if (populated) {
+            for (i in 0..n) { total += try st.exec_args(&inc, &text); }
+        } else {
+            for (i in 0..n) { total += try st.exec_args(); }
+        }
+        report(w, n, start);
+    } else {
+        assert(w == "sqlite_empty" || w == "sqlite_args");
+        let start = Instant.now();
+        if (populated) {
+            for (i in 0..n) { total += try db.exec_args(query, &inc, &text); }
+        } else {
+            for (i in 0..n) { total += try db.exec_args(query); }
+        }
+        report(w, n, start);
+    }
+    assert(total == n as u64);
+    assert((try db.scalar_args<i64>("SELECT x FROM t WHERE s=?", &text)) == n as i64);
+    return ok();
+}
+
+fn block_io<ref O: task::Operation>(rx: &mut OsReactor, op: O): O.Output fails sql::SqlError {
+    return match rx.block_on(move op) {
+        ok(v) => ok(move v),
+        err(_) => err(sql::SqlError.with_detail(.io_error, 0, "reactor block_on failed")),
+    };
+}
+
+fn postgres(w: StringView, n: usize, url: StringView) fails sql::SqlError {
+    let id: i64 = 7;
+    var text = String.from(PAYLOAD);
+    let query = "SELECT ?::bigint + length(?::text)";
+    if (w == "pg") {
+        var db = try sql_wire::connect(url);
+        assert((try db.scalar_args<i64>(query, &id, &text)) == 71);
+        var sum: i64 = 0;
+        let start = Instant.now();
+        for (i in 0..n) {
+            sum += try db.scalar_args<i64>(query, &id, &text);
+        }
+        report(w, n, start);
+        assert(sum == 71 * (n as i64));
+        return ok();
+    }
+    var rx = match OsReactor.new() {
+        ok(r) => move r,
+        err(_) => { return err(sql::SqlError.with_detail(.io_error, 0, "no reactor")); },
+    };
+    let cfg = try sql_wire::PgConfig.from_url(url);
+    var db = try (try block_io(&mut rx, pg::connect(&cfg)));
+    // Check full byte content before timing. A stale view could keep the old length
+    // even after clear(), so overwrite all bytes before polling each cold operation.
+    let compare = "SELECT CASE WHEN ?::text = ?::text THEN 1::bigint ELSE 0::bigint END";
+    let original = String.from(PAYLOAD);
+    let pending = db.scalar_args<i64>(compare, &text, &original);
+    text.clear();
+    text.push_str("ABCDEFGHIJKLMNOPQRSTUVWXYZ9876543210abcdefghijklmnopqrstuvwxyz_-");
+    assert(text.len() == original.len() && text.view() != original.view());
+    assert((try (try block_io(&mut rx, move pending))) == 1);
+    assert((try (try block_io(&mut rx, db.scalar_args<i64>(compare, &text, &original)))) == 0);
+    var check = try (try block_io(&mut rx, db.prepare(compare)));
+    let prepared = check.scalar_args<i64>(&text, &original);
+    text.clear();
+    text.push_str(PAYLOAD);
+    assert((try (try block_io(&mut rx, move prepared))) == 0);
+    assert((try (try block_io(&mut rx, check.scalar_args<i64>(&text, &original)))) == 1);
+    check.close();
+    assert((try (try block_io(&mut rx, db.scalar_args<i64>(query, &id, &text)))) == 71);
+    if (w == "async_pg") {
+        var sum: i64 = 0;
+        let start = Instant.now();
+        for (i in 0..n) {
+            sum += try (try block_io(&mut rx, db.scalar_args<i64>(query, &id, &text)));
+        }
+        report(w, n, start);
+        assert(sum == 71 * (n as i64));
+        return ok();
+    }
+    let empty = w == "async_empty" || w == "async_stmt_empty";
+    let sql_text = if (empty) { "SELECT 71::bigint" } else { query };
+    if (w == "async_stmt_args" || w == "async_stmt_empty") {
+        var st = try (try block_io(&mut rx, db.prepare(sql_text)));
+        let start = Instant.now();
+        if (empty) {
+            for (i in 0..n) { let op = st.exec_args(); discard hint::black_box(&op); }
+        } else {
+            for (i in 0..n) { let op = st.exec_args(&id, &text); discard hint::black_box(&op); }
+        }
+        report(w, n, start);
+        st.close();
+    } else {
+        assert(w == "async_empty" || w == "async_args");
+        let start = Instant.now();
+        if (empty) {
+            for (i in 0..n) { let op = db.exec_args(sql_text); discard hint::black_box(&op); }
+        } else {
+            for (i in 0..n) { let op = db.exec_args(sql_text, &id, &text); discard hint::black_box(&op); }
+        }
+        report(w, n, start);
+    }
+    assert((try (try block_io(&mut rx, db.scalar_args<i64>("SELECT 71::bigint")))) == 71);
+    return ok();
+}
+
+fn run(w: StringView, n: usize) fails sql::SqlError {
+    if (w == "pg" || w.starts_with("async_")) {
+        if let value = try_url() { return postgres(w, n, value.view()); }
+        return err(sql::SqlError.with_detail(.invalid_argument, 0, "missing SQL_BENCH_URL"));
+    }
+    if (w.starts_with("sqlite_") || w.starts_with("stmt_")) { return sqlite(w, n); }
+    return packing(w, n);
+}
+
+fn try_url(): String? {
+    match env::var_os("SQL_BENCH_URL") {
+        ok(v) => { if let url = &v { return url.to_string_lossy(); } },
+        err(_) => {},
+    }
+    return null;
+}
+
+fn main(): i32 {
+    let args = env::args();
+    if (args.len() != 3) { return 2; }
+    let w = match args[1].to_str() { ok(v) => v, err(_) => { return 2; }, };
+    var n: usize = 0;
+    for (d in args[2].as_bytes()) { n = n * 10 + ((*d - 48) as usize); }
+    assert(n > 0);
+    match run(w, n) {
+        ok() => { return 0; },
+        err(e) => { discard stdio::eprintln(e.detail.view()); return 1; },
+    }
+}
