@@ -9,6 +9,8 @@ Use `rhift` when building custom 2D/3D renderers, compute pipelines, or desktop 
 | Task | Working example |
 |---|---|
 | Open a window, draw and present | [First window](samples/first_window/README.md) and [source](samples/first_window/src/triangle.agni) |
+| Generate application shader modules | [Agni and Slang](tools/shaders/README.md) |
+| Choose automatic or manual frame control | [Window API review](docs/window-api-review.md) |
 | Draw a triangle with a typed push block | [Triangle](samples/tutorials/tests/01_hello_triangle.agni) |
 | Dispatch compute with a generated binding layout | [Compute](samples/tutorials/tests/02_compute_buffer.agni) |
 | Upload an image or strided region into a frame | [Upload checks](tests/frame_upload.agni) and [Veyl](../veyl/src/render/rhift_renderer.agni) |

@@ -2,7 +2,7 @@
 
 This guide walks through creating a new Agni project that uses Rhift, discovering GPUs, opening a device safely, and understanding Rhift's ownership rules.
 
-For a real window, start with [First window](../../samples/first_window/README.md). The optional `rhift_window` package owns the platform window and swapchain together. Headless applications only need `rhift`.
+For a real window, start with [First window](../../samples/first_window/README.md). Use `DefaultGpu.open` and `gpu.open_window` from the optional `rhift_window` package for a dedicated display. The [window API review](../window-api-review.md) covers explicit device, swapchain and queue control. Headless applications only need `rhift`.
 
 ```agni
 let inst = try Instance<B>.create(InstanceDesc { .. });

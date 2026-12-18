@@ -4,7 +4,11 @@ This guide explains how Rhift compiles Slang shaders with typed reflection, how 
 
 ---
 
-## 1. Slang Shader Workflow (`tools/compile-shaders.py`)
+## 1. Slang shader workflows
+
+For [First window](../../samples/first_window/README.md), declare the entries in the application manifest and run the [native Agni shader tool](../../tools/shaders/README.md). The resulting [application module](../../samples/first_window/src/shaders/triangle.agni) provides both `Push` and `pipeline(format)`. The tool verifies standalone push-only graphics programs. The module checks sizes and offsets at compile time.
+
+### Bundled shader catalog
 
 Rhift compiles `.slang` sources in `shaders/` into:
 - **DXIL** (`sm_6_0`, `.dxil`) for D3D12
@@ -16,7 +20,7 @@ The [optional program package](../../shaders/programs/src/lib.agni) supplies sta
 
 A generated `Plain` block has checked field offsets, size and initialization. Validate `verify_layout()` once before creating each program. For the triangle, SPIR-V reports a 48-byte aligned extent and DXIL reports 40 bytes. Both layouts have the same 40 occupied bytes. Upload exactly those bytes. If the targets disagree on a field or the host layout cannot be proved, keep explicit packing and update the generation tests.
 
-### From Slang to a descriptor
+### From a bundled shader to a descriptor
 
 `rhift_programs::triangle_for(surface.format())` is an ordinary Agni function in [the generated module](../../shaders/programs/src/lib.agni). It constructs a `GraphicsPipelineDesc` with references to the existing shader binaries, reflected entry points, the 40-byte push range, empty vertex input slices and the color format supplied by the caller. The application edits raster policy and calls `create_graphics_pipeline` once. The descriptor does no shader compilation, reflection lookup or GPU allocation. `triangle()` keeps the default color format.
 

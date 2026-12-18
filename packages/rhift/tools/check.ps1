@@ -194,6 +194,7 @@ if (-not $SkipSamples) {
         @{ Name = 'sample_common build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\common\agni.toml')) + $extra) },
         @{ Name = 'rhift_triangle build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\triangle\agni.toml')) + $extra) },
         @{ Name = 'vortex_demo build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\vortex_demo\agni.toml')) + $extra) },
+        @{ Name = 'rhift_shader build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'tools\shaders\agni.toml')) + $extra) },
         @{ Name = 'first_window build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\first_window\agni.toml')) + $extra) },
         @{ Name = 'lit_shadow_3d build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\lit_shadow_3d\agni.toml')) + $extra) },
         @{ Name = 'consumer_smoke build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\consumer_smoke\agni.toml')) + $extra) },
@@ -219,6 +220,7 @@ if (-not $SkipSamples) {
             @{ Name = 'sample_common test'; Manifest = 'samples\common\agni.toml' },
             @{ Name = 'rhift_triangle test'; Manifest = 'samples\triangle\agni.toml' },
             @{ Name = 'vortex_demo test'; Manifest = 'samples\vortex_demo\agni.toml' },
+            @{ Name = 'rhift_shader test'; Manifest = 'tools\shaders\agni.toml' },
             @{ Name = 'rhift_window test'; Manifest = 'window\agni.toml' },
             @{ Name = 'lit_shadow_3d test'; Manifest = 'samples\lit_shadow_3d\agni.toml' }
         )
@@ -228,6 +230,13 @@ if (-not $SkipSamples) {
             if ($LASTEXITCODE -ne 0) { throw "$($st.Name) failed ($LASTEXITCODE)" }
         }
 
+        $shaderTool = Join-Path $repoRoot "tools\shaders\.agni\build\$profileDir\rhift_shader.exe"
+        Push-Location $repoRoot
+        try {
+            & $shaderTool $shaderFlag --source samples/first_window/shaders/triangle.slang `
+                --out samples/first_window/src/shaders --program triangle --vertex vs_main --fragment ps_main
+            if ($LASTEXITCODE -ne 0) { throw "first_window shader verification failed ($LASTEXITCODE)" }
+        } finally { Pop-Location }
         $first = Join-Path $repoRoot "samples\first_window\.agni\build\$profileDir\first_window.exe"
         & $first --hidden
         if ($LASTEXITCODE -ne 0) { throw "first_window D3D12 failed ($LASTEXITCODE)" }

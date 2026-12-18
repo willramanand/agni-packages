@@ -8,7 +8,7 @@ Friction log: `docs/crux-friction.md`.
 
 ## First window
 
-The [first-window lesson](samples/first_window/README.md) covers the next eight API changes. It brings together the optional window package, default device selection, a presentation ring without uploads, a frame-owned clear pass, single-count draws, format-aware generated programs, typed ownership groups and the runnable example. [Migration notes](docs/guide/07-api-migration.md) cover the explicit paths. The generator still uses Python and Slang for maintainer rebuilds. Ordinary application builds use the checked-in outputs.
+The [first-window lesson](samples/first_window/README.md) now opens a dedicated GPU and display, creates one pipeline from an application shader module, and presents in a fallible loop. The [twelve API decisions](docs/window-api-review.md) include the explicit alternatives, ownership checks and cost boundaries. [Agni shader generation](tools/shaders/README.md) is opt-in. The separate bundled shader catalog still uses Python for regeneration.
 
 ## G1: Direct D3D12 + Vulkan from Crux (window + triangle, Windows + Linux)
 

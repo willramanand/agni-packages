@@ -51,6 +51,11 @@ The [Veyl integration](../../../veyl/src/render/rhift_renderer.agni) takes the c
 | Submit a frame with an empty dirty slice | `(move ctx).submit_present(&mut queue, move image)` | Use `submit_present_dirty` when supplying rectangles |
 | Separate dedicated texture and default view | `TextureWithView.create(&core, desc)` and `(move pair).retire(&core, receipt)` | Transition explicitly. Retire dependent groups first. Use separate owners for custom views and placed resources. |
 | Pick an adapter and request presentation | `inst.open_default(DeviceDesc.presenting())` | Explicit selection via `open`. No automatic fallback after device creation fails. |
+| Separate instance and presenting device | `DefaultGpu.open(config)` or `Gpu<B>.open_with(config, desc)` | Dedicated renderer. Keep explicit instance selection for a specific adapter. |
+| Window, swapchain and presentation ring | `gpu.open_window(config)` | Two slots by default. Override the swapchain, slots and finite duration with `open_window_with`. |
+| Event and acquisition loop | `while let next = try window.next_frame()` | Use `begin_frame()` to choose retry, resize and occlusion policy yourself. |
+| Separate shader data and program dependencies | [Application module](../../tools/shaders/README.md) | The same module supplies `Push` and `pipeline(format)`. |
+| Dedicated presentation resources | `try (move window).finish(move pipeline)` then `try (move gpu).shutdown()` | Use `close()` for separately managed pipelines. See [ownership and failure behavior](../window-api-review.md). |
 | Own native handles and swapchain separately | [`WindowSurface<B>.open` or `attach`](../../window/src/lib.agni) | Events, resize, device and graphics queue stay under caller control |
 | Allocate upload memory for push-only draws | `FrameRing<B>.presentation(&core, slots)` | 1–4 slots, command pools, acquisition and pacing. Use `new` for uploads. |
 | Full discard, color pass, viewport, scissor and present transition | `frame.clear(color)` then `(move frame).present()` | Use `commands()` or upload-backed `recording()` for explicit transitions, loads, depth and additional passes |

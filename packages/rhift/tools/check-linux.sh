@@ -153,6 +153,7 @@ if [[ "$skip_samples" -eq 0 ]]; then
     "sample_common build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/common/agni.toml\" $extra_str"
     "rhift_triangle build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/triangle/agni.toml\" $extra_str"
     "vortex_demo build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/vortex_demo/agni.toml\" $extra_str"
+    "rhift_shader build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/tools/shaders/agni.toml\" $extra_str"
     "first_window build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/first_window/agni.toml\" $extra_str"
     "lit_shadow_3d build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/lit_shadow_3d/agni.toml\" $extra_str"
     "consumer_smoke build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/consumer_smoke/agni.toml\" $extra_str"
@@ -185,6 +186,10 @@ if [[ "$skip_samples" -eq 0 ]]; then
   run_sample_test "sample_common test" "$repo_root/samples/common/agni.toml"
   run_sample_test "rhift_triangle test" "$repo_root/samples/triangle/agni.toml"
   run_sample_test "vortex_demo test" "$repo_root/samples/vortex_demo/agni.toml"
+  run_sample_test "rhift_shader test" "$repo_root/tools/shaders/agni.toml"
+  "$repo_root/tools/shaders/.agni/build/$profile_dir/rhift_shader" --verify-lock \
+    --source "$repo_root/samples/first_window/shaders/triangle.slang" \
+    --out "$repo_root/samples/first_window/src/shaders" --program triangle --vertex vs_main --fragment ps_main
   run_sample_test "rhift_window test" "$repo_root/window/agni.toml"
   run_sample_test "lit_shadow_3d test" "$repo_root/samples/lit_shadow_3d/agni.toml"
   first="$repo_root/samples/first_window/.agni/build/$profile_dir/first_window"
