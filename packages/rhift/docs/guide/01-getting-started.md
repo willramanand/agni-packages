@@ -1,6 +1,6 @@
 # 01. Getting Started with Rhift
 
-This guide walks through creating a new Crux project that uses Rhift, discovering GPUs, opening a device safely, and understanding Rhift's ownership rules.
+This guide walks through creating a new Agni project that uses Rhift, discovering GPUs, opening a device safely, and understanding Rhift's ownership rules.
 
 See runnable code for this chapter in:
 - [`samples/tutorials/src/main.agni`](../../samples/tutorials/src/main.agni) (adapter discovery)
@@ -10,7 +10,7 @@ See runnable code for this chapter in:
 
 ## 1. Create a New Package Using Rhift
 
-Create a `agni.toml` manifest next to your `src/main.agni`:
+Create an `agni.toml` manifest next to your `src/main.agni`:
 
 ```toml
 [package]
@@ -19,7 +19,7 @@ version = "0.1.0"
 entry = "src/main.agni"
 
 [dependencies]
-rhift = { path = "../path/to/rhift", version = "0.1.0" }
+rhift = { path = "../path/to/rhift", version = "0.2.0" }
 rhift_shaders = { path = "../path/to/rhift/shaders", version = "0.1.0" }
 ```
 
@@ -98,10 +98,10 @@ When `inst.open` succeeds, it mints unforgeable capability tokens on `dev.featur
 
 ---
 
-## 4. Two Core Crux Rules You Will Use Everywhere
+## 4. Two Core Agni Rules You Will Use Everywhere
 
 1. **Struct literals passed by reference need a `let` binding first (`E0106`)**:
-   In Crux, `&GraphicsPipelineDesc { .. }` fails with `E0106: a borrow requires an addressable place`. Always assign the descriptor to a local variable first:
+   In Agni, `&GraphicsPipelineDesc { .. }` fails with `E0106: a borrow requires an addressable place`. Always assign the descriptor to a local variable first:
    ```agni
    let desc = GraphicsPipelineDesc { ... };
    let pso = try dev.core.create_graphics_pipeline(&desc);

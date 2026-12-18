@@ -9,7 +9,7 @@ This guide explains how Rhift compiles Slang shaders with typed reflection, how 
 Rhift compiles `.slang` sources in `shaders/` into:
 - **DXIL** (`sm_6_0`, `.dxil`) for D3D12
 - **SPIR-V** (`spirv_1_6 / vulkan1.3`, `.spv`) for Vulkan
-- **Crux reflection modules** (`shaders/src/gen_<name>.agni`) containing binding slot constants and C-layout structs with runtime `verify_layout()` checks
+- **Agni reflection modules** (`shaders/src/gen_<name>.agni`) containing binding slot constants and C-layout structs with runtime `verify_layout()` checks
 - **A locked SHA-256 manifest** (`shaders/shaders.lock.json`)
 
 ### Commands
@@ -27,7 +27,7 @@ python tools/compile-shaders.py --verify-lock
 
 ### Embedding Your Own Shader Blobs
 
-Inside Crux packages, embed precompiled shader bytes at compile time with `@build::embed`:
+Inside Agni packages, embed precompiled shader bytes at compile time with `@build::embed`:
 
 ```agni
 const MY_VS_DXIL: Slice<u8> = @build::embed("../shaders/out/triangle_vs.dxil");
@@ -166,7 +166,6 @@ if (dev.core.is_lost()) {
 | `E0208: unconsumed linear value` | You let a `Buffer`, `Texture`, `Pipeline`, `CommandList`, `FrameImage`, or `FrameRing` drop without retiring (`retire_*` + `sub`), submitting (`submit`), presenting (`present`/`skip`), or calling `.abandon()`. |
 | `E0202: overlapping mutable borrow` | A `RenderPass`/`ComputePass` (`cl.render(...)` / `cl.compute(...)`) or acquired `FrameImage` is still in scope while calling another command or `sc.resize(...)`. Put passes inside a `{ ... }` block so they close before transitions/copies. |
 | `E0106: a borrow requires an addressable place` | Passed `&Struct { .. }` directly; bind `let d = Struct { .. };` first and pass `&d`. |
-| `E0901` on generic `async fn` or `await` | Crux R9 currently lowers `await` only inside non-generic `async fn`s. Write one concrete `async fn` per backend (`Null`, `D3d12`, `Vulkan`); `rhift::fence_wait` and `rhift::present_wait` already work inside any concrete `async fn`. |
 | D3D12 copy/pitch validation message | Texture-to-buffer copy `row_pitch` must be a multiple of `256` bytes (`D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`). |
 | `InvalidKind.invalid_state` on `write_buffer` / `read_buffer` | `write_buffer` requires `MemoryUsage.upload` or `MemoryUsage.gpu_upload`; `read_buffer` requires `MemoryUsage.readback`. Device-local buffers use `TransferBatch` or `copy_buffer`. |
 | `GpuError.unsupported` on `create_compute_pipeline` / `create_swapchain` | Request the capability in `DeviceDesc.request` (`.compute`, `.swapchain`, etc.) and check your adapter's `supported` flags. |

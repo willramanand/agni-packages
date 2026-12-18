@@ -9,7 +9,7 @@ Use `rhift` when building custom 2D/3D renderers, compute pipelines, or desktop 
 - **Static monomorphization**: Backends implement [`hal::backend::Backend`](src/hal/backend.agni) (`D3d12`, `Vulkan`, `Null`, plus opt-in decorators `Validated<B>`, `Faulty<B>`, `Profiled<B>`, `Traced<B>`, `Budgeted<B>`) with zero virtual dispatch on hot draw/dispatch loops.
 - **Compile-time resource safety**: `Buffer`, `Texture`, `TextureView`, `Sampler`, pipelines, `CommandList`, and `FrameImage` are `linear` — dropping them without retiring (`retire_*` + fence serial) or calling `.abandon()` fails compilation. Active passes and acquired swapchain images prevent overlapping operations via mutable borrows.
 - **Explicit control + opt-in conveniences**: Core types never hide synchronization or allocation. Opt in to [`FrameRing`](src/frame.agni), [`UploadRing`](src/frame.agni) + [`WriteSlice`](src/frame.agni), [`FrameGraph`](src/graph.agni), [`TransferBatch`](src/transfer.agni), [`GpuAllocator`](src/gpu_alloc.agni), [`PipelineCache`](src/cache.agni), and async waits ([`FenceWait`](src/async_wait.agni) / [`PresentWait`](src/async_wait.agni)).
-- **Audited C/C++ FFI**: Exported `rhift_*` functions validate pointers, descriptor `size_bytes`, bounds, and generation-tagged handles, verified by `agnic --deny-panic-from` and a 1M-iteration C ABI fuzzer.
+- **Audited C/C++ FFI**: Exported `rhift_*` functions validate pointers, descriptor `size_bytes`, bounds, and generation-tagged handles, verified by the `rhift_capi` manifest’s `deny-panic-from` check and a 1M-iteration C ABI fuzzer.
 
 ## Installation
 
@@ -86,6 +86,13 @@ pwsh -NoProfile -File tools/check.ps1 -SkipLinux
 agni build --offline --locked --manifest-path samples/lit_shadow_3d/agni.toml
 .\samples\lit_shadow_3d\.agni\build\dev\lit_shadow_3d.exe
 ```
+
+The check scripts use `AGNI_BIN`, then `AGNI`, then `agni` on `PATH`.
+Use `-AgniBin PATH` to select the Windows executable. Set the Linux executable
+in the Linux environment when running the WSL checks. Pass `--agni PATH` to
+`tools/gen-bindings.py` for both `bind-c` generation and layout checks.
+See [Reproducing Rhift bindings](bindings/README.md) for the two-host
+regeneration procedure and how to recover the original binder outputs.
 
 ## API Quick Reference
 

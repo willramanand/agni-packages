@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Automated compile-fail rejection test runner for `tests/reject/*.agni`.
 
-Verifies that every safety invariant enforced by Crux's type/linearity/borrow checker
+Verifies that every safety invariant enforced by Agni's type/linearity/borrow checker
 (E0201 move after submit, E0208 unconsumed linear resources/command lists/frame images, E0202 aliased `&mut`
 borrows for nested render passes and resize-during-acquire) fails compilation with
 the exact expected diagnostic code.
@@ -10,6 +10,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -78,7 +79,7 @@ def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
     ])
 
 
-def _run_fixture(repo_root: Path, cruxc: str, fx: Path) -> tuple[str, str, bool, str]:
+def _run_fixture(repo_root: Path, agni: str, fx: Path) -> tuple[str, str, bool, str]:
     lines = fx.read_text(encoding="utf-8").splitlines()
     if not lines:
         return fx.name, "", False, f"[reject] {fx.name}: empty fixture file"
@@ -95,7 +96,7 @@ def _run_fixture(repo_root: Path, cruxc: str, fx: Path) -> tuple[str, str, bool,
         plan_path.write_text(build_plan(repo_root, td_path, "main.agni"), encoding="utf-8")
 
         proc = subprocess.run(
-            [cruxc, "check", "--source-plan", str(plan_path), str(src_copy)],
+            [agni, "check", "--source-plan", str(plan_path), str(src_copy)],
             capture_output=True,
             text=True,
         )
@@ -116,8 +117,15 @@ def _run_fixture(repo_root: Path, cruxc: str, fx: Path) -> tuple[str, str, bool,
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run Rhift compile-fail reject tests")
-    ap.add_argument("--cruxc", required=True, help="Path to cruxc executable")
+    ap.add_argument("--agni", help="Path or command name for the Agni executable")
     args = ap.parse_args()
+    requested = args.agni if args.agni is not None else (
+        os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni"
+    )
+    selected = shutil.which(requested)
+    if not selected:
+        ap.error(f"Agni executable not found: {requested!r}")
+    agni = str(Path(selected).absolute())
 
     repo_root = Path(__file__).resolve().parent.parent
     reject_dir = repo_root / "tests" / "reject"
@@ -128,7 +136,7 @@ def main() -> int:
 
     workers = max(1, min(len(fixtures), os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(lambda fx: _run_fixture(repo_root, args.cruxc, fx), fixtures))
+        results = list(pool.map(lambda fx: _run_fixture(repo_root, agni, fx), fixtures))
 
     passed = 0
     for name, expected, ok, err in results:

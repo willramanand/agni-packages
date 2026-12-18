@@ -3,7 +3,7 @@
 
 Measures:
   1. CPU hot-path recording overhead (`RenderPass.draw` vs raw `Backend.cmd_draw`
-     twin) in `--release` (with Crux runtime checks enabled) across Null, Vulkan 1.3,
+     twin) in `--release` (with Agni runtime checks enabled) across Null, Vulkan 1.3,
      and (on Windows) D3D12.
   2. S3 monomorphization cost (`rhift-design.md` §6 S3): clean `--release` compile
      time and binary size for a realistic generic renderer instantiated for 1 backend
@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,18 +24,6 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def default_crux_bin() -> Path:
-    if platform.system() == "Windows":
-        env = os.environ.get("CRUX_BIN")
-        if env:
-            return Path(env)
-        return Path("C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/crux.exe")
-    env = os.environ.get("CRUX_LINUX_BIN")
-    if env:
-        return Path(env)
-    return Path("/mnt/c/repos/cairn/.claude/worktrees/rhift-cc/build-linux-release/crux")
 
 
 def toml_path(p: Path) -> str:
@@ -589,10 +578,10 @@ def write_pkg(pkg_dir: Path, name: str, main_src: str) -> Path:
     return manifest
 
 
-def run_build(crux_bin: Path, manifest: Path) -> tuple[float, Path]:
+def run_build(agni_bin: Path, manifest: Path) -> tuple[float, Path]:
     t0 = time.perf_counter()
     proc = subprocess.run(
-        [str(crux_bin), "build", "--release", "--offline", "--manifest-path", str(manifest)],
+        [str(agni_bin), "build", "--release", "--offline", "--manifest-path", str(manifest)],
         capture_output=True,
         text=True,
         check=False,
@@ -600,7 +589,7 @@ def run_build(crux_bin: Path, manifest: Path) -> tuple[float, Path]:
     elapsed = time.perf_counter() - t0
     if proc.returncode != 0:
         sys.stderr.write(f"[bench] build failed for {manifest}:\n{proc.stdout}\n{proc.stderr}\n")
-        raise RuntimeError(f"crux build failed ({proc.returncode})")
+        raise RuntimeError(f"agni build failed ({proc.returncode})")
     exe_name = manifest.parent.name + (".exe" if platform.system() == "Windows" else "")
     exe = manifest.parent / ".agni" / "build" / "release" / exe_name
     if not exe.is_file():
@@ -608,11 +597,11 @@ def run_build(crux_bin: Path, manifest: Path) -> tuple[float, Path]:
     return elapsed, exe
 
 
-def run_cpu_bench(crux_bin: Path) -> list[dict[str, object]]:
+def run_cpu_bench(agni_bin: Path) -> list[dict[str, object]]:
     with tempfile.TemporaryDirectory(prefix="rhift_bench_cpu_") as tmp:
         pkg_dir = Path(tmp) / "bench_cpu"
         manifest = write_pkg(pkg_dir, "bench_cpu", CPU_BENCH_MAIN)
-        build_s, exe = run_build(crux_bin, manifest)
+        build_s, exe = run_build(agni_bin, manifest)
         print(f"[bench] built bench_cpu (--release) in {build_s:.2f}s ({exe.stat().st_size / 1024:.1f} KiB)")
         proc = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -650,7 +639,7 @@ def run_cpu_bench(crux_bin: Path) -> list[dict[str, object]]:
         return rows
 
 
-def run_s3_bench(crux_bin: Path) -> dict[str, object]:
+def run_s3_bench(agni_bin: Path) -> dict[str, object]:
     is_win = platform.system() == "Windows"
     multi_label = "3be_Null+Vulkan+D3D12" if is_win else "2be_Null+Vulkan"
     multi_src = S3_MULTI_MAIN_WIN if is_win else S3_MULTI_MAIN_LINUX
@@ -660,8 +649,8 @@ def run_s3_bench(crux_bin: Path) -> dict[str, object]:
         dm = Path(tmp) / "s3_multi"
         m1 = write_pkg(d1, "s3_1be", S3_1BE_MAIN)
         mm = write_pkg(dm, "s3_multi", multi_src)
-        t1, exe1 = run_build(crux_bin, m1)
-        tm, exem = run_build(crux_bin, mm)
+        t1, exe1 = run_build(agni_bin, m1)
+        tm, exem = run_build(agni_bin, mm)
         sz1 = exe1.stat().st_size
         szm = exem.stat().st_size
         time_ratio = tm / t1 if t1 > 0 else 0.0
@@ -696,21 +685,25 @@ def run_s3_bench(crux_bin: Path) -> dict[str, object]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Rhift CPU recording & S3 monomorphization benchmarks")
-    ap.add_argument("--agni", "--crux", dest="agni", type=Path, default=default_crux_bin(), help="Path to agni CLI binary")
+    ap.add_argument("--agni", help="Path or command name for the Agni executable")
     ap.add_argument("--skip-cpu", action="store_true", help="Skip CPU draw microbenchmark")
     ap.add_argument("--skip-s3", action="store_true", help="Skip S3 compile-time/binary-size benchmark")
     ap.add_argument("--json", type=Path, default=None, help="Optional JSON output file")
     args = ap.parse_args()
 
-    if not args.agni.is_file():
-        sys.stderr.write(f"[bench] crux binary not found: {args.agni}\n")
-        return 1
+    requested = args.agni if args.agni is not None else (
+        os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni"
+    )
+    selected = shutil.which(requested)
+    if not selected:
+        ap.error(f"Agni executable not found: {requested!r}")
+    agni_bin = Path(selected).absolute()
 
     out: dict[str, object] = {"platform": platform.system().lower()}
     if not args.skip_cpu:
-        out["cpu_recording"] = run_cpu_bench(args.agni)
+        out["cpu_recording"] = run_cpu_bench(agni_bin)
     if not args.skip_s3:
-        out["s3_monomorphization"] = run_s3_bench(args.agni)
+        out["s3_monomorphization"] = run_s3_bench(agni_bin)
     if args.json:
         args.json.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     return 0

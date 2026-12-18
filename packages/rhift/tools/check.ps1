@@ -6,7 +6,7 @@ param(
     [switch]$SkipCapi,
     [switch]$Fast,
     [int]$Jobs = 4,
-    [string]$CruxBin = ""
+    [string]$AgniBin = ""
 )
 $ErrorActionPreference = 'Stop'
 
@@ -18,17 +18,10 @@ if ($Fast) {
 if ($Jobs -lt 1) { $Jobs = 1 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $CruxBin) {
-    if ($env:CRUX_BIN) {
-        $CruxBin = $env:CRUX_BIN
-    } else {
-        $CruxBin = 'C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/crux.exe'
-    }
-}
-if (-not (Test-Path -LiteralPath $CruxBin)) {
-    throw "crux binary not found: $CruxBin (set CRUX_BIN or pass -CruxBin)"
-}
-$CruxcBin = Join-Path (Split-Path -Parent $CruxBin) 'cruxc.exe'
+if (-not $AgniBin) { $AgniBin = $env:AGNI_BIN }
+if (-not $AgniBin) { $AgniBin = $env:AGNI }
+if (-not $AgniBin) { $AgniBin = 'agni' }
+$AgniBin = (Get-Command -Name $AgniBin -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 
 $manifest = Join-Path $repoRoot 'agni.toml'
 $extra = @()
@@ -149,7 +142,7 @@ function Invoke-ParallelProcessBatch {
     }
 }
 
-Write-Host "[check] crux version:" (& $CruxBin --version)
+Write-Host "[check] agni version:" (& $AgniBin --version)
 Write-Host "[check] parallel worker budget: Jobs=$Jobs"
 
 # Stage 1: Parallel pre-flight verification (trust boundaries, shaders, layout parity, reject fixtures)
@@ -159,25 +152,25 @@ $preflightSpecs = @(
     @{ Name = 'test_gen_bindings.py'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tests\test_gen_bindings.py')) },
     @{ Name = 'test_compile_shaders.py'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tests\test_compile_shaders.py')) },
     @{ Name = "compile-shaders.py $shaderFlag"; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tools\compile-shaders.py'), $shaderFlag) },
-    @{ Name = 'gen-bindings.py --verify-layout'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tools\gen-bindings.py'), '--verify-layout', '--crux', $CruxBin, '--cruxc', $CruxcBin) },
-    @{ Name = 'check-reject.py'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tools\check-reject.py'), '--cruxc', $CruxcBin) }
+    @{ Name = 'gen-bindings.py --verify-layout'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tools\gen-bindings.py'), '--verify-layout', '--agni', $AgniBin) },
+    @{ Name = 'check-reject.py'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tools\check-reject.py'), '--agni', $AgniBin) }
 )
 Invoke-ParallelProcessBatch -Specs $preflightSpecs -MaxConcurrent $Jobs -StageName 'Stage 1: Pre-flight (parallel)'
 
-# Stage 2: Root rhift build + integration tests (crux build covers checker; no redundant crux check)
+# Stage 2: Root rhift build + integration tests (agni build covers checker; no redundant agni check)
 $cpuCount = [Environment]::ProcessorCount
 if ($cpuCount -lt 2) { $cpuCount = 4 }
 $rootCodegenJobs = [string]$cpuCount
 
 Invoke-LoggedStep 'Stage 2a: rhift build' {
-    Write-Host "[check] crux build --offline --locked $($extra -join ' ')"
-    & $CruxBin build --offline --locked -j $rootCodegenJobs --manifest-path $manifest @extra
-    if ($LASTEXITCODE -ne 0) { throw "crux build failed ($LASTEXITCODE)" }
+    Write-Host "[check] agni build --offline --locked $($extra -join ' ')"
+    & $AgniBin build --offline --locked -j $rootCodegenJobs --manifest-path $manifest @extra
+    if ($LASTEXITCODE -ne 0) { throw "agni build failed ($LASTEXITCODE)" }
 }
 Invoke-LoggedStep 'Stage 2b: rhift test' {
-    Write-Host "[check] crux test --offline --locked $($extra -join ' ')"
-    & $CruxBin test --offline --locked -j $rootCodegenJobs --manifest-path $manifest @extra
-    if ($LASTEXITCODE -ne 0) { throw "crux test failed ($LASTEXITCODE)" }
+    Write-Host "[check] agni test --offline --locked $($extra -join ' ')"
+    & $AgniBin test --offline --locked -j $rootCodegenJobs --manifest-path $manifest @extra
+    if ($LASTEXITCODE -ne 0) { throw "agni test failed ($LASTEXITCODE)" }
 }
 
 # Stage 3: Parallel downstream builds (samples + capi each have isolated .agni/ dirs)
@@ -186,19 +179,19 @@ $downstreamBuildSpecs = @()
 
 if (-not $SkipSamples) {
     $downstreamBuildSpecs += @(
-        @{ Name = 'rhift_shaders test'; Exe = $CruxBin; Args = (@('test', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'shaders\agni.toml')) + $extra) },
-        @{ Name = 'sample_common build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\common\agni.toml')) + $extra) },
-        @{ Name = 'rhift_triangle build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\triangle\agni.toml')) + $extra) },
-        @{ Name = 'vortex_demo build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\vortex_demo\agni.toml')) + $extra) },
-        @{ Name = 'lit_shadow_3d build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\lit_shadow_3d\agni.toml')) + $extra) },
-        @{ Name = 'consumer_smoke build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\consumer_smoke\agni.toml')) + $extra) },
-        @{ Name = 'rhift_tutorials build'; Exe = $CruxBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\tutorials\agni.toml')) + $extra) }
+        @{ Name = 'rhift_shaders test'; Exe = $AgniBin; Args = (@('test', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'shaders\agni.toml')) + $extra) },
+        @{ Name = 'sample_common build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\common\agni.toml')) + $extra) },
+        @{ Name = 'rhift_triangle build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\triangle\agni.toml')) + $extra) },
+        @{ Name = 'vortex_demo build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\vortex_demo\agni.toml')) + $extra) },
+        @{ Name = 'lit_shadow_3d build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\lit_shadow_3d\agni.toml')) + $extra) },
+        @{ Name = 'consumer_smoke build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\consumer_smoke\agni.toml')) + $extra) },
+        @{ Name = 'rhift_tutorials build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\tutorials\agni.toml')) + $extra) }
     )
 }
 if (-not $SkipCapi) {
     $downstreamBuildSpecs += @{
         Name = 'rhift_capi build'
-        Exe = $CruxBin
+        Exe = $AgniBin
         Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'capi\agni.toml')) + $extra)
     }
 }
@@ -218,7 +211,7 @@ if (-not $SkipSamples) {
         )
         foreach ($st in $sampleTests) {
             Write-Host "[check] $($st.Name) $($extra -join ' ')"
-            & $CruxBin test --offline --locked -j $rootCodegenJobs --manifest-path (Join-Path $repoRoot $st.Manifest) @extra
+            & $AgniBin test --offline --locked -j $rootCodegenJobs --manifest-path (Join-Path $repoRoot $st.Manifest) @extra
             if ($LASTEXITCODE -ne 0) { throw "$($st.Name) failed ($LASTEXITCODE)" }
         }
 
@@ -232,7 +225,7 @@ if (-not $SkipSamples) {
         & (Join-Path $repoRoot "samples\tutorials\.agni\build\$profileDir\rhift_tutorials.exe")
         if ($LASTEXITCODE -ne 0) { throw "rhift_tutorials run failed ($LASTEXITCODE)" }
 
-        & $CruxBin test --offline --locked -j $rootCodegenJobs --manifest-path (Join-Path $repoRoot 'samples\tutorials\agni.toml') @extra
+        & $AgniBin test --offline --locked -j $rootCodegenJobs --manifest-path (Join-Path $repoRoot 'samples\tutorials\agni.toml') @extra
         if ($LASTEXITCODE -ne 0) { throw "rhift_tutorials test failed ($LASTEXITCODE)" }
     }
 }

@@ -1,6 +1,6 @@
 # 03. Frames, Swapchains & Async Reactor Loops
 
-This guide covers multi-frame CPU/GPU pacing (`FrameRing`), windowed presentation (`Swapchain`), and integrating GPU waits with Crux R9 async (`OsReactor` + `FenceWait<B>` + `PresentWait<B>`).
+This guide covers multi-frame CPU/GPU pacing (`FrameRing`), windowed presentation (`Swapchain`), and integrating GPU waits with Agni async functions (`OsReactor` + `FenceWait<B>` + `PresentWait<B>`).
 
 See runnable code in:
 - [`samples/tutorials/tests/03_frame_graph_and_uploads.agni`](../../samples/tutorials/tests/03_frame_graph_and_uploads.agni)
@@ -91,7 +91,7 @@ if (try sc.wait_for_frame(10000000000)) {
 
 ---
 
-## 3. Async Waits with Crux R9 (`OsReactor`, `FenceWait<B>`, `PresentWait<B>`)
+## 3. Async Waits in Agni (`OsReactor`, `FenceWait<B>`, `PresentWait<B>`)
 
 Instead of blocking an OS thread in `dev.core.wait(...)` or `sc.wait_for_frame(...)`, use [`FenceWait<B>`](../../src/async_wait.agni) (`rhift::fence_wait`) and [`PresentWait<B>`](../../src/async_wait.agni) (`rhift::present_wait`) under `std::task::reactor::OsReactor`:
 
@@ -110,8 +110,7 @@ import std::task::reactor::OsReactor;
 import std::task::timer;
 import std::time::Duration;
 
-// Write concrete `async fn` per backend (`B: Null`, `D3d12`, `Vulkan`):
-// generic `async fn<B: Backend>` is not yet supported in Crux (E0901).
+// This example uses the D3d12 backend for both the device and the swapchain.
 async fn frame_loop(
     dev: &mut rhift::Device<D3d12>,
     sc: &mut rhift::Swapchain<D3d12>,

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-crux_bin="${CRUX_LINUX_BIN:-/mnt/c/repos/cairn/.claude/worktrees/rhift-cc/build-linux-release/crux}"
+agni_bin="${AGNI_BIN:-${AGNI:-agni}}"
 
 extra=()
 jobs=4
@@ -24,11 +24,11 @@ if [[ "$jobs" -lt 1 ]]; then
   jobs=1
 fi
 
-if [[ ! -x "$crux_bin" ]]; then
-  printf '[check-linux] crux binary not found or not executable: %s\n' "$crux_bin" >&2
+if ! agni_bin="$(type -P -- "$agni_bin")" || [[ ! -x "$agni_bin" ]]; then
+  printf '[check-linux] agni not found. Set AGNI_BIN or add agni to PATH.\n' >&2
   exit 1
 fi
-cruxc_bin="$(dirname "$crux_bin")/cruxc"
+agni_bin="$(realpath -- "$agni_bin")"
 
 profile_dir="dev"
 if [[ ${#extra[@]} -gt 0 ]]; then
@@ -104,7 +104,7 @@ run_parallel_stage() {
   fi
 }
 
-printf '[check-linux] crux version: %s\n' "$("$crux_bin" --version)"
+printf '[check-linux] agni version: %s\n' "$("$agni_bin" --version)"
 printf '[check-linux] parallel worker budget: jobs=%d\n' "$jobs"
 
 # Stage 1: Parallel pre-flight checks
@@ -113,22 +113,22 @@ run_parallel_stage "Stage 1: Pre-flight (parallel)" "$jobs" \
   "test_gen_bindings.py" "python3 -I \"$repo_root/tests/test_gen_bindings.py\"" \
   "test_compile_shaders.py" "python3 -I \"$repo_root/tests/test_compile_shaders.py\"" \
   "compile-shaders.py --verify-lock" "python3 -I \"$repo_root/tools/compile-shaders.py\" --verify-lock" \
-  "gen-bindings.py --verify-layout" "python3 -I \"$repo_root/tools/gen-bindings.py\" --verify-layout --crux \"$crux_bin\" --cruxc \"$cruxc_bin\"" \
-  "check-reject.py" "python3 -I \"$repo_root/tools/check-reject.py\" --cruxc \"$cruxc_bin\""
+  "gen-bindings.py --verify-layout" "python3 -I \"$repo_root/tools/gen-bindings.py\" --verify-layout --agni \"$agni_bin\"" \
+  "check-reject.py" "python3 -I \"$repo_root/tools/check-reject.py\" --agni \"$agni_bin\""
 
 # Stage 2: Root rhift build + integration tests
 manifest="$repo_root/agni.toml"
 t0="$(date +%s)"
-printf '[check-linux] crux build --offline --locked %s\n' "${extra[*]:-}"
-"$crux_bin" build --offline --locked -j "$cpu_count" --manifest-path "$manifest" "${extra[@]}"
+printf '[check-linux] agni build --offline --locked %s\n' "${extra[*]:-}"
+"$agni_bin" build --offline --locked -j "$cpu_count" --manifest-path "$manifest" "${extra[@]}"
 record_timing "Stage 2a: rhift build" "$t0"
 
 t0="$(date +%s)"
-printf '[check-linux] crux test --offline --locked %s\n' "${extra[*]:-}"
+printf '[check-linux] agni test --offline --locked %s\n' "${extra[*]:-}"
 if command -v xvfb-run >/dev/null 2>&1; then
-  xvfb-run -a "$crux_bin" test --offline --locked -j "$cpu_count" --manifest-path "$manifest" "${extra[@]}"
+  xvfb-run -a "$agni_bin" test --offline --locked -j "$cpu_count" --manifest-path "$manifest" "${extra[@]}"
 else
-  "$crux_bin" test --offline --locked -j "$cpu_count" --manifest-path "$manifest" "${extra[@]}"
+  "$agni_bin" test --offline --locked -j "$cpu_count" --manifest-path "$manifest" "${extra[@]}"
 fi
 record_timing "Stage 2b: rhift test" "$t0"
 
@@ -137,18 +137,18 @@ extra_str="${extra[*]:-}"
 build_pairs=()
 if [[ "$skip_samples" -eq 0 ]]; then
   build_pairs+=(
-    "rhift_shaders test" "\"$crux_bin\" test --offline --locked -j $build_jobs --manifest-path \"$repo_root/shaders/agni.toml\" $extra_str"
-    "sample_common build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/common/agni.toml\" $extra_str"
-    "rhift_triangle build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/triangle/agni.toml\" $extra_str"
-    "vortex_demo build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/vortex_demo/agni.toml\" $extra_str"
-    "lit_shadow_3d build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/lit_shadow_3d/agni.toml\" $extra_str"
-    "consumer_smoke build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/consumer_smoke/agni.toml\" $extra_str"
-    "rhift_tutorials build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/tutorials/agni.toml\" $extra_str"
+    "rhift_shaders test" "\"$agni_bin\" test --offline --locked -j $build_jobs --manifest-path \"$repo_root/shaders/agni.toml\" $extra_str"
+    "sample_common build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/common/agni.toml\" $extra_str"
+    "rhift_triangle build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/triangle/agni.toml\" $extra_str"
+    "vortex_demo build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/vortex_demo/agni.toml\" $extra_str"
+    "lit_shadow_3d build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/lit_shadow_3d/agni.toml\" $extra_str"
+    "consumer_smoke build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/consumer_smoke/agni.toml\" $extra_str"
+    "rhift_tutorials build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/tutorials/agni.toml\" $extra_str"
   )
 fi
 if [[ "$skip_capi" -eq 0 ]]; then
   build_pairs+=(
-    "rhift_capi build" "\"$crux_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/capi/agni.toml\" $extra_str"
+    "rhift_capi build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/capi/agni.toml\" $extra_str"
   )
 fi
 if [[ ${#build_pairs[@]} -gt 0 ]]; then
@@ -164,9 +164,9 @@ if [[ "$skip_samples" -eq 0 ]]; then
     local mf="$2"
     printf '[check-linux] %s %s\n' "$label" "${extra[*]:-}"
     if command -v xvfb-run >/dev/null 2>&1; then
-      xvfb-run -a "$crux_bin" test --offline --locked -j "$cpu_count" --manifest-path "$mf" "${extra[@]}"
+      xvfb-run -a "$agni_bin" test --offline --locked -j "$cpu_count" --manifest-path "$mf" "${extra[@]}"
     else
-      "$crux_bin" test --offline --locked -j "$cpu_count" --manifest-path "$mf" "${extra[@]}"
+      "$agni_bin" test --offline --locked -j "$cpu_count" --manifest-path "$mf" "${extra[@]}"
     fi
   }
   run_sample_test "sample_common test" "$repo_root/samples/common/agni.toml"

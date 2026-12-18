@@ -2,6 +2,7 @@
 """Verifies native `[lib] deny-panic-from` + `panic-allowlist` coverage on `rhift_capi`."""
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -28,16 +29,16 @@ def discover_exports(repo_root: Path) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify [lib] deny-panic-from over all Rhift C ABI exports")
-    ap.add_argument("--agni", "--crux", dest="agni", help="Path to agni executable (required unless --verify-manifest-only)")
+    ap.add_argument("--agni", help="Path to agni executable (required unless --verify-manifest-only)")
     ap.add_argument("--release", action="store_true", help="Run panic gate with release lowering (--release)")
     ap.add_argument(
         "--verify-manifest-only",
         action="store_true",
-        help="Verify deny-panic-from & panic-allowlist sync only (when crux build already ran [lib] deny-panic-from)",
+        help="Verify deny-panic-from & panic-allowlist sync only (when agni build already ran [lib] deny-panic-from)",
     )
     args = ap.parse_args()
     if not args.verify_manifest_only and not args.agni:
-        ap.error("--crux is required unless --verify-manifest-only is passed")
+        ap.error("--agni is required unless --verify-manifest-only is passed")
 
     repo_root = Path(__file__).resolve().parent.parent
     capi_manifest = repo_root / "capi" / "agni.toml"
@@ -91,8 +92,11 @@ def main() -> int:
         )
         return 0
 
+    selected = shutil.which(args.agni)
+    if not selected:
+        ap.error(f"Agni executable not found: {args.agni!r}")
     cmd = [
-        args.agni,
+        str(Path(selected).absolute()),
         "check",
         "--offline",
         "--locked",

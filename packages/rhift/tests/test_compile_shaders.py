@@ -148,9 +148,9 @@ class TestShaderTrustBoundaries(unittest.TestCase):
 
     def test_reflection_codegen_refuses_malformed_and_conflicting(self):
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection("bad-name!", "x.slang", [])
+            CS.generate_agni_reflection("bad-name!", "x.slang", [])
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection("ok", "x.slang", [{"parameters": "not-a-list"}])
+            CS.generate_agni_reflection("ok", "x.slang", [{"parameters": "not-a-list"}])
         # Conflicting binding slot across stages must be refused.
         d1 = {
             "parameters": [
@@ -171,8 +171,8 @@ class TestShaderTrustBoundaries(unittest.TestCase):
             ]
         }
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection("conflict", "c.slang", [d1, d2])
-        # Valid minimal compute reflection generates deterministic Crux source.
+            CS.generate_agni_reflection("conflict", "c.slang", [d1, d2])
+        # Valid minimal compute reflection generates deterministic Agni source.
         good_doc = {
             "parameters": [
                 {
@@ -196,7 +196,7 @@ class TestShaderTrustBoundaries(unittest.TestCase):
             ],
             "entryPoints": [{"name": "cs_main", "stage": "compute", "threadGroupSize": [32, 1, 1]}],
         }
-        out = CS.generate_crux_reflection("mini", "mini.slang", [good_doc]).decode("utf-8")
+        out = CS.generate_agni_reflection("mini", "mini.slang", [good_doc]).decode("utf-8")
         self.assertIn("module gen_mini;", out)
         self.assertIn("pub const PUSH_CONSTANT_BYTES: u32 = 4;", out)
         self.assertIn("pub const WORKGROUP_SIZE_X: u32 = 32;", out)
@@ -204,17 +204,17 @@ class TestShaderTrustBoundaries(unittest.TestCase):
 
         # Newline injection in src_rel must be refused.
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection("mini", "mini.slang\nexport C fn pwn() {}", [good_doc])
+            CS.generate_agni_reflection("mini", "mini.slang\nexport C fn pwn() {}", [good_doc])
         # Boolean in threadGroupSize must be refused (Python bool is subclass of int).
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection(
+            CS.generate_agni_reflection(
                 "mini",
                 "mini.slang",
                 [{"parameters": [], "entryPoints": [{"name": "cs", "stage": "compute", "threadGroupSize": [True, 1, 1]}]}],
             )
         # Conflicting threadGroupSize across entry points must be refused.
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection(
+            CS.generate_agni_reflection(
                 "mini",
                 "mini.slang",
                 [
@@ -229,26 +229,26 @@ class TestShaderTrustBoundaries(unittest.TestCase):
             )
         # Negative binding index or bool space must be refused.
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection(
+            CS.generate_agni_reflection(
                 "mini",
                 "mini.slang",
                 [{"parameters": [{"name": "u", "binding": {"kind": "descriptorTableSlot", "index": -1}, "type": {"kind": "constantBuffer"}}]}],
             )
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection(
+            CS.generate_agni_reflection(
                 "mini",
                 "mini.slang",
                 [{"parameters": [{"name": "u", "binding": {"kind": "descriptorTableSlot", "space": True, "index": 0}, "type": {"kind": "constantBuffer"}}]}],
             )
         # Non-dict field entry and overlapping/duplicate fields must be refused.
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection(
+            CS.generate_agni_reflection(
                 "mini",
                 "mini.slang",
                 [{"parameters": [{"name": "p", "binding": {"kind": "pushConstantBuffer"}, "type": {"kind": "constantBuffer", "elementType": {"kind": "struct", "name": "S", "fields": ["bad"]}}}]}],
             )
         with self.assertRaises(CS.Refused):
-            CS.generate_crux_reflection(
+            CS.generate_agni_reflection(
                 "mini",
                 "mini.slang",
                 [

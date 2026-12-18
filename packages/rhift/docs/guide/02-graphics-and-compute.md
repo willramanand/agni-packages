@@ -92,13 +92,13 @@ cl.copy_texture_to_buffer(&color_tex, &readback, 64, 64, 256, 0);
 let sub = try dev.graphics.submit(&dev.core, move cl);
 ```
 
-Because `rp: RenderPass<B>` holds `&mut cl`, Crux prevents calling `cl.copy_*`, `cl.buffer_barrier`, or opening a second `cl.render(...)` while `rp` is alive (`E0202`).
+Because `rp: RenderPass<B>` holds `&mut cl`, Agni prevents calling `cl.copy_*`, `cl.buffer_barrier`, or opening a second `cl.render(...)` while `rp` is alive (`E0202`).
 
 ---
 
 ## 2. Vertex Buffers & `const fn` Compile-Time Layouts
 
-For real 3D geometry, define your Crux vertex struct and compute stride and attribute offsets at compile time using Crux `L-7 const fn`, `memory::size_of`, and `memory::offset_of` (verified with `static_assert`):
+For real 3D geometry, define your Agni vertex struct and compute stride and attribute offsets at compile time using `const fn`, `memory::size_of`, and `memory::offset_of` (verified with `static_assert`):
 
 ```agni
 import std::memory;

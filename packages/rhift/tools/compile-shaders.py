@@ -328,7 +328,7 @@ def minimal_env(tool_dir: Path) -> dict[str, str]:
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 
-SCALAR_TO_CRUX = {
+SCALAR_TO_AGNI = {
     "float32": ("f32", 4),
     "float64": ("f64", 8),
     "uint32": ("u32", 4),
@@ -343,21 +343,21 @@ def _to_upper_snake(name: str) -> str:
     return s1.upper()
 
 
-def _crux_field_type(type_obj: dict) -> tuple[str, int]:
+def _agni_field_type(type_obj: dict) -> tuple[str, int]:
     if not isinstance(type_obj, dict):
         raise Refused("malformed reflection field type")
     kind = type_obj.get("kind")
     if kind == "scalar":
         st = type_obj.get("scalarType")
-        if st not in SCALAR_TO_CRUX:
+        if st not in SCALAR_TO_AGNI:
             raise Refused(f"unsupported reflected scalar type: {st!r}")
-        return SCALAR_TO_CRUX[st]
+        return SCALAR_TO_AGNI[st]
     if kind == "vector":
         elem = type_obj.get("elementType", {})
         cnt = type_obj.get("elementCount")
         if not isinstance(cnt, int) or cnt < 2 or cnt > 4:
             raise Refused(f"unsupported reflected vector length: {cnt!r}")
-        base_ty, base_sz = _crux_field_type(elem)
+        base_ty, base_sz = _agni_field_type(elem)
         return f"{base_ty}[{cnt}]", base_sz * cnt
     raise Refused(f"unsupported reflected field kind: {kind!r}")
 
@@ -408,8 +408,8 @@ def _require_u32(val: object, label: str, min_val: int = 0) -> int:
     return val
 
 
-def generate_crux_reflection(prog_name: str, src_rel: str, refl_docs: list[dict]) -> bytes:
-    """Deterministically generate a Crux reflection module from Slang reflection JSON documents."""
+def generate_agni_reflection(prog_name: str, src_rel: str, refl_docs: list[dict]) -> bytes:
+    """Deterministically generate an Agni reflection module from Slang reflection JSON documents."""
     if not IDENT_RE.match(prog_name):
         raise Refused(f"invalid shader program identifier: {prog_name!r}")
     if not isinstance(src_rel, str) or not SRC_REL_RE.match(src_rel):
@@ -489,10 +489,10 @@ def generate_crux_reflection(prog_name: str, src_rel: str, refl_docs: list[dict]
                         ft = fld.get("type")
                         if not isinstance(ft, dict):
                             raise Refused(f"missing type for reflected field '{sname}.{fname}'")
-                        cty, csz = _crux_field_type(ft)
+                        cty, csz = _agni_field_type(ft)
                         if csz != fsz:
                             raise Refused(
-                                f"reflected field size mismatch for '{sname}.{fname}': slang={fsz}, crux={csz}"
+                                f"reflected field size mismatch for '{sname}.{fname}': slang={fsz}, agni={csz}"
                             )
                         if cty in ("f64", "u64", "i64") or cty.startswith(("f64[", "u64[", "i64[")):
                             max_align = 8
@@ -701,7 +701,7 @@ def compile_all(work: Path) -> dict[str, bytes]:
 
     for prog_name, src_rel, entry_names in PROGRAMS:
         docs = [refl_by_entry[e] for e in entry_names]
-        built[f"shaders/src/gen_{prog_name}.agni"] = generate_crux_reflection(prog_name, src_rel, docs)
+        built[f"shaders/src/gen_{prog_name}.agni"] = generate_agni_reflection(prog_name, src_rel, docs)
 
     return built
 
