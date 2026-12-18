@@ -40,6 +40,7 @@ static_assert(has_get_label<demo::Counter>::value, "derived slot MUST have get_l
 
 struct MockState {
     int live_handles = 0;
+    VeylPlugin attached = 0;
     int64_t count = 0;
     uint8_t enabled = 1;
     double ratio = 1.5;
@@ -62,6 +63,7 @@ const char* mock_status_name(VeylStatus s) {
 
 VeylStatus mock_handle_release(VeylHandle h) {
     if (h == 0) return VEYL_STALE_HANDLE;
+    if (h == g_mock.attached) return VEYL_BUSY;
     g_mock.live_handles -= 1;
     return VEYL_OK;
 }
@@ -256,6 +258,24 @@ int main() {
         const auto api = api_res.value();
 
         auto app = veyl::App::create(api).take();
+        VeylPluginDesc desc{};
+        desc.struct_size = sizeof(desc);
+        desc.abi_version = 1;
+        auto plugin = app.register_plugin("ui.one", desc).take();
+        g_mock.attached = plugin.handle();
+        if (plugin.reset().status() != VEYL_BUSY) return 30;
+        if (plugin.handle() != g_mock.attached) return 31;
+        auto replacement = app.register_plugin("ui.two", desc).take();
+        const auto other = replacement.handle();
+        plugin = std::move(replacement);
+        if (plugin.handle() != g_mock.attached || replacement.handle() != other) return 32;
+        // Model unmount before retry or destruction.
+        g_mock.attached = 0;
+        if (!plugin.reset().is_ok() || !plugin.reset().is_ok()) return 35;
+        if (plugin) return 33;
+        plugin = std::move(replacement);
+        if (plugin.handle() != other || replacement) return 34;
+
         auto win = veyl::Window::create(app).take();
         const uint8_t dummy[4] = { 1, 2, 3, 4 };
         auto bun = veyl::Bundle::load(app, dummy, sizeof(dummy)).take();

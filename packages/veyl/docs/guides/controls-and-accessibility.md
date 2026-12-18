@@ -44,6 +44,16 @@ Veyl ships 14 primitive controls and 8 enterprise controls implemented in pure C
 - `DragDropManager` (`src/behavior/dnd.agni`) — MIME negotiation and pointer drag thresholds.
 - `BehaviorPluginRegistry` (`src/behavior/plugin.agni`) — hosts custom Crux (`BehaviorPlugin`) or C ABI (`CBehaviorPluginDesc`) behaviors bound to `@import plugin` / `SITE_PLUGIN` tags.
 
+### Plugin lifetime and retry
+
+The app thread registers the plugin and owns its callbacks and user data through the last detach and successful release. Plugin event pointers are borrowed for one call. Do not call back into the locked ABI from a plugin callback. Direct registry IDs are opaque and scoped to one registration in one registry.
+
+Every cloned C handle is a distinct handle to the same registration. Releasing a nonfinal handle succeeds while sites remain mounted. Releasing the last one returns `VEYL_BUSY` while any instance still has that plugin attached. The handle stays valid. Unmount all affected instances, allow any deferred unmount to finish, then retry with that same handle. After a successful release, using the same raw handle returns `VEYL_STALE_HANDLE`. App shutdown detaches the remaining sites and clears registrations.
+
+- In Agni, keep a mutable `var plugin` and call `plugin.release()` in place. The method borrows the wrapper mutably. Remove the old consuming `(move plugin).release()` call. Handle `.busy` by completing unmount and retrying.
+- In C++, check `plugin.reset().status()`. The method now returns `Result<void>`. If a move assignment cannot release a busy destination it leaves both wrappers intact. Explicitly reset before assignment when the status matters.
+- In either language, finish unmounts before destroying the last wrapper. Destructors cannot report a failed release or retry later. Dropping a busy wrapper loses the local handle and leaves the engine registration live until app shutdown. The caller must keep its context valid until then.
+
 ---
 
 ## 3. Accessibility Pipeline (Compile-Time + OS Bridges)

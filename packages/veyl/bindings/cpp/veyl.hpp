@@ -217,7 +217,8 @@ class Plugin final {
 public:
     Plugin() noexcept = default;
     Plugin(Api api, VeylPlugin h) noexcept : api_(api), handle_(h) {}
-    ~Plugin() { reset(); }
+    // Finish all unmounts before destroying the final wrapper.
+    ~Plugin() { (void)reset(); }
 
     Plugin(const Plugin&) = delete;
     Plugin& operator=(const Plugin&) = delete;
@@ -228,7 +229,7 @@ public:
 
     Plugin& operator=(Plugin&& other) noexcept {
         if (this != &other) {
-            reset();
+            if (!reset().is_ok()) return *this;
             api_ = other.api_;
             handle_ = other.handle_;
             other.handle_ = 0;
@@ -236,11 +237,16 @@ public:
         return *this;
     }
 
-    void reset() noexcept {
-        if (handle_ != 0 && api_.eng != nullptr && api_.eng->handle_release != nullptr) {
-            (void)api_.eng->handle_release(handle_);
+    // On VEYL_BUSY retain the handle and retry after the final detach.
+    Result<void> reset() noexcept {
+        if (handle_ == 0) return Result<void>::ok();
+        if (api_.eng == nullptr || api_.eng->handle_release == nullptr) {
+            return Result<void>::err(VEYL_INVALID_ARGUMENT);
         }
+        const auto status = api_.eng->handle_release(handle_);
+        if (status != VEYL_OK) return Result<void>::err(status);
         handle_ = 0;
+        return Result<void>::ok();
     }
 
     const Api& api() const noexcept { return api_; }
