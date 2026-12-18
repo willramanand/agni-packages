@@ -180,6 +180,12 @@ Create scope IDs on the scheduler that will use them. `cancel_scope` cancels pen
 - [Architecture Specs (`docs/architecture/`)](docs/architecture/veyl-design.md) — Engine design, framework direction, `.uix` language, `.uib` bundle, ABI, and accessibility specs.
 - [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Attributions for adapted algorithms and system libraries.
 
+## Performance checks
+
+Run `python tools/check_perf_gate.py` from `packages/veyl` on a quiet Windows host with D3D12 and Vulkan. Set `AGNI_BIN` to the installed Agni executable or put `agni` on `PATH`. The P4.3 gate measures CPU and GPU workloads and checks release binary sizes against `docs/perf-baselines-p4.json`.
+
+The GPU benchmark uses Win32, DirectWrite and the Windows performance counter. On another host, you can type-check the Windows target with `agni check --manifest-path tools/veyl-gpu-bench/agni.toml --locked --offline --target windows-x64`. This checks compilation only. GPU measurements require the Windows host.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

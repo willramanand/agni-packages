@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from test_bindgen import agni_executable, REPO_ROOT
@@ -19,6 +22,25 @@ SCREENS = [
     ("lumen_shell.uix", "veryaos.LumenShell", "VeryaOS Lumen"),
     ("ember_ash_hud.uix", "vortex.EmberAshHud", "Ember"),
 ]
+
+
+class PerformanceHostTest(unittest.TestCase):
+    def test_unsupported_host_fails_before_building(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import check_perf_gate
+
+        errors = io.StringIO()
+        with (
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(check_perf_gate.shutil, "which") as lookup,
+            mock.patch.object(subprocess, "run") as run,
+            contextlib.redirect_stderr(errors),
+        ):
+            self.assertEqual(check_perf_gate.main(), 2)
+        lookup.assert_not_called()
+        run.assert_not_called()
+        self.assertIn("Windows", errors.getvalue())
+        self.assertIn("D3D12", errors.getvalue())
 
 
 class WorkbenchParityTest(unittest.TestCase):
