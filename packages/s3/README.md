@@ -119,6 +119,14 @@ discard move upload_url;
 - **Buckets, Objects & Multipart**: `list_buckets`, `create_bucket`, `delete_bucket`, `head_bucket`, `put_object`, `get_object` (with `Range` and conditionals), `head_object`, `delete_object`, `delete_objects`, `copy_object`, `list_objects_v2`, `create_multipart_upload`, `upload_part`, `complete_multipart_upload`, `abort_multipart_upload`, and `put_multipart`.
 - **Resilience & Observability**: Exponential backoff + jitter retries on `429`/`500`/`502`/`503`/`504`/transient I/O errors, `std::context::Context` cancellation on all operations and backoff waits, structured XML `<Error>` parsing (`S3Error`), and `std::diag` metrics/traces.
 
+## Credential ownership
+
+`S3Config.secret_key` and the optional `S3Config.session_token` use `std::memory::secret::SecretString`. Constructors still take borrowed text. The access key ID remains an ordinary string. Configuration clones own independent secret buffers, while cloned clients share their existing client state.
+
+When upgrading direct field access, use `.expose()` for a short-lived text borrow or `.matches(expected)` for comparisons. Formatting either secret is redacted. Dropping or wiping the owner clears its storage. The environment loader transfers owned secret text into the configuration. The original environment and caller inputs remain outside the configuration's control.
+
+Signing borrows configuration secrets and clears each intermediate signing key after use, including on provider errors. Callers of the low-level `derive_signing_key` function own the returned 32-byte key and must clear it after use. Treat signed requests, session headers and presigned URLs as sensitive. Their serialized copies are ordinary transport data outside the configuration owner's lifetime.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
