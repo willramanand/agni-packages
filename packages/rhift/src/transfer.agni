@@ -19,7 +19,8 @@ import std::memory;
 import types::BufferBarrier;
 import types::BufferDesc;
 import types::BufferUsage;
-import types::Format;
+import types::Rect2D;
+import types::TextureDim;
 import types::MemoryUsage;
 import types::ResourceKey;
 import types::ResourceState;
@@ -28,8 +29,34 @@ import types::SubresourceTextureBarrier;
 import types::TextureCopySubresource;
 import types::TextureSubresourceRange;
 
+@build::test
+import core::Instance;
+@build::test
+import hal::null_backend::Null;
+@build::test
+import std::memory::AllocRef;
+@build::test
+import std::memory::Heap;
+@build::test
+import std::memory::testing::Failing;
+@build::test
+import std::sync::AtomicShared;
+@build::test
+import types::DeviceDesc;
+@build::test
+import types::InstanceDesc;
+@build::test
+import types::Format;
+@build::test
+import types::TextureExDesc;
+@build::test
+import types::TextureDesc;
+@build::test
+import types::TextureUsage;
+
 const TEX_ROW_PITCH_ALIGN: u64 = 256;
 const TEX_OFFSET_ALIGN: u64 = 512;
+const MAX_STAGING_BYTES: u64 = 0xFFFFFFFFFFFFFFFF;
 
 pub struct TransferStats {
     pub pending_buffers: u32;
@@ -76,6 +103,14 @@ fn align_up_u64(v: u64, align: u64): u64? {
     return (v + mask) & (~mask);
 }
 
+fn texture_alignment(value: u64, alignment: u64, unit: u64): u64? {
+    if (unit != 12) { return align_up_u64(value, alignment); }
+    let stride = alignment * 3;
+    let padding = (stride - (value % stride)) % stride;
+    if (value > MAX_STAGING_BYTES - padding) { return null; }
+    return value + padding;
+}
+
 pub fn TransferBatch.new(): TransferBatch {
     return TransferBatch {
         staging_bytes: ArrayList<u8>.new(),
@@ -103,9 +138,14 @@ pub fn TransferBatch.stage_buffer(
     }
     let aligned_off = align_up_u64(self.staging_bytes.len() as u64, 4);
     if let off = aligned_off {
+        if (len > MAX_STAGING_BYTES - off) {
+            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+        }
         let dst_off = off as usize;
-        try self.staging_bytes.try_resize_zeroed(dst_off + data.len());
+        // Reserve the descriptor before publishing any bytes. Nothing after the
+        // resize can fail, even if this is the first operation in the batch.
         try self.buf_ops.try_reserve(1);
+        try self.staging_bytes.try_resize_zeroed(dst_off + data.len());
         let dst_sl = self.staging_bytes.as_mut_slice();
         unsafe {
             memory::copy_nonoverlapping(
@@ -114,7 +154,7 @@ pub fn TransferBatch.stage_buffer(
                 data.len()
             );
         }
-        discard self.buf_ops.try_push(
+        self.buf_ops.push_within_capacity(
             PendingBufUpload {
                 dst: dst.key(),
                 dst_offset: dst_offset,
@@ -129,45 +169,76 @@ pub fn TransferBatch.stage_buffer(
     return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
 }
 
-pub fn TransferBatch.stage_texture_region(
+/// Stage exactly one tightly packed image in the destination format.
+pub fn TransferBatch.stage_texture(
     self: &mut TransferBatch,
     dst: &Texture,
-    dst_x: u32,
-    dst_y: u32,
-    width: u32,
-    height: u32,
-    format: Format,
     data: Slice<u8>,
     before: ResourceState,
     after: ResourceState,
 ) fails GpuError {
+    let rect = Rect2D { x: 0, y: 0, width: dst.width(), height: dst.height() };
+    return self.stage_texture_region(dst, rect, data, before, after);
+}
+
+/// Stage tightly packed native texels. The barriers cover the entire
+/// single-sample, single-layer, single-mip 2D destination.
+pub fn TransferBatch.stage_texture_region(
+    self: &mut TransferBatch,
+    dst: &Texture,
+    rect: Rect2D,
+    data: Slice<u8>,
+    before: ResourceState,
+    after: ResourceState,
+) fails GpuError {
+    let dst_x = rect.x;
+    let dst_y = rect.y;
+    let width = rect.width;
+    let height = rect.height;
+    let format = dst.format();
     if (width == 0 || height == 0) {
         return err(GpuError.invalid { what: InvalidKind.zero_size });
     }
-    if (format != dst.format()) {
+    if (dst.dim() != TextureDim.d2 || dst.depth_or_layers() != 1 || dst.mip_levels() != 1 ||
+        dst.sample_count() != 1 || !dst.usage().contains(.copy_dst)) {
         return err(GpuError.invalid { what: InvalidKind.invalid_state });
     }
     let ext = dst.extent();
     if (dst_x > ext.width || width > ext.width - dst_x || dst_y > ext.height || height > ext.height - dst_y) {
         return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
     }
+    let block = format.block_size();
+    if (block == 0) { return err(GpuError.invalid { what: InvalidKind.invalid_state }); }
+    if (dst_x % block != 0 || dst_y % block != 0 ||
+        (width % block != 0 && width != ext.width - dst_x) ||
+        (height % block != 0 && height != ext.height - dst_y)) {
+        return err(GpuError.invalid { what: InvalidKind.alignment });
+    }
     let tight_row = format.row_bytes(width);
     let rows = format.row_count(height);
     if (tight_row == 0 || rows == 0) {
         return err(GpuError.invalid { what: InvalidKind.zero_size });
     }
-    let need_src = tight_row * rows;
-    if ((data.len() as u64) < need_src) {
+    let bytes = data.len() as u64;
+    if (tight_row != bytes / rows || bytes % rows != 0) {
         return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
     }
-    let pitch_opt = align_up_u64(tight_row, TEX_ROW_PITCH_ALIGN);
-    let off_opt = align_up_u64(self.staging_bytes.len() as u64, TEX_OFFSET_ALIGN);
+    // RGB32 has 12-byte texels. A legal pitch and offset must also be
+    // divisible by 12, so round to the next multiple of three alignments.
+    let unit = format.block_bytes() as u64;
+    let pitch_opt = texture_alignment(tight_row, TEX_ROW_PITCH_ALIGN, unit);
+    let off_opt = texture_alignment(self.staging_bytes.len() as u64, TEX_OFFSET_ALIGN, unit);
     if let pitch = pitch_opt {
         if let off = off_opt {
+            // The command stores a u32 pitch. Check the entire padded span
+            // before multiplying or adding the aligned offset.
+            if (pitch > 0xFFFFFFFF || pitch > (MAX_STAGING_BYTES - off) / rows) {
+                return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+            }
             let dst_base = off as usize;
             let total_tex = (pitch * rows) as usize;
-            try self.staging_bytes.try_resize_zeroed(dst_base + total_tex);
             try self.tex_ops.try_reserve(1);
+            try self.staging_bytes.try_resize_zeroed(dst_base + total_tex);
             let dst_sl = self.staging_bytes.as_mut_slice();
             let row_len = tight_row as usize;
             let row_stride = pitch as usize;
@@ -182,7 +253,7 @@ pub fn TransferBatch.stage_texture_region(
                     );
                 }
             }
-            discard self.tex_ops.try_push(
+            self.tex_ops.push_within_capacity(
                 PendingTexUpload {
                     dst: dst.key(),
                     dst_x: dst_x,
@@ -199,28 +270,6 @@ pub fn TransferBatch.stage_texture_region(
         }
     }
     return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-}
-
-pub fn TransferBatch.stage_texture(
-    self: &mut TransferBatch,
-    dst: &Texture,
-    width: u32,
-    height: u32,
-    format: Format,
-    data: Slice<u8>,
-    after: ResourceState,
-) fails GpuError {
-    return self.stage_texture_region(
-        dst,
-        0,
-        0,
-        width,
-        height,
-        format,
-        data,
-        ResourceState.undefined,
-        after
-    );
 }
 
 pub fn TransferBatch.clear(self: &mut TransferBatch) {
@@ -404,13 +453,7 @@ pub fn TransferBatch.flush<B: Backend>(
 
         match queue.submit(core, move cl) {
             ok(sub) => {
-                match core.retire_buffer(move staging, sub) {
-                    ok() => {},
-                    err(e) => {
-                        self.clear();
-                        return err(e);
-                    },
-                }
+                core.retire_staging(move staging, sub);
                 self.total_flushes += 1;
                 self.total_bytes_uploaded += bytes_len;
                 self.clear();
@@ -424,4 +467,202 @@ pub fn TransferBatch.flush<B: Backend>(
     }
     (move staging).abandon();
     return err(GpuError.invalid { what: InvalidKind.invalid_state });
+}
+
+@build::test
+fn stage_test_op(batch: &mut TransferBatch, buf: &Buffer, tex: &Texture, texture: bool) fails GpuError {
+    if (texture) {
+        let pixels: u8[8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        return batch.stage_texture(tex, &pixels, .undefined, .copy_src);
+    }
+    return batch.stage_buffer(buf, 0, "data".bytes(), ResourceState.common, ResourceState.copy_src);
+}
+
+@build::test
+fn verify_stage_failures() fails GpuError {
+    let inst = try Instance<Null>.create(InstanceDesc { .. });
+    var dev = try inst.open(&inst.adapters()[0], DeviceDesc { .. });
+    let buf = try dev.core.create_buffer(BufferDesc {
+        size: 4, usage: BufferUsage.copy_dst, memory: MemoryUsage.device,
+    });
+    let tex = try dev.core.create_texture(TextureDesc {
+        width: 1, height: 2, format: Format.rgba8_unorm, usage: TextureUsage.copy_dst, ..
+    });
+
+    // Start empty, or seed with the other operation to force both the new descriptor
+    // and the byte allocation to grow. Each row of the texture needs a padded pitch.
+    for (var scenario: usize = 0; scenario < 4; scenario += 1) {
+        let texture = scenario % 2 == 1;
+        let seeded = scenario >= 2;
+        var clean = TransferBatch.new();
+        if (seeded) {
+            try stage_test_op(&mut clean, &buf, &tex, !texture);
+        }
+        try stage_test_op(&mut clean, &buf, &tex, texture);
+        for (var k: usize = 0; k < 2; k += 1) {
+            let fail_at = if (seeded) { k + 2 } else { k };
+            let failing = AtomicShared.new(Failing.new(Heap {}, fail_at));
+            let alloc = AllocRef.shared(failing.clone());
+            var batch = TransferBatch {
+                staging_bytes: ArrayList<u8>.using(alloc.clone()),
+                buf_ops: ArrayList<PendingBufUpload>.using(alloc.clone()),
+                tex_ops: ArrayList<PendingTexUpload>.using(move alloc),
+                total_flushes: 0, total_bytes_uploaded: 0,
+            };
+            if (seeded) {
+                try stage_test_op(&mut batch, &buf, &tex, !texture);
+            }
+            let before = batch.stats();
+            match stage_test_op(&mut batch, &buf, &tex, texture) {
+                ok() => { assert(false, "injected allocation must fail"); },
+                err(e) => {
+                    match e {
+                        .alloc { cause } => {
+                            match cause {
+                                .out_of_memory => {},
+                                _ => { assert(false, "unexpected allocator error"); },
+                            }
+                        },
+                        _ => { assert(false, "expected allocator error"); },
+                    }
+                },
+            }
+            let after = batch.stats();
+            assert(failing.get().requests() == fail_at + 1);
+            assert(after.pending_buffers == before.pending_buffers);
+            assert(after.pending_textures == before.pending_textures);
+            assert(after.pending_bytes == before.pending_bytes, "rejected upload published bytes");
+            assert(after.total_flushes == 0 && after.total_bytes_uploaded == 0);
+
+            try stage_test_op(&mut batch, &buf, &tex, texture);
+            assert(batch.staging_bytes == clean.staging_bytes);
+            if (texture || seeded) {
+                assert(batch.tex_ops[0].src_offset == clean.tex_ops[0].src_offset);
+                assert(batch.tex_ops[0].row_pitch == 256);
+                let start = batch.tex_ops[0].src_offset as usize;
+                assert(batch.staging_bytes[start] == 1 && batch.staging_bytes[start + 256] == 5);
+                assert(batch.staging_bytes[start + 4] == 0 && batch.staging_bytes[start + 511] == 0);
+            }
+            if (!texture || seeded) {
+                assert(batch.buf_ops[0].src_offset == clean.buf_ops[0].src_offset);
+                assert(batch.staging_bytes[batch.buf_ops[0].src_offset as usize] == b'd');
+            }
+        }
+    }
+    let sub = try dev.graphics.signal(&dev.core);
+    try dev.core.retire_texture(move tex, sub);
+    try dev.core.retire_buffer(move buf, sub);
+    assert(try dev.core.wait(sub, 10000000000));
+    try dev.core.collect_retired(dev.graphics.id());
+    assert(dev.core.pending_retire_count() == 0);
+    (move dev).close();
+    return ok();
+}
+
+@build::test
+test "rejected_transfer_keeps_pending_work_unchanged" {
+    match verify_stage_failures() {
+        ok() => {},
+        err(_) => { assert(false, "unexpected transfer test error"); },
+    }
+}
+
+@build::test
+fn verify_texture_contract() fails GpuError {
+    let inst = try Instance<Null>.create(InstanceDesc { .. });
+    var dev = try inst.open(&inst.adapters()[0], DeviceDesc { .. });
+    let dst = try dev.core.create_texture(TextureDesc {
+        width: 8, height: 8, format: Format.rgba8_unorm, usage: TextureUsage.copy_dst, ..
+    });
+    let bc = try dev.core.create_texture(TextureDesc {
+        width: 8, height: 8, format: Format.bc1_rgba_unorm, usage: TextureUsage.copy_dst, ..
+    });
+    let rgb = try dev.core.create_texture(TextureDesc {
+        width: 1, height: 1, format: Format.rgb32_float, usage: TextureUsage.copy_dst, ..
+    });
+    var batch = TransferBatch.new();
+    let part = Rect2D { x: 0, y: 0, width: 4, height: 4 };
+    let data: u8[257] = [9; 257];
+    try batch.stage_texture_region(&dst, part, (&data)[0..64], .undefined, .shader_read);
+    assert(batch.tex_ops[0].width == 4 && batch.tex_ops[0].height == 4);
+    assert(batch.tex_ops[0].before == ResourceState.undefined && batch.tex_ops[0].after == ResourceState.shader_read);
+    let before = batch.stats();
+    for (i in 0..4) {
+        let len: usize = if (i == 0) { 255 } else if (i == 1) { 257 } else if (i == 2) { 64 } else { 0 };
+        match batch.stage_texture(&dst, (&data)[0..len], .shader_read, .copy_src) {
+            ok() => { assert(false, "whole image requires an exact native payload"); },
+            err(e) => {
+                match e {
+                    .invalid { what } => { assert(match what { .out_of_bounds => true, _ => false, }); },
+                    _ => { assert(false, "invalid size must fail before allocation"); },
+                }
+            },
+        }
+    }
+    for (i in 0..4) {
+        let mut_rect = Rect2D {
+            x: if (i == 0) { 2 } else if (i == 1) { 0xffff_ffff } else { 0 },
+            y: 0, width: if (i == 2) { 0 } else if (i == 3) { 2 } else { 4 }, height: 4,
+        };
+        match batch.stage_texture_region(&bc, mut_rect, (&data)[0..8], .undefined, .shader_read) {
+            ok() => { assert(false, "bad compressed region accepted"); },
+            err(e) => {
+                match e {
+                    .invalid { what } => {
+                        assert(match what { .alignment => i == 0 || i == 3, .out_of_bounds => i == 1, .zero_size => i == 2, _ => false, });
+                    },
+                    _ => { assert(false, "wrong compressed region diagnostic"); },
+                }
+            },
+        }
+    }
+    for (i in 0..4) {
+        var desc = TextureExDesc {
+            width: 8, height: 8, format: Format.rgba8_unorm, usage: TextureUsage.copy_dst, ..
+        };
+        if (i == 0) { desc.sample_count = 4; }
+        if (i == 1) { desc.mip_levels = 2; }
+        if (i == 2) { desc.dim = TextureDim.d2_array; desc.depth_or_layers = 2; }
+        if (i == 3) { desc.usage = TextureUsage.sampled; }
+        let unsupported = try dev.core.create_texture_ex(desc);
+        match batch.stage_texture(&unsupported, (&data)[0..256], .undefined, .shader_read) {
+            ok() => { assert(false, "unsupported simple destination"); },
+            err(e) => {
+                match e {
+                    .invalid { what } => { assert(match what { .invalid_state => true, _ => false, }); },
+                    _ => { assert(false, "wrong unsupported destination error"); },
+                }
+            },
+        }
+        try dev.core.retire_texture(move unsupported, try dev.graphics.signal(&dev.core));
+    }
+    assert(batch.stats().pending_bytes == before.pending_bytes && batch.stats().pending_textures == 1);
+    assert(batch.staging_bytes[0] == 9 && batch.staging_bytes[16] == 0);
+    try batch.stage_texture(&bc, (&data)[0..32], .undefined, .shader_read);
+    assert(batch.tex_ops[1].row_pitch == 256 && batch.tex_ops[1].src_offset == 1024);
+    assert(batch.stats().pending_bytes == 1536 && batch.staging_bytes[1280] == 9);
+    try batch.stage_texture(&rgb, (&data)[0..12], .undefined, .shader_read);
+    assert(batch.tex_ops[2].row_pitch == 768 && batch.tex_ops[2].src_offset == 1536);
+    batch.clear();
+    try batch.stage_texture(&dst, (&data)[0..256], .shader_read, .copy_src);
+    assert(batch.tex_ops[0].before == ResourceState.shader_read && batch.tex_ops[0].after == ResourceState.copy_src);
+    assert(batch.tex_ops[0].width == 8 && batch.tex_ops[0].height == 8);
+    batch.clear();
+    let sub = try dev.graphics.signal(&dev.core);
+    try dev.core.retire_texture(move dst, sub);
+    try dev.core.retire_texture(move bc, sub);
+    try dev.core.retire_texture(move rgb, sub);
+    assert(try dev.core.wait(sub, 10000000000));
+    try dev.core.collect_retired(sub.queue);
+    assert(dev.core.pending_retire_count() == 0);
+    (move dev).close();
+    return ok();
+}
+
+@build::test
+test "texture_upload_contract" {
+    match verify_texture_contract() {
+        ok() => {},
+        err(_) => { assert(false, "unexpected texture staging error"); }, // discard detail because every error fails this test
+    }
 }

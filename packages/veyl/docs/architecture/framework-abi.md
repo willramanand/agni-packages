@@ -92,7 +92,17 @@ discards the dispatch's staged writes (D7); framework extends the drop matrix wi
 
 **Batches.** `batch_begin/commit/abort(app)`. Writes validated when issued; first failure poisons batch, commit
 returns it and discards all. Outside a batch each set is its own transaction. Writes inside a callback join the
-dispatch's transaction; `batch_begin` there → `REENTRANT`. Equal-value writes neither dirty nor bump revision.
+dispatch's transaction. A nested `batch_begin` returns `REENTRANT`. Equal-value writes neither dirty nor bump revision.
+
+Every write is checked, including entries later overwritten. The final value of each slot is compared with its
+pre-batch value and committed once. A stale participant or failed expression rolls back all participants,
+including earlier components in the same window. An explicit batch preserves queued events and does not emit
+individual callbacks. A changed immediate write enqueues its callback.
+
+For rejected state writes `diag_get` returns code 5201. `source_index` is the zero-based write index and
+`line` is the slot ID. The message names the field when available. If a failing expression combines multiple
+writes, the diagnostic names the changed inputs on that component, identifies its first final write and
+uses `UINT32_MAX` for the ambiguous slot.
 Evaluation/events run after commit at next update; a set never dispatches synchronously.
 
 **Mount.** `bundle_load(app, VeylBytes)` copies + FW-D validation. `component_find(bundle, VeylStr qualified_name,

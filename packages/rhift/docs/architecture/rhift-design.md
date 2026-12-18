@@ -1,5 +1,7 @@
 # Rhift design (G0): Crux-native GPU layer
 
+> The original frame-loop sketches below predate the [scoped frame API](../guide/03-frames-swapchains-and-async.md#record-and-submit-a-frame). The implementation now begins the command list inside `FrameRing.begin`. `FrameContext.submit` and `submit_present_dirty` flush before submitting and store the returned receipt. This supersedes the `FrameRing.end` design.
+
 Status: accepted by user 2026-11-21 (walkthrough §11). G0, lane C. Paper only: no Crux code builds, no compiler
 changes. Decisions R-G1..R-G31 in §10, user verdicts U1-U10 in §11 (body below already applies them).
 Inputs: tag `c3-final` (`docs/architecture/rhift-requirements.md` = `REQ`, `ROADMAP.md` = `C3R`),

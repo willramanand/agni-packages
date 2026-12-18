@@ -2,9 +2,9 @@
 // Shows how to combine Rhift's opt-in frame & graph helpers without sacrificing explicit control:
 //   Step 1. Use `TransferBatch` to batch a host->device buffer upload in one command submission.
 //   Step 2. Create `FrameRing<B>` (2 frames in flight, per-slot CommandPool + mapped UploadRing).
-//   Step 3. Each frame: call `ring.begin(...)`, allocate/write upload bytes via `WriteSlice`, and `ctx.flush(...)`.
+//   Step 3. Begin a frame and borrow the list and upload storage together. Fill the mapped `WriteSlice`.
 //   Step 4. Declare transient textures and passes in `FrameGraph` (automatic barriers + execution cleanup).
-//   Step 5. Retire `GraphExecution`, finish `ring.end(...)`, read back & verify pixels, and clean up.
+//   Step 5. Submit the frame (flush + receipt), retire `GraphExecution`, read back & verify pixels, and clean up.
 module frame_graph_and_uploads_tutorial;
 
 import rhift;
@@ -24,10 +24,9 @@ import rhift::FrameGraph;
 import rhift::FrameRing;
 import rhift::FrontFace;
 import rhift::GpuError;
-import rhift::GraphBufId;
+import rhift::GraphError;
 import rhift::GraphCommandPass;
 import rhift::GraphRenderPass;
-import rhift::GraphTexId;
 import rhift::GraphicsPipelineDesc;
 import rhift::Instance;
 import rhift::InstanceDesc;
@@ -74,108 +73,78 @@ fn run_graph_frame<B: Backend>(
     img_readback: &rhift::Buffer,
     staging_target: &rhift::Buffer,
     buf_readback: &rhift::Buffer,
-    last_sub: Submission,
-): Submission fails GpuError {
-    var sub = last_sub;
-    {
-        var ctx = try ring.begin(&dev.core, 10000000000);
+): Submission fails GraphError {
+    var ctx = try ring.begin(&dev.core, 10000000000);
+    let (cl, upload) = ctx.recording();
+    var ws = try upload.alloc<u32>(4, 256);
+    ws.write(0, frame + 100);
+    discard move ws;
 
-        // Stage frame-local uniform data into the slot's mapped WriteSlice, then flush pre-submit.
-        var ws = try ctx.upload.alloc<u32>(4, 256);
-        ws.write(0, frame + 100);
-        discard move ws;
-        try ctx.flush(&dev.core);
+    var arena = Arena.new(AllocRef.heap());
+    var fg = FrameGraph<B>.begin(&arena);
+    let rt_id = try fg.transient_texture(TextureDesc {
+        width: width,
+        height: height,
+        format: Format.rgba8_unorm,
+        usage: transient_rt_usage,
+        ..
+    });
+    let rb_id = try fg.import_buffer(img_readback, ResourceState.common, ResourceState.common);
+    let st_id = try fg.import_buffer(staging_target, ResourceState.copy_src, ResourceState.copy_src);
+    let brb_id = try fg.import_buffer(buf_readback, ResourceState.common, ResourceState.common);
 
-        var cl = try ctx.pool.begin(&dev.core);
-        var arena = Arena.new(AllocRef.heap());
-        var fg = FrameGraph<B>.begin(&arena);
-
-        // Allocate a transient color render target managed automatically by FrameGraph.
-        var rt_id = GraphTexId.from_repr(0);
-        var rb_id = GraphBufId.from_repr(0);
-        var st_id = GraphBufId.from_repr(0);
-        var brb_id = GraphBufId.from_repr(0);
-        var setup_ok = true;
-        match fg.transient_texture(TextureDesc {
-            width: width,
-            height: height,
-            format: Format.rgba8_unorm,
-            usage: transient_rt_usage,
-            ..
-        }) {
-            ok(id) => { rt_id = id; },
-            err(_) => { setup_ok = false; },
+    let push_data = gen_triangle::Push {
+        color: [0.0, 1.0, 0.0, 1.0],
+        v0: [-0.75, 0.75],
+        v1: [0.75, 0.75],
+        v2: [0.0, -0.75],
+    };
+    var push_bytes: u8[40] = [0; 40];
+    unsafe {
+        let sp = (&raw push_data).cast<u8>();
+        for (var i: usize = 0; i < 40; i += 1) {
+            push_bytes[i] = *sp.add(i);
         }
-        match fg.import_buffer(img_readback, ResourceState.common, ResourceState.common) {
-            ok(id) => { rb_id = id; },
-            err(_) => { setup_ok = false; },
-        }
-        match fg.import_buffer(staging_target, ResourceState.copy_src, ResourceState.copy_src) {
-            ok(id) => { st_id = id; },
-            err(_) => { setup_ok = false; },
-        }
-        match fg.import_buffer(buf_readback, ResourceState.common, ResourceState.common) {
-            ok(id) => { brb_id = id; },
-            err(_) => { setup_ok = false; },
-        }
-
-        let push_data = gen_triangle::Push {
-            color: [0.0, 1.0, 0.0, 1.0],
-            v0: [-0.75, 0.75],
-            v1: [0.75, 0.75],
-            v2: [0.0, -0.75],
-        };
-        var push_bytes: u8[40] = [0; 40];
-        unsafe {
-            let sp = (&raw push_data).cast<u8>();
-            for (var i: usize = 0; i < 40; i += 1) {
-                push_bytes[i] = *sp.add(i);
-            }
-        }
-
-        let p_render = fn(p: &mut GraphRenderPass<B>, _r: &Resolved) {
-            p.set_pipeline(pso);
-            p.set_viewport(Viewport { width: width as f32, height: height as f32, .. });
-            p.set_scissor(Scissor { width: width, height: height, .. });
-            p.set_push_constants(0, (&push_bytes)[0..40]);
-            p.draw(DrawArgs { vertex_count: 3, .. });
-        };
-        let p_copy = fn(p: &mut GraphCommandPass<B>, r: &Resolved) {
-            p.copy_graph_texture_to_buffer(rt_id, r, img_readback, width, height, row_pitch, 0);
-            p.copy_buffer(staging_target, 0, buf_readback, 0, 64);
-        };
-        if (setup_ok) {
-            let r_tex: TexUse[1] = [TexUse.color_clear(rt_id, [0.1, 0.2, 0.3, 1.0])];
-            discard fg.add_render_pass("scene", width, height, (&r_tex)[0..1], (slice::empty<BufUse>())[0..0], &p_render);
-
-            let c_tex: TexUse[1] = [TexUse.copy_src(rt_id)];
-            let c_buf: BufUse[3] = [
-                BufUse.new(rb_id, PassAccessKind.copy_dst),
-                BufUse.new(st_id, PassAccessKind.copy_src),
-                BufUse.new(brb_id, PassAccessKind.copy_dst),
-            ];
-            discard fg.add_command_pass("readback_copy", true, (&c_tex)[0..1], (&c_buf)[0..3], &p_copy);
-        }
-
-        match fg.execute(&dev.core, &mut cl) {
-            ok(exec) => {
-                sub = try dev.graphics.submit(&dev.core, move cl);
-                try (move exec).retire(&dev.core, sub);
-            },
-            err(_) => {
-                (move cl).abandon();
-            },
-        }
-        discard move fg;
-        discard move arena;
-        discard move ctx;
     }
-    try ring.end(&dev.core, sub);
+
+    let p_render = fn(p: &mut GraphRenderPass<B>, _r: &Resolved) {
+        p.set_pipeline(pso);
+        p.set_viewport(Viewport { width: width as f32, height: height as f32, .. });
+        p.set_scissor(Scissor { width: width, height: height, .. });
+        p.set_push_constants(0, (&push_bytes)[0..40]);
+        p.draw(DrawArgs { vertex_count: 3, .. });
+    };
+    let p_copy = fn(p: &mut GraphCommandPass<B>, r: &Resolved) {
+        p.copy_graph_texture_to_buffer(rt_id, r, img_readback, width, height, row_pitch, 0);
+        p.copy_buffer(staging_target, 0, buf_readback, 0, 64);
+    };
+    let r_tex: TexUse[1] = [TexUse.color_clear(rt_id, [0.1, 0.2, 0.3, 1.0])];
+    try fg.add_render_pass("scene", width, height, (&r_tex)[0..1], (slice::empty<BufUse>())[0..0], &p_render);
+
+    let c_tex: TexUse[1] = [TexUse.copy_src(rt_id)];
+    let c_buf: BufUse[3] = [
+        BufUse.new(rb_id, PassAccessKind.copy_dst),
+        BufUse.new(st_id, PassAccessKind.copy_src),
+        BufUse.new(brb_id, PassAccessKind.copy_dst),
+    ];
+    try fg.add_command_pass("readback_copy", true, (&c_tex)[0..1], (&c_buf)[0..3], &p_copy);
+
+    let exec = try fg.execute(&dev.core, cl);
+    // On a recording error the context's list is still private and rolls back.
+    // A successful submit records the slot receipt before retirement can fail.
+    let sub = match (move ctx).submit(&mut dev.graphics) {
+        ok(s) => s,
+        err(e) => {
+            (move exec).abandon();
+            return err(GraphError.gpu { cause: e });
+        },
+    };
+    try (move exec).retire(&dev.core, sub);
     assert(try dev.core.wait(sub, 10000000000));
     return ok(sub);
 }
 
-fn run_graph_tutorial<B: Backend>(label: StringView, check_outputs: bool) fails GpuError {
+fn run_graph_tutorial<B: Backend>(label: StringView, check_outputs: bool) fails GraphError {
     assert(gen_triangle::verify_layout());
 
     let inst = try Instance<B>.create(InstanceDesc {
@@ -247,10 +216,7 @@ fn run_graph_tutorial<B: Backend>(label: StringView, check_outputs: bool) fails 
 
     // Step 2: Create a 2-slot FrameRing (command pool + upload ring per frame in flight).
     var ring = try FrameRing<B>.new(&dev.core, 2, 65536);
-    var last_sub = try dev.graphics.signal(&dev.core);
-    if let s = init_sub {
-        last_sub = s;
-    }
+    var last_sub = try init_sub.ok_or(GraphError.gpu { cause: GpuError.invalid { what: .invalid_state } });
 
     var transient_rt_usage = Flags<TextureUsage>.empty();
     transient_rt_usage.insert(.color_attachment);
@@ -270,13 +236,15 @@ fn run_graph_tutorial<B: Backend>(label: StringView, check_outputs: bool) fails 
             &img_readback,
             &staging_target,
             &buf_readback,
-            last_sub,
         );
     }
 
     if (check_outputs) {
         var pixels = ArrayList<u8>.new();
-        try pixels.try_resize_zeroed(((row_pitch as u64) * (height as u64)) as usize);
+        match pixels.try_resize_zeroed(((row_pitch as u64) * (height as u64)) as usize) {
+            ok() => {},
+            err(e) => { return err(GraphError.gpu { cause: GpuError.alloc { cause: e } }); },
+        }
         try dev.core.read_buffer(&img_readback, 0, pixels.as_mut_slice());
         // Center pixel (32, 32) is green triangle (0, 255, 0, 255).
         let mid = 32 * (row_pitch as usize) + 32 * 4;
@@ -303,12 +271,12 @@ fn run_graph_tutorial<B: Backend>(label: StringView, check_outputs: bool) fails 
 }
 
 @target::os("windows")
-fn run_d3d12() fails GpuError {
+fn run_d3d12() fails GraphError {
     return run_graph_tutorial<D3d12>("D3D12", true);
 }
 
 @target::os("linux")
-fn run_d3d12() fails GpuError {
+fn run_d3d12() fails GraphError {
     return ok();
 }
 

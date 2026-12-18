@@ -13,23 +13,14 @@ import behavior::scroll::RectF;
 import bundle::format::Bundle;
 import bundle::format::ELEM_SLIDER;
 import bundle::format::SLOT_STATE;
-import bundle::format::SlotRec;
-import bundle::format::TYPE_BOOL;
-import bundle::format::TYPE_F64;
-import bundle::format::TYPE_HANDLE;
-import bundle::format::TYPE_I64;
-import bundle::format::TYPE_LIST;
-import bundle::format::TYPE_MODEL;
-import bundle::format::TYPE_RECORD;
-import bundle::format::TYPE_STRING;
 import bundle::format::empty_bundle;
-import bundle::format::type_base;
-import bundle::format::type_is_opt;
 import core::scheduler::TaskScheduler;
 import core::scheduler::TaskScopeId;
 import input::router::ActionId;
 import render::inspector::DevToolsInspector;
+import framework::store::BatchTxn;
 import framework::store::ComponentInstance;
+import framework::error::StoreError;
 import framework::store::INTERACTIVE_CHANGE_LAYOUT;
 import framework::store::INTERACTIVE_CHANGE_PAINT;
 import framework::vm::HandlerEffect;
@@ -62,6 +53,7 @@ import render::motion::MotionEngine;
 import render::path::PathMeshTable;
 import rhift::GpuError;
 import std::collection::ArrayList;
+import std::collection::Map;
 import std::memory;
 import std::string::String;
 import std::string::StringView;
@@ -596,7 +588,7 @@ pub fn SceneHost.mount_component(self: &mut SceneHost, comp: ComponentInstance) 
     }
     self.focus.blur();
     if (self.comp_scope.is_valid()) {
-        self.scheduler.cancel_scope(self.comp_scope);
+        self.scheduler.dispose_scope(self.comp_scope);
     }
     self.comp_scope = self.scheduler.create_scope();
     self.focus_visible = false;
@@ -869,7 +861,7 @@ pub fn SceneHost.hot_reload_uix(self: &mut SceneHost, src: StringView): HotReloa
             for (var k: usize = 0; k < saved.len(); k += 1) {
                 if (sv_eq(saved[k].name.view(), sname) && saved[k].tword == sr.type_word) {
                     txn.set_value(
-                        &self.comp.bundle,
+                        &self.comp,
                         si as u16,
                         saved[k].val.clone()
                     );
@@ -933,20 +925,6 @@ fn SceneHost.find_state_slot(self: &SceneHost, name: StringView): u16? {
         }
     }
     return null;
-}
-
-fn value_matches_slot_type(val: &Value, srec: &SlotRec): bool {
-    let tb = type_base(srec.type_word);
-    return match val {
-        .none_val => type_is_opt(srec.type_word),
-        .bool_val { v: _ } => tb == TYPE_BOOL,
-        .i64_val { v: _ } => tb == TYPE_I64,
-        .f64_val { v: _ } => tb == TYPE_F64,
-        .str_val { v: _ } => tb == TYPE_STRING,
-        .handle_val { v: _ } => tb == TYPE_HANDLE || tb == TYPE_LIST || tb == TYPE_MODEL,
-        .record_val { v: _ } => tb == TYPE_RECORD,
-        .list_val { v: _ } => tb == TYPE_LIST || tb == TYPE_MODEL,
-    };
 }
 
 fn SceneHost.focused_secondary_edit_slot(self: &SceneHost): u16? {
@@ -1016,173 +994,172 @@ pub fn SceneHost.snapshot_state(self: &SceneHost): ArrayList<(String, Value)> {
     return out;
 }
 
-/// Applies a batch of `@state` patches in a single reactive transaction without re-mounting or clobbering active text editing.
-pub fn SceneHost.apply_state_batch(self: &mut SceneHost, patches: Slice<UiStatePatch>): bool {
-    if (!self.has_comp || self.comp.comp_idx >= self.comp.bundle.comps.len() || patches.len() == 0) {
-        return false;
+/// A rejected state mutation. Field validation failures carry the zero-based
+/// patch index and original spelling. Batch-wide failures have no index.
+pub struct StateError {
+    pub cause: StoreError;
+    pub index: usize?;
+    pub field: String;
+}
+
+fn state_failure(cause: StoreError, index: usize, field: StringView): StateError {
+    return { cause: cause, index: index, field: String.from(field) };
+}
+
+fn SceneHost.checked_slot(self: &SceneHost, index: usize, name: StringView, value: &Value): u16 fails StateError {
+    if (!self.has_comp || self.comp.comp_idx >= self.comp.bundle.comps.len()) {
+        return err(state_failure(.unmounted, index, name));
     }
     let comp = &self.comp.bundle.comps[self.comp.comp_idx];
-    let sec_slot_opt = self.focused_secondary_edit_slot();
-    var written_slots = ArrayList<u16>.new();
-    var matched_any = false;
-    var any_changed = false;
-    var comp_edit_changed = false;
-    var secondary_edit_new_str: String? = null;
-
-    var txn = self.comp.begin_txn();
-    for (var pi: usize = 0; pi < patches.len(); pi += 1) {
-        let pname = patches[pi].name.view();
-        let pval = &patches[pi].value;
-        if let slot = self.find_state_slot(pname) {
-            if ((slot as usize) >= self.comp.slot_values.len()) {
-                continue;
-            }
-            let srec = &self.comp.bundle.slots[(comp.slot_first + (slot as u32)) as usize];
-            if (!value_matches_slot_type(pval, srec)) {
-                self.comp.abort_txn(move txn);
-                return false;
-            }
-            matched_any = true;
-            var already_written = false;
-            for (var wi: usize = 0; wi < written_slots.len(); wi += 1) {
-                if (written_slots[wi] == slot) {
-                    already_written = true;
-                    break;
-                }
-            }
-            let is_comp_edit_slot = self.comp.has_two_way && slot == self.comp.two_way_slot;
-            let comp_edit_diff = is_comp_edit_slot && !sv_eq(
-                pval.as_str_view(),
-                self.comp.edit_ctrl.value()
-            );
-            if (already_written || !pval.eq(&self.comp.slot_values[slot as usize]) || comp_edit_diff) {
-                txn.set_value(&self.comp.bundle, slot, pval.clone());
-                if (!already_written) {
-                    written_slots.push(slot);
-                }
-                any_changed = true;
-                if (comp_edit_diff) {
-                    comp_edit_changed = true;
-                } else if (is_comp_edit_slot) {
-                    comp_edit_changed = false;
-                }
-                if let sec_slot = sec_slot_opt {
-                    if (slot == sec_slot) {
-                        if (!sv_eq(pval.as_str_view(), self.edit.value())) {
-                            secondary_edit_new_str = String.from(pval.as_str_view());
-                        } else {
-                            secondary_edit_new_str = null;
-                        }
-                    }
-                }
-            }
+    for (si in 0..comp.slot_count) {
+        let rec = &self.comp.bundle.slots[(comp.slot_first + si) as usize];
+        if (!sv_eq(self.comp.bundle.str_at(rec.name), name)) { continue; }
+        let slot = si as u16; // bounded by CAP_SLOTS_PER_COMP (16,384 slots)
+        match self.comp.check_slot(slot, value, false) {
+            err(cause) => { return err(state_failure(cause, index, name)); },
+            ok() => { return ok(slot); },
         }
     }
-    if (!matched_any) {
-        self.comp.abort_txn(move txn);
-        return false;
-    }
-    if (!any_changed) {
-        self.comp.abort_txn(move txn);
+    return err(state_failure(.unknown_field, index, name));
+}
+
+struct EditChanges {
+    primary: bool;
+    secondary: u16?;
+}
+
+fn SceneHost.changed(self: &SceneHost, slot: u16, value: &Value, edits: &mut EditChanges): bool {
+    if (self.comp.has_two_way && slot == self.comp.two_way_slot && !self.comp.edit_ctrl.equals_str(value.as_str_view())) {
+        edits.primary = true;
         return true;
     }
-    if (comp_edit_changed) {
+    if let sec = self.focused_secondary_edit_slot() {
+        if (slot == sec && !self.edit.equals_str(value.as_str_view())) {
+            edits.secondary = slot;
+            return true;
+        }
+    }
+    return !value.eq(&self.comp.slot_values[slot as usize]);
+}
+
+fn SceneHost.commit_updates(self: &mut SceneHost, txn: BatchTxn, edits: EditChanges): bool fails StateError {
+    var saved: EditController? = null;
+    if (edits.primary) {
+        saved = self.comp.edit_ctrl.checkpoint();
         self.comp.edit_ctrl.end_edit_and_flush();
     }
-    self.timestamp_ms += 8;
-    var committed = false;
-    match self.comp.commit_txn(
-        move txn,
-        &mut self.store,
-        &mut self.a11y,
-        self.timestamp_ms
-    ) {
-        ok() => {
-            committed = true;
+    match self.comp.commit_txn(move txn, &mut self.store, &mut self.a11y, self.timestamp_ms + 8) {
+        err(cause) => {
+            if let prev = move saved { self.comp.edit_ctrl = move prev; }
+            return err(StateError { cause: cause, index: null, field: String.new() });
         },
-        err(_) => {},
-    };
-    if (!committed) {
-        return false;
+        ok() => {},
     }
-    if let sec_str = move secondary_edit_new_str {
+    if let slot = edits.secondary {
         self.edit.end_edit_and_flush();
-        self.edit.host_set_value(sec_str.view());
+        self.edit.host_set_value(self.comp.slot_values[slot as usize].as_str_view());
     }
+    self.timestamp_ms += 8;
     self.drain_comp_transitions();
     self.needs_layout = true;
     self.needs_paint = true;
-    return true;
+    return ok(true);
 }
 
-/// Updates a single `@state` slot by name in a reactive transaction without re-mounting or clobbering active text editing.
-pub fn SceneHost.set_state(self: &mut SceneHost, name: StringView, val: Value): bool {
-    var patches = ArrayList<UiStatePatch>.new();
-    patches.push(UiStatePatch { name: String.from(name), value: move val });
-    return self.apply_state_batch(patches.as_slice());
+/// Validate every entry in order. Apply only the last value per field in a
+/// single transaction. False means a successful empty or unchanged batch.
+pub fn SceneHost.apply_state_batch(self: &mut SceneHost, patches: Slice<UiStatePatch>): bool fails StateError {
+    if (!self.has_comp || self.comp.comp_idx >= self.comp.bundle.comps.len()) {
+        return err(StateError { cause: .unmounted, index: null, field: String.new() });
+    }
+    if (patches.len() == 0) { return ok(false); }
+    var slots = ArrayList<u16>.with_capacity(patches.len());
+    var last = Map<u16, usize>.new();
+    for (i in 0..patches.len()) {
+        let slot = try self.checked_slot(i, patches[i].name.view(), &patches[i].value);
+        slots.push(slot);
+        last.insert(slot, i);
+    }
+    var edits = EditChanges { primary: false, secondary: null };
+    var txn = self.comp.begin_txn();
+    var changed = false;
+    for (i in 0..slots.len()) {
+        let slot = slots[i];
+        if let pos = last.get(&slot) { if (*pos != i) { continue; } }
+        let value = &patches[i].value;
+        if (self.changed(slot, value, &mut edits)) {
+            txn.set_value(&self.comp, slot, value.clone());
+            changed = true;
+        }
+    }
+    if (!changed) {
+        self.comp.abort_txn(move txn);
+        return ok(false);
+    }
+    return self.commit_updates(move txn, move edits);
 }
 
-pub fn SceneHost.set_state_bool(self: &mut SceneHost, name: StringView, v: bool): bool {
+/// Update one field directly without constructing or cloning an owned patch.
+pub fn SceneHost.set_state(self: &mut SceneHost, name: StringView, val: Value): bool fails StateError {
+    let slot = try self.checked_slot(0, name, &val);
+    var edits = EditChanges { primary: false, secondary: null };
+    if (!self.changed(slot, &val, &mut edits)) { return ok(false); }
+    var txn = self.comp.begin_txn();
+    txn.set_value(&self.comp, slot, move val);
+    return self.commit_updates(move txn, move edits);
+}
+
+pub fn SceneHost.set_state_bool(self: &mut SceneHost, name: StringView, v: bool): bool fails StateError {
     return self.set_state(name, .bool_val { v: v });
 }
 
-pub fn SceneHost.set_state_i64(self: &mut SceneHost, name: StringView, v: i64): bool {
+pub fn SceneHost.set_state_i64(self: &mut SceneHost, name: StringView, v: i64): bool fails StateError {
     return self.set_state(name, .i64_val { v: v });
 }
 
-pub fn SceneHost.set_state_f64(self: &mut SceneHost, name: StringView, v: f64): bool {
+pub fn SceneHost.set_state_f64(self: &mut SceneHost, name: StringView, v: f64): bool fails StateError {
     return self.set_state(name, .f64_val { v: v });
 }
 
-pub fn SceneHost.set_state_str(self: &mut SceneHost, name: StringView, v: StringView): bool {
+pub fn SceneHost.set_state_str(self: &mut SceneHost, name: StringView, v: StringView): bool fails StateError {
     return self.set_state(name, .str_val { v: String.from(v) });
 }
 
-pub fn SceneHost.set_list_state(self: &mut SceneHost, name: StringView, list: UiList): bool {
+pub fn SceneHost.set_list_state(self: &mut SceneHost, name: StringView, list: UiList): bool fails StateError {
     return self.set_state(name, .list_val { v: move list });
 }
 
+/// Apply a row patch to a named list and invalidate the scene only on a change.
 pub fn SceneHost.apply_list_patch(
     self: &mut SceneHost,
     name: StringView,
     patch: &UiListPatch
-): bool {
-    if (!self.has_comp) {
-        return false;
+): bool fails StateError {
+    let empty = Value.list_val { v: UiList.new() };
+    let si = try self.checked_slot(0, name, &empty);
+    match self.comp.apply_list_patch(si, patch, &mut self.store, &mut self.a11y, self.timestamp_ms + 4) {
+        err(cause) => { return err(state_failure(cause, 0, name)); },
+        ok(changed) => {
+            if (!changed) { return ok(false); }
+        },
     }
-    if let si = self.find_state_slot(name) {
-        self.timestamp_ms += 4;
-        let res = self.comp.apply_list_patch(
-            si,
-            patch,
-            &mut self.store,
-            &mut self.a11y,
-            self.timestamp_ms
-        );
-        if (
-            match &res {
-                ok() => false,
-                err(_) => true,
-            }
-        ) {
-            return false;
-        }
-        self.sync_interactive_states();
-        self.drain_comp_transitions();
-        self.needs_layout = true;
-        self.needs_paint = true;
-        return true;
-    }
-    return false;
+    self.timestamp_ms += 4;
+    self.sync_interactive_states();
+    self.drain_comp_transitions();
+    self.needs_layout = true;
+    self.needs_paint = true;
+    return ok(true);
 }
 
-pub fn SceneHost.get_list_state(self: &SceneHost, name: StringView): UiList? {
-    if (!self.has_comp) {
-        return null;
-    }
-    if let si = self.find_state_slot(name) {
-        return self.comp.get_list_state(si);
-    }
+/// Borrow a named list for inspection without cloning its rows.
+pub fn SceneHost.list_view(self: &SceneHost, name: StringView): (&UiList)? {
+    if let si = self.find_state_slot(name) { return self.comp.list_view(si); }
+    return null;
+}
+
+/// Copy a named list for use after host mutation or reload.
+pub fn SceneHost.snapshot_list(self: &SceneHost, name: StringView): UiList? {
+    if let si = self.find_state_slot(name) { return self.comp.snapshot_list(si); }
     return null;
 }
 
@@ -2522,7 +2499,7 @@ pub fn SceneHost.dispatch_pointer_up(self: &mut SceneHost, x: f32, y: f32, butto
 fn SceneHost.sync_comp_edit_state(self: &mut SceneHost) {
     var txn = self.comp.begin_txn();
     txn.set_value(
-        &self.comp.bundle,
+        &self.comp,
         self.comp.two_way_slot,
         .str_val { v: String.from(self.comp.edit_ctrl.value()) }
     );

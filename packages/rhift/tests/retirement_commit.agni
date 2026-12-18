@@ -1,0 +1,104 @@
+module retirement_commit;
+
+import rhift::BufferDesc;
+import rhift::BufferUsage;
+import rhift::DepthTarget;
+import rhift::DeviceDesc;
+import rhift::Faulty;
+import rhift::GpuError;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import rhift::MemoryUsage;
+import rhift::Null;
+import rhift::QueueKind;
+import rhift::ResourceState;
+import rhift::TransferBatch;
+import rhift::faulty_live_objects;
+import rhift::faulty_reset;
+import rhift::RetireEntry;
+import std::collection::ArrayList;
+import std::memory::AllocRef;
+import std::memory::Heap;
+import std::memory::testing::Failing;
+import std::sync::AtomicShared;
+import std::io;
+
+fn run() fails GpuError {
+    let inst = try Instance<Faulty<Null>>.create(InstanceDesc { .. });
+    var dev = try inst.open(&inst.adapters()[0], DeviceDesc { .. });
+    let other = try inst.open(&inst.adapters()[0], DeviceDesc { .. });
+    assert(dev.core.id().repr() != other.core.id().repr());
+    var pool = try dev.core.create_command_pool(QueueKind.graphics);
+    let dst = try dev.core.create_buffer(BufferDesc {
+        size: 4, usage: BufferUsage.copy_dst, memory: MemoryUsage.device,
+    });
+    var batch = TransferBatch.new();
+    try batch.stage_buffer(&dst, 0, "data".bytes(), ResourceState.common, ResourceState.copy_dst);
+    let prior = dev.graphics.last_submitted().repr();
+    let receipt = try batch.flush(&dev.core, &mut dev.graphics, &mut pool);
+    let sub = receipt.expect("staged upload requires a submission");
+    assert(sub.serial.repr() == prior + 1 && sub.serial.repr() == dev.graphics.last_submitted().repr());
+    assert(sub.queue.repr() == dev.graphics.id().repr());
+    assert(batch.stats().total_flushes == 1 && batch.stats().total_bytes_uploaded == 4);
+    assert(batch.stats().pending_bytes == 0 && dev.core.pending_retire_count() == 1);
+    let empty = try batch.flush(&dev.core, &mut dev.graphics, &mut pool);
+    assert(empty == null && sub.serial.repr() == dev.graphics.last_submitted().repr());
+    assert(try dev.core.wait(sub, 10000000000));
+    let fail = AtomicShared.new(Failing.new(Heap {}, 0));
+    var ready = ArrayList<RetireEntry>.using(AllocRef.shared(fail.clone()));
+    match dev.core.pump_retire(sub.queue, &mut ready) {
+        ok() => { assert(false, "expected failed collection reservation"); },
+        err(e) => {
+            match e {
+                .alloc { cause } => { assert(match cause { .out_of_memory => true, _ => false, }); },
+                _ => { assert(false, "unexpected collection error"); },
+            }
+        },
+    }
+    assert(ready.is_empty() && fail.get().requests() == 1);
+    assert(dev.core.pending_retire_count() == 1 && sub.serial.repr() == dev.graphics.last_submitted().repr());
+    try dev.core.collect_retired(sub.queue);
+    assert(dev.core.pending_retire_count() == 0);
+    try dev.core.retire_buffer(move dst, sub);
+
+    var dt = try DepthTarget.create_d32(&dev.core, 16, 16);
+    let key = dt.view_key();
+    match dt.resize(&other.core, 32, 24, sub) {
+        ok() => { assert(false, "wrong device accepted"); },
+        err(e) => {
+            match e {
+                .invalid { what } => { assert(match what { .device_mismatch => true, _ => false, }); },
+                _ => { assert(false, "unexpected failure"); },
+            }
+        },
+    }
+    assert(dt.view_key() == key && dt.extent().width == 16 && dt.extent().height == 16,
+           "failed retirement installed a replacement on another device");
+    match dt.resize(&other.core, 16, 16, sub) {
+        ok() => { assert(false, "wrong device accepted on same-size retry"); },
+        err(e) => { assert(match e { .invalid { what } => match what { .device_mismatch => true, _ => false, }, _ => false, }); },
+    }
+    try dt.resize(&dev.core, 32, 24, sub);
+    let replacement = dt.view_key();
+    assert(replacement != key && dt.extent().width == 32 && dt.extent().height == 24);
+    try dt.resize(&dev.core, 32, 24, sub);
+    assert(dt.view_key() == replacement);
+    try (move dt).retire(&dev.core, sub);
+    try dev.core.collect_retired(sub.queue);
+    assert(dev.core.pending_retire_count() == 0 && other.core.pending_retire_count() == 0);
+    discard move pool;
+    (move other).close();
+    (move dev).close();
+    return ok();
+}
+
+fn main(): i32 {
+    faulty_reset();
+    match run() {
+        ok() => {},
+        err(_) => { assert(false, "unexpected retirement path failure"); }, // discard detail because every failure aborts the test
+    }
+    assert(faulty_live_objects() == 0);
+    discard io::println("Transfer receipt and depth ownership PASS");
+    return 0;
+}

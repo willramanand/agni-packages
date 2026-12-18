@@ -1,5 +1,10 @@
 // Live swapchain rendering + dirty-rect presentation (`SwapchainSurface<B>`).
 module render::rhift_swapchain;
+import rhift::UploadRing;
+import rhift::CommandList;
+import render::rhift_ssbo::SsboRing;
+import render::rhift_resources::RendererResources;
+import render::rhift_graph::GraphScratch;
 
 import render::backend::PaintList;
 import render::rhift_cache::TransientBgPool;
@@ -258,6 +263,275 @@ fn format_is_srgb(fmt: Format): bool {
     return fmt == Format.rgba8_srgb || fmt == Format.bgra8_srgb;
 }
 
+fn SwapchainBacking.record_acquired<B: Backend>(
+    self: &SwapchainBacking,
+    core: &DeviceCore<B>,
+    gpu_res: &RendererResources,
+    ssbo_ring: &mut SsboRing,
+    graph_scratch: &mut GraphScratch,
+    last_sub: Submission,
+    target_format: Format,
+    reduce_transparency: bool,
+    cl: &mut CommandList<B>,
+    upload: &mut UploadRing,
+    held_img: &FrameImage<B>,
+    list: &PaintList,
+    clear_color: f32[4],
+    has_effects: bool,
+    need_offscreen: bool,
+    rb_opt: &(Buffer?),
+    rb_pitch: u32,
+    bgs: &mut TransientBgPool,
+    res: &mut RenderFrameResult,
+): GraphExecution? fails GpuError {
+    var fg_exec: GraphExecution? = null;
+    let ext = held_img.extent();
+    var draw_err: GpuError? = null;
+    if (!need_offscreen) {
+        // Direct live swapchain rendering into `FrameImage.view_key()`.
+        match ssbo_ring.upload<B>(core, gpu_res.frame_counter, last_sub, list.quads.as_slice(), list.paint_words.as_slice()) {
+            ok(sb) => {
+                cl.frame_image_barrier(held_img, ResourceState.undefined, ResourceState.render_target);
+                match render_quad_range<B>(
+                    core,
+                    gpu_res,
+                    sb,
+                    cl,
+                    upload,
+                    bgs,
+                    list.quads.as_slice(),
+                    0,
+                    list.quads.len(),
+                    held_img.view_key(),
+                    ext.width,
+                    ext.height,
+                    LoadOp.clear,
+                    clear_color,
+                    res,
+                ) {
+                    ok() => {
+                        if let rb = &*rb_opt {
+                            cl.frame_image_barrier(held_img, ResourceState.render_target, ResourceState.copy_src);
+                            cl.buffer_barrier(rb, ResourceState.common, ResourceState.copy_dst);
+                            cl.copy_frame_image_to_buffer(held_img, rb, ext.width, ext.height, rb_pitch, 0);
+                            cl.buffer_barrier(rb, ResourceState.copy_dst, ResourceState.common);
+                            cl.frame_image_barrier(held_img, ResourceState.copy_src, ResourceState.present);
+                        } else {
+                            cl.frame_image_barrier(held_img, ResourceState.render_target, ResourceState.present);
+                        }
+                    },
+                    err(e) => { draw_err = e; },
+                }
+            },
+            err(e) => { draw_err = e; },
+        }
+    } else {
+        let same_fmt = self.swap_format == target_format;
+        var off_final = ResourceState.shader_read;
+        if (same_fmt) { off_final = ResourceState.copy_src; }
+
+        if (has_effects) {
+            match render_layered_scene<B>(
+                core,
+                gpu_res,
+                ssbo_ring,
+                graph_scratch,
+                gpu_res.frame_counter,
+                last_sub,
+                reduce_transparency,
+                cl,
+                upload,
+                bgs,
+                list.quads.as_slice(),
+                list.paint_words.as_slice(),
+                list,
+                &self.offscreen_rt,
+                &self.offscreen_view,
+                self.offscreen_state,
+                off_final,
+                ext.width,
+                ext.height,
+                LoadOp.clear,
+                clear_color,
+                res,
+            ) {
+                ok(tr) => { fg_exec = move tr; },
+                err(e) => { draw_err = e; },
+            }
+        } else {
+            match ssbo_ring.upload<B>(core, gpu_res.frame_counter, last_sub, list.quads.as_slice(), list.paint_words.as_slice()) {
+                ok(sb) => {
+                    cl.texture_barrier(&self.offscreen_rt, self.offscreen_state, ResourceState.render_target);
+                    match render_quad_range<B>(
+                        core,
+                        gpu_res,
+                        sb,
+                        cl,
+                        upload,
+                        bgs,
+                        list.quads.as_slice(),
+                        0,
+                        list.quads.len(),
+                        self.offscreen_view.key(),
+                        ext.width,
+                        ext.height,
+                        LoadOp.clear,
+                        clear_color,
+                        res,
+                    ) {
+                        ok() => {
+                            cl.texture_barrier(&self.offscreen_rt, ResourceState.render_target, off_final);
+                        },
+                        err(e) => { draw_err = e; },
+                    }
+                },
+                err(e) => { draw_err = e; },
+            }
+        }
+
+        if (draw_err == null) {
+            if (same_fmt) {
+                cl.frame_image_barrier(held_img, ResourceState.undefined, ResourceState.copy_dst);
+                cl.copy_texture_to_frame_image(&self.offscreen_rt, held_img, ext.width, ext.height);
+                if let rb = &*rb_opt {
+                    cl.frame_image_barrier(held_img, ResourceState.copy_dst, ResourceState.copy_src);
+                    cl.buffer_barrier(rb, ResourceState.common, ResourceState.copy_dst);
+                    cl.copy_frame_image_to_buffer(held_img, rb, ext.width, ext.height, rb_pitch, 0);
+                    cl.buffer_barrier(rb, ResourceState.copy_dst, ResourceState.common);
+                    cl.frame_image_barrier(held_img, ResourceState.copy_src, ResourceState.present);
+                } else {
+                    cl.frame_image_barrier(held_img, ResourceState.copy_dst, ResourceState.present);
+                }
+            } else {
+                if let pp = &self.present_pipe {
+                    match upload.alloc<u8>(UNIFORM_UBO_BYTES as usize, 256) {
+                        ok(ws_val) => {
+                            var ws_u = move ws_val;
+                            write_layer_uniforms(&mut ws_u, 0.0, 0.0, 1.0, 1.0, 0, 0.0);
+                            let uoff = ws_u.gpu_offset();
+                            discard move ws_u;
+                            let ovk = self.offscreen_view.key();
+                            let ents: BindGroupEntry[4] = [
+                                BindGroupEntry { binding: 0, resource: BindResource.buffer { key: upload.buffer().key(), offset: uoff, size: UNIFORM_UBO_BYTES } },
+                                BindGroupEntry { binding: 1, resource: BindResource.texture_view { key: ovk } },
+                                BindGroupEntry { binding: 2, resource: BindResource.texture_view { key: ovk } },
+                                BindGroupEntry { binding: 3, resource: BindResource.sampler { key: gpu_res.sampler.key() } },
+                            ];
+                            let gd = BindGroupDesc { layout: gpu_res.layouts.comp.key(), entries: (&ents)[0..4] };
+                            match core.create_bind_group(&gd) {
+                                ok(bg) => {
+                                    match bgs.push(move bg) {
+                                        ok(bg_slot) => {
+                                            cl.frame_image_barrier(held_img, ResourceState.undefined, ResourceState.render_target);
+                                            let rp_desc = RenderPassDesc {
+                                                color: ColorAttachment {
+                                                    view: held_img.view_key(),
+                                                    load: LoadOp.clear,
+                                                    store: StoreOp.store,
+                                                    clear_color: clear_color,
+                                                    resolve_target: null,
+                                                },
+                                                depth: null,
+                                                width: ext.width,
+                                                height: ext.height,
+                                            };
+                                            {
+                                                var rp = cl.render(&rp_desc);
+                                                rp.set_pipeline(pp);
+                                                rp.set_viewport(Viewport { x: 0.0, y: 0.0, width: ext.width as f32, height: ext.height as f32, min_depth: 0.0, max_depth: 1.0 });
+                                                rp.set_scissor(Scissor { x: 0, y: 0, width: ext.width, height: ext.height });
+                                                bgs.bind<B>(bg_slot, 0, &mut rp);
+                                                rp.draw(DrawArgs { vertex_count: 6, instance_count: 1, first_vertex: 0, first_instance: 0 });
+                                            }
+                                            res.draw_calls += 1;
+                                            if let rb = &*rb_opt {
+                                                cl.frame_image_barrier(held_img, ResourceState.render_target, ResourceState.copy_src);
+                                                cl.buffer_barrier(rb, ResourceState.common, ResourceState.copy_dst);
+                                                cl.copy_frame_image_to_buffer(held_img, rb, ext.width, ext.height, rb_pitch, 0);
+                                                cl.buffer_barrier(rb, ResourceState.copy_dst, ResourceState.common);
+                                                cl.frame_image_barrier(held_img, ResourceState.copy_src, ResourceState.present);
+                                            } else {
+                                                cl.frame_image_barrier(held_img, ResourceState.render_target, ResourceState.present);
+                                            }
+                                        },
+                                        err(e) => { draw_err = e; },
+                                    }
+                                },
+                                err(e) => { draw_err = e; },
+                            }
+                        },
+                        err(e) => { draw_err = e; },
+                    }
+                } else {
+                    draw_err = GpuError.invalid { what: InvalidKind.invalid_state };
+                }
+            }
+        }
+    }
+    if let e = draw_err {
+        if let tr = move fg_exec { (move tr).abandon(); }
+        return err(e);
+    }
+    return ok(fg_exec);
+}
+
+fn SwapchainBacking.submit_acquired<B: Backend>(
+    self: &mut SwapchainBacking,
+    r: &mut RhiftRenderer<B>,
+    image: FrameImage<B>,
+    list: &PaintList,
+    clear_color: f32[4],
+    has_effects: bool,
+    need_offscreen: bool,
+    rb_opt: &(Buffer?),
+    rb_pitch: u32,
+    bgs: &mut TransientBgPool,
+    res: &mut RenderFrameResult,
+    dirty_rects: Slice<DirtyRect>,
+) fails GpuError {
+    var ctx = match r.frame_ring.begin(&r.dev.core, DEFAULT_WAIT_NS) {
+        ok(c) => move c,
+        err(e) => {
+            discard r.dev.graphics.skip(&r.dev.core, move image);
+            return err(e);
+        },
+    };
+    let (cl, upload) = ctx.recording();
+    let fg_exec = match self.record_acquired<B>(
+        &r.dev.core, &r.res, &mut r.ssbo_ring, &mut r.graph_scratch, r.last_sub,
+        r.cfg.target_format, r.cfg.reduce_transparency, cl, upload, &image, list,
+        clear_color, has_effects, need_offscreen, rb_opt, rb_pitch, bgs, res,
+    ) {
+        ok(exec) => move exec,
+        err(e) => {
+            (move ctx).abandon();
+            discard r.dev.graphics.skip(&r.dev.core, move image);
+            return err(e);
+        },
+    };
+    match (move ctx).submit_present_dirty(&mut r.dev.graphics, move image, dirty_rects) {
+        ok(s) => { r.last_sub = s; },
+        err(e) => {
+            if let tr = move fg_exec { (move tr).abandon(); }
+            return err(e);
+        },
+    }
+    let sub = r.last_sub;
+    r.res.frame_counter += 1;
+    r.total_presents += 1;
+    r.last_dirty_rects_sent = dirty_rects.len() as u32;
+    if (need_offscreen) {
+        self.offscreen_state = ResourceState.shader_read;
+        if (self.swap_format == r.cfg.target_format) { self.offscreen_state = ResourceState.copy_src; }
+    }
+    if let tr = move fg_exec {
+        let st = try (move tr).retire(&r.dev.core, sub);
+        r.last_graph_passes = st.executed_passes;
+        r.last_graph_culled = st.culled_passes;
+    }
+    return ok();
+}
+
 fn SwapchainBacking.present_acquired<B: Backend>(
     self: &mut SwapchainBacking,
     r: &mut RhiftRenderer<B>,
@@ -322,262 +596,20 @@ fn SwapchainBacking.present_acquired<B: Backend>(
     };
 
     var bgs = TransientBgPool.new();
-    var fg_exec: GraphExecution? = null;
     var rec_err: GpuError? = null;
-    var pres_sub: Submission? = null;
-    var began = false;
-
-    {
-        match r.frame_ring.begin(&r.dev.core, DEFAULT_WAIT_NS) {
-            ok(ctx_val) => {
-                began = true;
-                var ctx = move ctx_val;
-                match ctx.pool.begin(&r.dev.core) {
-                    ok(cl_val) => {
-                        var cl = move cl_val;
-                        var draw_err: GpuError? = null;
-                        if (!need_offscreen) {
-                            // Direct live swapchain rendering into `FrameImage.view_key()`.
-                            match r.ssbo_ring.upload<B>(&r.dev.core, r.res.frame_counter, r.last_sub, list.quads.as_slice(), list.paint_words.as_slice()) {
-                                ok(sb) => {
-                                    cl.frame_image_barrier(&held_img, ResourceState.undefined, ResourceState.render_target);
-                                    match render_quad_range<B>(
-                                        &r.dev.core,
-                                        &r.res,
-                                        sb,
-                                        &mut cl,
-                                        ctx.upload,
-                                        &mut bgs,
-                                        list.quads.as_slice(),
-                                        0,
-                                        list.quads.len(),
-                                        held_img.view_key(),
-                                        ext.width,
-                                        ext.height,
-                                        LoadOp.clear,
-                                        clear_color,
-                                        &mut res,
-                                    ) {
-                                        ok() => {
-                                            if let rb = &rb_opt {
-                                                cl.frame_image_barrier(&held_img, ResourceState.render_target, ResourceState.copy_src);
-                                                cl.buffer_barrier(rb, ResourceState.common, ResourceState.copy_dst);
-                                                cl.copy_frame_image_to_buffer(&held_img, rb, ext.width, ext.height, rb_pitch, 0);
-                                                cl.buffer_barrier(rb, ResourceState.copy_dst, ResourceState.common);
-                                                cl.frame_image_barrier(&held_img, ResourceState.copy_src, ResourceState.present);
-                                            } else {
-                                                cl.frame_image_barrier(&held_img, ResourceState.render_target, ResourceState.present);
-                                            }
-                                        },
-                                        err(e) => { draw_err = e; },
-                                    }
-                                },
-                                err(e) => { draw_err = e; },
-                            }
-                        } else {
-                            let same_fmt = self.swap_format == r.cfg.target_format;
-                            var off_final = ResourceState.shader_read;
-                            if (same_fmt) { off_final = ResourceState.copy_src; }
-
-                            if (has_effects) {
-                                match render_layered_scene<B>(
-                                    &r.dev.core,
-                                    &r.res,
-                                    &mut r.ssbo_ring,
-                                    &mut r.graph_scratch,
-                                    r.res.frame_counter,
-                                    r.last_sub,
-                                    r.cfg.reduce_transparency,
-                                    &mut cl,
-                                    ctx.upload,
-                                    &mut bgs,
-                                    list.quads.as_slice(),
-                                    list.paint_words.as_slice(),
-                                    list,
-                                    &self.offscreen_rt,
-                                    &self.offscreen_view,
-                                    self.offscreen_state,
-                                    off_final,
-                                    ext.width,
-                                    ext.height,
-                                    LoadOp.clear,
-                                    clear_color,
-                                    &mut res,
-                                ) {
-                                    ok(tr) => { fg_exec = move tr; },
-                                    err(e) => { draw_err = e; },
-                                }
-                            } else {
-                                match r.ssbo_ring.upload<B>(&r.dev.core, r.res.frame_counter, r.last_sub, list.quads.as_slice(), list.paint_words.as_slice()) {
-                                    ok(sb) => {
-                                        cl.texture_barrier(&self.offscreen_rt, self.offscreen_state, ResourceState.render_target);
-                                        match render_quad_range<B>(
-                                            &r.dev.core,
-                                            &r.res,
-                                            sb,
-                                            &mut cl,
-                                            ctx.upload,
-                                            &mut bgs,
-                                            list.quads.as_slice(),
-                                            0,
-                                            list.quads.len(),
-                                            self.offscreen_view.key(),
-                                            ext.width,
-                                            ext.height,
-                                            LoadOp.clear,
-                                            clear_color,
-                                            &mut res,
-                                        ) {
-                                            ok() => {
-                                                cl.texture_barrier(&self.offscreen_rt, ResourceState.render_target, off_final);
-                                            },
-                                            err(e) => { draw_err = e; },
-                                        }
-                                    },
-                                    err(e) => { draw_err = e; },
-                                }
-                            }
-
-                            if (draw_err == null) {
-                                self.offscreen_state = off_final;
-                                if (same_fmt) {
-                                    cl.frame_image_barrier(&held_img, ResourceState.undefined, ResourceState.copy_dst);
-                                    cl.copy_texture_to_frame_image(&self.offscreen_rt, &held_img, ext.width, ext.height);
-                                    if let rb = &rb_opt {
-                                        cl.frame_image_barrier(&held_img, ResourceState.copy_dst, ResourceState.copy_src);
-                                        cl.buffer_barrier(rb, ResourceState.common, ResourceState.copy_dst);
-                                        cl.copy_frame_image_to_buffer(&held_img, rb, ext.width, ext.height, rb_pitch, 0);
-                                        cl.buffer_barrier(rb, ResourceState.copy_dst, ResourceState.common);
-                                        cl.frame_image_barrier(&held_img, ResourceState.copy_src, ResourceState.present);
-                                    } else {
-                                        cl.frame_image_barrier(&held_img, ResourceState.copy_dst, ResourceState.present);
-                                    }
-                                } else {
-                                    if let pp = &self.present_pipe {
-                                        match ctx.upload.alloc<u8>(UNIFORM_UBO_BYTES as usize, 256) {
-                                            ok(ws_val) => {
-                                                var ws_u = move ws_val;
-                                                write_layer_uniforms(&mut ws_u, 0.0, 0.0, 1.0, 1.0, 0, 0.0);
-                                                let uoff = ws_u.gpu_offset();
-                                                discard move ws_u;
-                                                let ovk = self.offscreen_view.key();
-                                                let ents: BindGroupEntry[4] = [
-                                                    BindGroupEntry { binding: 0, resource: BindResource.buffer { key: ctx.upload.buffer().key(), offset: uoff, size: UNIFORM_UBO_BYTES } },
-                                                    BindGroupEntry { binding: 1, resource: BindResource.texture_view { key: ovk } },
-                                                    BindGroupEntry { binding: 2, resource: BindResource.texture_view { key: ovk } },
-                                                    BindGroupEntry { binding: 3, resource: BindResource.sampler { key: r.res.sampler.key() } },
-                                                ];
-                                                let gd = BindGroupDesc { layout: r.res.layouts.comp.key(), entries: (&ents)[0..4] };
-                                                match r.dev.core.create_bind_group(&gd) {
-                                                    ok(bg) => {
-                                                        match bgs.push(move bg) {
-                                                            ok(bg_slot) => {
-                                                                cl.frame_image_barrier(&held_img, ResourceState.undefined, ResourceState.render_target);
-                                                                let rp_desc = RenderPassDesc {
-                                                                    color: ColorAttachment {
-                                                                        view: held_img.view_key(),
-                                                                        load: LoadOp.clear,
-                                                                        store: StoreOp.store,
-                                                                        clear_color: clear_color,
-                                                                        resolve_target: null,
-                                                                    },
-                                                                    depth: null,
-                                                                    width: ext.width,
-                                                                    height: ext.height,
-                                                                };
-                                                                {
-                                                                    var rp = cl.render(&rp_desc);
-                                                                    rp.set_pipeline(pp);
-                                                                    rp.set_viewport(Viewport { x: 0.0, y: 0.0, width: ext.width as f32, height: ext.height as f32, min_depth: 0.0, max_depth: 1.0 });
-                                                                    rp.set_scissor(Scissor { x: 0, y: 0, width: ext.width, height: ext.height });
-                                                                    bgs.bind<B>(bg_slot, 0, &mut rp);
-                                                                    rp.draw(DrawArgs { vertex_count: 6, instance_count: 1, first_vertex: 0, first_instance: 0 });
-                                                                }
-                                                                res.draw_calls += 1;
-                                                                if let rb = &rb_opt {
-                                                                    cl.frame_image_barrier(&held_img, ResourceState.render_target, ResourceState.copy_src);
-                                                                    cl.buffer_barrier(rb, ResourceState.common, ResourceState.copy_dst);
-                                                                    cl.copy_frame_image_to_buffer(&held_img, rb, ext.width, ext.height, rb_pitch, 0);
-                                                                    cl.buffer_barrier(rb, ResourceState.copy_dst, ResourceState.common);
-                                                                    cl.frame_image_barrier(&held_img, ResourceState.copy_src, ResourceState.present);
-                                                                } else {
-                                                                    cl.frame_image_barrier(&held_img, ResourceState.render_target, ResourceState.present);
-                                                                }
-                                                            },
-                                                            err(e) => { draw_err = e; },
-                                                        }
-                                                    },
-                                                    err(e) => { draw_err = e; },
-                                                }
-                                            },
-                                            err(e) => { draw_err = e; },
-                                        }
-                                    } else {
-                                        draw_err = GpuError.invalid { what: InvalidKind.invalid_state };
-                                    }
-                                }
-                            }
-                        }
-
-                        if let e = draw_err {
-                            (move cl).abandon();
-                            discard r.dev.graphics.skip(&r.dev.core, move held_img);
-                            rec_err = e;
-                        } else {
-                            match ctx.flush(&r.dev.core) {
-                                ok() => {
-                                    r.last_dirty_rects_sent = dirty_rects.len() as u32;
-                                    match r.dev.graphics.submit_and_present_dirty(&r.dev.core, move cl, move held_img, dirty_rects.as_slice()) {
-                                        ok(sub) => { pres_sub = sub; },
-                                        err(e) => { rec_err = e; },
-                                    }
-                                },
-                                err(e) => {
-                                    (move cl).abandon();
-                                    discard r.dev.graphics.skip(&r.dev.core, move held_img);
-                                    rec_err = e;
-                                },
-                            }
-                        }
-                    },
-                    err(e) => {
-                        discard r.dev.graphics.skip(&r.dev.core, move held_img);
-                        rec_err = e;
-                    },
-                }
-            },
-            err(e) => {
-                discard r.dev.graphics.skip(&r.dev.core, move held_img);
-                rec_err = e;
-            },
-        }
+    match self.submit_acquired<B>(
+        r, move held_img, list, clear_color, has_effects, need_offscreen, &rb_opt, rb_pitch,
+        &mut bgs, &mut res, dirty_rects.as_slice(),
+    ) {
+        ok() => {},
+        err(e) => { rec_err = e; },
     }
 
-    var retire_sub = r.last_sub;
-    if let s = pres_sub { retire_sub = s; }
-    if (began) {
-        if let s = pres_sub {
-            r.last_sub = s;
-            r.res.frame_counter += 1;
-            discard r.frame_ring.end(&r.dev.core, s);
-        } else {
-            discard r.frame_ring.end(&r.dev.core, empty_submission(r.dev.graphics.id()));
-        }
+    let retire_sub = r.last_sub;
+    match bgs.retire_all<B>(&r.dev.core, retire_sub) {
+        ok() => {},
+        err(e) => { if (rec_err == null) { rec_err = e; } },
     }
-    if let tr = move fg_exec {
-        if (pres_sub != null) {
-            match (move tr).retire(&r.dev.core, retire_sub) {
-                ok(st) => {
-                    r.last_graph_passes = st.executed_passes;
-                    r.last_graph_culled = st.culled_passes;
-                },
-                err(_) => {},
-            }
-        } else {
-            (move tr).abandon();
-        }
-    }
-    discard bgs.retire_all<B>(&r.dev.core, retire_sub);
 
     if let e = rec_err {
         if let rb = move rb_opt {
@@ -586,54 +618,53 @@ fn SwapchainBacking.present_acquired<B: Backend>(
         return err(e);
     }
 
+    let s = retire_sub;
     if let rb = move rb_opt {
-        if let s = pres_sub {
-            if let px_out = move pixels_out {
-                match r.dev.core.wait(s, DEFAULT_WAIT_NS) {
-                    ok(done) => {
-                        if (!done) {
-                            discard r.dev.core.retire_buffer(move rb, s);
-                            return err(GpuError.timeout);
-                        }
-                    },
-                    err(e) => {
+        if let px_out = move pixels_out {
+            match r.dev.core.wait(s, DEFAULT_WAIT_NS) {
+                ok(done) => {
+                    if (!done) {
                         discard r.dev.core.retire_buffer(move rb, s);
-                        return err(e);
-                    },
-                }
-                var raw = ArrayList<u8>.new();
-                match raw.try_resize_zeroed(rb_bytes as usize) {
-                    ok() => {},
-                    err(e) => {
-                        discard r.dev.core.retire_buffer(move rb, s);
-                        return err(GpuError.alloc { cause: e });
-                    },
-                }
-                match r.dev.core.read_buffer(&rb, 0, raw.as_mut_slice()) {
-                    ok() => {},
-                    err(e) => {
-                        discard r.dev.core.retire_buffer(move rb, s);
-                        return err(e);
-                    },
-                }
-                px_out.clear();
-                let row_b = (ext.width as usize) * 4;
-                let bgra = format_is_bgra(self.swap_format);
-                for (var y: u32 = 0; y < ext.height; y += 1) {
-                    let r_off = (y as usize) * (rb_pitch as usize);
-                    for (var x: u32 = 0; x < ext.width; x += 1) {
-                        let po = r_off + (x as usize) * 4;
-                        if (bgra) {
-                            px_out.push(raw[po + 2]);
-                            px_out.push(raw[po + 1]);
-                            px_out.push(raw[po + 0]);
-                            px_out.push(raw[po + 3]);
-                        } else {
-                            px_out.push(raw[po + 0]);
-                            px_out.push(raw[po + 1]);
-                            px_out.push(raw[po + 2]);
-                            px_out.push(raw[po + 3]);
-                        }
+                        return err(GpuError.timeout);
+                    }
+                },
+                err(e) => {
+                    discard r.dev.core.retire_buffer(move rb, s);
+                    return err(e);
+                },
+            }
+            var raw = ArrayList<u8>.new();
+            match raw.try_resize_zeroed(rb_bytes as usize) {
+                ok() => {},
+                err(e) => {
+                    discard r.dev.core.retire_buffer(move rb, s);
+                    return err(GpuError.alloc { cause: e });
+                },
+            }
+            match r.dev.core.read_buffer(&rb, 0, raw.as_mut_slice()) {
+                ok() => {},
+                err(e) => {
+                    discard r.dev.core.retire_buffer(move rb, s);
+                    return err(e);
+                },
+            }
+            px_out.clear();
+            let row_b = (ext.width as usize) * 4;
+            let bgra = format_is_bgra(self.swap_format);
+            for (var y: u32 = 0; y < ext.height; y += 1) {
+                let r_off = (y as usize) * (rb_pitch as usize);
+                for (var x: u32 = 0; x < ext.width; x += 1) {
+                    let po = r_off + (x as usize) * 4;
+                    if (bgra) {
+                        px_out.push(raw[po + 2]);
+                        px_out.push(raw[po + 1]);
+                        px_out.push(raw[po + 0]);
+                        px_out.push(raw[po + 3]);
+                    } else {
+                        px_out.push(raw[po + 0]);
+                        px_out.push(raw[po + 1]);
+                        px_out.push(raw[po + 2]);
+                        px_out.push(raw[po + 3]);
                     }
                 }
             }
@@ -642,13 +673,9 @@ fn SwapchainBacking.present_acquired<B: Backend>(
         discard r.dev.core.collect_retired(r.dev.graphics.id());
     }
 
-    if let s = pres_sub {
-        r.total_presents += 1;
-        res.presented = true;
-        res.submission = s;
-        return ok(res);
-    }
-    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    res.presented = true;
+    res.submission = s;
+    return ok(res);
 }
 
 fn SwapchainSurface.render_and_present_impl(

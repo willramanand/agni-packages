@@ -23,14 +23,14 @@ Follow along with:
 2. **Declare resources**:
    - **Transient textures/buffers** (allocated & aliased automatically during `execute`):
      ```agni
-     let rt_id = try_or_record(fg.transient_texture(TextureDesc {
+     let rt_id = try fg.transient_texture(TextureDesc {
          width: 64, height: 64, format: Format.rgba8_unorm, usage: rt_usage, ..
-     }));
+     });
      ```
    - **Imported textures/buffers** (existing linear resources, specifying `(initial_state, final_state)`):
      ```agni
-     let rb_id = fg.import_buffer(&readback, ResourceState.common, ResourceState.common);
-     let tex_id = fg.import_texture(&tex, &view, ResourceState.undefined, ResourceState.present);
+     let rb_id = try fg.import_buffer(&readback, ResourceState.common, ResourceState.common);
+     let tex_id = try fg.import_texture(&tex, &view, ResourceState.undefined, ResourceState.present);
      ```
 3. **Add typed passes with arena-allocated closures**:
    `FrameGraph<B>` uses three typed pass lists (parameterized by `<B: Backend>` for static dispatch):
@@ -44,20 +44,24 @@ Follow along with:
    let p_copy = arena.create(fn(p: &mut GraphCommandPass<B>, r: &Resolved) {
        p.copy_graph_texture_to_buffer(rt_id, r, &readback, 64, 64, 256, 0);
    });
-   discard fg.add_command_pass("copy", true, (&c_tex)[0..1], (&c_buf)[0..1], &*p_copy);
+   try fg.add_command_pass("copy", true, (&c_tex)[0..1], (&c_buf)[0..1], &*p_copy);
    ```
    Set `side_effect = true` on final output/present/readback passes so dead-pass culling keeps them alive (together with everything they depend on).
 
-4. **Compile, execute, and retire `GraphExecution`**:
+4. **Execute, submit and retire.** In a function that propagates `GraphError`, use the [frame context](03-frames-swapchains-and-async.md) for submission. A failed execute releases the unsubmitted list. A failed submit leaves no receipt for immediate retirement, so abandon the graph handles for device teardown and preserve the GPU error.
+
    ```agni
-   match fg.execute(&dev.core, &mut cl) {
-       ok(exec) => {
-           let sub = try dev.graphics.submit(&dev.core, move cl);
-           // Retire any transient heaps/textures allocated by the graph against `sub`:
-           try (move exec).retire(&dev.core, sub);
+   var ctx = try ring.begin(&dev.core, timeout_ns);
+   let (cl, _) = ctx.recording();
+   let exec = try fg.execute(&dev.core, cl);
+   let sub = match (move ctx).submit(&mut dev.graphics) {
+       ok(s) => s,
+       err(e) => {
+           (move exec).abandon();
+           return err(GraphError.gpu { cause: e });
        },
-       err(_) => { (move cl).abandon(); },
-   }
+   };
+   try (move exec).retire(&dev.core, sub);
    ```
 
 You can also inspect graphs via `fg.last_aliasing_report()`, `fg.export_dot()`, or `fg.export_json()`.
@@ -71,9 +75,24 @@ You can also inspect graphs via `fg.last_aliasing_report()`, `fg.export_dot()`, 
 ```agni
 var tb = TransferBatch.new();
 try tb.stage_buffer(&gpu_buf, 0, data_slice, ResourceState.common, ResourceState.vertex_buffer);
-try tb.stage_texture(&tex, w, h, Format.rgba8_unorm, rgba_slice, ResourceState.shader_read);
+try tb.stage_texture(&tex, rgba_slice, .undefined, .shader_read);
 let opt_sub = try tb.flush(&dev.core, &mut dev.graphics, &mut pool);
 ```
+
+For an existing texture, supply its current state. For a partial upload, including a patch at the origin, provide a `Rect2D` in texels. Preserve the existing pixels outside the rectangle by using the real prior state.
+
+```agni
+let patch = Rect2D { x: 2, y: 2, width: 4, height: 4 };
+try tb.stage_texture_region(&tex, patch, patch_pixels, .shader_read, .copy_src);
+```
+
+Both methods require a single-sample 2D destination with one layer, one mip and `copy_dst` usage. They transition the entire texture. Supply exactly the tightly packed bytes in the destination's native format. Compressed regions must respect block boundaries. RGB32 rows and offsets also respect the 12-byte texel alignment. Raw bytes carry no format metadata. When a source declares its own format, verify it matches `tex.format()` before staging. For explicit row or slice pitches, arrays, mips or volumes use `CommandList.copy_buffer_to_texture_subresource`.
+
+A rejected `stage_buffer`, `stage_texture` or `stage_texture_region` leaves the pending operation counts, byte length and existing data unchanged. You can retry staging the same operation. Capacity may have grown. This guarantee ends at staging and does not make a failed `flush` safe to replay.
+
+Keep the actual submission from a successful flush. The batch creates a private, tracked upload buffer on the submitting device and marks its existing retirement entry with that submission. This step performs no allocation. If collection later runs out of memory, retry `collect_retired` on the same queue. The queue still owns the pending entries. Do not submit the upload again.
+
+`DepthTarget.resize` requires the creating device, including for same-size requests. It queues the old view and texture together before installing the new extent. A failed resize preserves the previous target. The texture stays pinned until the retiring view is collected.
 
 ---
 

@@ -105,9 +105,9 @@ agni build --offline --locked --manifest-path samples/lit_shadow_3d/agni.toml
 
 | Symbol | Purpose |
 |---|---|
-| `FrameRing<B>` / `FrameContext<B>` / `UploadRing<B>` / `WriteSlice<T>` | Per-frame ring management and affine staging uploads |
+| `FrameRing<B>` / `FrameContext<B>` / `UploadRing<B>` / `WriteSlice<T>` | Scoped recording, flush before submit and receipt-based slot reuse. [Migrate from `ring.end`](docs/guide/03-frames-swapchains-and-async.md#record-and-submit-a-frame) |
 | `FrameGraph<B>` / `GraphRenderPass` / `GraphComputePass` | Declarative pass scheduling, barrier synthesis, and transient resource aliasing |
-| `GpuAllocator<B>` / `OffsetAllocator` / `TransferBatch<B>` | Sub-allocation over `GpuHeap` and batched staging uploads |
+| `GpuAllocator` / `OffsetAllocator` / `TransferBatch` | Sub-allocation over `GpuHeap` and batched staging uploads |
 | `PipelineCache<B>` / `load_cache_file` / `save_cache_file` | SHA-256 verified atomic on-disk pipeline cache |
 | `fence_wait` / `present_wait` / `visibility_wait` | Async GPU completion waits (`FenceWait`, `PresentWait`, `VisibilityWait`) |
 | Backends & Decorators | `D3d12` (Windows), `Vulkan`, `Null`, `Validated<B>`, `Faulty<B>`, `Profiled<B>`, `Traced<B>`, `Budgeted<B>` |

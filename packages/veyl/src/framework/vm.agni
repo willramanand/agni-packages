@@ -101,7 +101,9 @@ import bundle::format::is_finite_f64;
 import bundle::format::parse_fmt_spec;
 import bundle::format::read_u16_le;
 import bundle::format::read_u32_le;
+import framework::error::StoreError;
 import std::collection::ArrayList;
+import std::ops;
 import std::memory;
 import std::string::String;
 import std::string::StringView;
@@ -131,7 +133,7 @@ pub enum UiListPatch {
     clear,
 }
 
-pub enum Value {
+pub enum Value impl ops::Clone {
     none_val,
     bool_val { pub v: bool },
     i64_val { pub v: i64 },
@@ -240,67 +242,91 @@ pub fn UiList.eq(self: &UiList, other: &UiList): bool {
     return true;
 }
 
-pub fn UiList.apply_patch(self: &mut UiList, patch: &UiListPatch): bool {
+/// Undo record for one checked list edit during reactive propagation.
+pub(pkg) enum ListUndo {
+    append,
+    replace { index: usize, previous: UiRecord },
+    remove { index: usize, previous: UiRecord },
+    reset { previous: UiList },
+}
+
+fn UiList.key_index(self: &UiList, name: StringView, key: &Value): usize? fails StoreError {
+    if (name.is_empty() || match key { .none_val => true, _ => false, }) {
+        return err(.missing_key);
+    }
+    var found: usize? = null;
+    for (i in 0..self.items.len()) {
+        if let current = self.items[i].get_field(name) {
+            if (match current { .none_val => true, _ => false, }) { return err(.missing_key); }
+            if (current.eq(key)) {
+                if (found != null) { return err(.duplicate_key); }
+                found = i;
+            }
+        } else {
+            return err(.missing_key);
+        }
+    }
+    return ok(found);
+}
+
+fn UiList.put(self: &mut UiList, index: usize, record: &UiRecord): ListUndo? {
+    if (index == self.items.len()) {
+        self.items.push(record.clone());
+        return ListUndo.append;
+    }
+    if (self.items[index].eq(record)) { return null; }
+    let old = memory::replace(&mut self.items[index], record.clone());
+    return ListUndo.replace { index: index, previous: move old };
+}
+
+pub(pkg) fn UiList.edit(self: &mut UiList, patch: &UiListPatch): ListUndo? fails StoreError {
     match patch {
         .replace_all { list } => {
-            if (self.eq(list)) {
-                return false;
-            }
-            *self = list.clone();
-            return true;
+            if (self.eq(list)) { return ok(null); }
+            let old = memory::replace(self, list.clone());
+            return ok(ListUndo.reset { previous: move old });
         },
         .upsert_at { index, record } => {
-            let idx = *index;
-            if (idx < self.items.len()) {
-                if (self.items[idx].eq(record)) {
-                    return false;
-                }
-                self.items[idx] = record.clone();
-                return true;
-            }
-            self.items.push(record.clone());
-            return true;
+            if (*index > self.items.len()) { return err(.invalid_index); }
+            return ok(self.put(*index, record));
         },
         .upsert_by_key { key_field, record } => {
-            if let key_val = record.get_field(key_field.view()) {
-                for (var i: usize = 0; i < self.items.len(); i += 1) {
-                    if let cur_val = self.items[i].get_field(key_field.view()) {
-                        if (cur_val.eq(key_val)) {
-                            if (self.items[i].eq(record)) {
-                                return false;
-                            }
-                            self.items[i] = record.clone();
-                            return true;
-                        }
-                    }
-                }
+            if let key = record.get_field(key_field.view()) {
+                let pos = try self.key_index(key_field.view(), key);
+                let index = pos ?? self.items.len();
+                return ok(self.put(index, record));
             }
-            self.items.push(record.clone());
-            return true;
+            return err(.missing_key);
         },
         .remove_by_key { key_field, key_value } => {
-            for (var i: usize = 0; i < self.items.len(); i += 1) {
-                var matched = false;
-                if let cur_val = self.items[i].get_field(key_field.view()) {
-                    if (cur_val.eq(key_value)) {
-                        matched = true;
-                    }
-                }
-                if (matched) {
-                    self.items.remove(i);
-                    return true;
-                }
+            if let index = try self.key_index(key_field.view(), key_value) {
+                let old = self.items.remove(index);
+                return ok(ListUndo.remove { index: index, previous: move old });
             }
-            return false;
+            return ok(null);
         },
         .clear => {
-            if (self.items.is_empty()) {
-                return false;
-            }
-            self.items.clear();
-            return true;
+            if (self.items.is_empty()) { return ok(null); }
+            let old = memory::replace(self, UiList.new());
+            return ok(ListUndo.reset { previous: move old });
         },
     }
+}
+
+pub(pkg) fn UiList.undo_edit(self: &mut UiList, undo: ListUndo) {
+    match move undo {
+        .append => { self.items.pop(); },
+        .replace { index, previous } => { self.items[index] = move previous; },
+        .remove { index, previous } => { self.items.insert(index, move previous); },
+        .reset { previous } => { *self = move previous; },
+    }
+}
+
+/// Replace an existing row or append at exactly len. Reject index gaps,
+/// missing keys and ambiguous matches without changing the list.
+pub fn UiList.apply_patch(self: &mut UiList, patch: &UiListPatch): bool fails StoreError {
+    let prior = try self.edit(patch);
+    return ok(prior != null);
 }
 
 pub fn UiListPatch.clone(self: &UiListPatch): UiListPatch {
@@ -428,7 +454,7 @@ pub fn Value.as_list(self: &Value): (&UiList)? {
     };
 }
 
-pub struct RecordRow {
+pub struct RecordRow impl ops::Clone {
     pub key_i64: i64;
     pub key_str: String;
     pub fields: ArrayList<Value>;
@@ -824,7 +850,7 @@ fn run_vm_core(
     code_idx: u32,
     want_kind: u8,
     slots: &ArrayList<Value>,
-    list_lens: &ArrayList<u64>,
+    _list_lens: &ArrayList<u64>,
     rows: &ArrayList<RecordRow>,
     event_args: &ArrayList<Value>,
     budget: &mut EvalBudget,
@@ -868,9 +894,12 @@ fn run_vm_core(
             stack.push(.none_val);
         } else if (op == OP_SLOT) {
             let sl = read_u16_le(code, pc + 1) as usize;
-            if (sl < list_lens.len() && list_lens[sl] > 0) {
-                // Both scalars and list/model handles can be represented
-                stack.push(slots[sl].clone());
+            // An immediate list length/empty call consumes only as_i64().
+            // Keep both VM instructions and their budget charges, avoiding
+            // a deep clone solely to discard every row in the next step.
+            if (sl < slots.len() && next_pc + 1 < clen && code[next_pc] == OP_CALL
+                && (code[next_pc + 1] == BUILTIN_LEN_L || code[next_pc + 1] == BUILTIN_EMPTY_L)) {
+                stack.push(.i64_val { v: slots[sl].as_i64() });
             } else if (sl < slots.len()) {
                 stack.push(slots[sl].clone());
             } else {

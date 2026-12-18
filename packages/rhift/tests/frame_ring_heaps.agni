@@ -12,6 +12,7 @@ import rhift::BindGroupLayoutDesc;
 import rhift::BindGroupLayoutEntry;
 import rhift::BindResource;
 import rhift::BindingKind;
+import rhift::Buffer;
 import rhift::BufferDesc;
 import rhift::BufferUsage;
 import rhift::ColorAttachment;
@@ -36,11 +37,13 @@ import rhift::RenderPassDesc;
 import rhift::ResourceState;
 import rhift::ShaderStage;
 import rhift::StoreOp;
+import rhift::Submission;
 import rhift::TextureDesc;
 import rhift::TextureUsage;
 import rhift::TextureViewDesc;
 import rhift::UploadRing;
 import rhift::Vulkan;
+import rhift::WriteSlice;
 import std::collection::ArrayList;
 import std::flags::Flags;
 import std::io;
@@ -67,6 +70,60 @@ fn write_u32_le(dst: SliceMut<u8>, off: usize, v: u32) {
 // 1. FrameRing<B> + UploadRing + WriteSlice<u32> parallel split_at fill
 // =========================================================================
 
+fn fill_frame(ws: &mut WriteSlice<u32>, elem_count: usize, frame: u32): bool {
+    let half = elem_count / 2;
+    if let sp = ws.split_at(half) {
+        var left = move sp.left;
+        var right = move sp.right;
+        let base_val = frame * 1000;
+        let written = jobs::scope(fn [move left, move right](s: &jobs::Scope): u32 {
+            let h1 = s.start(fn [move left](): u32 {
+                var l = move left;
+                for (var i: usize = 0; i < half; i += 1) {
+                    l.write(i, base_val + (i as u32) * 3 + 1);
+                }
+                return half as u32;
+            });
+            var r = move right;
+            for (var i: usize = 0; i < (elem_count - half); i += 1) {
+                r.write(i, base_val + ((half + i) as u32) * 3 + 1);
+            }
+            return (move h1).join() + ((elem_count - half) as u32);
+        });
+        return written == (elem_count as u32);
+    }
+    return false;
+}
+
+fn record_frame<B: Backend>(
+    dev: &mut Device<B>,
+    ring: &mut FrameRing<B>,
+    readback: &Buffer,
+    elem_count: usize,
+    frame: u32,
+    last_sub: &mut Submission,
+): i32 fails GpuError {
+    let byte_len: u64 = (elem_count as u64) * 4;
+    var ctx = try ring.begin(&dev.core, WAIT_TIMEOUT_NS);
+    if (ctx.frame_index != (frame as u64) || ctx.slot_index != (frame % 2)) {
+        (move ctx).abandon();
+        return ok(10);
+    }
+    let (cl, upload) = ctx.recording();
+    var ws = try upload.alloc<u32>(elem_count, 256);
+    let gpu_off = ws.gpu_offset();
+    if (!fill_frame(&mut ws, elem_count, frame)) {
+        discard move ws;
+        (move ctx).abandon();
+        return ok(11);
+    }
+    discard move ws;
+    cl.copy_buffer(upload.buffer(), gpu_off, readback, 0, byte_len);
+    cl.buffer_barrier(readback, ResourceState.copy_dst, ResourceState.common);
+    *last_sub = try (move ctx).submit(&mut dev.graphics);
+    return ok(0);
+}
+
 fn verify_frame_ring<B: Backend>(dev: &mut Device<B>, label: StringView): i32 fails GpuError {
     let elem_count: usize = 128;
     let byte_len: u64 = (elem_count as u64) * 4;
@@ -83,62 +140,13 @@ fn verify_frame_ring<B: Backend>(dev: &mut Device<B>, label: StringView): i32 fa
     var last_sub = try dev.graphics.signal(&dev.core);
 
     for (var frame: u32 = 0; frame < 6; frame += 1) {
-        var sub = last_sub;
-        {
-            var ctx = try ring.begin(&dev.core, WAIT_TIMEOUT_NS);
-            if (ctx.frame_index != (frame as u64) || ctx.slot_index != (frame % 2)) {
-                discard move ctx;
-                (move ring).abandon();
-                (move readback).abandon();
-                return ok(10);
-            }
-            var ws = try ctx.upload.alloc<u32>(elem_count, 256);
-            let gpu_off = ws.gpu_offset();
-            let half = elem_count / 2;
-            if let sp = ws.split_at(half) {
-                var left = move sp.left;
-                var right = move sp.right;
-                let base_val = frame * 1000;
-                let written = jobs::scope(fn [move left, move right](s: &jobs::Scope): u32 {
-                    let h1 = s.start(fn [move left](): u32 {
-                        var l = move left;
-                        for (var i: usize = 0; i < half; i += 1) {
-                            l.write(i, base_val + (i as u32) * 3 + 1);
-                        }
-                        return half as u32;
-                    });
-                    var r = move right;
-                    for (var i: usize = 0; i < (elem_count - half); i += 1) {
-                        r.write(i, base_val + ((half + i) as u32) * 3 + 1);
-                    }
-                    return (move h1).join() + ((elem_count - half) as u32);
-                });
-                if (written != (elem_count as u32)) {
-                    discard move ws;
-                    discard move ctx;
-                    (move ring).abandon();
-                    (move readback).abandon();
-                    return ok(11);
-                }
-            } else {
-                discard move ws;
-                discard move ctx;
-                (move ring).abandon();
-                (move readback).abandon();
-                return ok(11);
-            }
-            discard move ws;
-            // Flush mapped upload writes BEFORE submitting to satisfy Vulkan non-coherent visibility.
-            try ctx.flush(&dev.core);
-            var cl = try ctx.pool.begin(&dev.core);
-            cl.copy_buffer(ctx.upload.buffer(), gpu_off, &readback, 0, byte_len);
-            cl.buffer_barrier(&readback, ResourceState.copy_dst, ResourceState.common);
-            sub = try dev.graphics.submit(&dev.core, move cl);
-            discard move ctx;
+        let code = try record_frame<B>(dev, &mut ring, &readback, elem_count, frame, &mut last_sub);
+        if (code != 0) {
+            (move ring).abandon();
+            (move readback).abandon();
+            return ok(code);
         }
-        last_sub = sub;
-        try ring.end(&dev.core, sub);
-
+        let sub = last_sub;
         let done = try dev.core.wait(sub, WAIT_TIMEOUT_NS);
         if (!done) {
             (move ring).abandon();

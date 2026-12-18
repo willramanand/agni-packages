@@ -2,7 +2,7 @@
 """Automated compile-fail rejection test runner for `tests/reject/*.agni`.
 
 Verifies that every safety invariant enforced by Crux's type/linearity/borrow checker
-(E0208 unconsumed linear resources/command lists/frame images, E0202 aliased `&mut`
+(E0201 move after submit, E0208 unconsumed linear resources/command lists/frame images, E0202 aliased `&mut`
 borrows for nested render passes and resize-during-acquire) fails compilation with
 the exact expected diagnostic code.
 """
@@ -25,6 +25,7 @@ def toml_escape(s: str) -> str:
 
 def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
     rhift_root = repo_root.resolve()
+    jobs_root = (repo_root.parent / "jobs").resolve()
     vk_root = (repo_root / "bindings" / "vulkan").resolve()
     d3d_root = (repo_root / "bindings" / "d3d12").resolve()
     return "\n".join([
@@ -44,11 +45,19 @@ def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
         "[[packages]]",
         'id = "rhift"',
         'name = "rhift"',
-        'version = "0.1.0"',
+        'version = "0.2.0"',
         f'root = "{toml_escape(str(rhift_root))}"',
         'source_root = "src"',
         'entry = "src/lib.agni"',
-        'dependencies = { rhift_d3d12 = "rhift_d3d12", rhift_vulkan = "rhift_vulkan" }',
+        'dependencies = { jobs = "jobs", rhift_d3d12 = "rhift_d3d12", rhift_vulkan = "rhift_vulkan" }',
+        "",
+        "[[packages]]",
+        'id = "jobs"',
+        'name = "jobs"',
+        'version = "0.2.0"',
+        f'root = "{toml_escape(str(jobs_root))}"',
+        'source_root = "src"',
+        'entry = "src/lib.agni"',
         "",
         "[[packages]]",
         'id = "rhift_vulkan"',

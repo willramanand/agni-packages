@@ -5,6 +5,8 @@ import core::Buffer;
 import core::CommandList;
 import core::CommandPool;
 import core::DeviceCore;
+import core::FrameImage;
+import core::Queue;
 import core::Texture;
 import core::TextureView;
 import error::GpuError;
@@ -16,6 +18,7 @@ import std::memory;
 import types::BufferDesc;
 import types::BufferUsage;
 import types::DepthAttachment;
+import types::DirtyRect;
 import types::Extent2D;
 import types::Format;
 import types::LoadOp;
@@ -320,24 +323,93 @@ linear struct FrameSlot<B: Backend> {
     last_sub: Submission?;
 }
 
-pub ref struct FrameContext<B: Backend> {
-    pub pool: &mut CommandPool<B>;
-    pub upload: &mut UploadRing;
+struct FramePacing {
+    count: u32;
+    cursor: u32;
+    frame_num: u64;
+    close_only: bool;
+}
+
+/// A recording scope. The list is owned privately until submission or abandonment.
+/// A failed `try` before submission discards it without advancing the slot.
+pub linear ref struct FrameContext<B: Backend> {
+    core: &DeviceCore<B>;
+    slot: &mut FrameSlot<B>;
+    pacing: &mut FramePacing;
+    list: CommandList<B>;
     pub frame_index: u64;
     pub slot_index: u32;
 }
 
-// Flushes dirty mapped upload bytes BEFORE calling `queue.submit` so non-coherent Vulkan memory
-// satisfies Vulkan's happen-before visibility requirement (Step 3 review #1).
-pub fn FrameContext.flush(self: &mut FrameContext<B>, core: &DeviceCore<B>) fails GpuError {
-    return (*self.upload).flush<B>(core);
+/// Borrow the command list and mapped upload storage together for recording.
+pub fn FrameContext.recording(self: &mut FrameContext<B>): (&mut CommandList<B>, &mut UploadRing) {
+    return (&mut self.list, &mut self.slot.upload);
+}
+
+/// Discard a recording before handing its list to the queue.
+pub fn FrameContext.abandon(self: FrameContext<B>) {
+    let FrameContext { list, .. } = move self;
+    (move list).abandon();
+}
+
+// Once the list changes hands, an error may mean submission succeeded without
+// a fence. Never reuse that slot or retire resources at a guessed serial.
+fn finish_frame<B: Backend>(
+    core: &DeviceCore<B>,
+    slot: &mut FrameSlot<B>,
+    pacing: &mut FramePacing,
+    result: Result<Submission, GpuError>,
+): Submission fails GpuError {
+    match result {
+        ok(receipt) => {
+            slot.last_sub = receipt;
+            pacing.cursor = (pacing.cursor + 1) % pacing.count;
+            pacing.frame_num += 1;
+            return ok(receipt);
+        },
+        err(e) => {
+            pacing.close_only = true;
+            core.hold_until_close();
+            return err(e);
+        },
+    }
+}
+
+/// Flush mapped writes before submission and publish the actual receipt before returning.
+pub fn FrameContext.submit(self: FrameContext<B>, queue: &mut Queue<B>): Submission fails GpuError {
+    let FrameContext { core, slot, pacing, list, .. } = move self;
+    try slot.upload.flush<B>(core);
+    return finish_frame<B>(core, slot, pacing, queue.submit(core, move list));
+}
+
+/// Flush, submit and present a frame. Release the acquired image if flushing fails.
+pub fn FrameContext.submit_present_dirty(
+    self: FrameContext<B>,
+    queue: &mut Queue<B>,
+    image: FrameImage<B>,
+    dirty_rects: Slice<DirtyRect>,
+): Submission fails GpuError {
+    let FrameContext { core, slot, pacing, list, .. } = move self;
+    match slot.upload.flush<B>(core) {
+        ok() => {},
+        err(e) => {
+            (move list).abandon();
+            match queue.skip(core, move image) {
+                ok() => {},
+                // Preserve the flush error. Failed cleanup makes the slot unusable until close.
+                err(_) => {
+                    pacing.close_only = true;
+                    core.hold_until_close();
+                },
+            }
+            return err(e);
+        },
+    }
+    return finish_frame<B>(core, slot, pacing, queue.submit_present_dirty(core, move list, move image, dirty_rects));
 }
 
 pub linear struct FrameRing<B: Backend> {
-    count: u32;
-    cursor: u32;
-    frame_num: u64;
-    active: bool;
+    pacing: FramePacing;
     slot0: FrameSlot<B>?;
     slot1: FrameSlot<B>?;
     slot2: FrameSlot<B>?;
@@ -423,10 +495,7 @@ pub fn FrameRing.new(
     }
 
     return ok(FrameRing<B> {
-        count: frames_in_flight,
-        cursor: 0,
-        frame_num: 0,
-        active: false,
+        pacing: FramePacing { count: frames_in_flight, cursor: 0, frame_num: 0, close_only: false },
         slot0: move s0,
         slot1: move s1,
         slot2: move s2,
@@ -435,92 +504,78 @@ pub fn FrameRing.new(
 }
 
 pub fn FrameRing.frame_count(self: &FrameRing<B>): u32 {
-    return self.count;
+    return self.pacing.count;
 }
 
 pub fn FrameRing.frame_number(self: &FrameRing<B>): u64 {
-    return self.frame_num;
+    return self.pacing.frame_num;
 }
 
-fn slot_ref_mut<B: Backend>(ring: &mut FrameRing<B>, idx: u32): (&mut FrameSlot<B>)? {
-    if (idx == 0) {
-        if let s = &mut ring.slot0 { return s; }
-    } else if (idx == 1) {
-        if let s = &mut ring.slot1 { return s; }
-    } else if (idx == 2) {
-        if let s = &mut ring.slot2 { return s; }
-    } else if (idx == 3) {
-        if let s = &mut ring.slot3 { return s; }
-    }
-    return null;
+/// True when a queue handoff failed and the device must be closed.
+pub fn FrameRing.requires_device_close(self: &FrameRing<B>): bool {
+    return self.pacing.close_only;
 }
 
-// Waits for the oldest in-flight submission on the current ring slot, collects retired GPU resources,
-// resets the slot's UploadRing, and returns a borrowed FrameContext for recording the next frame.
-pub fn FrameRing.begin(
-    self: &mut FrameRing<B>,
+fn begin_slot<B: Backend>(
     core: &DeviceCore<B>,
+    slot: &mut FrameSlot<B>,
+    pacing: &mut FramePacing,
     timeout_ns: u64,
 ): FrameContext<B> fails GpuError {
-    if (self.active) {
-        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    if (slot.upload.buffer().key().device_id.repr() != core.id().repr()) {
+        return err(GpuError.invalid { what: InvalidKind.device_mismatch });
     }
-    let idx = self.cursor;
-    let fnum = self.frame_num;
-    // Wait and collect before borrowing `slot` into the returned `FrameContext`.
-    var prev_sub: Submission? = null;
-    if (idx == 0) {
-        if let s = &self.slot0 { prev_sub = s.last_sub; }
-    } else if (idx == 1) {
-        if let s = &self.slot1 { prev_sub = s.last_sub; }
-    } else if (idx == 2) {
-        if let s = &self.slot2 { prev_sub = s.last_sub; }
-    } else if (idx == 3) {
-        if let s = &self.slot3 { prev_sub = s.last_sub; }
-    }
-    if let prev = prev_sub {
-        let done = try core.wait(prev, timeout_ns);
-        if (!done) {
+    if let prev = slot.last_sub {
+        if (!try core.wait(prev, timeout_ns)) {
             return err(GpuError.timeout);
         }
         try core.collect_retired(prev.queue);
     }
-    self.active = true;
-    if let slot = slot_ref_mut<B>(self, idx) {
-        slot.last_sub = null;
-        slot.upload.reset();
-        return ok(FrameContext<B> {
-            pool: &mut slot.pool,
-            upload: &mut slot.upload,
-            frame_index: fnum,
-            slot_index: idx,
-        });
+    let list = try slot.pool.begin(core);
+    slot.last_sub = null;
+    slot.upload.reset();
+    let idx = pacing.cursor;
+    let number = pacing.frame_num;
+    return ok(FrameContext<B> {
+        core: core, slot: move slot, pacing: move pacing, list: move list,
+        frame_index: number, slot_index: idx,
+    });
+}
+
+/// Wait for this slot's previous receipt, then borrow the slot until the
+/// recording is submitted or abandoned. Only a receipt advances the ring.
+pub fn FrameRing.begin(
+    self: &mut FrameRing<B>,
+    core: &DeviceCore<B>,
+    timeout_ns: u64,
+): FrameContext<B> fails GpuError from self, core {
+    if (self.pacing.close_only) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
     }
-    self.active = false;
+    let idx = self.pacing.cursor;
+    if (idx == 0) {
+        if let s = &mut self.slot0 { return begin_slot<B>(core, s, &mut self.pacing, timeout_ns); }
+    } else if (idx == 1) {
+        if let s = &mut self.slot1 { return begin_slot<B>(core, s, &mut self.pacing, timeout_ns); }
+    } else if (idx == 2) {
+        if let s = &mut self.slot2 { return begin_slot<B>(core, s, &mut self.pacing, timeout_ns); }
+    } else if (idx == 3) {
+        if let s = &mut self.slot3 { return begin_slot<B>(core, s, &mut self.pacing, timeout_ns); }
+    }
     return err(GpuError.invalid { what: InvalidKind.invalid_state });
 }
 
-// Records the frame's completion serial, flushes any remaining dirty range (no-op if caller
-// already called `ctx.flush(core)` pre-submit as recommended), and advances the ring cursor
-// unconditionally so a flush error can never wedge the ring against future `begin()` calls.
-pub fn FrameRing.end(
-    self: &mut FrameRing<B>,
-    core: &DeviceCore<B>,
-    sub: Submission,
-) fails GpuError {
-    if (!self.active) {
-        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+// A caller cleaning up after a post-submit error may only have the preceding
+// receipt. Never retire a slot earlier than the submission recorded for it.
+fn retire_slot<B: Backend>(slot: FrameSlot<B>, core: &DeviceCore<B>, after: Submission) fails GpuError {
+    let FrameSlot { pool, upload, last_sub } = move slot;
+    discard move pool;
+    if let actual = last_sub {
+        if (after.queue.repr() != actual.queue.repr() || after.serial.repr() < actual.serial.repr()) {
+            return (move upload).retire<B>(core, actual);
+        }
     }
-    let idx = self.cursor;
-    if let slot = slot_ref_mut<B>(self, idx) {
-        let flush_res = slot.upload.flush<B>(core);
-        slot.last_sub = sub;
-        self.active = false;
-        self.cursor = (self.cursor + 1) % self.count;
-        self.frame_num += 1;
-        return flush_res;
-    }
-    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    return (move upload).retire<B>(core, after);
 }
 
 pub fn FrameRing.retire(
@@ -528,40 +583,32 @@ pub fn FrameRing.retire(
     core: &DeviceCore<B>,
     after: Submission,
 ) fails GpuError {
+    if (self.pacing.close_only) {
+        (move self).abandon();
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
     let FrameRing { slot0, slot1, slot2, slot3, .. } = move self;
     var first_err: GpuError? = null;
     if let s = move slot0 {
-        let FrameSlot { pool, upload, last_sub } = move s;
-        discard move pool;
-        last_sub;
-        match (move upload).retire<B>(core, after) {
+        match retire_slot<B>(move s, core, after) {
             ok() => {},
             err(e) => { if (first_err == null) { first_err = e; } },
         }
     }
     if let s = move slot1 {
-        let FrameSlot { pool, upload, last_sub } = move s;
-        discard move pool;
-        last_sub;
-        match (move upload).retire<B>(core, after) {
+        match retire_slot<B>(move s, core, after) {
             ok() => {},
             err(e) => { if (first_err == null) { first_err = e; } },
         }
     }
     if let s = move slot2 {
-        let FrameSlot { pool, upload, last_sub } = move s;
-        discard move pool;
-        last_sub;
-        match (move upload).retire<B>(core, after) {
+        match retire_slot<B>(move s, core, after) {
             ok() => {},
             err(e) => { if (first_err == null) { first_err = e; } },
         }
     }
     if let s = move slot3 {
-        let FrameSlot { pool, upload, last_sub } = move s;
-        discard move pool;
-        last_sub;
-        match (move upload).retire<B>(core, after) {
+        match retire_slot<B>(move s, core, after) {
             ok() => {},
             err(e) => { if (first_err == null) { first_err = e; } },
         }
@@ -692,10 +739,22 @@ pub fn DepthTarget.resize<B: Backend>(
     if (width == 0 || height == 0) {
         return err(GpuError.invalid { what: InvalidKind.invalid_state });
     }
+    if (self.dt_tex.key().device_id.repr() != core.id().repr()) {
+        return err(GpuError.invalid { what: InvalidKind.device_mismatch });
+    }
     if (width == self.dt_width && height == self.dt_height) {
         return ok();
     }
     let next = try DepthTarget.create<B>(core, width, height, self.dt_format, self.dt_clear_depth);
+    match core.retire_depth_for_resize(&self.dt_tex, &self.dt_view, after) {
+        ok() => {},
+        err(e) => {
+            // The replacement was never submitted. Its tracked view and
+            // texture are safe to retire at serial zero on this device.
+            try (move next).retire(core, Submission { queue: after.queue, serial: Serial.from_repr(0) });
+            return err(e);
+        },
+    }
     let DepthTarget {
         dt_tex: new_tex,
         dt_view: new_view,
@@ -708,19 +767,12 @@ pub fn DepthTarget.resize<B: Backend>(
     self.dt_width = width;
     self.dt_height = height;
     self.dt_initialized = false;
-    var first_err: GpuError? = null;
-    match core.retire_texture_view(move old_view, after) {
-        ok() => {},
-        err(e) => { first_err = e; },
-    }
-    match core.retire_texture(move old_tex, after) {
-        ok() => {},
-        err(e) => { if (first_err == null) { first_err = e; } },
-    }
+    // Both entries are already queued at exactly the caller's serial.
+    (move old_view).abandon();
+    (move old_tex).abandon();
+    // Collection is opportunistic. On allocation failure the retire queue
+    // still owns both entries and the next collection can retry.
     discard core.collect_retired(after.queue);
-    if let e = first_err {
-        return err(e);
-    }
     return ok();
 }
 

@@ -18,20 +18,31 @@ Creating a new upload buffer and command pool every frame wastes driver memory. 
 var ring = try FrameRing<B>.new(&dev.core, 2, 65536); // 2 frames in flight, 64 KiB upload/slot
 ```
 
-### Frame Lifecycle (`begin` -> `WriteSlice` -> `flush` -> `submit` -> `end`)
+### Record and submit a frame
 
-1. **`ring.begin(&dev.core, timeout_ns)`**: Waits for the oldest submission on the current slot, calls `core.collect_retired(...)`, resets the slot's `UploadRing`, and lends a borrowed `FrameContext<B>`.
-2. **`ctx.upload.alloc<T>(count, align)`**: Bump-allocates a write-only `WriteSlice<T>`. You can write sequentially via `ws.write(i, val)` / `ws.copy_from(slice)` OR split disjoint halves across worker threads with `ws.split_at(mid)` and `std::jobs::scope` (see [`tests/frame_ring_heaps.agni`](../../tests/frame_ring_heaps.agni#L99-L130)).
-3. **`try ctx.flush(&dev.core)`**: Flushes dirty mapped bytes **before** `dev.graphics.submit(...)` so non-coherent Vulkan memory satisfies Vulkan's write-visibility rules.
-4. **Record & submit**: Begin a command list from `ctx.pool.begin(&dev.core)` referencing `ctx.upload.buffer()` + `ws.gpu_offset()`, submit it, get `sub`, drop `ctx`, and record `try ring.end(&dev.core, sub)`.
+`begin` waits for the selected slot's last submission and collects completed work before lending the slot. The returned linear `FrameContext` owns its command list. Borrow the list and upload storage together, finish all writes, then consume the context.
 
-At shutdown, retire the ring with your final submission:
+```agni
+var ctx = try ring.begin(&dev.core, timeout_ns);
+let (cl, upload) = ctx.recording();
+let part = try upload.write_bytes(data, 256);
+cl.copy_buffer(upload.buffer(), part.offset, &destination, 0, part.size);
+let sub = try (move ctx).submit(&mut dev.graphics);
+```
+
+The destination must be ready for copying. For typed writes, `upload.alloc<T>(count, align)` returns a write-only `WriteSlice<T>`. [The parallel fill example](../../tests/frame_ring_heaps.agni) splits a slice across jobs and joins them before submission.
+
+**Migration.** Replace `ctx.pool.begin`, `ctx.flush`, direct queue submission and `ring.end` with the sequence above. A context flushes dirty bytes before queue submission and saves the actual receipt before returning it. Use `(move ctx).submit_present_dirty(&mut dev.graphics, move image, rects)` for a held swapchain image. It skips the image if flushing fails. Keep standalone pools and `CommandBatch` for lower-level multi-list work.
+
+- Before submission, `(move ctx).abandon()` discards the recording. Propagating an error with `try` also releases the unsubmitted list. The next `begin` reuses the same slot and frame number. If you acquired an image separately and leave before calling `submit_present_dirty`, release it with `Queue.skip`.
+- After submission, retire transient resources against `sub`. A cleanup error leaves the real receipt on the slot, so a retry waits for it. Never substitute an earlier receipt.
+- A queue error can occur after the GPU accepted work but before signaling its fence. If `ring.requires_device_close()` is true, propagate the original error, stop submitting, abandon the ring and close the device. Regular collection is blocked until teardown. [Fault-injection tests](../../tests/frame_failures.agni) exercise these boundaries.
+
+On a normal shutdown, retire the ring with the final graphics submission.
 
 ```agni
 try (move ring).retire(&dev.core, last_sub);
 ```
-
-*(If something fails before submission, call `(move ring).abandon()`.)*
 
 ---
 

@@ -1,0 +1,256 @@
+// Serialized fault sweeps. Faulty<B> delegates the successful queue submissions,
+// timeline waits and teardown to each real backend as well as Null.
+module frame_failures_test;
+
+import rhift::Backend;
+import rhift::BufferDesc;
+import rhift::BufferUsage;
+import rhift::BufUse;
+import rhift::DebugLevel;
+import rhift::Device;
+import rhift::DeviceDesc;
+import rhift::Faulty;
+import rhift::Format;
+import rhift::FrameGraph;
+import rhift::FrameRing;
+import rhift::GpuError;
+import rhift::GraphError;
+import rhift::GraphRenderPass;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import rhift::MemoryUsage;
+import rhift::Null;
+import rhift::Resolved;
+import rhift::Submission;
+import rhift::TexUse;
+import rhift::TextureDesc;
+import rhift::TextureUsage;
+import rhift::Vulkan;
+import rhift::faulty_arm_device_lost_at_serial;
+import rhift::faulty_arm_oom_at;
+import rhift::faulty_live_objects;
+import rhift::faulty_reset;
+import std::flags::Flags;
+import std::io;
+import std::memory::AllocRef;
+import std::memory::arena::Arena;
+import std::slice;
+import std::string::StringView;
+
+@target::os("windows")
+import rhift::D3d12;
+
+const WAIT_NS: u64 = 10000000000;
+
+fn upload_frame<B: Backend>(
+    dev: &mut Device<B>,
+    ring: &mut FrameRing<B>,
+    bytes: u64,
+    fail_flush: bool,
+): Submission fails GpuError {
+    var ctx = try ring.begin(&dev.core, WAIT_NS);
+    assert(ctx.slot_index == 0);
+    let (_, upload) = ctx.recording();
+    assert(upload.used_bytes() == 0);
+    let sl = try upload.alloc_raw(bytes, 1);
+    assert(sl.offset == 0);
+    if (fail_flush) { faulty_arm_oom_at(1); }
+    return (move ctx).submit(&mut dev.graphics);
+}
+
+fn bad_graph<B: Backend>(dev: &mut Device<B>, ring: &mut FrameRing<B>) fails GraphError {
+    var ctx = try ring.begin(&dev.core, WAIT_NS);
+    let (cl, _) = ctx.recording();
+    var arena = Arena.new(AllocRef.heap());
+    var fg = FrameGraph<B>.begin(&arena);
+    var usage = Flags<TextureUsage>.empty();
+    usage.insert(.sampled);
+    let id = try fg.transient_texture(TextureDesc {
+        width: 64, height: 64, format: Format.rgba8_unorm, usage: usage, ..
+    });
+    let uses: TexUse[1] = [TexUse.read(id)];
+    let cb = fn(_p: &mut GraphRenderPass<B>, _r: &Resolved) {};
+    try fg.add_render_pass("bad_read", 64, 64, (&uses)[0..1], slice::empty<BufUse>(), &cb);
+    let exec = try fg.execute(&dev.core, cl);
+    (move exec).abandon();
+    (move ctx).abandon();
+    return ok();
+}
+
+fn before_submit<B: Backend>(dev: &mut Device<B>, ring: &mut FrameRing<B>) fails GpuError {
+    let live = faulty_live_objects();
+    let before = dev.graphics.last_submitted().repr();
+    // Command-list creation, mapped capacity, then flush after a successful allocation.
+    for (var i: u32 = 0; i < 3; i += 1) {
+        var bytes: u64 = 4;
+        if (i == 0) { faulty_arm_oom_at(1); }
+        if (i == 1) { bytes = 65537; }
+        match upload_frame<B>(dev, ring, bytes, i == 2) {
+            ok(_) => { assert(false); },
+            err(e) => {
+                match e {
+                    .out_of_memory { kind } => {
+                        match kind {
+                            .device => { assert(i != 1); },
+                            .pool => { assert(i == 1); },
+                            _ => { assert(false); },
+                        }
+                    },
+                    _ => { assert(false); },
+                }
+            },
+        }
+        faulty_arm_oom_at(0);
+        assert(faulty_live_objects() == live);
+        assert(ring.frame_number() == 0 && !ring.requires_device_close());
+        assert(dev.graphics.last_submitted().repr() == before);
+    }
+    match bad_graph<B>(dev, ring) {
+        ok() => { assert(false); },
+        err(e) => {
+            match e {
+                .read_before_write => {},
+                _ => { assert(false); },
+            }
+        },
+    }
+    assert(faulty_live_objects() == live);
+    let ctx = try ring.begin(&dev.core, WAIT_NS);
+    assert(ctx.frame_index == 0 && ctx.slot_index == 0);
+    (move ctx).abandon();
+    assert(faulty_live_objects() == live);
+    assert(ring.frame_number() == 0 && !ring.requires_device_close());
+    assert(dev.graphics.last_submitted().repr() == before);
+    return ok();
+}
+
+// A tracked resource from a different device makes retirement genuinely fail.
+// Valid tracked resources need no allocation here. Their owner drains at close.
+fn after_submit<B: Backend>(dev: &mut Device<B>, ring: &mut FrameRing<B>) fails GpuError {
+    let other = try Instance<Null>.create(InstanceDesc { .. });
+    let ads = other.adapters();
+    let owner = try other.open(&ads[0], DeviceDesc { .. });
+    var flags = Flags<BufferUsage>.empty();
+    flags.insert(.copy_dst);
+    let foreign = try owner.core.create_buffer(BufferDesc {
+        size: 256, usage: flags, memory: MemoryUsage.readback,
+    });
+    let receipt = try upload_frame<B>(dev, ring, 4, false);
+    try dev.core.retire_buffer(move foreign, receipt);
+    return ok();
+}
+
+fn failed_handoff<B: Backend>(
+    dev: &mut Device<Faulty<B>>,
+    ring: &mut FrameRing<Faulty<B>>,
+    second: u64,
+) fails GpuError {
+    let ctx = try ring.begin(&dev.core, WAIT_NS);
+    assert(Faulty<B>.last_wait_serial() == second);
+    assert(ctx.slot_index == 0 && ctx.frame_index == 2);
+    faulty_arm_device_lost_at_serial(3);
+    match (move ctx).submit(&mut dev.graphics) {
+        ok(_) => { assert(false); },
+        err(e) => {
+            match e {
+                .device_lost { reason } => {
+                    match reason {
+                        .injected => {},
+                        _ => { assert(false); },
+                    }
+                },
+                _ => { assert(false); },
+            }
+        },
+    }
+    assert(ring.requires_device_close() && ring.frame_number() == 2);
+    assert(dev.graphics.last_submitted().repr() == second);
+    match ring.begin(&dev.core, WAIT_NS) {
+        ok(c) => { (move c).abandon(); assert(false); },
+        err(e) => { assert(is_invalid_state(e)); },
+    }
+    match dev.core.collect_retired(dev.graphics.id()) {
+        ok(_) => { assert(false); },
+        err(e) => { assert(is_invalid_state(e)); },
+    }
+    return ok();
+}
+
+fn sweep<B: Backend>(label: StringView) fails GpuError {
+    let inst = try Instance<Faulty<B>>.create(InstanceDesc { debug: DebugLevel.validation, allow_software: true, .. });
+    let ads = inst.adapters();
+    var dev = try inst.open(&ads[0], DeviceDesc { .. });
+    var ring = try FrameRing<Faulty<B>>.new(&dev.core, 1, 65536);
+    try before_submit<Faulty<B>>(&mut dev, &mut ring);
+    let first = try upload_frame<Faulty<B>>(&mut dev, &mut ring, 4, false);
+    assert(ring.frame_number() == 1);
+    match after_submit<Faulty<B>>(&mut dev, &mut ring) {
+        ok() => { assert(false); },
+        err(e) => {
+            match e {
+                .invalid { what } => {
+                    match what {
+                        .device_mismatch => {},
+                        _ => { assert(false); },
+                    }
+                },
+                _ => { assert(false); },
+            }
+        },
+    }
+    let second = dev.graphics.last_submitted().repr();
+    assert(second > first.serial.repr());
+    assert(Faulty<B>.last_wait_serial() == first.serial.repr());
+    assert(ring.frame_number() == 2);
+    try failed_handoff<B>(&mut dev, &mut ring, second);
+    (move ring).abandon();
+    assert(dev.core.debug_message_count() == 0);
+    (move dev).close();
+    discard io::println($"[frame failures] {label} waited {first.serial.repr()}, {second}");
+    return ok();
+}
+
+fn is_invalid_state(e: GpuError): bool {
+    match e {
+        .invalid { what } => {
+            return match what {
+                .invalid_state => true,
+                _ => false,
+            };
+        },
+        _ => { return false; },
+    }
+}
+
+fn verify<B: Backend>(label: StringView) fails GpuError {
+    faulty_reset();
+    try sweep<B>(label);
+    assert(faulty_live_objects() == 0);
+    return ok();
+}
+
+@target::os("windows")
+fn platform() fails GpuError {
+    return verify<D3d12>("D3D12");
+}
+
+@target::os("linux")
+fn platform() fails GpuError {
+    return ok();
+}
+
+fn main(): i32 {
+    match verify<Null>("Null") {
+        ok() => {},
+        err(_) => { return 1; },
+    }
+    match platform() {
+        ok() => {},
+        err(_) => { return 2; },
+    }
+    match verify<Vulkan>("Vulkan") {
+        ok() => {},
+        err(_) => { return 3; },
+    }
+    return 0;
+}

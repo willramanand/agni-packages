@@ -3,6 +3,8 @@
 module core::scheduler;
 
 import std::collection::ArrayList;
+import std::collection::Map;
+import std::memory;
 import std::string::String;
 import std::string::StringView;
 import uix::diag::sv_eq;
@@ -61,6 +63,7 @@ pub struct TaskScheduler {
     entries: ArrayList<TaskEntry>;
     completed: ArrayList<CompletedTask>;
     throttles: ArrayList<ThrottleStamp>;
+    active_scopes: Map<u64, bool>;
     next_scope_raw: u64 = 1;
 }
 
@@ -69,11 +72,13 @@ pub fn TaskScheduler.new(): TaskScheduler {
         entries: ArrayList<TaskEntry>.new(),
         completed: ArrayList<CompletedTask>.new(),
         throttles: ArrayList<ThrottleStamp>.new(),
+        active_scopes: Map<u64, bool>.new(),
     };
 }
 
 pub fn TaskScheduler.create_scope(self: &mut TaskScheduler): TaskScopeId {
     let id = TaskScopeId.from_u64(self.next_scope_raw);
+    self.active_scopes.insert(self.next_scope_raw, true);
     self.next_scope_raw += 1;
     return id;
 }
@@ -110,6 +115,8 @@ pub fn TaskScheduler.spawn_scoped(
     due_ms: u64,
     payload: StringView,
 ): TaskId {
+    let key = scope.repr();
+    if (!self.active_scopes.contains_key(&key)) { return TaskId.invalid(); }
     for (var i: usize = 0; i < self.entries.len(); i += 1) {
         let st = self.entries[i].status;
         if (match st { .completed => true, .cancelled => true, _ => false, }) {
@@ -146,6 +153,8 @@ pub fn TaskScheduler.spawn_debounced(
     delay_ms: u64,
     payload: StringView,
 ): TaskId {
+    let key = scope.repr();
+    if (!self.active_scopes.contains_key(&key)) { return TaskId.invalid(); }
     for (var i: usize = 0; i < self.entries.len(); i += 1) {
         if (self.entries[i].scope.eq(scope)
             && sv_eq(self.entries[i].tag.view(), tag)
@@ -166,10 +175,13 @@ pub fn TaskScheduler.spawn_throttled(
     interval_ms: u64,
     payload: StringView,
 ): TaskId? {
+    let key = scope.repr();
+    if (!self.active_scopes.contains_key(&key)) { return null; }
     var slot: usize? = null;
     for (var i: usize = 0; i < self.throttles.len(); i += 1) {
         if (self.throttles[i].scope.eq(scope) && sv_eq(self.throttles[i].tag.view(), tag)) {
-            if (now_ms < self.throttles[i].last_spawn_ms + interval_ms) {
+            let last = self.throttles[i].last_spawn_ms;
+            if (now_ms < last || now_ms - last < interval_ms) {
                 return null;
             }
             slot = i;
@@ -197,6 +209,7 @@ pub fn TaskScheduler.cancel_task(self: &mut TaskScheduler, id: TaskId): bool {
     return false;
 }
 
+/// Cancel pending work while retaining throttle windows and undrained completions.
 pub fn TaskScheduler.cancel_scope(self: &mut TaskScheduler, scope: TaskScopeId): usize {
     if (!scope.is_valid()) { return 0; }
     var cnt: usize = 0;
@@ -211,6 +224,24 @@ pub fn TaskScheduler.cancel_scope(self: &mut TaskScheduler, scope: TaskScopeId):
     return cnt;
 }
 
+/// Permanently close a scope, including completions not yet drained.
+/// Unlike cancel_scope, a closed scope cannot be reused for new work.
+pub fn TaskScheduler.dispose_scope(self: &mut TaskScheduler, scope: TaskScopeId): bool {
+    let key = scope.repr();
+    if (self.active_scopes.remove(&key) == null) { return false; }
+    for (i in 0..self.entries.len()) {
+        if (self.entries[i].scope.eq(scope)) {
+            self.entries[i].status = .cancelled;
+            self.entries[i].scope = TaskScopeId.invalid();
+            self.entries[i].tag = String.new();
+            self.entries[i].payload = String.new();
+        }
+    }
+    self.throttles.retain(fn(stamp: &ThrottleStamp): bool { return !stamp.scope.eq(scope); });
+    self.completed.retain(fn(item: &CompletedTask): bool { return !item.scope.eq(scope); });
+    return true;
+}
+
 pub fn TaskScheduler.tick(self: &mut TaskScheduler, now_ms: u64): usize {
     var ran: usize = 0;
     for (var i: usize = 0; i < self.entries.len(); i += 1) {
@@ -220,8 +251,8 @@ pub fn TaskScheduler.tick(self: &mut TaskScheduler, now_ms: u64): usize {
             self.completed.push(CompletedTask {
                 id: tid,
                 scope: self.entries[i].scope,
-                tag: String.from(self.entries[i].tag.view()),
-                payload: String.from(self.entries[i].payload.view()),
+                tag: memory::replace(&mut self.entries[i].tag, String.new()),
+                payload: memory::replace(&mut self.entries[i].payload, String.new()),
             });
             ran += 1;
         }
@@ -230,17 +261,7 @@ pub fn TaskScheduler.tick(self: &mut TaskScheduler, now_ms: u64): usize {
 }
 
 pub fn TaskScheduler.drain_completed(self: &mut TaskScheduler): ArrayList<CompletedTask> {
-    var out = ArrayList<CompletedTask>.new();
-    for (var i: usize = 0; i < self.completed.len(); i += 1) {
-        out.push(CompletedTask {
-            id: self.completed[i].id,
-            scope: self.completed[i].scope,
-            tag: String.from(self.completed[i].tag.view()),
-            payload: String.from(self.completed[i].payload.view()),
-        });
-    }
-    self.completed.clear();
-    return out;
+    return memory::replace(&mut self.completed, ArrayList<CompletedTask>.new());
 }
 
 test "task_scheduler_scopes_cancel_debounce_and_throttle" {
@@ -265,4 +286,36 @@ test "task_scheduler_scopes_cancel_debounce_and_throttle" {
     ts.spawn_scoped(sc1, "bg1", 900, "a");
     ts.spawn_scoped(sc1, "bg2", 900, "b");
     assert(ts.cancel_scope(sc1) == 2, "cancel_scope cancels all active tasks in scope");
+}
+
+test "api_v7_scope_disposal_cancellation_and_late_completion" {
+    var ts = TaskScheduler.new();
+    let active = ts.create_scope();
+    let first = ts.spawn_throttled(active, "load", 0, 30, "first") ?? TaskId.invalid();
+    assert(first.is_valid() && ts.cancel_scope(active) == 1);
+    assert(ts.spawn_throttled(active, "load", 10, 30, "blocked") == null, "cancellation lost the throttle");
+    let kept = ts.spawn_throttled(active, "load", 31, 30, "kept") ?? TaskId.invalid();
+    assert(kept.is_valid() && !ts.cancel_task(first), "a stale ID cancelled a replacement");
+
+    let retired = ts.create_scope();
+    let completed = ts.spawn_scoped(retired, "done", 20, "do not deliver");
+    let future = ts.spawn_debounced(retired, "later", 35, 50, "do not run");
+    assert(ts.tick(40) == 2 && ts.dispose_scope(retired) && !ts.dispose_scope(retired));
+    assert(match ts.status(completed) { .cancelled => true, _ => false, });
+    assert(match ts.status(future) { .cancelled => true, _ => false, });
+    assert(!ts.spawn_scoped(retired, "later", 0, "closed").is_valid());
+    assert(!ts.spawn_debounced(retired, "later", 0, 10, "closed").is_valid());
+    assert(ts.spawn_throttled(retired, "later", 0, 10, "closed") == null);
+    assert(ts.tick(100) == 0);
+    let delivered = ts.drain_completed();
+    assert(delivered.len() == 1 && delivered[0].id.eq(kept) && delivered[0].payload == "kept");
+    assert(ts.drain_completed().is_empty());
+    for (_ in 0..10000) {
+        let scope = ts.create_scope();
+        assert(ts.spawn_throttled(scope, "search", 0, 1000, "start") != null);
+        assert(ts.dispose_scope(scope));
+    }
+    assert(ts.active_scopes.len() == 1 && ts.throttles.len() == 1);
+    assert(ts.entries.len() == 3 && ts.spawn_throttled(active, "load", 50, 30, "blocked") == null);
+    assert(ts.dispose_scope(active) && ts.active_scopes.is_empty() && ts.throttles.is_empty());
 }

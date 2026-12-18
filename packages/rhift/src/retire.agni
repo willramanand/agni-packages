@@ -10,6 +10,19 @@ import std::collection::ArrayList;
 import std::ops;
 import types::QueueId;
 import types::Serial;
+import types::ResourceKey;
+import types::Submission;
+
+@build::test
+import std::memory::AllocRef;
+@build::test
+import std::memory::Heap;
+@build::test
+import std::memory::testing::Failing;
+@build::test
+import std::sync::AtomicShared;
+@build::test
+import types::DeviceId;
 
 pub enum ResourceKind impl ops::Eq, Copy {
     buffer,
@@ -91,6 +104,7 @@ pub struct RetireQueue {
     retired_count: usize;
     reserved: usize;
     index_incomplete: bool;
+    close_only: bool;
 }
 
 pub fn RetireQueue.new(): RetireQueue {
@@ -105,6 +119,7 @@ pub fn RetireQueue.new(): RetireQueue {
         retired_count: 0,
         reserved: 0,
         index_incomplete: false,
+        close_only: false,
     };
 }
 
@@ -382,6 +397,43 @@ pub fn RetireQueue.unpin(
     return false;
 }
 
+// Caller holds the device retire lock. These resources were tracked on
+// creation and have a single internal owner. Never append a second entry
+// or allocate here, even if the optional slot index is incomplete.
+fn RetireQueue.mark_retired(self: &mut RetireQueue, i: usize, queue: QueueId, serial: Serial) {
+    self.entries[i].retired = true;
+    self.entries[i].queue = queue;
+    self.entries[i].serial = serial;
+    self.retired_count = self.retired_count +% 1;
+}
+
+pub(pkg) fn RetireQueue.retire_staging(self: &mut RetireQueue, key: ResourceKey, after: Submission) {
+    let i = self.find_idx(.buffer, key.slot, key.generation).expect("staging buffer was not tracked");
+    assert(!self.entries[i].retired, "staging buffer already retired");
+    self.mark_retired(i, after.queue, after.serial);
+}
+
+// Check both entries before retiring either one. A failed precondition
+// leaves the existing depth target unchanged and owned by the caller.
+pub(pkg) fn RetireQueue.retire_depth_pair(
+    self: &mut RetireQueue, tex: ResourceKey, view: ResourceKey, after: Submission,
+) fails GpuError {
+    if let ti = self.find_idx(.texture, tex.slot, tex.generation) {
+        if let vi = self.find_idx(.view, view.slot, view.generation) {
+            if (!self.entries[ti].retired && !self.entries[vi].retired) {
+                self.entries[vi].has_parent = true;
+                self.entries[vi].parent_kind = .texture;
+                self.entries[vi].parent_slot = tex.slot;
+                self.entries[vi].parent_gen = tex.generation;
+                self.mark_retired(vi, after.queue, after.serial);
+                self.mark_retired(ti, after.queue, after.serial);
+                return ok();
+            }
+        }
+    }
+    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+}
+
 // Marks an existing tracked resource as retired at `(queue, serial)`, or enqueues an untracked one.
 pub fn RetireQueue.retire(
     self: &mut RetireQueue,
@@ -395,10 +447,7 @@ pub fn RetireQueue.retire(
         if (self.entries[i].retired) {
             return err(GpuError.invalid { what: InvalidKind.invalid_state });
         }
-        self.entries[i].retired = true;
-        self.entries[i].queue = queue;
-        self.entries[i].serial = serial;
-        self.retired_count = self.retired_count +% 1;
+        self.mark_retired(i, queue, serial);
         return ok();
     }
     let idx = self.entries.len();
@@ -600,6 +649,12 @@ pub fn RetireQueue.retire_with_parents(
     return ok();
 }
 
+// Device teardown drains the queue after waiting idle, independently of
+// completed serials. Never release such resources through ordinary collection.
+pub(pkg) fn RetireQueue.hold_until_close(self: &mut RetireQueue) {
+    self.close_only = true;
+}
+
 // Moves every retired, unpinned entry whose retire serial <= completed_serial (for matching queue)
 // into `ready_out`. Pre-reserves `ready_out` before mutating `self.entries` so OOM never leaks entries (M7).
 pub fn RetireQueue.collect_ready(
@@ -608,6 +663,9 @@ pub fn RetireQueue.collect_ready(
     completed_serial: Serial,
     ready_out: &mut ArrayList<RetireEntry>,
 ) fails GpuError {
+    if (self.close_only) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
     if (self.retired_count == 0) {
         return ok();
     }
@@ -727,4 +785,52 @@ test "retire_queue_respects_serial_pins_and_kind" {
     }
     assert(ready.len() == 1 && ready[0].kind == ResourceKind.texture, "unpinned completed texture must collect");
     assert(rq.pending_count() == 0, "queue must be empty after collect");
+}
+
+@build::test
+fn verify_depth_retirement() fails GpuError {
+    let device = DeviceId.from_repr(1);
+    let tex = ResourceKey { device_id: device, slot: 4, generation: 3 };
+    let view = ResourceKey { device_id: device, slot: 1, generation: 2 };
+    let sub = Submission { queue: QueueId.from_repr(0), serial: Serial.from_repr(7) };
+    var queue = RetireQueue.new();
+    try queue.track(.texture, tex.slot, tex.generation);
+    assert(queue.pin(.texture, tex.slot, tex.generation));
+    match queue.retire_depth_pair(tex, view, sub) {
+        ok() => { assert(false, "untracked view accepted"); },
+        err(e) => { assert(match e { .invalid { what } => match what { .invalid_state => true, _ => false, }, _ => false, }); },
+    }
+    assert(queue.pending_count() == 0);
+    try queue.track(.view, view.slot, view.generation);
+    try queue.retire_depth_pair(tex, view, sub);
+    let fail = AtomicShared.new(Failing.new(Heap {}, 0));
+    var ready = ArrayList<RetireEntry>.using(AllocRef.shared(fail.clone()));
+    try queue.collect_ready(sub.queue, Serial.from_repr(6), &mut ready);
+    assert(ready.is_empty() && queue.pending_count() == 2);
+    match queue.collect_ready(sub.queue, sub.serial, &mut ready) {
+        ok() => { assert(false, "collection should fail"); },
+        err(e) => {
+            match e {
+                .alloc { cause } => { assert(match cause { .out_of_memory => true, _ => false, }); },
+                _ => { assert(false, "unexpected collection error"); },
+            }
+        },
+    }
+    assert(fail.get().requests() == 1 && ready.is_empty() && queue.pending_count() == 2);
+    try queue.collect_ready(sub.queue, sub.serial, &mut ready);
+    assert(ready.len() == 1 && ready[0].kind == ResourceKind.view);
+    assert(ready[0].serial.repr() == 7 && ready[0].has_parent && ready[0].parent_slot == tex.slot);
+    assert(queue.unpin(ready[0].parent_kind, ready[0].parent_slot, ready[0].parent_gen));
+    try queue.collect_ready(sub.queue, sub.serial, &mut ready);
+    assert(ready.len() == 2 && ready[1].kind == ResourceKind.texture && ready[1].serial.repr() == 7);
+    assert(queue.pending_count() == 0);
+    return ok();
+}
+
+@build::test
+test "retirement_commit_retries_only_collection" {
+    match verify_depth_retirement() {
+        ok() => {},
+        err(_) => { assert(false, "unexpected depth queue failure"); }, // discard detail as any error fails the test
+    }
 }

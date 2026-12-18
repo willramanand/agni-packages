@@ -136,7 +136,34 @@ bash tools/check-linux.sh
 | Enterprise Controls (`controls::enterprise`) | `DataGridControl`, `TreeViewControl`, `ComboboxControl`, `DatePickerControl`, `ColorPickerControl`, `SplitPaneControl`, `DockTabsControl`, `ContextMenuControl` |
 | Text & A11y | `TextDocument`, `EditController`, `RichTextDoc`, `GlyphAtlas`, `DirectWriteBackend` (Win32), `PortableTextBackend` (Linux), `A11yRegistry`, `UiaAdapter` (Win32), `AtspiAdapter` (Linux) |
 | C ABI & CLI | `veyl_get_api` (`include/veyl/veyl.h`, `veyl_framework.h`), `run_cli`, `generate_veneer`, `lsp_handle_message` |
-| Errors | `AppError`, `DesktopHostError`, `RenderError`, `TreeError`, `StoreError`, `VmError`, `ImageError`, `PathError` |
+| Errors | `AppError`, `DesktopHostError`, `RenderError`, `TreeError`, `StoreError`, `StateError`, `VmError`, `ImageError`, `PathError` |
+
+### State writes and migration
+
+`SceneHost` and its embedded wrappers return `bool fails StateError` from `set_state`, its typed setters, `set_list_state` and `apply_state_batch`. Handle errors before deciding whether to redraw. An empty batch on a mounted host and writes that leave the committed value unchanged both succeed with `false`.
+
+```agni
+discard try host.set_state_str("title", "Accounts");
+let changed = try host.apply_state_batch(patches.as_slice());
+```
+
+The host validates every patch in submission order, including overwritten values. Only the last valid value for each field is applied. `StateError.cause` carries a `StoreError`. A field error includes its zero-based `index` and its original `field` spelling. Batch-wide failures have no index. A failed write leaves the committed values, editing session and rendered tree intact.
+
+For low-level updates, pass the originating component to `txn.set_value(&instance, slot, move value)`. `txn.first_error()` returns the first rejected write's index, slot and cause. Consume the linear transaction with `instance.commit_txn` or `instance.abort_txn`. Another component cannot commit it, even with identical slots. Successful reload or unmount invalidates outstanding transactions. Failed reload leaves them valid.
+
+Shrinking a `DataGridControl` clamps its viewport, focus and anchor and removes selections beyond the new row count. Those selections stay cleared if the dataset grows.
+
+### List patches and views
+
+Use `host.list_view("rows")` for a borrowed list. Finish the read before mutating or reloading the host. Replace calls to the former copying getter, `get_list_state`, with `host.snapshot_list("rows")` when the result must outlive the host state. Both return an optional value and are available through embedded and native hosts.
+
+On the host, `apply_list_patch` returns `bool fails StateError`. On the component, `apply_list_patch` returns `bool fails StoreError`, as does `UiList.apply_patch`. Match the error before testing whether the patch changed anything. An indexed upsert replaces a row below the length and appends at exactly the length. Gaps fail with `invalid_index`. A keyed edit requires a nonempty field name and a non-null key in the patch and each existing row. Missing keys fail with `missing_key`. Multiple matches for the requested key fail with `duplicate_key`. A valid removal with no match or a repeated identical update succeeds with `false`.
+
+`VirtualWindow.sync` puts the pinned focus row first if it exists, then the clamped overscan interval in index order with the pin omitted. A missing row leaves the previous window, node identities, accessibility metadata and committed pull count intact. The model may already have seen fetch calls. Correct the model and retry.
+
+### Task scope lifetime
+
+Create scope IDs on the scheduler that will use them. `cancel_scope` cancels pending work but keeps the scope reusable, its throttle history and any completed notifications. `dispose_scope` closes the scope once, cancels pending tasks, drops undrained notifications and forgets the scope's throttle entries. Later ordinary and debounced requests return an invalid task ID, and throttled requests return `null`. Remounting a component disposes its old scope. Already drained notifications belong to the caller.
 
 ## Documentation & Samples
 

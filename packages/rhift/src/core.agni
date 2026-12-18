@@ -1592,6 +1592,27 @@ pub fn DeviceCore.rollback_graph_heap(self: &DeviceCore<B>, heap_key: ResourceKe
     discard self.collect_retired(QueueId.from_repr(0));
 }
 
+// TransferBatch owns the newly created staging buffer from this core
+// until submit. No user token or heap allocation may enter this path.
+pub(pkg) fn DeviceCore.retire_staging(self: &DeviceCore<B>, buf: Buffer, after: Submission) {
+    let Buffer { res_key, has_heap, .. } = move buf;
+    assert(!has_heap && res_key.device_id.repr() == self.dev_id.repr());
+    var g = self.retire_q.lock();
+    g.get_mut().retire_staging(res_key, after);
+}
+
+// For DepthTarget.resize only. On success the caller must consume both
+// old tokens immediately, without another retirement or any fallible work.
+pub(pkg) fn DeviceCore.retire_depth_for_resize(
+    self: &DeviceCore<B>, tex: &Texture, view: &TextureView, after: Submission,
+) fails GpuError {
+    if (tex.has_heap || !view.belongs_to(tex) || tex.res_key.device_id.repr() != self.dev_id.repr()) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    var g = self.retire_q.lock();
+    return g.get_mut().retire_depth_pair(tex.res_key, view.res_key, after);
+}
+
 pub fn DeviceCore.retire_buffer(self: &DeviceCore<B>, buf: Buffer, after: Submission) fails GpuError {
     let Buffer { res_key, has_heap, heap_slot, heap_gen, heap_alloc, .. } = move buf;
     if (res_key.device_id.repr() != self.dev_id.repr()) {
@@ -2246,6 +2267,13 @@ pub fn DeviceCore.retire_pipeline_cache(
     return self.enqueue_retire(ResourceKind.pipeline_cache, res_key.slot, res_key.generation, after.queue, after.serial);
 }
 
+// A submit can fail after executing the commands but before signaling its
+// fence. Previously completed serials no longer prove that resources are idle.
+pub(pkg) fn DeviceCore.hold_until_close(self: &DeviceCore<B>) {
+    var g = self.retire_q.lock();
+    g.get_mut().hold_until_close();
+}
+
 // Reaps completed in-flight command lists and destroys all retired, unpinned resources whose
 // GPU serial on `queue` has completed (cascade-unpinning parent textures/layouts/heaps/resources).
 pub fn DeviceCore.collect_retired(self: &DeviceCore<B>, queue: QueueId): usize fails GpuError {
@@ -2345,17 +2373,21 @@ pub unsafe fn cmd_handle_for_graph<B: Backend>(cl: &CommandList<B>): GraphCmdHan
     return GraphCmdHandle<B> { raw: cl.raw, dev_id: cl.dev_id };
 }
 
-pub fn CommandList.abandon(self: CommandList<B>) {
-    let CommandList { raw, label_depth, .. } = move self;
+// On a failed recording scope the list has no consumer. Successful submission
+// and batching destructure the list, transferring the raw handle to the backend.
+drop fn CommandList(self: &mut CommandList<B>) {
     unsafe {
         var i: u32 = 0;
-        while (i < label_depth) {
-            B.cmd_pop_label(raw);
+        while (i < self.label_depth) {
+            B.cmd_pop_label(self.raw);
             i = i +% 1;
         }
-        B.cmd_abandon(raw);
+        B.cmd_abandon(self.raw);
     }
 }
+
+// Explicit cancellation on a successful exit invokes the same rollback.
+pub fn CommandList.abandon(self: CommandList<B>) {}
 
 pub fn CommandList.push_label(self: &mut CommandList<B>, name: StringView) {
     if (self.label_depth >= 64) {

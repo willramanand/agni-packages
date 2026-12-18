@@ -1,6 +1,7 @@
 module framework::store;
 
 import a11y::tree::A11Y_FOCUSABLE;
+import a11y::tree::A11yCheckpoint;
 import a11y::tree::A11yRegistry;
 import a11y::tree::A11ySpec;
 import a11y::tree::ROLE_BUTTON;
@@ -183,6 +184,8 @@ import bundle::format::SITE_PLUGIN;
 import bundle::format::SITE_SLOT;
 import bundle::format::SITE_TEXT;
 import bundle::format::SLOT_DERIVED;
+import bundle::format::SLOT_PROP;
+import bundle::format::is_finite_f64;
 import bundle::format::SLOT_STATE;
 import bundle::format::SiteRec;
 import bundle::format::SlotRec;
@@ -216,6 +219,8 @@ import bundle::writer::CodeBuilder;
 import framework::vm::EvalBudget;
 import framework::vm::HandlerEffect;
 import framework::vm::RecordRow;
+import framework::error::StoreError;
+import framework::vm::ListUndo;
 import framework::vm::UiList;
 import framework::vm::UiListPatch;
 import framework::vm::UiRecord;
@@ -225,7 +230,10 @@ import framework::vm::exec_handler;
 import framework::vm::exec_handler_with_rows;
 import render::motion::PendingTransition;
 import std::collection::ArrayList;
+import std::ops;
 import std::collection::Map;
+import std::atomic::Atomic;
+import std::math;
 import std::memory;
 import std::string::ascii;
 import std::string::String;
@@ -265,18 +273,6 @@ import tree::node_store::UNIT_PCT;
 import tree::node_store::UNIT_PX;
 import tree::node_store::UNIT_REM;
 import tree::node_store::pack_unit;
-
-pub enum StoreError impl Copy {
-    invalid_slot,
-    type_mismatch,
-    duplicate_key,
-    model_inconsistent,
-    txn_poisoned,
-    vm_failed,
-    tree_error,
-    reload_rejected,
-    missing_plugin,
-}
 
 /// Keyed collection of reactive list items preserving NodeId + focus across moves/updates.
 pub struct KeyedList {
@@ -407,6 +403,10 @@ pub struct VirtualWindow {
     pub pinned_focus_index: u64?;
     pub pulled_rows_total: u64;
     pub mounted: ArrayList<MountedVirtualRow>;
+    staged: ArrayList<MountedVirtualRow>;
+    retired: ArrayList<NodeId>;
+    kept: Map<u64, NodeId>;
+    seen_nodes: Map<u64, bool>;
 }
 
 pub fn VirtualWindow.new(viewport_count: u64, overscan: u64): VirtualWindow {
@@ -418,6 +418,10 @@ pub fn VirtualWindow.new(viewport_count: u64, overscan: u64): VirtualWindow {
         pinned_focus_index: null,
         pulled_rows_total: 0,
         mounted: ArrayList<MountedVirtualRow>.new(),
+        staged: ArrayList<MountedVirtualRow>.new(),
+        retired: ArrayList<NodeId>.new(),
+        kept: Map<u64, NodeId>.new(),
+        seen_nodes: Map<u64, bool>.new(),
     };
 }
 
@@ -431,16 +435,18 @@ pub fn VirtualWindow.notify_delta(self: &mut VirtualWindow, delta: i64, new_coun
     return ok();
 }
 
-fn contains_u64(arr: &ArrayList<u64>, v: u64): bool {
-    for (var i: usize = 0; i < arr.len(); i += 1) {
-        if ((*arr)[i] == v) {
-            return true;
-        }
+fn VirtualWindow.fetch<M: VirtualModel>(self: &mut VirtualWindow, model: &mut M, index: u64) fails StoreError {
+    if let row = model.fetch_row(index) {
+        var node = NodeId.invalid();
+        if let kept = self.kept.get(&index) { node = *kept; }
+        self.staged.push(MountedVirtualRow { index: index, node: node, row: move row });
+        return ok();
     }
-    return false;
+    return err(.model_inconsistent);
 }
 
-/// Pulls ONLY `[viewport_first - overscan .. viewport_first + viewport_count + overscan)` plus `pinned_focus_index`.
+/// Refresh a clamped interval, keeping the focused row first and pulling it only
+/// once. A failed refresh preserves the last committed nodes, count and pull total.
 pub fn VirtualWindow.sync<M: VirtualModel>(
     self: &mut VirtualWindow,
     model: &mut M,
@@ -450,113 +456,78 @@ pub fn VirtualWindow.sync<M: VirtualModel>(
     a11y: &mut A11yRegistry,
 ) fails StoreError {
     let total = model.row_count();
-    self.known_count = total;
+    if (total > 0x7fff_ffff) { return err(.model_inconsistent); }
+    if (!store.is_alive(parent)) { return err(.tree_error); }
+    let first = self.viewport_first.saturating_sub(self.overscan);
+    let upper = self.viewport_first.saturating_add(self.viewport_count).saturating_add(self.overscan);
+    let end = if (upper > total) { total } else { upper };
+    let pin = self.pinned_focus_index ?? total;
+    var required = end.saturating_sub(first);
+    if (pin < total && (pin < first || pin >= end)) { required += 1; }
+    if (required >= (store.limit() as u64)) { return err(.tree_error); }
 
-    var want_indices = ArrayList<u64>.new();
-    if let p = self.pinned_focus_index {
-        if (p < total) {
-            want_indices.push(p);
+    self.staged.clear();
+    self.retired.clear();
+    self.kept.clear();
+    self.seen_nodes.clear();
+    for (i in 0..self.mounted.len()) {
+        let prev = &self.mounted[i];
+        if (!store.is_alive(prev.node) || store.link_at(prev.node.index()).parent != parent.index()) {
+            return err(.tree_error);
+        }
+        if (self.seen_nodes.insert(prev.node.repr(), true) != null) { return err(.tree_error); }
+        let idx = prev.index;
+        if ((idx >= first && idx < end) || (idx == pin && pin < total)) {
+            if (self.kept.insert(idx, prev.node) != null) { return err(.model_inconsistent); }
+        } else {
+            self.retired.push(prev.node);
         }
     }
+    if (pin < total) { try self.fetch(model, pin); }
+    for (idx in first..end) {
+        if (idx != pin) { try self.fetch(model, idx); }
+    }
 
-    if (total > 0) {
-        var win_start: u64 = 0;
-        if (self.viewport_first > self.overscan) {
-            win_start = self.viewport_first - self.overscan;
-        }
-        var win_end = self.viewport_first + self.viewport_count + self.overscan;
-        if (win_end > total) {
-            win_end = total;
-        }
-        for (var ri = win_start; ri < win_end; ri += 1) {
-            if (!contains_u64(&want_indices, ri)) {
-                want_indices.push(ri);
+    let incoming = self.staged.len() - self.kept.len();
+    match store.retire_children_for_replacement(parent, &mut self.retired, incoming) {
+        err(_) => { return err(.tree_error); },
+        ok() => {},
+    }
+    for (i in 0..self.retired.len()) { a11y.remove_node(self.retired[i]); }
+    // The parent and all retained children are live and disjoint. Capacity
+    // and parallel arrays were reserved for exactly the missing children.
+    for (i in 0..self.staged.len()) {
+        let next = &mut self.staged[i];
+        if (!next.node.is_valid()) {
+            match store.create_with_key(NodeKey { instance_id: 2, site: 200, row_key_hash: next.index }) {
+                ok(id) => { next.node = id; },
+                err(_) => { return err(.tree_error); },
             }
         }
-    }
-
-    // Recycle / retain existing mounted nodes whose index stays in `want_indices`
-    var kept_map = Map<u64, NodeId>.new();
-    for (var i: usize = 0; i < self.mounted.len(); i += 1) {
-        let idx = self.mounted[i].index;
-        if (contains_u64(&want_indices, idx)) {
-            kept_map.insert(idx, self.mounted[i].node);
-        } else {
-            a11y.remove_node(self.mounted[i].node);
-            discard store.destroy_subtree(self.mounted[i].node);
-        }
-    }
-
-    var next_mounted = ArrayList<MountedVirtualRow>.new();
-    for (var i: usize = 0; i < want_indices.len(); i += 1) {
-        let r_idx = want_indices[i];
-        var row = RecordRow.new(0, "");
-        if let r = model.fetch_row(r_idx) {
-            row = move r;
-        } else {
-            return err(.model_inconsistent);
-        }
-        self.pulled_rows_total += 1;
-
-        var nid = NodeId.invalid();
-        if let existing = kept_map.get(&r_idx) {
-            nid = *existing;
-        } else {
-            let cres = store.create_with_key(
-                NodeKey { instance_id: 2, site: 200, row_key_hash: r_idx }
-            );
-            if (
-                match &cres {
-                    ok(_) => false,
-                    err(_) => true,
-                }
-            ) {
-                return err(.tree_error);
-            }
-            nid = match cres {
-                ok(id) => id,
-                err(_) => NodeId.invalid(),
-            };
-        }
-
-        // Configure row geometry + a11y (pos_in_set / size_of_set)
+        let nid = next.node;
         let st = store.style_mut_at(nid.index());
         st.height = row_height;
         st.dim_units = pack_unit(st.dim_units, 1, UNIT_PX);
         discard store.set_flags(nid, FLAG_VISIBLE | FLAG_FOCUSABLE);
-
         var sp = A11ySpec.new(ROLE_LIST_ITEM);
         sp.states = A11Y_FOCUSABLE;
-        if (!row.fields.is_empty()) {
-            sp.name = String.from(row.fields[0].as_str_view());
+        if (!next.row.fields.is_empty()) {
+            sp.name = String.from(next.row.fields[0].as_str_view());
         } else {
-            sp.name = String.from(row.key_str.view());
+            sp.name = String.from(next.row.key_str.view());
         }
-        sp.pos_in_set = (r_idx + 1) as u32;
-        sp.size_of_set = total as u32;
+        sp.pos_in_set = (next.index + 1) as u32; // bounded by the model size
+        sp.size_of_set = total as u32; // checked against the model cap
         a11y.set_spec(nid, move sp);
-
-        next_mounted.push(MountedVirtualRow { index: r_idx, node: nid, row: move row });
-    }
-
-    var after = NodeId.invalid();
-    var k = next_mounted.len();
-    while (k > 0) {
-        k -= 1;
-        let cur = next_mounted[k].node;
-        let ires = store.insert_before(parent, cur, after);
-        if (
-            match ires {
-                ok() => false,
-                err(_) => true,
-            }
-        ) {
-            return err(.tree_error);
+        match store.append_child(parent, nid) {
+            err(_) => { return err(.tree_error); },
+            ok() => {},
         }
-        after = cur;
     }
-
-    self.mounted = move next_mounted;
+    self.known_count = total;
+    self.pulled_rows_total += self.staged.len() as u64;
+    memory::swap(&mut self.mounted, &mut self.staged);
+    self.staged.clear();
     return ok();
 }
 
@@ -565,52 +536,94 @@ struct PendingWrite {
     value: Value;
 }
 
-/// Linear reactive transaction token (compile-time error if dropped without commit/abort!).
+static NEXT_INSTANCE: Atomic<u64> = Atomic.new(1);
+
+/// The first rejected write. Indices are zero-based even for repeated writes.
+pub struct WriteFailure impl Copy {
+    pub index: usize;
+    pub slot: u16;
+    pub cause: StoreError;
+}
+
+/// A linear reactive transaction belongs to one mounted instance and layout generation.
 pub linear struct BatchTxn {
-    comp_idx: usize;
+    origin: u64;
+    generation: u64;
     writes: ArrayList<PendingWrite>;
-    pub poisoned: bool;
+    failure: WriteFailure?;
 }
 
 pub fn BatchTxn.consume(self: BatchTxn) {}
 
+pub fn BatchTxn.first_error(self: &BatchTxn): WriteFailure? {
+    return self.failure;
+}
+
 fn BatchTxn.into_writes(self: BatchTxn): ArrayList<PendingWrite> {
-    let BatchTxn { comp_idx, writes, poisoned } = move self;
-    comp_idx;
-    poisoned;
+    let BatchTxn { origin: _, generation: _, writes, failure: _ } = move self;
     return writes;
 }
 
-pub fn BatchTxn.set_value(self: &mut BatchTxn, bundle: &Bundle, slot: u16, val: Value) {
-    if (self.poisoned) {
-        return;
+fn BatchTxn.validate_origin(self: &BatchTxn, inst: &ComponentInstance) fails StoreError {
+    if (self.origin != inst.origin) { return err(.foreign_txn); }
+    if (inst.generation == 0 || self.generation != inst.generation || inst.comp_idx >= inst.bundle.comps.len()) {
+        return err(.stale_txn);
     }
-    let comp = &bundle.comps[self.comp_idx];
-    if ((slot as u32) >= comp.slot_count) {
-        self.poisoned = true;
-        return;
+    return ok();
+}
+
+/// The ABI also permits writes to root props. Ordinary state transactions do not.
+pub(pkg) fn ComponentInstance.check_slot(self: &Self, slot: u16, val: &Value, allow_prop: bool) fails StoreError {
+    if (self.comp_idx >= self.bundle.comps.len()) { return err(.stale_txn); }
+    let comp = &self.bundle.comps[self.comp_idx];
+    if ((slot as u32) >= comp.slot_count || (slot as usize) >= self.slot_values.len()) {
+        return err(.invalid_slot);
     }
-    let srec = &bundle.slots[(comp.slot_first + (slot as u32)) as usize];
-    if (srec.kind != SLOT_STATE) {
-        self.poisoned = true;
-        return;
+    let srec = &self.bundle.slots[(comp.slot_first + (slot as u32)) as usize];
+    if (srec.kind != SLOT_STATE && !(allow_prop && srec.kind == SLOT_PROP)) {
+        return err(.read_only);
     }
     let tb = type_base(srec.type_word);
-    let ok_type = match &val {
+    let ok_type = match val {
         .none_val => type_is_opt(srec.type_word),
         .bool_val { v: _ } => tb == TYPE_BOOL,
         .i64_val { v: _ } => tb == TYPE_I64,
-        .f64_val { v: _ } => tb == TYPE_F64,
+        .f64_val { v } => tb == TYPE_F64 && is_finite_f64(*v),
         .str_val { v: _ } => tb == TYPE_STRING,
         .handle_val { v: _ } => tb == TYPE_HANDLE || tb == TYPE_LIST || tb == TYPE_MODEL,
         .record_val { v: _ } => tb == TYPE_RECORD,
         .list_val { v: _ } => tb == TYPE_LIST || tb == TYPE_MODEL,
     };
-    if (!ok_type) {
-        self.poisoned = true;
-        return;
+    if (!ok_type) { return err(.type_mismatch); }
+    return ok();
+}
+
+pub fn BatchTxn.set_value(self: &mut BatchTxn, inst: &ComponentInstance, slot: u16, val: Value) {
+    self.push_checked(inst, slot, move val, false);
+}
+
+/// Writes a root state or prop as the mounting parent.
+pub(pkg) fn BatchTxn.set_root_value(self: &mut BatchTxn, inst: &ComponentInstance, slot: u16, val: Value) {
+    self.push_checked(inst, slot, move val, true);
+}
+
+fn BatchTxn.push_checked(self: &mut BatchTxn, inst: &ComponentInstance, slot: u16, val: Value, allow_prop: bool) {
+    if (self.failure != null) { return; }
+    match self.validate_origin(inst) {
+        err(e) => {
+            self.failure = WriteFailure { index: self.writes.len(), slot: slot, cause: e };
+            return;
+        },
+        ok() => {},
     }
-    self.writes.push(PendingWrite { slot: slot, value: move val });
+    match inst.check_slot(slot, &val, allow_prop) {
+        err(e) => {
+            self.failure = WriteFailure { index: self.writes.len(), slot: slot, cause: e };
+        },
+        ok() => {
+            self.writes.push(PendingWrite { slot: slot, value: move val });
+        },
+    }
 }
 
 fn slot_default_value(bundle: &Bundle, srec: &SlotRec): Value {
@@ -1889,6 +1902,8 @@ fn apply_style_op(
 
 pub fn ComponentInstance.empty(): ComponentInstance {
     return {
+        origin: NEXT_INSTANCE.fetch_add_wrapping(1),
+        generation: 0,
         bundle: empty_bundle(),
         comp_idx: 0,
         root_node: NodeId.invalid(),
@@ -1917,7 +1932,7 @@ pub fn ComponentInstance.empty(): ComponentInstance {
     };
 }
 
-pub struct EachRowInstance {
+pub struct EachRowInstance impl ops::Clone {
     pub owner: i32;
     pub each_local_site: u32;
     pub parent_row_id: u32;
@@ -1935,7 +1950,7 @@ pub struct EachRowInstance {
 }
 
 /// Mounted child component instance owned by a parent `ComponentInstance`.
-pub struct ChildInstance {
+pub struct ChildInstance impl ops::Clone {
     pub parent_child_idx: i32;
     pub parent_local_site: u32;
     pub comp_idx: usize;
@@ -1971,6 +1986,8 @@ pub struct TwoWayBind impl Copy {
 
 /// Reactive runtime component instance binding a validated `Bundle` into `NodeStore` + `A11yRegistry`.
 pub struct ComponentInstance {
+    origin: u64;
+    generation: u64;
     pub bundle: Bundle;
     pub comp_idx: usize;
     pub root_node: NodeId;
@@ -1996,6 +2013,115 @@ pub struct ComponentInstance {
     pub transitions_armed: bool;
     pub each_rows: ArrayList<EachRowInstance>;
     pub next_each_row_id: u32;
+}
+
+fn copy_items<T: Copy>(items: &ArrayList<T>): ArrayList<T> {
+    var out = ArrayList<T>.with_capacity(items.len());
+    out.extend_from_slice(items.as_slice());
+    return out;
+}
+
+fn copy_node_keys(keys: &Map<u64, NodeId>): Map<u64, NodeId> {
+    var out = Map<u64, NodeId>.new();
+    var entries = keys.iter();
+    while let pair = entries.next() {
+        out.insert(pair.key, pair.value);
+    }
+    return out;
+}
+
+pub fn EachRowInstance.clone(self: &EachRowInstance): EachRowInstance {
+    return {
+        owner: self.owner,
+        each_local_site: self.each_local_site,
+        parent_row_id: self.parent_row_id,
+        row_id: self.row_id,
+        depth: self.depth,
+        key_val: self.key_val.clone(),
+        key_hash: self.key_hash,
+        row_data: self.row_data.clone(),
+        body_start: self.body_start,
+        body_end: self.body_end,
+        site_nodes: copy_items(&self.site_nodes),
+        site_texts: self.site_texts.clone(),
+        site_states: self.site_states.clone(),
+        if_shown: self.if_shown.clone(),
+    };
+}
+
+pub fn ChildInstance.clone(self: &ChildInstance): ChildInstance {
+    return {
+        parent_child_idx: self.parent_child_idx,
+        parent_local_site: self.parent_local_site,
+        comp_idx: self.comp_idx,
+        root_node: self.root_node,
+        slot_values: self.slot_values.clone(),
+        list_lens: self.list_lens.clone(),
+        site_nodes: copy_items(&self.site_nodes),
+        site_texts: self.site_texts.clone(),
+        site_states: self.site_states.clone(),
+        derived_eval_counts: self.derived_eval_counts.clone(),
+        bind_eval_counts: self.bind_eval_counts.clone(),
+        last_bind_values: self.last_bind_values.clone(),
+        slot_name_ids: self.slot_name_ids.clone(),
+        slot_local_sites: self.slot_local_sites.clone(),
+        slot_node_ids: copy_items(&self.slot_node_ids),
+        slot_filled: self.slot_filled.clone(),
+    };
+}
+
+/// Used only when structural propagation can fail after writing to the tree, or
+/// when an ABI batch still has another instance to publish. The bundle stays in place.
+pub(pkg) struct CommitCheckpoint {
+    state: ComponentInstance;
+    nodes: NodeStore;
+    accessibility: A11yCheckpoint;
+}
+
+pub(pkg) fn ComponentInstance.checkpoint(self: &ComponentInstance, store: &NodeStore, a11y: &A11yRegistry): CommitCheckpoint {
+    let state = ComponentInstance {
+        origin: self.origin,
+        generation: self.generation,
+        bundle: empty_bundle(),
+        comp_idx: self.comp_idx,
+        root_node: self.root_node,
+        slot_values: self.slot_values.clone(),
+        list_lens: self.list_lens.clone(),
+        site_nodes: copy_items(&self.site_nodes),
+        site_texts: self.site_texts.clone(),
+        site_states: self.site_states.clone(),
+        site_key_to_node: copy_node_keys(&self.site_key_to_node),
+        derived_eval_counts: self.derived_eval_counts.clone(),
+        bind_eval_counts: self.bind_eval_counts.clone(),
+        last_bind_values: self.last_bind_values.clone(),
+        children: self.children.clone(),
+        plugin_bindings: copy_items(&self.plugin_bindings),
+        theme_idx: self.theme_idx,
+        mode_bits: self.mode_bits,
+        edit_ctrl: self.edit_ctrl.checkpoint(),
+        edit_site: self.edit_site,
+        two_way_slot: self.two_way_slot,
+        has_two_way: self.has_two_way,
+        two_way_binds: copy_items(&self.two_way_binds),
+        pending_transitions: copy_items(&self.pending_transitions),
+        transitions_armed: self.transitions_armed,
+        each_rows: self.each_rows.clone(),
+        next_each_row_id: self.next_each_row_id,
+    };
+    return { state: move state, nodes: store.checkpoint(), accessibility: a11y.checkpoint() };
+}
+
+pub(pkg) fn ComponentInstance.restore(
+    self: &mut ComponentInstance,
+    var saved: CommitCheckpoint,
+    store: &mut NodeStore,
+    a11y: &mut A11yRegistry
+) {
+    assert(self.origin == saved.state.origin && self.generation == saved.state.generation);
+    memory::swap(&mut self.bundle, &mut saved.state.bundle);
+    *self = move saved.state;
+    *store = move saved.nodes;
+    a11y.restore(move saved.accessibility);
 }
 
 fn ComponentInstance.owner_comp_idx(self: &ComponentInstance, owner: i32): usize {
@@ -2339,7 +2465,7 @@ fn ComponentInstance.instantiate_and_mount_child(
     attach_nid: NodeId,
     store: &mut NodeStore,
     a11y: &mut A11yRegistry,
-): usize {
+) fails StoreError {
     let child_comp = self.bundle.comps[child_comp_idx];
     var slot_values = ArrayList<Value>.new();
     var list_lens = ArrayList<u64>.new();
@@ -2389,7 +2515,7 @@ fn ComponentInstance.instantiate_and_mount_child(
     );
 
     // 1. Mount child's own non-branch, non-slot-fallback sites under `attach_nid`.
-    self.mount_site_range(
+    try self.mount_site_range(
         child_owner,
         0,
         child_comp.site_count,
@@ -2436,7 +2562,7 @@ fn ComponentInstance.instantiate_and_mount_child(
             }
             if (slot_nid.is_valid()) {
                 self.set_owner_site_node(parent_owner, k, slot_nid);
-                self.mount_site_range(
+                try self.mount_site_range(
                     parent_owner,
                     k + 1,
                     ksr.end,
@@ -2457,7 +2583,7 @@ fn ComponentInstance.instantiate_and_mount_child(
                 def_nid = self.children[child_idx].slot_node_ids[dp];
             }
             if (def_nid.is_valid()) {
-                self.mount_site_range(
+                try self.mount_site_range(
                     parent_owner,
                     k,
                     ksr.end,
@@ -2480,7 +2606,7 @@ fn ComponentInstance.instantiate_and_mount_child(
         let slot_local_s = self.children[child_idx].slot_local_sites[sp];
         let slot_end = self.bundle.sites[(child_comp.site_first + slot_local_s) as usize].end;
         let slot_nid = self.children[child_idx].slot_node_ids[sp];
-        self.mount_site_range(
+        try self.mount_site_range(
             child_owner,
             slot_local_s + 1,
             slot_end,
@@ -2496,8 +2622,7 @@ fn ComponentInstance.instantiate_and_mount_child(
     for (var si: u32 = 0; si < child_comp.slot_count; si += 1) {
         child_dirty.push(true);
     }
-    discard self.propagate_owner_dirty(child_owner, &mut child_dirty, store, a11y, 0);
-    return child_idx;
+    return self.propagate_owner_dirty(child_owner, &mut child_dirty, store, a11y, 0);
 }
 
 fn ComponentInstance.mount_site_range(
@@ -2509,7 +2634,7 @@ fn ComponentInstance.mount_site_range(
     root_parent_site: u32,
     store: &mut NodeStore,
     a11y: &mut A11yRegistry,
-) {
+) fails StoreError {
     let comp_i = self.owner_comp_idx(owner);
     let comp = self.bundle.comps[comp_i];
     var skip_until: u32 = 0;
@@ -2564,7 +2689,7 @@ fn ComponentInstance.mount_site_range(
             } else if (override_root.is_valid()) {
                 attach_nid = override_root;
             }
-            self.instantiate_and_mount_child(
+            try self.instantiate_and_mount_child(
                 owner,
                 local_s,
                 sr.ref_idx,
@@ -2588,6 +2713,7 @@ fn ComponentInstance.mount_site_range(
             a11y
         );
     }
+    return ok();
 }
 
 pub fn ComponentInstance.find_child_at_site(
@@ -2672,6 +2798,8 @@ pub fn ComponentInstance.mount(
     edit_ctrl.bind_policy = policy;
 
     var inst = ComponentInstance {
+        origin: NEXT_INSTANCE.fetch_add_wrapping(1),
+        generation: 1,
         bundle: move bundle,
         comp_idx: comp_idx,
         root_node: NodeId.invalid(),
@@ -2699,18 +2827,25 @@ pub fn ComponentInstance.mount(
         next_each_row_id: 1,
     };
 
-    let site_count = inst.bundle.comps[comp_idx].site_count;
-    let slot_count = inst.bundle.comps[comp_idx].slot_count;
-    inst.mount_site_range(-1, 0, site_count, NodeId.invalid(), NONE_U32, store, a11y);
-
-    // Evaluate all slots + bindings on initial mount
-    var all_dirty = ArrayList<bool>.new();
-    for (var si: u32 = 0; si < slot_count; si += 1) {
-        all_dirty.push(true);
+    match inst.mount_and_evaluate(store, a11y) {
+        ok() => {},
+        err(cause) => {
+            inst.unmount(store, a11y);
+            return err(cause);
+        },
     }
-    try inst.propagate_dirty(&mut all_dirty, store, a11y, 0);
     inst.transitions_armed = true;
     return ok(inst);
+}
+
+fn ComponentInstance.mount_and_evaluate(self: &mut ComponentInstance, store: &mut NodeStore, a11y: &mut A11yRegistry) fails StoreError {
+    let site_count = self.bundle.comps[self.comp_idx].site_count;
+    try self.mount_site_range(-1, 0, site_count, NodeId.invalid(), NONE_U32, store, a11y);
+    var all_dirty = ArrayList<bool>.with_capacity(self.slot_values.len());
+    for (_ in 0..self.slot_values.len()) {
+        all_dirty.push(true);
+    }
+    return self.propagate_dirty(&mut all_dirty, store, a11y, 0);
 }
 
 fn ComponentInstance.apply_bindings_in_range(
@@ -2854,7 +2989,7 @@ fn ComponentInstance.apply_binding_value_for(
                     }
                     self.set_owner_site_state(owner, local_s, next_if_st);
                     if (anc_mounted && !self.branch_is_mounted(owner, b_start, b_end)) {
-                        self.mount_site_range(
+                        try self.mount_site_range(
                             owner,
                             b_start,
                             b_end,
@@ -3017,6 +3152,7 @@ fn ComponentInstance.apply_binding_value_for(
             let prop_slot = br.prop as usize;
             if (prop_slot < self.children[child_idx].slot_values.len()) {
                 if (!val.eq(&self.children[child_idx].slot_values[prop_slot])) {
+                    self.children[child_idx].list_lens[prop_slot] = list_length(&val);
                     self.children[child_idx].slot_values[prop_slot] = val.clone();
                     var child_dirty = ArrayList<bool>.new();
                     for (var si: usize = 0; si < self.children[child_idx].slot_values.len(); si += 1) {
@@ -3911,6 +4047,185 @@ pub fn ComponentInstance.find_each_row_context_for_node(
     return null;
 }
 
+fn list_length(value: &Value): u64 {
+    return match value {
+        .list_val { v } => v.items.len() as u64,
+        _ => 0 as u64,
+    };
+}
+
+struct UndoSlot {
+    slot: usize;
+    previous: Value;
+    length: u64;
+}
+
+struct PendingBinding {
+    index: usize;
+    value: Value;
+}
+
+// Slot values must be visible to dependent expressions. Move the displaced values
+// into the journal. Delay text, edits and other externally visible effects until
+// every expression has succeeded.
+struct Propagation {
+    undo: ArrayList<UndoSlot>;
+    derived: ArrayList<usize>;
+    bindings: ArrayList<PendingBinding>;
+    collections: ArrayList<u32>;
+    structural: bool;
+}
+
+fn Propagation.new(): Propagation {
+    return {
+        undo: ArrayList<UndoSlot>.new(),
+        derived: ArrayList<usize>.new(),
+        bindings: ArrayList<PendingBinding>.new(),
+        collections: ArrayList<u32>.new(),
+        structural: false,
+    };
+}
+
+fn Propagation.write(
+    self: &mut Propagation,
+    slots: &mut ArrayList<Value>,
+    lengths: &mut ArrayList<u64>,
+    dirty: &mut ArrayList<bool>,
+    slot: usize,
+    value: Value
+) {
+    if (value.eq(&(*slots)[slot])) { return; }
+    let length = list_length(&value);
+    let previous = memory::replace(&mut (*slots)[slot], move value);
+    self.undo.push(UndoSlot { slot: slot, previous: move previous, length: (*lengths)[slot] });
+    (*lengths)[slot] = length;
+    (*dirty)[slot] = true;
+}
+
+fn Propagation.undo_slots(self: &mut Propagation, slots: &mut ArrayList<Value>, lengths: &mut ArrayList<u64>) {
+    while let entry = self.undo.pop() {
+        (*lengths)[entry.slot] = entry.length;
+        (*slots)[entry.slot] = move entry.previous;
+    }
+}
+
+fn Propagation.evaluate(
+    self: &mut Propagation,
+    bundle: &Bundle,
+    comp_idx: usize,
+    slots: &mut ArrayList<Value>,
+    lengths: &mut ArrayList<u64>,
+    bind_counts: &ArrayList<u64>,
+    dirty: &mut ArrayList<bool>,
+) fails StoreError {
+    var budget = EvalBudget.default();
+    let empty_rows = ArrayList<RecordRow>.new();
+    let comp = bundle.comps[comp_idx];
+    let order = &bundle.comp_derived_order[comp_idx];
+    for (ti in 0..order.len()) {
+        let slot = (*order)[ti] as usize;
+        let code = bundle.slots[(comp.slot_first as usize) + slot].derived_code;
+        if (!reads_any_dirty_slot(bundle, code, &*dirty)) { continue; }
+        match eval_expr(bundle, code, &*slots, &*lengths, &empty_rows, &mut budget) {
+            ok(value) => {
+                self.derived.push(slot);
+                self.write(slots, lengths, dirty, slot, move value);
+            },
+            err(_) => { return err(.vm_failed); },
+        }
+    }
+
+    for (bi in 0..bundle.binds.len()) {
+        let br = bundle.binds[bi];
+        if (br.scope > 0 || br.target_kind == BIND_DERIVED) { continue; }
+        if (br.site < comp.site_first || br.site >= comp.site_first + comp.site_count) { continue; }
+        if ((*bind_counts)[bi] != 0 && !reads_any_dirty_slot(bundle, br.code, &*dirty)) { continue; }
+        match eval_expr(bundle, br.code, &*slots, &*lengths, &empty_rows, &mut budget) {
+            ok(value) => {
+                self.bindings.push(PendingBinding { index: bi, value: move value });
+                if (br.target_kind == BIND_IF_COND || br.target_kind == BIND_CHILD_PROP) {
+                    self.structural = true;
+                }
+            },
+            err(_) => { return err(.vm_failed); },
+        }
+    }
+
+    // Nested collections are synchronized by their parents.
+    var skip_until: u32 = 0;
+    for (s in 0..comp.site_count) {
+        if (s < skip_until) { continue; }
+        let sr = bundle.sites[(comp.site_first + s) as usize];
+        if (sr.kind != SITE_EACH) { continue; }
+        skip_until = sr.end;
+        var changed = (sr.ref_idx as usize) < dirty.len() && (*dirty)[sr.ref_idx as usize];
+        for (var bi: usize = 0; !changed && bi < bundle.binds.len(); bi += 1) {
+            let br = bundle.binds[bi];
+            if (br.site >= comp.site_first + s && br.site < comp.site_first + sr.end) {
+                changed = reads_any_dirty_slot(bundle, br.code, &*dirty);
+            }
+        }
+        if (changed) {
+            self.collections.push(s);
+            self.structural = true;
+        }
+    }
+    return ok();
+}
+
+fn ComponentInstance.publish(
+    self: &mut ComponentInstance,
+    owner: i32,
+    pending: &mut Propagation,
+    store: &mut NodeStore,
+    a11y: &mut A11yRegistry,
+    now_ms: u64
+) fails StoreError {
+    for (var i: usize = 0; i < pending.derived.len(); i += 1) {
+        let slot = pending.derived[i];
+        if (owner < 0) {
+            self.derived_eval_counts[slot] += 1;
+        } else {
+            self.children[owner as usize].derived_eval_counts[slot] += 1; // sign checked by root branch
+        }
+    }
+    for (var i: usize = 0; i < pending.bindings.len(); i += 1) {
+        let bi = pending.bindings[i].index;
+        let next = memory::replace(&mut pending.bindings[i].value, Value.none_val);
+        var changed = false;
+        if (owner < 0) {
+            changed = self.bind_eval_counts[bi] == 0 || !next.eq(&self.last_bind_values[bi]);
+            self.bind_eval_counts[bi] += 1;
+        } else {
+            let ci = owner as usize;
+            changed = self.children[ci].bind_eval_counts[bi] == 0 || !next.eq(&self.children[ci].last_bind_values[bi]);
+            self.children[ci].bind_eval_counts[bi] += 1;
+        }
+        if (changed) {
+            try self.apply_binding_value_for(owner, bi, move next, store, a11y, now_ms);
+        }
+    }
+    let empty_rows = ArrayList<RecordRow>.new();
+    let first = self.bundle.comps[self.owner_comp_idx(owner)].site_first;
+    for (var i: usize = 0; i < pending.collections.len(); i += 1) {
+        let s = pending.collections[i];
+        var parent = self.bundle.sites[(first + s) as usize].parent;
+        var mounted = true;
+        while (parent != NONE_U32) {
+            let site = self.bundle.sites[(first + parent) as usize];
+            if (site.kind == SITE_IF && self.owner_site_state(owner, parent) == 0) {
+                mounted = false;
+                break;
+            }
+            parent = site.parent;
+        }
+        if (mounted) {
+            try self.sync_each_site(owner, s, NONE_U32, 1, &empty_rows, store, a11y, now_ms);
+        }
+    }
+    return ok();
+}
+
 fn ComponentInstance.propagate_owner_dirty(
     self: &mut ComponentInstance,
     owner: i32,
@@ -3919,211 +4234,14 @@ fn ComponentInstance.propagate_owner_dirty(
     a11y: &mut A11yRegistry,
     now_ms: u64,
 ) fails StoreError {
-    var budget = EvalBudget.default();
-    var empty_rows = ArrayList<RecordRow>.new();
-    let comp_i = self.owner_comp_idx(owner);
-    let comp_slot_first = self.bundle.comps[comp_i].slot_first;
-    let comp_site_first = self.bundle.comps[comp_i].site_first;
-    let comp_site_end = comp_site_first + self.bundle.comps[comp_i].site_count;
-
-    // 1. Evaluate derived DAG in verified topological order (with equal-value cutoff!)
-    let topo_len = self.bundle.comp_derived_order[comp_i].len();
-    for (var ti: usize = 0; ti < topo_len; ti += 1) {
-        let dslot = self.bundle.comp_derived_order[comp_i][ti];
-        let code_idx = self.bundle.slots[(comp_slot_first + (dslot as u32)) as usize].derived_code;
-        if (!reads_any_dirty_slot(&self.bundle, code_idx, &*dirty_slots)) {
-            continue;
-        }
-        var eval_ok = false;
-        var next_val: Value = .none_val;
-        if (owner < 0) {
-            match eval_expr(
-                &self.bundle,
-                code_idx,
-                &self.slot_values,
-                &self.list_lens,
-                &empty_rows,
-                &mut budget
-            ) {
-                ok(v) => {
-                    next_val = move v;
-                    eval_ok = true;
-                },
-                err(_) => {},
-            };
-        } else {
-            let ci = owner as usize;
-            match eval_expr(
-                &self.bundle,
-                code_idx,
-                &self.children[ci].slot_values,
-                &self.children[ci].list_lens,
-                &empty_rows,
-                &mut budget
-            ) {
-                ok(v) => {
-                    next_val = move v;
-                    eval_ok = true;
-                },
-                err(_) => {},
-            };
-        }
-        if (!eval_ok) {
-            return err(.vm_failed);
-        }
-        if (owner < 0) {
-            self.derived_eval_counts[dslot as usize] += 1;
-            if (!next_val.eq(&self.slot_values[dslot as usize])) {
-                self.slot_values[dslot as usize] = move next_val;
-                (*dirty_slots)[dslot as usize] = true;
-            }
-        } else {
-            let ci = owner as usize;
-            self.children[ci].derived_eval_counts[dslot as usize] += 1;
-            if (!next_val.eq(&self.children[ci].slot_values[dslot as usize])) {
-                self.children[ci].slot_values[dslot as usize] = move next_val;
-                (*dirty_slots)[dslot as usize] = true;
-            }
-        }
+    var pending = Propagation.new();
+    if (owner < 0) {
+        try pending.evaluate(&self.bundle, self.comp_idx, &mut self.slot_values, &mut self.list_lens, &self.bind_eval_counts, dirty_slots);
+    } else {
+        let child = &mut self.children[owner as usize]; // sign checked by root branch
+        try pending.evaluate(&self.bundle, child.comp_idx, &mut child.slot_values, &mut child.list_lens, &child.bind_eval_counts, dirty_slots);
     }
-
-    // 2. Evaluate ONLY template bindings belonging to `comp_i` that read a dirty slot (or initial pass).
-    let n_binds = self.bundle.binds.len();
-    for (var bi: usize = 0; bi < n_binds; bi += 1) {
-        let br = self.bundle.binds[bi];
-        if (br.scope > 0 || br.target_kind == BIND_DERIVED) {
-            continue;
-        }
-        if (br.site < comp_site_first || br.site >= comp_site_end) {
-            continue;
-        }
-        var first_eval = false;
-        if (owner < 0) {
-            first_eval = self.bind_eval_counts[bi] == 0;
-        } else {
-            first_eval = self.children[owner as usize].bind_eval_counts[bi] == 0;
-        }
-        if (!first_eval && !reads_any_dirty_slot(&self.bundle, br.code, &*dirty_slots)) {
-            continue;
-        }
-        var next_val: Value = .none_val;
-        if (owner < 0) {
-            let eres = eval_expr(
-                &self.bundle,
-                br.code,
-                &self.slot_values,
-                &self.list_lens,
-                &empty_rows,
-                &mut budget
-            );
-            if (
-                match &eres {
-                    ok(_) => false,
-                    err(_) => true,
-                }
-            ) {
-                return err(.vm_failed);
-            }
-            next_val = match move eres {
-                ok(v) => move v,
-                err(_) => .none_val,
-            };
-            self.bind_eval_counts[bi] += 1;
-            if (first_eval || !next_val.eq(&self.last_bind_values[bi])) {
-                try self.apply_binding_value_for(
-                    owner,
-                    bi,
-                    move next_val,
-                    store,
-                    a11y,
-                    now_ms
-                );
-            }
-        } else {
-            let ci = owner as usize;
-            let eres = eval_expr(
-                &self.bundle,
-                br.code,
-                &self.children[ci].slot_values,
-                &self.children[ci].list_lens,
-                &empty_rows,
-                &mut budget
-            );
-            if (
-                match &eres {
-                    ok(_) => false,
-                    err(_) => true,
-                }
-            ) {
-                return err(.vm_failed);
-            }
-            next_val = match move eres {
-                ok(v) => move v,
-                err(_) => .none_val,
-            };
-            self.children[ci].bind_eval_counts[bi] += 1;
-            if (first_eval || !next_val.eq(&self.children[ci].last_bind_values[bi])) {
-                try self.apply_binding_value_for(
-                    owner,
-                    bi,
-                    move next_val,
-                    store,
-                    a11y,
-                    now_ms
-                );
-            }
-        }
-    }
-
-    // 3. Sync any top-level @foreach sites whose collection or body bindings depend on dirty slots.
-    var skip_each_until: u32 = 0;
-    let comp_site_cnt = self.bundle.comps[comp_i].site_count;
-    for (var s: u32 = 0; s < comp_site_cnt; s += 1) {
-        if (s < skip_each_until) {
-            continue;
-        }
-        let sr = self.bundle.sites[(comp_site_first + s) as usize];
-        if (sr.kind == SITE_EACH) {
-            var need_sync = (sr.ref_idx as usize) < dirty_slots.len() && (*dirty_slots)[sr.ref_idx as usize];
-            if (!need_sync) {
-                for (var bi: usize = 0; bi < n_binds; bi += 1) {
-                    let br = &self.bundle.binds[bi];
-                    if (br.site >= comp_site_first + s && br.site < comp_site_first + sr.end) {
-                        if (reads_any_dirty_slot(&self.bundle, br.code, &*dirty_slots)) {
-                            need_sync = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (need_sync) {
-                var anc_ok = true;
-                var ap = sr.parent;
-                while (ap != NONE_U32) {
-                    let aps = &self.bundle.sites[(comp_site_first + ap) as usize];
-                    if (aps.kind == SITE_IF && self.owner_site_state(owner, ap) == 0) {
-                        anc_ok = false;
-                        break;
-                    }
-                    ap = aps.parent;
-                }
-                if (anc_ok) {
-                    try self.sync_each_site(
-                        owner,
-                        s,
-                        NONE_U32,
-                        1,
-                        &empty_rows,
-                        store,
-                        a11y,
-                        now_ms
-                    );
-                }
-            }
-            skip_each_until = sr.end;
-        }
-    }
-    return ok();
+    return self.publish(owner, &mut pending, store, a11y, now_ms);
 }
 
 fn ComponentInstance.propagate_dirty(
@@ -4138,9 +4256,10 @@ fn ComponentInstance.propagate_dirty(
 
 pub fn ComponentInstance.begin_txn(self: &ComponentInstance): BatchTxn {
     return {
-        comp_idx: self.comp_idx,
+        origin: self.origin,
+        generation: self.generation,
         writes: ArrayList<PendingWrite>.new(),
-        poisoned: false,
+        failure: null,
     };
 }
 
@@ -4156,53 +4275,67 @@ pub fn ComponentInstance.commit_txn(
     a11y: &mut A11yRegistry,
     now_ms: u64,
 ) fails StoreError {
-    if (txn.poisoned) {
+    if let first = txn.first_error() {
         (move txn).consume();
-        return err(.txn_poisoned);
+        return err(first.cause);
     }
-    let writes = (move txn).into_writes();
-    if (writes.is_empty()) {
-        return ok();
+    match txn.validate_origin(&*self) {
+        err(e) => {
+            (move txn).consume();
+            return err(e);
+        },
+        ok() => {},
+    }
+    var writes = (move txn).into_writes();
+    if (writes.is_empty()) { return ok(); }
+
+    // Every submitted value has been checked, including overwritten values.
+    // Apply just the final write to each slot, relative to its committed value.
+    var dirty = ArrayList<bool>.with_capacity(self.slot_values.len());
+    for (var i: usize = 0; i < self.slot_values.len(); i += 1) { dirty.push(false); }
+    var pending = Propagation.new();
+    var seen = Map<u16, bool>.new();
+    while let write = writes.pop() {
+        if (seen.contains_key(&write.slot)) { continue; }
+        if (!writes.is_empty()) { seen.insert(write.slot, true); }
+        pending.write(&mut self.slot_values, &mut self.list_lens, &mut dirty, write.slot, move write.value);
+    }
+    if (pending.undo.is_empty()) { return ok(); }
+    return self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms);
+}
+
+fn ComponentInstance.finish_updates(
+    self: &mut ComponentInstance,
+    pending: &mut Propagation,
+    dirty: &mut ArrayList<bool>,
+    store: &mut NodeStore,
+    a11y: &mut A11yRegistry,
+    now_ms: u64,
+) fails StoreError {
+    match pending.evaluate(&self.bundle, self.comp_idx, &mut self.slot_values, &mut self.list_lens, &self.bind_eval_counts, dirty) {
+        err(e) => {
+            pending.undo_slots(&mut self.slot_values, &mut self.list_lens);
+            return err(e);
+        },
+        ok() => {},
     }
 
-    // Snapshot committed slot values so any VM error rolls back atomically!
-    var snap = ArrayList<Value>.new();
-    for (var i: usize = 0; i < self.slot_values.len(); i += 1) {
-        snap.push(self.slot_values[i].clone());
+    // Only structural bindings can fail after evaluation (child propagation,
+    // conditional mounting or keyed row reconciliation).
+    var saved: CommitCheckpoint? = null;
+    if (pending.structural) {
+        saved = self.checkpoint(&*store, &*a11y);
     }
-
-    var dirty = ArrayList<bool>.new();
-    for (var i: usize = 0; i < self.slot_values.len(); i += 1) {
-        dirty.push(false);
+    match self.publish(-1, pending, store, a11y, now_ms) {
+        err(e) => {
+            if let state = move saved {
+                self.restore(move state, store, a11y);
+            }
+            pending.undo_slots(&mut self.slot_values, &mut self.list_lens);
+            return err(e);
+        },
+        ok() => { return ok(); },
     }
-
-    for (var wi: usize = 0; wi < writes.len(); wi += 1) {
-        let sl = writes[wi].slot as usize;
-        if (!writes[wi].value.eq(&self.slot_values[sl])) {
-            self.slot_values[sl] = writes[wi].value.clone();
-            match &self.slot_values[sl] {
-                .list_val { v } => {
-                    if (sl < self.list_lens.len()) {
-                        self.list_lens[sl] = v.items.len() as u64;
-                    }
-                },
-                _ => {},
-            };
-            dirty[sl] = true;
-        }
-    }
-
-    let prop_res = self.propagate_dirty(&mut dirty, store, a11y, now_ms);
-    if (
-        match &prop_res {
-            ok() => false,
-            err(_) => true,
-        }
-    ) {
-        self.slot_values = move snap;
-        return prop_res;
-    }
-    return ok();
 }
 
 pub fn ComponentInstance.set_list_state(
@@ -4214,10 +4347,12 @@ pub fn ComponentInstance.set_list_state(
     now_ms: u64,
 ) fails StoreError {
     var txn = self.begin_txn();
-    txn.set_value(&self.bundle, slot, .list_val { v: move list });
+    txn.set_value(&*self, slot, .list_val { v: move list });
     return self.commit_txn(move txn, store, a11y, now_ms);
 }
 
+/// Apply a checked list edit without cloning untouched records. Ordinary slot
+/// and derived propagation uses the same rollback path as a full transaction.
 pub fn ComponentInstance.apply_list_patch(
     self: &mut ComponentInstance,
     slot: u16,
@@ -4225,36 +4360,59 @@ pub fn ComponentInstance.apply_list_patch(
     store: &mut NodeStore,
     a11y: &mut A11yRegistry,
     now_ms: u64,
-) fails StoreError {
+): bool fails StoreError {
+    if (self.generation == 0 || self.comp_idx >= self.bundle.comps.len()) { return err(.unmounted); }
     let comp = &self.bundle.comps[self.comp_idx];
-    if ((slot as u32) >= comp.slot_count) {
-        return err(.invalid_slot);
-    }
+    if ((slot as u32) >= comp.slot_count) { return err(.invalid_slot); }
     let srec = &self.bundle.slots[(comp.slot_first + (slot as u32)) as usize];
-    if (srec.kind != SLOT_STATE) {
-        return err(.invalid_slot);
-    }
+    if (srec.kind != SLOT_STATE) { return err(.read_only); }
     let tb = type_base(srec.type_word);
-    if (tb != TYPE_LIST && tb != TYPE_MODEL) {
-        return err(.type_mismatch);
+    if (tb != TYPE_LIST && tb != TYPE_MODEL) { return err(.type_mismatch); }
+
+    let index = slot as usize;
+    var previous: ListUndo? = null;
+    match &mut self.slot_values[index] {
+        .list_val { v } => {
+            previous = try v.edit(patch);
+            if (previous == null) { return ok(false); }
+        },
+        _ => {
+            // An unset slot has no materialized list to edit in place.
+            var initial = UiList.new();
+            if (!try initial.apply_patch(patch)) { return ok(false); }
+            try self.set_list_state(slot, move initial, store, a11y, now_ms);
+            return ok(true);
+        },
     }
-    var cur = UiList.new();
-    if let existing = self.slot_values[slot as usize].as_list() {
-        cur = existing.clone();
+    let prior_length = self.list_lens[index];
+    self.list_lens[index] = list_length(&self.slot_values[index]);
+    var pending = Propagation.new();
+    var dirty = ArrayList<bool>.with_capacity(self.slot_values.len());
+    for (i in 0..self.slot_values.len()) { dirty.push(i == index); }
+    match self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms) {
+        ok() => { return ok(true); },
+        err(cause) => {
+            if let undo = move previous {
+                match &mut self.slot_values[index] {
+                    .list_val { v } => { v.undo_edit(move undo); },
+                    _ => { assert(false, "the staged slot changed type during propagation"); },
+                }
+            }
+            self.list_lens[index] = prior_length;
+            return err(cause);
+        },
     }
-    if (!cur.apply_patch(patch)) {
-        return ok();
-    }
-    return self.set_list_state(slot, move cur, store, a11y, now_ms);
 }
 
-pub fn ComponentInstance.get_list_state(self: &ComponentInstance, slot: u16): UiList? {
-    if ((slot as usize) >= self.slot_values.len()) {
-        return null;
-    }
-    if let ul = self.slot_values[slot as usize].as_list() {
-        return ul.clone();
-    }
+/// Borrow the committed records until the next mutation of this instance.
+pub fn ComponentInstance.list_view(self: &ComponentInstance, slot: u16): (&UiList)? {
+    if (self.generation == 0 || (slot as usize) >= self.slot_values.len()) { return null; }
+    return self.slot_values[slot as usize].as_list();
+}
+
+/// Copy committed records for use after a mutation or reload.
+pub fn ComponentInstance.snapshot_list(self: &ComponentInstance, slot: u16): UiList? {
+    if let list = self.list_view(slot) { return list.clone(); }
     return null;
 }
 
@@ -5445,7 +5603,7 @@ pub fn ComponentInstance.dispatch_event_with_rows(
             for (var ei: usize = 0; ei < effects.len(); ei += 1) {
                 match &effects[ei] {
                     .store_slot { slot, value } => {
-                        txn.set_value(&self.bundle, *slot, value.clone());
+                        txn.set_value(&*self, *slot, value.clone());
                     },
                     .emit_event { event, args: ea } => {
                         var copied = ArrayList<Value>.new();
@@ -5540,6 +5698,7 @@ pub fn ComponentInstance.dispatch_child_event(
                         if (sl < self.children[child_idx].slot_values.len() && !value.eq(
                             &self.children[child_idx].slot_values[sl]
                         )) {
+                            self.children[child_idx].list_lens[sl] = list_length(value);
                             self.children[child_idx].slot_values[sl] = value.clone();
                             dirty[sl] = true;
                             any_dirty = true;
@@ -5610,6 +5769,17 @@ pub fn ComponentInstance.reload_bundle(
     store: &mut NodeStore,
     a11y: &mut A11yRegistry,
 ) fails LoadDiag {
+    if (self.generation == 0 || self.comp_idx >= self.bundle.comps.len()) {
+        return err(LoadDiag {
+            status: .bundle_invalid,
+            code: 5106,
+            section: 4,
+            sub: 1,
+            record: 0,
+            field: 0,
+            message: String.from("cannot reload an unmounted component"),
+        });
+    }
     let next_bundle = try Bundle.load(new_bytes);
     let my_qname = self.bundle.str_at(self.bundle.comps[self.comp_idx].qname);
     var next_comp_idx: usize = 0;
@@ -5629,6 +5799,7 @@ pub fn ComponentInstance.reload_bundle(
         );
     }
 
+    let saved = self.checkpoint(&*store, &*a11y);
     while (!self.each_rows.is_empty()) {
         let rid = self.each_rows[self.each_rows.len() - 1].row_id;
         self.destroy_each_row_tree(rid, store, a11y);
@@ -5663,13 +5834,7 @@ pub fn ComponentInstance.reload_bundle(
                 }
             }
         }
-        var ll: u64 = 0;
-        match &val {
-            .list_val { v } => {
-                ll = v.items.len() as u64;
-            },
-            _ => {},
-        };
+        let ll = list_length(&val);
         preserved_slots.push(move val);
         preserved_lens.push(ll);
         derived_eval.push(0);
@@ -5691,7 +5856,7 @@ pub fn ComponentInstance.reload_bundle(
         new_bind_vals.push(.none_val);
     }
 
-    self.bundle = move next_bundle;
+    let previous_bundle = memory::replace(&mut self.bundle, move next_bundle);
     self.comp_idx = next_comp_idx;
     self.slot_values = move preserved_slots;
     self.list_lens = move preserved_lens;
@@ -5702,14 +5867,22 @@ pub fn ComponentInstance.reload_bundle(
     self.bind_eval_counts = move new_bind_counts;
     self.last_bind_values = move new_bind_vals;
 
-    let site_count = self.bundle.comps[self.comp_idx].site_count;
-    self.mount_site_range(-1, 0, site_count, NodeId.invalid(), NONE_U32, store, a11y);
-
-    var all_dirty = ArrayList<bool>.new();
-    for (var si: usize = 0; si < self.slot_values.len(); si += 1) {
-        all_dirty.push(true);
+    match self.mount_and_evaluate(store, a11y) {
+        ok() => { self.generation += 1; },
+        err(_) => {
+            self.bundle = move previous_bundle;
+            self.restore(move saved, store, a11y);
+            return err(LoadDiag {
+                status: .bundle_invalid,
+                code: 5105,
+                section: 4,
+                sub: 1,
+                record: next_comp_idx as u32, // bounded by the bundle component cap
+                field: 0,
+                message: String.from("reloaded component failed reactive propagation"),
+            });
+        },
     }
-    discard self.propagate_dirty(&mut all_dirty, store, a11y, 0);
     return ok();
 }
 
@@ -5886,7 +6059,7 @@ pub fn ComponentInstance.set_two_way_str_for_node(
     }
     if let sl = target_slot {
         var txn = self.begin_txn();
-        txn.set_value(&self.bundle, sl, .str_val { v: String.from(text) });
+        txn.set_value(&*self, sl, .str_val { v: String.from(text) });
         discard self.commit_txn(move txn, store, a11y, now_ms);
         return true;
     }
@@ -5925,9 +6098,9 @@ pub fn ComponentInstance.set_two_way_f64_for_node(
             } else {
                 rv -= 0.5;
             }
-            txn.set_value(&self.bundle, sl, .i64_val { v: rv as i64 });
+            txn.set_value(&*self, sl, .i64_val { v: rv as i64 }); // truncate after nearest-integer rounding
         } else {
-            txn.set_value(&self.bundle, sl, .f64_val { v: v });
+            txn.set_value(&*self, sl, .f64_val { v: v });
         }
         discard self.commit_txn(move txn, store, a11y, now_ms);
         return true;
@@ -5976,7 +6149,7 @@ pub fn ComponentInstance.dispatch_plugin_event(
     };
     if (out.emit_slot >= 0) {
         var txn = self.begin_txn();
-        txn.set_value(&self.bundle, out.emit_slot as u16, .i64_val { v: out.emit_i64 });
+        txn.set_value(&*self, out.emit_slot as u16, .i64_val { v: out.emit_i64 }); // nonnegative signed ABI slot
         try self.commit_txn(move txn, store, a11y, now_ms);
     }
     return ok(out);
@@ -5999,6 +6172,7 @@ pub fn ComponentInstance.unmount(
     store: &mut NodeStore,
     a11y: &mut A11yRegistry
 ) {
+    self.generation = 0;
     for (var ri: usize = 0; ri < self.each_rows.len(); ri += 1) {
         for (var k: usize = 0; k < self.each_rows[ri].site_nodes.len(); k += 1) {
             let nid = self.each_rows[ri].site_nodes[k];
@@ -6241,7 +6415,7 @@ test "reactive_store_txn_keyed_list_virtual_window_and_hot_reload" {
 
     // Mutate count=7 -> ONLY dbl & bind 0 re-evaluate; bind 1 stays at 1!
     var txn = inst.begin_txn();
-    txn.set_value(&inst.bundle, 0, .i64_val { v: 7 });
+    txn.set_value(&inst, 0, .i64_val { v: 7 });
     discard inst.commit_txn(move txn, &mut ns, &mut a11y, 100);
     assert(inst.slot_values[2].as_i64() == 14, "derived 7*2=14");
     assert(
@@ -6251,18 +6425,23 @@ test "reactive_store_txn_keyed_list_virtual_window_and_hot_reload" {
 
     // Equal write count=7 -> no eval bumps!
     var txn_eq = inst.begin_txn();
-    txn_eq.set_value(&inst.bundle, 0, .i64_val { v: 7 });
+    txn_eq.set_value(&inst, 0, .i64_val { v: 7 });
     discard inst.commit_txn(move txn_eq, &mut ns, &mut a11y, 101);
     assert(inst.bind_eval_counts[0] == 2, "equal write skips evaluation");
 
     // Poisoned txn rolls back cleanly
     var bad_txn = inst.begin_txn();
-    bad_txn.set_value(&inst.bundle, 0, .str_val { v: String.from("wrong_type") });
-    assert(bad_txn.poisoned, "type mismatch poisons txn");
+    bad_txn.set_value(&inst, 0, .i64_val { v: 9 });
+    bad_txn.set_value(&inst, 0, .str_val { v: String.from("wrong_type") });
+    bad_txn.set_value(&inst, 2, .i64_val { v: 8 });
+    if let failure = bad_txn.first_error() {
+        assert(failure.index == 1 && failure.slot == 0);
+        assert(match failure.cause { .type_mismatch => true, _ => false, });
+    } else { assert(false, "missing first error"); }
     let bad_res = match inst.commit_txn(move bad_txn, &mut ns, &mut a11y, 102) {
         ok() => false,
         err(e) => match e {
-            .txn_poisoned => true,
+            .type_mismatch => true,
             _ => false,
         },
     };
@@ -6338,4 +6517,97 @@ test "reactive_store_txn_keyed_list_virtual_window_and_hot_reload" {
 
     inst.unmount(&mut ns, &mut a11y);
     assert(ns.live_count() == 0, "unmount destroys all nodes");
+}
+
+
+struct WindowTestModel impl VirtualModel {
+    count: u64;
+    fail_at: u64?;
+    pulls: u64;
+}
+
+fn WindowTestModel.row_count(self: &WindowTestModel): u64 => self.count;
+fn WindowTestModel.fetch_row(self: &mut WindowTestModel, index: u64): RecordRow? {
+    self.pulls += 1;
+    if let failed = self.fail_at {
+        if (index == failed) { return null; }
+    }
+    return RecordRow.new(index as i64, "virtual"); // test data bounded by the small model
+}
+
+test "api_v4_preserve_window_until_refresh_succeeds" {
+    var ns = NodeStore.new(6);
+    var a11y = A11yRegistry.new(32);
+    let parent = match ns.create() {
+        ok(node) => node,
+        err(_) => NodeId.invalid(), // fallback rejected below
+    };
+    assert(parent.is_valid());
+    var model = WindowTestModel { count: 30, fail_at: null, pulls: 0 };
+    var window = VirtualWindow.new(4, 0);
+    window.pinned_focus_index = 2;
+    match window.sync(&mut model, parent, 12.0, &mut ns, &mut a11y) {
+        ok() => {},
+        err(_) => { assert(false, "initial window failed"); }, // discard detail because any error fails setup
+    }
+    assert(window.mounted.len() == 4 && model.pulls == 4);
+    assert(window.mounted[0].index == 2 && window.mounted[1].index == 0);
+    let pin = window.mounted[0].node;
+    let original = window.mounted[1].node;
+    assert(a11y.publish(&ns, parent, pin));
+    let revision = a11y.committed.revision;
+    let initial_pulls = window.pulled_rows_total;
+    window.viewport_first = 8;
+    model.count = 40;
+    model.fail_at = 10;
+    match window.sync(&mut model, parent, 24.0, &mut ns, &mut a11y) {
+        ok() => { assert(false, "missing row accepted"); },
+        err(e) => { assert(match e { .model_inconsistent => true, _ => false, }); },
+    }
+    assert(ns.is_alive(original) && ns.live_count() == 5, "missing row destroyed the previous window");
+    assert(window.known_count == 30 && window.pulled_rows_total == initial_pulls);
+    assert(window.mounted.len() == 4 && window.mounted[0].node.eq(pin));
+    assert(ns.style_at(pin.index()).height == 12.0);
+    assert(a11y.committed.revision == revision && a11y.publish(&ns, parent, pin));
+    assert(a11y.committed.nodes[0].size_of_set == 30);
+
+    model.fail_at = null;
+    // A public mounted row may no longer describe a distinct child.
+    window.mounted[1].node = pin;
+    match window.sync(&mut model, parent, 24.0, &mut ns, &mut a11y) {
+        ok() => { assert(false, "alias between retained and retiring rows accepted"); },
+        err(e) => { assert(match e { .tree_error => true, _ => false, }); },
+    }
+    assert(ns.is_alive(pin) && ns.is_alive(original) && ns.live_count() == 5);
+    window.mounted[1].node = original;
+    window.viewport_count = 6;
+    match window.sync(&mut model, parent, 24.0, &mut ns, &mut a11y) {
+        ok() => { assert(false, "oversized window accepted"); },
+        err(e) => { assert(match e { .tree_error => true, _ => false, }); },
+    }
+    assert(ns.is_alive(original) && ns.live_count() == 5 && window.known_count == 30);
+    window.viewport_count = 4;
+    match window.sync(&mut model, parent, 24.0, &mut ns, &mut a11y) {
+        ok() => {},
+        err(_) => { assert(false, "retry failed"); }, // discard detail because any error fails this retry
+    }
+    assert(window.mounted.len() == 5 && window.mounted[0].node.eq(pin));
+    assert(!ns.is_alive(original) && ns.live_count() == 6);
+    assert(window.known_count == 40 && window.pulled_rows_total == initial_pulls + 5);
+    assert(a11y.publish(&ns, parent, pin));
+    var cursor = ns.link_at(parent.index()).first_child;
+    for (i in 0..window.mounted.len()) {
+        let mounted = &window.mounted[i];
+        let expected: u64 = if (i == 0) { 2 } else { (i as u64) + 7 };
+        assert(mounted.index == expected && mounted.node.index() == cursor);
+        assert(a11y.committed.nodes[i].a11y_id == mounted.node.repr());
+        assert(a11y.committed.nodes[i].pos_in_set == expected + 1 && a11y.committed.nodes[i].size_of_set == 40);
+        cursor = ns.link_at(cursor).next_sibling;
+    }
+    window.viewport_first = 0xffff_ffff_ffff_ffff;
+    window.viewport_count = 8;
+    match window.sync(&mut model, parent, 24.0, &mut ns, &mut a11y) {
+        ok() => { assert(window.mounted.len() == 1 && window.mounted[0].node.eq(pin)); },
+        err(_) => { assert(false); }, // discard detail because any error fails this clamp check
+    }
 }
