@@ -124,6 +124,10 @@ commit lands first (revision order user then host); `reject` → `EDIT_ACTIVE` +
 Unchanged committed value keeps caret/selection.
 
 **Events.** `on(inst, event_id, const VeylCallback*, VeylSub* out)`, `on_change(inst, slot, cb, out)`, `off(sub)`.
+Each subscription clone owns a distinct handle. Both `off` and `handle_release` consume
+only the supplied handle. The final release drops the callback once. During dispatch the
+final release returns `VEYL_QUEUED` and defers the drop until delivery finishes. Explicit
+unmount and app shutdown also end active subscriptions.
 `VeylEvent{struct_size, instance (borrowed), event_id, slot, revision, origin, const VeylValue* args, uint32 n}`;
 `VeylValue{uint32 type; union{u8,i64,f64,VeylStr,VeylHandle}}`. Queued, delivered after commit; nested dispatch →
 `REENTRANT`.
