@@ -8,6 +8,17 @@ The driver keeps credentials as bytes, including non-UTF-8 input. Moving a
 buffer into a secret transfers its entire allocation. Explicit wipe and drop
 clear the spare capacity too. Callers remain responsible for any earlier copies.
 
+## Client identification
+
+PostgreSQL now defaults to `application_name=agni`. SQL Server reports
+`agni` as the LOGIN7 application and workstation and `AgniTDS` as the
+client library. MySQL sends `_client_name=agni` when the server negotiates
+connection attributes. These values were `crux` and `CruxTDS` in earlier builds.
+
+Update monitoring filters that group connections by these names. Explicit
+PostgreSQL `application_name` and SQL Server `app` and `wsid` options still
+take precedence. An empty SQL Server workstation uses the default.
+
 ## Installation
 
 Add `sql-wire` to your `agni.toml`:
