@@ -1,0 +1,223 @@
+// Tutorial 01: Offscreen Graphics Pipeline ("Hello Triangle")
+// Walk through:
+//   Step 1. Create Instance<B> and pick an adapter.
+//   Step 2. Open Device<B> with validation enabled during development.
+//   Step 3. Create an offscreen render-target Texture + TextureView and a Readback Buffer.
+//   Step 4. Build a GraphicsPipeline using precompiled Slang DXIL/SPIR-V shaders.
+//   Step 5. Create a CommandPool + CommandList, emit texture barriers, and record a RenderPass.
+//   Step 6. Submit to the graphics queue and wait for completion.
+//   Step 7. Read back pixels and verify the clear color and triangle color.
+//   Step 8. Retire linear GPU resources against the fence serial, collect, and close cleanly.
+module hello_triangle_tutorial;
+
+import rhift;
+import rhift::Backend;
+import rhift::BlendState;
+import rhift::BufferDesc;
+import rhift::BufferUsage;
+import rhift::ColorAttachment;
+import rhift::CullMode;
+import rhift::DebugLevel;
+import rhift::DepthStencilState;
+import rhift::DeviceDesc;
+import rhift::DrawArgs;
+import rhift::Format;
+import rhift::FrontFace;
+import rhift::GpuError;
+import rhift::GraphicsPipelineDesc;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import rhift::LoadOp;
+import rhift::MemoryUsage;
+import rhift::Null;
+import rhift::PipelineBindGroups;
+import rhift::QueueKind;
+import rhift::RenderPassDesc;
+import rhift::ResourceState;
+import rhift::Scissor;
+import rhift::StoreOp;
+import rhift::TextureDesc;
+import rhift::TextureUsage;
+import rhift::TextureViewDesc;
+import rhift::Topology;
+import rhift::VertexAttribute;
+import rhift::VertexBinding;
+import rhift::Viewport;
+import rhift::Vulkan;
+import rhift_shaders;
+import rhift_shaders::gen_triangle;
+import std::collection::ArrayList;
+import std::flags::Flags;
+import std::io;
+import std::slice;
+import std::string::StringView;
+
+@target::os("windows")
+import rhift::D3d12;
+
+fn run_hello_triangle<B: Backend>(label: StringView, check_pixels: bool) fails GpuError {
+    // Verify at runtime that our generated C-layout push-constant struct matches the shader.
+    assert(gen_triangle::verify_layout());
+
+    // Step 1: Create Instance<B> with validation enabled and discover adapters.
+    let inst = try Instance<B>.create(InstanceDesc {
+        debug: DebugLevel.validation,
+        allow_software: true,
+        ..
+    });
+    let adapters = inst.adapters();
+    if (adapters.len() == 0) {
+        return ok();
+    }
+
+    // Step 2: Open a logical Device<B> on the first adapter.
+    var dev = try inst.open(&adapters[0], DeviceDesc { .. });
+
+    // 64x64 RGBA8 render target; D3D12 texture copies require a 256-byte aligned row pitch.
+    let width: u32 = 64;
+    let height: u32 = 64;
+    let row_pitch: u32 = 256;
+
+    // Step 3: Create the offscreen color Texture, its TextureView, and a CPU-readable Buffer.
+    var tex_usage = Flags<TextureUsage>.empty();
+    tex_usage.insert(.color_attachment);
+    tex_usage.insert(.copy_src);
+    let color_tex = try dev.core.create_texture(TextureDesc {
+        width: width,
+        height: height,
+        depth: 1,
+        mip_levels: 1,
+        sample_count: 1,
+        format: Format.rgba8_unorm,
+        usage: tex_usage,
+        clear_color: [0.0, 0.0, 1.0, 1.0],
+        clear_depth: 1.0,
+    });
+    let color_view = try dev.core.create_texture_view(&color_tex, TextureViewDesc { .. });
+
+    var rb_usage = Flags<BufferUsage>.empty();
+    rb_usage.insert(.copy_dst);
+    let readback = try dev.core.create_buffer(BufferDesc {
+        size: (row_pitch as u64) * (height as u64),
+        usage: rb_usage,
+        memory: MemoryUsage.readback,
+    });
+
+    // Step 4: Create a GraphicsPipeline. Empty vertex bindings/attributes since vertices arrive via push constants.
+    let pdesc = GraphicsPipelineDesc {
+        vs_dxil: rhift_shaders::triangle_vs_dxil(),
+        ps_dxil: rhift_shaders::triangle_ps_dxil(),
+        vs_spirv: rhift_shaders::triangle_vs_spv(),
+        ps_spirv: rhift_shaders::triangle_ps_spv(),
+        color_format: Format.rgba8_unorm,
+        depth_stencil: DepthStencilState { .. },
+        blend: BlendState { .. },
+        topology: Topology.triangle_list,
+        cull: CullMode.none,
+        front_face: FrontFace.cw,
+        sample_count: 1,
+        push_constant_bytes: gen_triangle::PUSH_CONSTANT_BYTES,
+        vertex_bindings: (slice::empty<VertexBinding>())[0..0],
+        vertex_attributes: (slice::empty<VertexAttribute>())[0..0],
+        bind_groups: PipelineBindGroups.none(),
+        cache: null,
+    };
+    let pso = try dev.core.create_graphics_pipeline(&pdesc);
+
+    // Populate push constants (red RGBA + 3 NDC vertices) using the reflected Slang struct.
+    let push_data = gen_triangle::Push {
+        color: [1.0, 0.0, 0.0, 1.0],
+        v0: [-0.75, 0.75],
+        v1: [0.75, 0.75],
+        v2: [0.0, -0.75],
+    };
+    var push_bytes: u8[40] = [0; 40];
+    unsafe {
+        let src = (&raw push_data).cast<u8>();
+        for (var i: usize = 0; i < 40; i += 1) {
+            push_bytes[i] = *src.add(i);
+        }
+    }
+
+    // Step 5: Record GPU work. Note the scoped `{ var rp = cl.render(...); }` block:
+    // the render pass closes automatically via RAII when `rp` goes out of scope.
+    var pool = try dev.core.create_command_pool(QueueKind.graphics);
+    var cl = try pool.begin(&dev.core);
+    cl.texture_barrier(&color_tex, ResourceState.undefined, ResourceState.render_target);
+    {
+        let rp_desc = RenderPassDesc {
+            color: ColorAttachment {
+                view: color_view.key(),
+                load: LoadOp.clear,
+                store: StoreOp.store,
+                clear_color: [0.0, 0.0, 1.0, 1.0],
+                resolve_target: null,
+            },
+            depth: null,
+            width: width,
+            height: height,
+        };
+        var rp = cl.render(&rp_desc);
+        rp.set_pipeline(&pso);
+        rp.set_viewport(Viewport { width: width as f32, height: height as f32, .. });
+        rp.set_scissor(Scissor { width: width, height: height, .. });
+        rp.set_push_constants(0, (&push_bytes)[0..40]);
+        rp.draw(DrawArgs { vertex_count: 3, .. });
+    }
+    cl.texture_barrier(&color_tex, ResourceState.render_target, ResourceState.copy_src);
+    cl.copy_texture_to_buffer(&color_tex, &readback, width, height, row_pitch, 0);
+
+    // Step 6: Submit commands (moves `cl` into the queue) and wait up to 10 seconds.
+    let sub = try dev.graphics.submit(&dev.core, move cl);
+    assert(try dev.core.wait(sub, 10000000000));
+
+    // Step 7: Copy pixels into host memory and verify corner (blue) and center (red).
+    if (check_pixels) {
+        var pixels = ArrayList<u8>.new();
+        try pixels.try_resize_zeroed(((row_pitch as u64) * (height as u64)) as usize);
+        try dev.core.read_buffer(&readback, 0, pixels.as_mut_slice());
+        // Corner (0, 0) = background clear blue (0, 0, 255, 255).
+        assert(pixels[0] == 0 && pixels[1] == 0 && pixels[2] == 255 && pixels[3] == 255);
+        // Center (32, 32) = triangle red (255, 0, 0, 255).
+        let mid = 32 * (row_pitch as usize) + 32 * 4;
+        assert(pixels[mid + 0] == 255 && pixels[mid + 1] == 0 && pixels[mid + 2] == 0 && pixels[mid + 3] == 255);
+    }
+
+    // Step 8: Every linear GPU resource MUST be explicitly retired (never dropped silently).
+    try dev.core.retire_graphics_pipeline(move pso, sub);
+    try dev.core.retire_texture_view(move color_view, sub);
+    try dev.core.retire_texture(move color_tex, sub);
+    try dev.core.retire_buffer(move readback, sub);
+    try dev.core.collect_retired(dev.graphics.id());
+    assert(dev.core.debug_message_count() == 0);
+    (move dev).close();
+
+    discard io::println($"[tutorial 01] {label}: hello triangle PASS (0 debug messages)");
+    return ok();
+}
+
+@target::os("windows")
+fn run_d3d12() fails GpuError {
+    return run_hello_triangle<D3d12>("D3D12", true);
+}
+
+@target::os("linux")
+fn run_d3d12() fails GpuError {
+    return ok();
+}
+
+fn main(): i32 {
+    match run_hello_triangle<Null>("Null", false) {
+        ok() => {},
+        err(_) => { discard io::eprintln("[tutorial 01] Null failed"); return 1; },
+    }
+    match run_d3d12() {
+        ok() => {},
+        err(_) => { discard io::eprintln("[tutorial 01] D3D12 failed"); return 2; },
+    }
+    match run_hello_triangle<Vulkan>("Vulkan 1.3", true) {
+        ok() => {},
+        err(_) => { discard io::eprintln("[tutorial 01] Vulkan failed"); return 3; },
+    }
+    return 0;
+}
