@@ -55,6 +55,7 @@ fn slow_response(): http::Response {
 
 // Set by the h3 `/release` route; the h3 `/held` producer stays pending until then, like a
 // long-poll waiting on another request handled by the same server loop.
+static PENDING: Atomic<u32> = Atomic.new(0);
 static RELEASED: Atomic<u32> = Atomic.new(0);
 
 fn held_response(): http::Response {
@@ -71,6 +72,7 @@ fn held_response(): http::Response {
                 push_str(buf, "timed-out");
                 return http::ChunkPoll.done;
             }
+            PENDING.store_explicit(1, .release);
             return http::ChunkPoll.pending;
         }
     );
@@ -303,7 +305,9 @@ fn check_h2(): bool {
 // HTTP/3: while `/held` is pending, `/release` on the same connection must still be served (the
 // old pump spun on the pending stream and never returned to the event loop), which then lets
 // `/held` finish. `/slow` covers the time-based pending producer.
-fn check_h3(bad: &mut i32): bool {
+fn check_h3(bad: &mut i32, expire: bool): bool {
+    RELEASED.store_explicit(0, .release);
+    PENDING.store_explicit(0, .release);
     var app = weft::App.new();
     app.get(
         "/slow",
@@ -397,19 +401,38 @@ fn check_h3(bad: &mut i32): bool {
             return false;
         },
     };
-    // Pump the client (start_request only queues) so `/held` reaches the server and its body is
-    // pending before `/release` is sent; it must not complete yet.
-    let early = match client.await_response(
-        &Context.none(),
-        s_held,
-        Duration.from_millis(300)
-    ) {
-        ok(_) => true,
-        err(_) => false,
-    };
-    if (early) {
-        *bad = *bad | 32;
-        return false;
+    // start_request only queues the request. Wait for the producer to report
+    // pending before issuing the sibling. A response timeout cancels its stream.
+    let started = Instant.now();
+    while (PENDING.load_explicit(.acquire) == 0) {
+        if (started.elapsed() >= Duration.from_secs(3)) {
+            *bad = *bad | 32;
+            return false;
+        }
+        match client.endpoint().pump_once(Duration.from_millis(5)) {
+            ok(_) => {},
+            err(_) => {
+                return false;
+            },
+        }
+    }
+    if (expire) {
+        // The producer has already yielded pending. Cancelling its response
+        // must leave the connection available to /release and /slow.
+        match client.await_response(
+            &Context.none(),
+            s_held,
+            Duration.from_millis(300)
+        ) {
+            ok(_) => {
+                return false;
+            },
+            err(e) => {
+                if (e.kind != .io || e.code != h3::H3_CLIENT_DEADLINE_EXCEEDED) {
+                    return false;
+                }
+            },
+        }
     }
     let r_ok = match http::Request.new(.get, "/release") {
         ok(r) => move r,
@@ -434,16 +457,21 @@ fn check_h3(bad: &mut i32): bool {
     if (!fast) {
         *bad = *bad | 8;
     }
-    let held = match client.await_response(
-        &Context.none(),
-        s_held,
-        Duration.from_secs(5)
-    ) {
-        ok(r) => r.status.code == 200 && String.from_utf8_lossy(r.body_bytes()) == "released",
-        err(_) => false,
-    };
-    if (!held) {
-        *bad = *bad | 16;
+    var held = true;
+    if (!expire) {
+        held = match client.await_response(
+            &Context.none(),
+            s_held,
+            Duration.from_secs(5)
+        ) {
+            ok(r) => r.status.code == 200 && String.from_utf8_lossy(
+                r.body_bytes()
+            ) == "released",
+            err(_) => false,
+        };
+        if (!held) {
+            *bad = *bad | 16;
+        }
     }
     let r_slow = match http::Request.new(.get, "/slow") {
         ok(r) => move r,
@@ -452,7 +480,9 @@ fn check_h3(bad: &mut i32): bool {
         },
     };
     let slow = match client.send(&Context.none(), &r_slow, Duration.from_secs(3)) {
-        ok(r) => r.status.code == 200 && String.from_utf8_lossy(r.body_bytes()) == "hello-world",
+        ok(r) => r.status.code == 200 && String.from_utf8_lossy(
+            r.body_bytes()
+        ) == "hello-world",
         err(_) => false,
     };
     if (!fast || !held || !slow) {
@@ -472,8 +502,11 @@ fn main(): i32 {
     if (!check_h2()) {
         bad = bad | 2;
     }
-    if (!check_h3(&mut bad)) {
+    if (!check_h3(&mut bad, false)) {
         bad = bad | 4;
+    }
+    if (bad == 0 && !check_h3(&mut bad, true)) {
+        bad = bad | 64;
     }
     return bad;
 }
