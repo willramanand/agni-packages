@@ -10,12 +10,14 @@
 Usage: python tools/check.py [--agni PATH] [--no-test]
 """
 import argparse
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -38,12 +40,10 @@ fn main(): i32 {
 """
 
 
-def toml_escape(s: str) -> str:
-    return s.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def plan(weft_root: Path, fixture_dir: Path, entry: str = "main.agni") -> str:
-    return "\n".join([
+def plan(weft_root: Path, fixture_dir: Path) -> str:
+    """Compile the standalone fixture against exactly Weft's locked package graph."""
+    lock = tomllib.loads((weft_root / "agni.lock").read_text(encoding="utf-8"))
+    lines = [
         "schema_version = 2",
         'entry_package = "weft_fixture"',
         'profiles = ["dev"]',
@@ -52,20 +52,30 @@ def plan(weft_root: Path, fixture_dir: Path, entry: str = "main.agni") -> str:
         'id = "weft_fixture"',
         'name = "weft_fixture"',
         'version = "0.1.0"',
-        f'root = "{toml_escape(str(fixture_dir.resolve()))}"',
+        f'root = {json.dumps(fixture_dir.resolve().as_posix(), ensure_ascii=False)}',
         'source_root = "."',
-        f'entry = "{entry}"',
-        'dependencies = { weft = "weft" }',
-        "",
-        "[[packages]]",
-        'id = "weft"',
-        'name = "weft"',
-        'version = "0.1.0"',
-        f'root = "{toml_escape(str(weft_root.resolve()))}"',
-        'source_root = "src"',
-        'entry = "src/lib.agni"',
-        "",
-    ])
+        'entry = "main.agni"',
+        "[packages.dependencies]",
+        f'weft = {json.dumps(lock["root"])}',
+    ]
+    for package in lock["packages"]:
+        if package["source"] != "path":
+            raise ValueError(f"Expected a local Weft dependency, got {package['name']}")
+        root = (weft_root / package["path"]).resolve()
+        manifest = tomllib.loads((root / "agni.toml").read_text(encoding="utf-8"))
+        entry = Path(manifest["package"]["entry"])
+        lines.extend(["", "[[packages]]"])
+        for key in ("id", "name", "version"):
+            lines.append(f"{key} = {json.dumps(package[key])}")
+        lines.extend([
+            f"root = {json.dumps(root.as_posix(), ensure_ascii=False)}",
+            f"source_root = {json.dumps(entry.parent.as_posix())}",
+            f"entry = {json.dumps(entry.as_posix())}",
+            "[packages.dependencies]",
+        ])
+        for alias, target in package["dependencies"].items():
+            lines.append(f"{json.dumps(alias)} = {json.dumps(target)}")
+    return "\n".join(lines) + "\n"
 
 
 def check_source(compiler: str, weft_root: Path, text: str) -> tuple[int, str]:
