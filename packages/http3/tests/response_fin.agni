@@ -1,0 +1,156 @@
+// Exercise the production await_response path over a loopback QUIC connection.
+module response_fin;
+
+import http3;
+import quic;
+import std::collection::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::http::message::Request;
+import std::http::qpack;
+import std::net::addr::SocketAddr;
+import std::option;
+import std::result;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::Duration;
+import std::time::Instant;
+
+fn headers(wire: &mut ArrayList<u8>, status: StringView) {
+    var fields = ArrayList<qpack::QpackHeader>.new();
+    fields.push(qpack::QpackHeader { name: String.from(":status"), value: String.from(status) });
+    var block = ArrayList<u8>.new();
+    qpack::encode_field_section(&mut block, fields.as_slice());
+    wire.push(1);
+    assert(qpack::encode_varint(wire, block.len() as u64));
+    wire.extend_from_slice(block.as_slice());
+}
+
+fn serve(ep: &mut quic::Endpoint): u64 fails quic::QuicError {
+    let start = Instant.now();
+    while (start.elapsed().as_secs() < 8) {
+        try ep.pump(Duration.from_millis(1));
+        while (true) {
+            if let event = ep.engine().poll_event() {
+                match event {
+                    .stream_opened { conn, stream } => {
+                        if (stream.is_bidi() && stream.raw <= 20) {
+                            var wire = ArrayList<u8>.new();
+                            if (stream.raw == 8) { continue; }
+                            if (stream.raw == 12 || stream.raw == 16) {
+                                headers(&mut wire, "103");
+                                if (stream.raw == 12) {
+                                    try ep.engine().write(conn, stream, wire.as_slice(), true);
+                                    continue;
+                                }
+                            }
+                            headers(&mut wire, "200");
+                            wire.push(0);
+                            wire.push(3);
+                            wire.extend_from_slice("abc".bytes());
+                            if (stream.raw == 16) {
+                                try ep.engine().write(conn, stream, wire.as_slice(), true);
+                            } else {
+                                wire.push(0);
+                                wire.push(4);
+                                wire.extend_from_slice("de".bytes());
+                                try ep.engine().write(conn, stream, wire.as_slice(), stream.raw == 20);
+                                if (stream.raw == 0) {
+                                    try ep.pump(Duration.from_millis(1));
+                                    try ep.engine().reset_stream(conn, stream, http3::H3_REQUEST_CANCELLED);
+                                }
+                            }
+                        }
+                    },
+                    .closed { conn: _, reason } => {
+                        if let .application { code } = reason { return ok(code); }
+                        return ok(0);
+                    },
+                    _ => {},
+                }
+            } else { break; }
+        }
+    }
+    return ok(0);
+}
+
+fn main(): i32 {
+    let names: StringView[1] = ["localhost"];
+    let id = quic::Identity.self_signed(&names[..], Duration.from_secs(3600)).ok().expect("identity");
+    let pin = id.cert_hash();
+    let cfg = http3::server_config(move id).ok().expect("server config");
+    var ep = quic::Endpoint.server(SocketAddr.v4(127, 0, 0, 1, 0), move cfg).ok().expect("bind");
+    let addr = ep.local_addr().ok().expect("address");
+    let server = thread::start(fn [move ep](): u64 {
+        var host = move ep;
+        return serve(&mut host).ok().expect("server");
+    });
+    let ctx = Context.none();
+    var client = http3::H3Client.connect(&ctx, addr, "localhost", quic::Trust.pinned_one(pin)).ok().expect("connect");
+    let req = Request.new(.get, "/").ok().expect("request");
+    let cancelled = CancelSource.new();
+    cancelled.cancel();
+    match client.send(&cancelled.context(), &req, Duration.from_secs(4)) {
+        ok(_) => { assert(false, "pre-cancelled send succeeded"); },
+        err(e) => { assert(e.kind == .io && e.code == http3::H3_CLIENT_CANCELLED); },
+    }
+
+    // A reset after a partial DATA payload must not be treated as a clean FIN.
+    let reset = client.start_request(&req).ok().expect("reset");
+    assert(reset.raw == 0);
+    match client.await_response(&ctx, reset, Duration.from_secs(4)) {
+        ok(_) => { assert(false, "reset response succeeded"); },
+        err(e) => { assert(e.kind == .closed && e.code == (http3::H3_REQUEST_CANCELLED as i64)); },
+    }
+    let stalled = client.start_request(&req).ok().expect("stalled");
+    assert(stalled.raw == 4);
+    match client.await_response(&ctx, stalled, Duration.from_millis(100)) {
+        ok(_) => { assert(false, "stalled response succeeded"); },
+        err(e) => { assert(e.kind == .io && e.code == http3::H3_CLIENT_DEADLINE_EXCEEDED); },
+    }
+    let stopped = client.start_request(&req).ok().expect("cancel");
+    assert(stopped.raw == 8);
+    match client.await_response(&cancelled.context(), stopped, Duration.from_secs(4)) {
+        ok(_) => { assert(false, "cancelled response succeeded"); },
+        err(e) => { assert(e.kind == .io && e.code == http3::H3_CLIENT_CANCELLED); },
+    }
+
+    // Await the good stream first. The other wait must retain its own error.
+    let interim = client.start_request(&req).ok().expect("informational");
+    let valid = client.start_request(&req).ok().expect("valid");
+    assert(interim.raw == 12 && valid.raw == 16);
+    let good = client.await_response(&ctx, valid, Duration.from_secs(4)).ok().expect("valid response");
+    assert(good.status.code == 200 && String.from_utf8_lossy(good.body_bytes()) == "abc");
+    match client.await_response(&ctx, interim, Duration.from_secs(4)) {
+        ok(_) => { assert(false, "informational response completed without final status"); },
+        err(e) => { assert(e.kind == .protocol && e.code == (http3::H3_MESSAGE_ERROR as i64)); },
+    }
+
+    let sid = client.start_request(&req).ok().expect("send");
+    assert(sid.raw == 20);
+    let first = client.start_request(&req).ok().expect("first sibling");
+    let second = client.start_request(&req).ok().expect("second sibling");
+    let rc: i32 = match client.await_response(&ctx, sid, Duration.from_secs(4)) {
+        ok(r) => if (r.status.code == 200 && r.body_bytes().len() == 3) { 11 } else { 12 },
+        err(e) => if (e.kind == .protocol && e.code == (http3::H3_FRAME_ERROR as i64)) { 0 } else { 13 },
+    };
+    if (rc == 0) {
+        let siblings: quic::StreamId[2] = [first, second];
+        for (stream in siblings) {
+            match client.await_response(&ctx, *stream, Duration.from_secs(1)) {
+                ok(_) => { assert(false, "sibling survived connection failure"); },
+                err(e) => { assert(e.kind == .protocol && e.code == (http3::H3_FRAME_ERROR as i64)); },
+            }
+        }
+    } else {
+        client.close();
+    }
+    // No explicit close or endpoint pump on the expected path. Check the
+    // peer actually observed the wire error while the client is still live.
+    let observed = (move server).join();
+    client.close();
+    if (rc != 0) { return rc; }
+    if (observed != http3::H3_FRAME_ERROR) { return 14; }
+    return 0;
+}

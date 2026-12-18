@@ -101,6 +101,19 @@ fn fetch_h3(ctx: &Context, remote: net::SocketAddr, trust: quic::Trust) fails qu
 | `H3_*` & `QPACK_DECOMPRESSION_FAILED` | RFC 9114 §8.1 (`H3_NO_ERROR = 0x0100` .. `H3_VERSION_FALLBACK = 0x0110`) and RFC 9204 §8 (`0x0200`) error code constants |
 | Errors | All fallible operations return `quic::QuicError` |
 
+### Response completion and errors
+
+`H3Client.await_response` and `send` deliver only the final response. Each response header section starts with one valid `:status` from 100 through 599. HTTP/3 excludes 101. Other informational responses may precede the final response. Trailer fields are validated separately and do not replace or extend the final response headers. See [RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1), [§4.3.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2), [§4.5](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5) and [RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110.html#section-15).
+
+| Condition | Result |
+|---|---|
+| Clean FIN in a partial frame, including an unknown frame | The connection closes with `H3_FRAME_ERROR` under [RFC 9114 §7.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1). Pending waiters receive `.protocol` and that code. |
+| Missing, misplaced, duplicate or invalid status, or informational responses without a final response | Only that stream fails with `.protocol` and `H3_MESSAGE_ERROR`. |
+| Peer resets a response stream | That stream returns `.closed` with the peer's application code. |
+| Caller cancellation or deadline | The client returns `.io` with `H3_CLIENT_CANCELLED` or `H3_CLIENT_DEADLINE_EXCEEDED`. |
+
+For callers upgrading from a version that returned `.io` with code zero for both context outcomes, match the named constants to distinguish the two. These local codes are outside the range of OS error codes and never appear on the wire. A cancelled or timed-out response wait abandons the stream and releases its buffered response. Start a new request if a retry is appropriate.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
