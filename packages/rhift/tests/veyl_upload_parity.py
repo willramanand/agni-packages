@@ -90,15 +90,15 @@ def instrument(root):
     path.write_bytes(source.encode())
 
 
-def run(repo, tool, work):
+def run(repo, tool, work, fixture=FIXTURE, overlay=instrument):
     packages = work / "packages"
     ignore = shutil.ignore_patterns(".agni", ".git", ".local", "target", "__pycache__")
     for pkg in ("jobs", "rhift", "veyl"):
         shutil.copytree(repo / "packages" / pkg, packages / pkg, ignore=ignore)
-    instrument(packages / "rhift")
+    overlay(packages / "rhift")
     app = work / "caller"
     (app / "src").mkdir(parents=True)
-    shutil.copyfile(FIXTURE, app / "src/main.agni")
+    shutil.copyfile(fixture, app / "src/main.agni")
     (app / "agni.toml").write_text("""[package]
 name = "upload_trace"
 version = "0.1.0"
