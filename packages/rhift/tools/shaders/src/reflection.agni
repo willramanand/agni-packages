@@ -1,0 +1,202 @@
+// Narrow application profile. The generated ABI must be valid for both targets.
+module reflection;
+
+import std::collection::ArrayList;
+import std::json;
+import std::json::Value;
+import std::json::ValueKind;
+import std::string::String;
+import std::string::StringView;
+
+pub struct Field {
+    pub name: String;
+    pub spelling: String;
+    pub offset: u64;
+    alignment: u64;
+}
+
+pub struct Layout {
+    pub fields: ArrayList<Field>;
+    pub occupied: u64;
+    parameter: String;
+    record: String;
+    extent: u64;
+    alignment: u64;
+}
+
+// Only emit identifiers, never arbitrary reflection text or path fragments.
+pub fn symbol(name: StringView): bool {
+    let bytes = name.bytes();
+    if (bytes.len() == 0 || bytes.len() > 64 || name == "_") { return false; }
+    for (i in 0..bytes.len()) {
+        let b = bytes[i];
+        if (b == b'_' || (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')) { continue; }
+        if (i == 0 || b < b'0' || b > b'9') { return false; }
+    }
+    return true;
+}
+
+pub fn agni_name(name: StringView): bool {
+    if (!symbol(name)) { return false; }
+    // Agni reserved words, kept in sync with reserved_word in parser.cpp.
+    let keywords = "as async await break const continue defer discard distinct drop else enum export extern fails false fn for if impl import interface let match module move mut new null own pub return static struct true try type unsafe var while";
+    for (key in keywords.split(" ")) { if (key == name) { return false; } }
+    return true;
+}
+
+fn text(v: Value): StringView { return v.as_str() ?? ""; }
+fn number(v: Value): u64 { return v.as_u64() ?? 0xFFFFFFFFFFFFFFFF; }
+fn one(v: Value): bool { return v.kind() == ValueKind.array && v.len() == 1; }
+fn zero(v: Value): bool { return v.kind() == ValueKind.missing || number(v) == 0; }
+
+fn slot(v: Value, kind: StringView): bool {
+    return text(v.get("kind")) == kind && number(v.get("index")) == 0 && zero(v.get("space"));
+}
+
+fn push_binding(param: Value, spirv: bool): bool {
+    let list = param.get("bindings");
+    let single = param.get("binding");
+    if (!spirv) {
+        return list.kind() == ValueKind.missing && slot(single, "constantBuffer");
+    }
+    if (list.kind() == ValueKind.missing) { return slot(single, "pushConstantBuffer"); }
+    // With an explicit b0 declaration Slang also describes the descriptor-table slot.
+    return single.kind() == ValueKind.missing && list.kind() == ValueKind.array
+        && list.len() == 2 && slot(list.at(0), "pushConstantBuffer") && slot(list.at(1), "descriptorTableSlot");
+}
+
+fn check_entry(ep: Value, entry: StringView, vertex: bool): bool {
+    let stage = if (vertex) { "vertex" } else { "fragment" };
+    let semantic = if (vertex) { "SV_POSITION" } else { "SV_TARGET" };
+    if (text(ep.get("name")) != entry || text(ep.get("stage")) != stage) { return false; }
+    let inputs = ep.get("parameters");
+    if (vertex) {
+        let arg = inputs.at(0);
+        let ty = arg.get("type");
+        if (!one(inputs) || text(arg.get("semanticName")) != "SV_VERTEXID"
+            || text(ty.get("kind")) != "scalar" || text(ty.get("scalarType")) != "uint32") {
+            return false;
+        }
+    } else if (inputs.kind() != ValueKind.missing && (inputs.kind() != ValueKind.array || inputs.len() != 0)) {
+        return false;
+    }
+    let result = ep.get("result");
+    let ty = result.get("type");
+    return text(result.get("semanticName")) == semantic && zero(result.get("semanticIndex"))
+        && (vertex || slot(result.get("binding"), "varyingOutput"))
+        && text(ty.get("kind")) == "vector" && number(ty.get("elementCount")) == 4
+        && text(ty.get("elementType").get("kind")) == "scalar"
+        && text(ty.get("elementType").get("scalarType")) == "float32";
+}
+
+fn uniform(ty: Value): (u64, u64) fails String {
+    let sizes = ty.get("sizes");
+    let item = sizes.at(0);
+    let size = number(item.get("value"));
+    let alignment = number(item.get("alignment"));
+    if (!one(sizes) || text(item.get("kind")) != "uniform" || size == 0 || size > 128
+        || (alignment != 4 && alignment != 8 && alignment != 16)) {
+        return err(String.from("expected a uniform range of 1..128 bytes aligned to 4, 8 or 16"));
+    }
+    return ok((size, alignment));
+}
+
+fn range_matches(v: Value, offset: u64, size: u64, stride: u64): bool {
+    return text(v.get("kind")) == "uniform" && number(v.get("offset")) == offset
+        && number(v.get("size")) == size && number(v.get("elementStride")) == stride;
+}
+
+fn record_layout(record: Value, parameter: StringView, spirv: bool): Layout fails String {
+    let name = text(record.get("name"));
+    let members = record.get("fields");
+    if (text(record.get("kind")) != "struct" || !symbol(name) || members.kind() != ValueKind.array
+        || members.len() == 0 || members.len() > 32) {
+        return err(String.from("expected a named push struct with 1..32 numeric fields"));
+    }
+    let (extent, alignment) = try uniform(record);
+    var fields = ArrayList<Field>.new();
+    var end: u64 = 0;
+    for (i in 0..members.len()) {
+        let item = members.at(i);
+        let field = text(item.get("name"));
+        if (!agni_name(field)) { return err(String.from("invalid or reserved Agni field name")); }
+        for (j in 0..fields.len()) {
+            if (fields[j].name.view() == field) { return err(String.format($"duplicate push field {field}")); }
+        }
+        let ty = item.get("type");
+        let vector = text(ty.get("kind")) == "vector";
+        let scalar = if (vector) { ty.get("elementType") } else { ty };
+        let kind = text(scalar.get("scalarType"));
+        let count: u64 = if (vector) { number(ty.get("elementCount")) } else { 1 };
+        if (text(scalar.get("kind")) != "scalar" || (vector && (count < 2 || count > 4))
+            || (kind != "float32" && kind != "int32" && kind != "uint32")) {
+            return err(String.format($"unsupported type for {field}, expected a 32-bit numeric scalar or vector"));
+        }
+        let (size, align) = try uniform(ty);
+        let stride: u64 = if (vector) { 4 } else { 0 };
+        if (size != count * 4 || end % align != 0 || align > alignment
+            || !range_matches(item.get("binding"), end, size, stride)) {
+            return err(String.format($"misaligned, overlapping, padded or inconsistent field {field} at {end}"));
+        }
+        let base = if (kind == "float32") { "f32" } else if (kind == "uint32") { "u32" } else { "i32" };
+        var spelling = String.from(base);
+        if (vector) { spelling.write($"[{count}]"); }
+        fields.push(Field { name: String.from(field), spelling: move spelling, offset: end, alignment: align });
+        end += size;
+    }
+    // SPIR-V may round the aggregate tail. Only occupied bytes are pushed.
+    let expected = if (spirv) { ((end + alignment - 1) / alignment) * alignment } else { end };
+    if (end > 128 || extent != expected) {
+        return err(String.format($"unexpected push extent {extent} for {end} occupied bytes"));
+    }
+    return ok(Layout {
+        fields: move fields, occupied: end, parameter: String.from(parameter), record: String.from(name),
+        extent: extent, alignment: alignment,
+    });
+}
+
+pub fn compatible(a: &Layout, b: &Layout, same_target: bool): bool {
+    if (a.parameter.view() != b.parameter.view() || a.record.view() != b.record.view()
+        || a.occupied != b.occupied || a.fields.len() != b.fields.len()) { return false; }
+    if (same_target && (a.extent != b.extent || a.alignment != b.alignment)) { return false; }
+    for (i in 0..a.fields.len()) {
+        let x = &a.fields[i];
+        let y = &b.fields[i];
+        if (x.name.view() != y.name.view() || x.spelling.view() != y.spelling.view()
+            || x.offset != y.offset || (same_target && x.alignment != y.alignment)) { return false; }
+    }
+    return true;
+}
+
+pub fn parse(bytes: Slice<u8>, entry: StringView, vertex: bool, spirv: bool): Layout fails String {
+    let options = json::Options.default();
+    let doc = match json::parse_bytes(bytes, &options) {
+        ok(v) => move v, err(_) => { return err(String.from("invalid Slang reflection JSON")); },
+    };
+    let root = doc.root();
+    let entries = root.get("entryPoints");
+    let ep = entries.at(0);
+    if (text(root.get("version")) != "1.1" || !one(entries) || !check_entry(ep, entry, vertex)) {
+        return err(String.format($"unsupported interface for {entry}, expected uint SV_VertexID to float4 SV_Position and no-input float4 SV_Target"));
+    }
+    let params = root.get("parameters");
+    let param = params.at(0);
+    let name = text(param.get("name"));
+    let bindings = ep.get("bindings");
+    let usage = bindings.at(0);
+    let block = param.get("type");
+    let binding = block.get("containerVarLayout").get("binding");
+    let expected = if (spirv) { "pushConstantBuffer" } else { "constantBuffer" };
+    if (!one(params) || !symbol(name) || !one(bindings) || text(usage.get("name")) != name
+        || !push_binding(param, spirv) || !push_binding(usage, spirv)
+        || !slot(binding, expected) || text(block.get("kind")) != "constantBuffer") {
+        return err(String.from("expected exactly one push buffer at b0 space0 and no other resources"));
+    }
+    let layout = try record_layout(block.get("elementType"), name, spirv);
+    let element = block.get("elementVarLayout");
+    let repeated = try record_layout(element.get("type"), name, spirv);
+    if (!compatible(&layout, &repeated, true) || !range_matches(element.get("binding"), 0, layout.extent, 0)) {
+        return err(String.from("inconsistent reflected push record or range"));
+    }
+    return ok(move layout);
+}

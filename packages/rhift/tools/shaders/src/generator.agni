@@ -1,0 +1,231 @@
+// Explicit host tool. Compile one standalone Slang program into an application-owned module.
+module generator;
+
+import compiler;
+import emit;
+import reflection;
+import shader_snapshot;
+import std::collection::ArrayList;
+import std::crypto::sha2;
+import std::encoding::hex;
+import std::env;
+import std::fs;
+import std::io;
+import std::path::Path;
+import std::random::os as random;
+import std::string::String;
+import std::string::StringView;
+
+const SOURCE_LIMIT: usize = 1048576;
+const BLOB_LIMIT: usize = 16777216;
+
+pub struct Options {
+    pub mode: String;
+    pub source: String;
+    pub out: String;
+    pub program: String;
+    pub vs: String;
+    pub ps: String;
+}
+
+fn read(path: StringView, limit: usize): ArrayList<u8> fails String {
+    match shader_snapshot::read(path, limit as u64) {
+        ok(v) => { return ok(move v); },
+        err(e) => { return err(String.format($"cannot read {path} ({e.description()})")); },
+    }
+}
+
+fn digest(data: Slice<u8>): String {
+    let sha = sha2::sha256(data);
+    return hex::encode_lower(&sha);
+}
+
+fn stage_layout(dir: StringView, key: StringView, entry: StringView, vertex: bool, spirv: bool): reflection::Layout fails String {
+    let path = String.format($"{dir}/{key}.json");
+    let data = try read(path.view(), SOURCE_LIMIT);
+    match reflection::parse(data.as_slice(), entry, vertex, spirv) {
+        ok(v) => { return ok(move v); },
+        err(msg) => { return err(String.format($"{key} reflection rejected, {msg}")); },
+    }
+}
+
+fn generate(opts: &Options, stage: StringView): String fails String {
+    let vd = try stage_layout(stage, "vs.dx", opts.vs.view(), true, false);
+    let pd = try stage_layout(stage, "ps.dx", opts.ps.view(), false, false);
+    let vs = try stage_layout(stage, "vs.spv", opts.vs.view(), true, true);
+    let ps = try stage_layout(stage, "ps.spv", opts.ps.view(), false, true);
+    if (!reflection::compatible(&vd, &pd, true) || !reflection::compatible(&vs, &ps, true)
+        || !reflection::compatible(&vd, &vs, false)) {
+        return err(String.from("push identity, fields or occupied range differ across stages or targets"));
+    }
+    return ok(emit::module_text(opts.program.view(), opts.vs.view(), opts.ps.view(), &vd));
+}
+
+struct Artifact {
+    path: String;
+    data: ArrayList<u8>;
+}
+
+fn append_hash(lock: &mut String, key: StringView, bytes: Slice<u8>) {
+    let hash = digest(bytes);
+    lock.write($"{key} {bytes.len()} {hash}\n");
+}
+
+fn changed(file: &Artifact, build: bool): bool fails String {
+    let path = file.path.view();
+    match fs::symlink_metadata(path) {
+        ok(meta) => {
+            if (!meta.is_file()) { return err(String.format($"output must be a regular file at {path}")); }
+            if (meta.size > 0 && meta.size <= (BLOB_LIMIT as u64)) {
+                let prior = try read(path, BLOB_LIMIT);
+                if (prior.as_slice().eq(file.data.as_slice())) { return ok(false); }
+                if (build && path.ends_with(".agni") && !prior.as_slice().starts_with(emit::HEADER.bytes())) {
+                    return err(String.format($"refusing to overwrite handwritten module {path}"));
+                }
+            } else if (path.ends_with(".agni")) {
+                return err(String.format($"refusing to overwrite unrecognized module {path}"));
+            }
+        },
+        err(e) => {
+            match e.kind {
+                .not_found => {},
+                _ => { return err(String.format($"cannot inspect {path}")); },
+            }
+        },
+    }
+    if (!build) { return err(String.format($"missing or stale output {path}")); }
+    return ok(true);
+}
+
+fn install(file: &Artifact) fails String {
+    let path = file.path.view();
+    match fs::write_atomic(path, file.data.as_slice()) {
+        ok() => { discard io::println($"wrote {path}"); return ok(); },
+        err(_) => { return err(String.format($"cannot write {path}")); },
+    }
+}
+
+fn outputs(opts: &Options, source: Slice<u8>, stage: StringView) fails String {
+    let verify = opts.mode.view() == "--verify-lock";
+    let build = opts.mode.view() == "--build";
+    let base = String.format($"{opts.out}/{opts.program}");
+    var lock = String.from("rhift_shader 1\nprofile dxil-sm_6_0 spirv_1_6-vulkan1.3\n");
+    lock.write($"pins {compiler::PINS_SHA256}\nprogram {opts.program} {opts.vs} {opts.ps}\n");
+    append_hash(&mut lock, "source", source);
+    let module_path = String.format($"{base}.agni");
+    let text = if (verify) { try read(module_path.view(), SOURCE_LIMIT) }
+               else { (try generate(opts, stage)).into_bytes() };
+    append_hash(&mut lock, "agni", text.as_slice());
+    var artifacts = ArrayList<Artifact>.new();
+    artifacts.push(Artifact { path: move module_path, data: move text });
+    let parts: StringView[4] = ["vs.dxil", "vs.spv", "ps.dxil", "ps.spv"];
+    for (i in 0..parts.len()) {
+        let key = parts[i];
+        let path = String.format($"{base}.{key}");
+        let input = if (verify) { path.clone() } else { String.format($"{stage}/{key}") };
+        let bytes = try read(input.view(), BLOB_LIMIT);
+        if (!compiler::valid_blob(bytes.as_slice(), key.ends_with(".spv"))) {
+            return err(String.format($"invalid container {key}"));
+        }
+        append_hash(&mut lock, key, bytes.as_slice());
+        artifacts.push(Artifact { path: move path, data: move bytes });
+    }
+    // All compiler outputs and both targets have passed before updating files.
+    // Commit the lock last so any interrupted update fails portable verification.
+    artifacts.push(Artifact { path: String.format($"{base}.lock"), data: (move lock).into_bytes() });
+    if (build) {
+        match fs::create_dir_all(opts.out.view()) {
+            ok() => {}, err(_) => { return err(String.format($"cannot create {opts.out}")); },
+        }
+    }
+    // Preflight every destination before replacing even one. In verify mode
+    // the lock itself is the sole comparison against the on-disk bytes.
+    var pending = ArrayList<usize>.new();
+    for (i in 0..artifacts.len()) {
+        if (verify && i + 1 < artifacts.len()) { continue; }
+        if (try changed(&artifacts[i], build)) { pending.push(i); }
+    }
+    for (i in 0..pending.len()) { try install(&artifacts[pending[i]]); }
+    return ok();
+}
+
+fn staged(opts: &Options, source: Slice<u8>, dir: StringView) fails String {
+    // Compile the same standalone source snapshot that is hashed in the lock.
+    let input = String.format($"{dir}/input.slang");
+    match fs::write_file(input.view(), source) {
+        ok() => {}, err(_) => { return err(String.from("cannot stage source")); },
+    }
+    let compiled = String.format($"{dir}/compiled");
+    match fs::create_dir(compiled.view()) {
+        ok() => {}, err(_) => { return err(String.from("cannot create compilation directory")); },
+    }
+    if (!compiler::compile(input.view(), opts.vs.view(), opts.ps.view(), compiled.view())) {
+        return err(String.from("Slang compilation failed"));
+    }
+    let current = try read(opts.source.view(), SOURCE_LIMIT);
+    if (!current.as_slice().eq(source)) { return err(String.from("source changed during compilation")); }
+    return outputs(opts, source, compiled.view());
+}
+
+pub fn program_name(program: StringView): bool {
+    if (!reflection::agni_name(program)) { return false; }
+    let reserved = "CON PRN AUX NUL COM1 COM2 COM3 COM4 COM5 COM6 COM7 COM8 COM9 LPT1 LPT2 LPT3 LPT4 LPT5 LPT6 LPT7 LPT8 LPT9";
+    for (key in reserved.split(" ")) {
+        if (key.eq_ignore_ascii_case(program)) { return false; }
+    }
+    return true;
+}
+
+pub fn run(opts: &Options) fails String {
+    let mode = opts.mode.view();
+    if ((mode != "--build" && mode != "--check" && mode != "--verify-lock") || opts.out.is_empty()) {
+        return err(String.from("invalid shader generation mode or output directory"));
+    }
+    let program = opts.program.view();
+    if (!program_name(program) || !reflection::symbol(opts.vs.view())
+        || !reflection::symbol(opts.ps.view()) || opts.vs.view() == opts.ps.view()
+        || !opts.source.view().ends_with(".slang")) {
+        return err(String.from("expected a .slang file, an Agni module identifier and distinct Slang entries"));
+    }
+    let source = try read(opts.source.view(), SOURCE_LIMIT);
+    if (opts.mode.view() == "--verify-lock") { return outputs(opts, source.as_slice(), ""); }
+    let tmp = match env::temp_dir() {
+        ok(v) => move v, err(_) => { return err(String.from("no temporary directory")); },
+    };
+    var root = Path.from_os(move tmp);
+    var nonce: u8[16] = [0; 16];
+    random::fill(&mut nonce);
+    let tag = hex::encode_lower(&nonce);
+    let name = String.format($"rhift-shader-{tag}");
+    root.push(name.view());
+    let stage = match fs::absolute(&root) {
+        ok(v) => move v, err(_) => { return err(String.from("invalid temporary directory")); },
+    };
+    let raw = stage.as_os_str();
+    let dir = match raw.to_str() {
+        ok(v) => v, err(_) => { return err(String.from("temporary directory must be UTF-8")); },
+    };
+    match fs::create_dir(dir) {
+        ok() => {}, err(_) => { return err(String.format($"cannot create scratch directory {dir}")); },
+    }
+    let result = staged(opts, source.as_slice(), dir);
+    match fs::remove_dir_all(dir) {
+        ok() => {},
+        err(_) => {
+            discard move result;
+            return err(String.format($"cannot remove scratch directory {dir}"));
+        },
+    }
+    return move result;
+}
+
+pub fn process(
+    source: StringView, out: StringView, program: StringView,
+    vs: StringView, ps: StringView, mode: StringView,
+) fails String {
+    let opts = Options {
+        mode: String.from(mode), source: String.from(source), out: String.from(out),
+        program: String.from(program), vs: String.from(vs), ps: String.from(ps),
+    };
+    return run(&opts);
+}
