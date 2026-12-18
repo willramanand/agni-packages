@@ -145,7 +145,7 @@ fn oauth2_oidc_flow(discovery_json: StringView) fails KnotError {
 
     // On callback: verify state in constant time, then build the token exchange form body
     assert(verify_state(state.view(), state.view()), "CSRF state matches");
-    let token_req = TokenRequest.authorization_code(&cfg, "received-code", pkce.verifier.view());
+    let token_req = TokenRequest.authorization_code(&cfg, "received-code", pkce.verifier.expose());
     let _form_body = try token_req.to_form_body();
 
     // Parse token endpoint JSON response
@@ -162,6 +162,14 @@ fn oauth2_oidc_flow(discovery_json: StringView) fails KnotError {
     return ok();
 }
 ```
+
+## OAuth token ownership
+
+Knot uses `std::memory::secret::SecretString` for the PKCE verifier, OAuth client secret, authorization code, token request verifier and refresh token, and access, refresh and ID tokens in parsed responses. `TokenRequest.to_form_body()` also returns a `SecretString`. The public client ID, endpoint URLs, scope, token type and PKCE challenge remain ordinary strings.
+
+When upgrading, replace `.view()` on those secret fields with a short-lived `.expose()` borrow. Use `.matches(expected)` for a comparison or `.expose_bytes()` when sending the encoded body. Keep the owner alive for the duration of the borrow. Existing constructors still accept borrowed text. A token request owns an independent copy of the client secret and can outlive its configuration.
+
+Formatting a secret yields `SecretString(redacted)`. Dropping or explicitly wiping the owner clears its allocation. The form encoder reads borrowed fields, reserves the final encoded size and moves the result directly into the secret owner. The caller remains responsible for input text and for any copies made by its HTTP transport. JSON parsing can use temporary ordinary strings, and exposing a secret to logging or copying it into an ordinary string bypasses redaction.
 
 ## API Quick Reference
 
