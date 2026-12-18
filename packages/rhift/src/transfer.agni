@@ -19,6 +19,8 @@ import std::memory;
 import types::BufferBarrier;
 import types::BufferDesc;
 import types::BufferUsage;
+import types::Extent2D;
+import types::Format;
 import types::Rect2D;
 import types::TextureDim;
 import types::MemoryUsage;
@@ -45,8 +47,6 @@ import std::sync::AtomicShared;
 import types::DeviceDesc;
 @build::test
 import types::InstanceDesc;
-@build::test
-import types::Format;
 @build::test
 import types::TextureExDesc;
 @build::test
@@ -169,6 +169,86 @@ pub fn TransferBatch.stage_buffer(
     return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
 }
 
+/// A destination rectangle and readable source view. Position and size are
+/// in texels. Offset and row stride are bytes (block rows for BC formats).
+/// Only the last row's actual data must be present. The view owns no bytes.
+pub struct TextureUpload impl Copy {
+    pub x: u32 = 0;
+    pub y: u32 = 0;
+    pub width: u32;
+    pub height: u32;
+    pub offset: u64 = 0;
+    pub stride: u64;
+}
+
+// Geometry only. No pointer, resource identity or authority to record a copy.
+pub struct TextureFootprint impl Copy {
+    pub row_bytes: u64;
+    pub rows: u64;
+    pub pitch: u32;
+    pub offset: u64;
+    pub end: u64;
+}
+
+pub fn texture_footprint(
+    dst: &Texture, region: TextureUpload, bytes: u64, head: u64, exact: bool,
+): TextureFootprint fails GpuError {
+    if (region.width == 0 || region.height == 0) {
+        return err(GpuError.invalid { what: InvalidKind.zero_size });
+    }
+    if (dst.dim() != TextureDim.d2 || dst.depth_or_layers() != 1 || dst.mip_levels() != 1 ||
+        dst.sample_count() != 1 || !dst.usage().contains(.copy_dst)) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    return image_footprint(dst.format(), dst.extent(), region, bytes, head, exact);
+}
+
+fn image_footprint(
+    format: Format, ext: Extent2D, region: TextureUpload, bytes: u64, head: u64, exact: bool,
+): TextureFootprint fails GpuError {
+    let dst_x = region.x;
+    let dst_y = region.y;
+    let width = region.width;
+    let height = region.height;
+    if (dst_x > ext.width || width > ext.width - dst_x || dst_y > ext.height || height > ext.height - dst_y) {
+        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    }
+    let block = format.block_size();
+    if (block == 0) { return err(GpuError.invalid { what: InvalidKind.invalid_state }); }
+    if (dst_x % block != 0 || dst_y % block != 0 ||
+        (width % block != 0 && width != ext.width - dst_x) ||
+        (height % block != 0 && height != ext.height - dst_y)) {
+        return err(GpuError.invalid { what: InvalidKind.alignment });
+    }
+    let tight_row = format.row_bytes(width);
+    let rows = format.row_count(height);
+    if (tight_row == 0 || rows == 0) {
+        return err(GpuError.invalid { what: InvalidKind.zero_size });
+    }
+    // Check the last readable byte without computing an overflowing
+    // offset + (rows - 1) * stride + tight_row. A tight input is exact.
+    if (region.stride < tight_row || region.offset > bytes || tight_row > bytes - region.offset ||
+        rows - 1 > (bytes - region.offset - tight_row) / region.stride ||
+        (exact && (region.offset != 0 || region.stride != tight_row ||
+            tight_row != bytes / rows || bytes % rows != 0))) {
+        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    }
+    // The only non-power-of-two block unit is RGB32 (12 bytes).
+    let unit = format.block_bytes() as u64;
+    if let pitch = texture_alignment(tight_row, TEX_ROW_PITCH_ALIGN, unit) {
+        if let off = texture_alignment(head, TEX_OFFSET_ALIGN, unit) {
+            let max_end = ((~(0 as usize)) >> 1) as u64;
+            if (pitch <= 0xFFFFFFFF && off <= max_end && pitch <= (max_end - off) / rows) {
+                return ok(TextureFootprint {
+                    row_bytes: tight_row, rows: rows, pitch: pitch as u32,
+                    offset: off, end: off + pitch * rows,
+                });
+            }
+        }
+    }
+    return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+}
+
 /// Stage exactly one tightly packed image in the destination format.
 pub fn TransferBatch.stage_texture(
     self: &mut TransferBatch,
@@ -191,85 +271,31 @@ pub fn TransferBatch.stage_texture_region(
     before: ResourceState,
     after: ResourceState,
 ) fails GpuError {
-    let dst_x = rect.x;
-    let dst_y = rect.y;
-    let width = rect.width;
-    let height = rect.height;
-    let format = dst.format();
-    if (width == 0 || height == 0) {
-        return err(GpuError.invalid { what: InvalidKind.zero_size });
-    }
-    if (dst.dim() != TextureDim.d2 || dst.depth_or_layers() != 1 || dst.mip_levels() != 1 ||
-        dst.sample_count() != 1 || !dst.usage().contains(.copy_dst)) {
-        return err(GpuError.invalid { what: InvalidKind.invalid_state });
-    }
-    let ext = dst.extent();
-    if (dst_x > ext.width || width > ext.width - dst_x || dst_y > ext.height || height > ext.height - dst_y) {
-        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-    }
-    let block = format.block_size();
-    if (block == 0) { return err(GpuError.invalid { what: InvalidKind.invalid_state }); }
-    if (dst_x % block != 0 || dst_y % block != 0 ||
-        (width % block != 0 && width != ext.width - dst_x) ||
-        (height % block != 0 && height != ext.height - dst_y)) {
-        return err(GpuError.invalid { what: InvalidKind.alignment });
-    }
-    let tight_row = format.row_bytes(width);
-    let rows = format.row_count(height);
-    if (tight_row == 0 || rows == 0) {
-        return err(GpuError.invalid { what: InvalidKind.zero_size });
-    }
-    let bytes = data.len() as u64;
-    if (tight_row != bytes / rows || bytes % rows != 0) {
-        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-    }
-    // RGB32 has 12-byte texels. A legal pitch and offset must also be
-    // divisible by 12, so round to the next multiple of three alignments.
-    let unit = format.block_bytes() as u64;
-    let pitch_opt = texture_alignment(tight_row, TEX_ROW_PITCH_ALIGN, unit);
-    let off_opt = texture_alignment(self.staging_bytes.len() as u64, TEX_OFFSET_ALIGN, unit);
-    if let pitch = pitch_opt {
-        if let off = off_opt {
-            // The command stores a u32 pitch. Check the entire padded span
-            // before multiplying or adding the aligned offset.
-            if (pitch > 0xFFFFFFFF || pitch > (MAX_STAGING_BYTES - off) / rows) {
-                return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-            }
-            let dst_base = off as usize;
-            let total_tex = (pitch * rows) as usize;
-            try self.tex_ops.try_reserve(1);
-            try self.staging_bytes.try_resize_zeroed(dst_base + total_tex);
-            let dst_sl = self.staging_bytes.as_mut_slice();
-            let row_len = tight_row as usize;
-            let row_stride = pitch as usize;
-            for (var r: u64 = 0; r < rows; r += 1) {
-                let src_off = (r as usize) * row_len;
-                let dst_off = dst_base + (r as usize) * row_stride;
-                unsafe {
-                    memory::copy_nonoverlapping(
-                        &raw data[src_off],
-                        &raw mut dst_sl[dst_off],
-                        row_len
-                    );
-                }
-            }
-            self.tex_ops.push_within_capacity(
-                PendingTexUpload {
-                    dst: dst.key(),
-                    dst_x: dst_x,
-                    dst_y: dst_y,
-                    width: width,
-                    height: height,
-                    row_pitch: pitch as u32,
-                    src_offset: off,
-                    before: before,
-                    after: after,
-                }
+    let region = TextureUpload {
+        x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+        stride: dst.format().row_bytes(rect.width), ..
+    };
+    let plan = try texture_footprint(dst, region, data.len() as u64, self.staging_bytes.len() as u64, true);
+    try self.tex_ops.try_reserve(1);
+    try self.staging_bytes.try_resize_zeroed(plan.end as usize);
+    let dst_sl = self.staging_bytes.as_mut_slice();
+    let row_len = plan.row_bytes as usize;
+    let row_stride = plan.pitch as usize;
+    for (var r: usize = 0; r < plan.rows as usize; r += 1) {
+        let src_off = r * row_len;
+        let dst_off = (plan.offset as usize) + r * row_stride;
+        unsafe {
+            memory::copy_nonoverlapping(
+                &raw data[src_off], &raw mut dst_sl[dst_off], row_len
             );
-            return ok();
         }
     }
-    return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    self.tex_ops.push_within_capacity(PendingTexUpload {
+        dst: dst.key(), dst_x: rect.x, dst_y: rect.y,
+        width: rect.width, height: rect.height,
+        row_pitch: plan.pitch, src_offset: plan.offset, before: before, after: after,
+    });
+    return ok();
 }
 
 pub fn TransferBatch.clear(self: &mut TransferBatch) {
@@ -664,5 +690,62 @@ test "texture_upload_contract" {
     match verify_texture_contract() {
         ok() => {},
         err(_) => { assert(false, "unexpected texture staging error"); }, // discard detail because every error fails this test
+    }
+}
+
+@build::test
+fn bad_layout(res: Result<TextureFootprint, GpuError>, alignment: bool) {
+    match res {
+        ok(_) => { assert(false, "invalid upload layout accepted"); },
+        err(e) => {
+            match e {
+                .invalid { what } => {
+                    match what {
+                        .alignment => { assert(alignment); },
+                        .out_of_bounds => { assert(!alignment); },
+                        _ => { assert(false, "unexpected layout diagnostic"); },
+                    }
+                },
+                _ => { assert(false, "unexpected layout error"); },
+            }
+        },
+    }
+}
+
+@build::test
+fn verify_frame_upload_layouts() fails GpuError {
+    // The simple texture constructor currently requires BC dimensions that
+    // are multiples of four. Exercise edge blocks in the actual layout
+    // implementation without relaxing that independent creation rule.
+    let ext = Extent2D { width: 7, height: 5 };
+    let bc = Format.bc1_rgba_unorm;
+    let rect = TextureUpload { width: 7, height: 5, stride: 16, .. };
+    let full = try image_footprint(bc, ext, rect, 32, 0, true);
+    assert(full.row_bytes == 16 && full.rows == 2 && full.pitch == 256 && full.offset == 0 && full.end == 512);
+    let edge = TextureUpload { x: 4, y: 4, width: 3, height: 1, offset: 24, stride: 16 };
+    let sub = try image_footprint(bc, ext, edge, 32, 1, false);
+    assert(sub.row_bytes == 8 && sub.rows == 1 && sub.offset == 512 && sub.end == 768);
+    var wrong = edge;
+    wrong.y = 0;
+    bad_layout(image_footprint(bc, ext, wrong, 32, 1, false), true);
+    bad_layout(image_footprint(bc, ext, edge, 31, 1, false), false);
+    bad_layout(image_footprint(bc, ext, rect, 32, 0xFFFFFFFFFFFFFFFF, true), false);
+    let rgb = TextureUpload { width: 1, height: 2, stride: 12, .. };
+    let triple = try image_footprint(.rgb32_float, ext, rgb, 24, 512, true);
+    assert(triple.pitch == 768 && triple.offset == 1536 && triple.end == 3072);
+    bad_layout(image_footprint(.rgb32_float, ext, rgb, 24, 0xFFFFFFFFFFFFFFFF, true), false);
+    let huge = Extent2D { width: 0x40000000, height: 0xFFFFFFFF };
+    let wide = TextureUpload { width: huge.width, height: 1, stride: 0x100000000, .. };
+    bad_layout(image_footprint(.rgba8_unorm, huge, wide, wide.stride, 0, true), false);
+    let tall = TextureUpload { width: 0x30000000, height: huge.height, stride: 0xC0000000, .. };
+    bad_layout(image_footprint(.rgba8_unorm, huge, tall, 0xFFFFFFFFFFFFFFFF, 0, false), false);
+    return ok();
+}
+
+@build::test
+test "frame_upload_layout" {
+    match verify_frame_upload_layouts() {
+        ok() => {},
+        err(_) => { assert(false, "unexpected frame upload footprint failure"); },
     }
 }

@@ -16,6 +16,9 @@ import error::MemoryKind;
 import hal::backend::Backend;
 import std::flags::Flags;
 import std::memory;
+import transfer::TextureFootprint;
+import transfer::TextureUpload;
+import transfer::texture_footprint;
 import types::BufferDesc;
 import types::BufferUsage;
 import types::ColorAttachment;
@@ -375,6 +378,144 @@ pub fn FrameContext.recording(self: &mut FrameContext<B>): (&mut CommandList<B>,
     return (&mut self.list, &mut self.slot.upload);
 }
 
+// SAFETY: dst is the ring's write-only mapping, writable through plan.end,
+// disjoint from data. The footprint validates every source and destination row.
+// Initialize row padding without reading it. The leading alignment gap is
+// outside the copy and is never exposed to the GPU by this operation.
+unsafe fn write_texture_rows(dst: u8*, region: TextureUpload, data: Slice<u8>, plan: TextureFootprint) {
+    unsafe {
+        let src = data.as_ptr().add(region.offset as usize);
+        let base = dst.add(plan.offset as usize);
+        if (plan.row_bytes == (plan.pitch as u64) && region.stride == plan.row_bytes) {
+            memory::copy_nonoverlapping<u8>(src, base, (plan.end - plan.offset) as usize);
+            return;
+        }
+        for (var r: u64 = 0; r < plan.rows; r += 1) {
+            let out_row = base.add((r * (plan.pitch as u64)) as usize);
+            memory::copy_nonoverlapping<u8>(
+                src.add((r * region.stride) as usize), out_row, plan.row_bytes as usize
+            );
+            for (var i = plan.row_bytes as usize; i < (plan.pitch as usize); i += 1) {
+                *out_row.add(i) = 0;
+            }
+        }
+    }
+}
+
+fn stage_frame_texture(
+    ring: &mut UploadRing, dst: &Texture, region: TextureUpload, data: Slice<u8>, exact: bool,
+): TextureFootprint fails GpuError {
+    if (ring.buffer().key().device_id.repr() != dst.key().device_id.repr()) {
+        return err(GpuError.invalid { what: InvalidKind.device_mismatch });
+    }
+    if (dst.format().is_depth()) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    let plan = try texture_footprint(dst, region, data.len() as u64, ring.head, exact);
+    // Reserve once, including the gap. RGB32 requires a true 1536-byte
+    // multiple, which cannot be expressed as alloc_raw's power-of-two align.
+    let span = plan.end - ring.head;
+    discard try ring.alloc_raw(span, 1);
+    unsafe { write_texture_rows(ring.base_ptr, region, data, plan); }
+    return ok(plan);
+}
+
+struct UploadStates {
+    before: ResourceState;
+    after: ResourceState;
+}
+
+fn FrameContext.record_texture(
+    self: &mut FrameContext<B>, dst: &Texture, region: TextureUpload,
+    pixels: Slice<u8>, exact: bool, states: UploadStates?,
+) fails GpuError {
+    let plan = try stage_frame_texture(&mut self.slot.upload, dst, region, pixels, exact);
+    if let s = states { self.list.texture_barrier(dst, s.before, .copy_dst); }
+    self.list.copy_buffer_to_texture_region(
+        self.slot.upload.buffer(), dst, region.x, region.y, region.width, region.height, plan.pitch, plan.offset
+    );
+    if let s = states { self.list.texture_barrier(dst, .copy_dst, s.after); }
+    return ok();
+}
+
+/// Record one exact, tightly packed 2D color or BC image into this frame.
+/// The caller owns the texture through completion. This copies the source
+/// now. Only frame submission flushes and hands off the commands.
+pub fn FrameContext.upload_texture(
+    self: &mut FrameContext<B>, dst: &Texture, pixels: Slice<u8>,
+    before: ResourceState, after: ResourceState,
+) fails GpuError {
+    let region = TextureUpload {
+        width: dst.width(), height: dst.height(), stride: dst.format().row_bytes(dst.width()), ..
+    };
+    let states = UploadStates { before: before, after: after };
+    return self.record_texture(dst, region, pixels, true, states);
+}
+
+/// Commit a strided view to the frame ring and record the whole-resource
+/// transitions, even for equal states. Use the actual prior state when
+/// preserving other texels. A failed series requires abandoning the frame.
+pub fn FrameContext.upload_texture_region(
+    self: &mut FrameContext<B>, dst: &Texture, region: TextureUpload, pixels: Slice<u8>,
+    before: ResourceState, after: ResourceState,
+) fails GpuError {
+    let states = UploadStates { before: before, after: after };
+    return self.record_texture(dst, region, pixels, false, states);
+}
+
+/// Copy only. The caller manages all barriers, including write-after-write
+/// ordering. The destination must be in copy_dst outside any active pass.
+pub fn FrameContext.copy_texture_region(
+    self: &mut FrameContext<B>, dst: &Texture, region: TextureUpload, pixels: Slice<u8>,
+) fails GpuError {
+    return self.record_texture(dst, region, pixels, false, null);
+}
+
+fn FrameContext.record_buffer<T: Plain>(
+    self: &mut FrameContext<B>, dst: &Buffer, dst_byte_offset: u64,
+    values: Slice<T>, states: UploadStates?,
+) fails GpuError {
+    if (self.slot.upload.buffer().key().device_id.repr() != dst.key().device_id.repr()) {
+        return err(GpuError.invalid { what: InvalidKind.device_mismatch });
+    }
+    if (!dst.usage().contains(.copy_dst) || dst.memory() != MemoryUsage.device) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    let bytes = try slice_bytes(&values);
+    let count = bytes.len() as u64;
+    if (count != 0 && dst_byte_offset % (memory::align_of<T>() as u64) != 0) {
+        return err(GpuError.invalid { what: InvalidKind.alignment });
+    }
+    if (dst_byte_offset > dst.size() || count > dst.size() - dst_byte_offset) {
+        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    }
+    if (count == 0) { return ok(); }
+    let align = try write_alignment<T>(4, values.len());
+    let sl = try self.slot.upload.write_bytes(bytes, align);
+    if let s = states { self.list.buffer_barrier(dst, s.before, .copy_dst); }
+    self.list.copy_buffer(self.slot.upload.buffer(), sl.offset, dst, dst_byte_offset, sl.size);
+    if let s = states { self.list.buffer_barrier(dst, .copy_dst, s.after); }
+    return ok();
+}
+
+/// Record a typed transfer to a device buffer with copy_dst usage. Offsets
+/// are bytes, naturally aligned for T. Empty slices validate but do no work.
+pub fn FrameContext.upload_buffer<T: Plain>(
+    self: &mut FrameContext<B>, dst: &Buffer, dst_byte_offset: u64, values: Slice<T>,
+    before: ResourceState, after: ResourceState,
+) fails GpuError {
+    let states = UploadStates { before: before, after: after };
+    return self.record_buffer<T>(dst, dst_byte_offset, values, states);
+}
+
+/// Like upload_buffer with the destination already in copy_dst. The caller
+/// owns the barriers. No submission, synchronization or state changes.
+pub fn FrameContext.copy_buffer<T: Plain>(
+    self: &mut FrameContext<B>, dst: &Buffer, dst_byte_offset: u64, values: Slice<T>,
+) fails GpuError {
+    return self.record_buffer<T>(dst, dst_byte_offset, values, null);
+}
+
 /// Discard a recording before handing its list to the queue.
 pub fn FrameContext.abandon(self: FrameContext<B>) {
     let FrameContext { list, .. } = move self;
@@ -530,6 +671,13 @@ pub fn FrameRing.new(
         slot2: move s2,
         slot3: move s3,
     });
+}
+
+/// Byte capacity of one fresh recording. All slots have the same size.
+/// Caller-owned fallback policy can inspect this before acquiring a frame.
+pub fn FrameRing.upload_capacity(self: &FrameRing<B>): u64 {
+    if let slot = &self.slot0 { return slot.upload.capacity(); }
+    return 0;
 }
 
 pub fn FrameRing.frame_count(self: &FrameRing<B>): u32 {
