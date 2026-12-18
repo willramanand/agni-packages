@@ -27,8 +27,9 @@ LOCKLESS_PROJECTS = {"packages/seam/examples/notes_app"}
 
 
 def resolve_agni_bin(explicit: str | None) -> str | None:
-    candidate = explicit if explicit is not None else os.environ.get("AGNI_BIN", "agni")
-    return shutil.which(candidate.strip())
+    candidate = explicit if explicit is not None else os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni"
+    selected = shutil.which(candidate)
+    return str(Path(selected).absolute()) if selected else None
 
 
 def discover_projects(root: Path) -> tuple[list[Path], set[Path]]:
@@ -187,14 +188,15 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parent.parent,
         help="Root directory to scan recursively for agni.toml / agni.lock",
     )
-    parser.add_argument("--agni", default=None, help="Path to agni binary (or set AGNI_BIN)")
-    parser.add_argument("--no-agni", action="store_true", help="Skip invoking `agni fetch --locked --offline`")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--agni", default=None, help="Agni executable (default: AGNI_BIN, AGNI, then agni on PATH)")
+    mode.add_argument("--no-agni", action="store_true", help="Skip invoking `agni fetch --locked --offline`")
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
     agni_bin = None if args.no_agni else resolve_agni_bin(args.agni)
     if not args.no_agni and not agni_bin:
-        print("error: agni binary not found (pass --agni, set AGNI_BIN, or pass --no-agni)", file=sys.stderr)
+        print("error: agni binary not found (pass --agni, set AGNI_BIN or AGNI, or pass --no-agni)", file=sys.stderr)
         return 2
     manifests, locks = discover_projects(root)
     if not manifests:

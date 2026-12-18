@@ -108,13 +108,18 @@ class PinAndLockFixtureTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cpl.main(["--root", str(self.root), "--agni", "nonexistent_agni_binary_xyz"]), 2)
 
+    def test_explicit_resolver_cannot_be_disabled(self):
+        with self.assertRaises(SystemExit) as error, contextlib.redirect_stderr(io.StringIO()):
+            cpl.main(["--root", str(self.root), "--agni", "agni", "--no-agni"])
+        self.assertEqual(error.exception.code, 2)
+
 
 class ResolverTests(PinAndLockFixtureTests):
     @classmethod
     def setUpClass(cls) -> None:
         cls.agni = cpl.resolve_agni_bin(None)
         if not cls.agni:
-            raise RuntimeError("Agni executable required for resolver fixtures. Set AGNI_BIN or use --no-agni.")
+            raise RuntimeError("Agni executable required for resolver fixtures. Set AGNI_BIN or AGNI, or use --no-agni.")
 
     def test_stale_declaration_hash(self) -> None:
         text = self.lock.read_text()
