@@ -11,6 +11,14 @@ Pure-Agni Redis client supporting RESP2 & RESP3, pipelining, `MULTI`/`EXEC`/`WAT
 - **Pub/Sub** — Dedicated `PubSub` stream (`subscribe`, `unsubscribe`, `psubscribe`, `punsubscribe`, `next_event`, `next_message`) supporting both RESP2 arrays and RESP3 `>` push frames with `std::context` cancellation.
 - **Connection Pool** — Bounded `RedisPool` with RAII `PooledRedis` guards, health checks, broken-connection eviction, `std::context` wait cancellation, and `std::diag` metrics/spans.
 
+## Credential ownership
+
+`RedisConfig.password` holds an optional `std::memory::secret::SecretString`. Constructors still accept borrowed text. When upgrading direct field access, use `.matches(expected)` for comparison or `.expose()` for a short-lived text borrow. Usernames remain ordinary strings. Cloning a configuration creates an independent password owner.
+
+The client preallocates the full handshake command before writing a password. It wipes the command on success, failure and RESP2 fallback. Configured handshake errors preserve recognized status codes, with a generic message so a server echo does not reach the error detail or command span. The password is redacted when formatted and wiped on drop.
+
+Callers own input URLs and any copies they make. URL parsing can use ordinary temporary strings. Raw commands, pipeline arguments and transport buffers are outside the configuration owner's control.
+
 ## Quickstart
 
 Add `redis` to `agni.toml`:

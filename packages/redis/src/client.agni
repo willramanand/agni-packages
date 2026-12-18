@@ -3,6 +3,7 @@ module client;
 
 import std::collection::array_list::ArrayList;
 import std::context::Context;
+import std::memory::secret::SecretBytes;
 import std::net::tcp::Shutdown;
 import std::net::tcp::TcpStream;
 import std::net::tls;
@@ -25,6 +26,7 @@ import resp::RespValue;
 import resp::encode_cmd_arg;
 import resp::encode_cmd_head;
 import resp::encode_command;
+import resp::encode_str_command;
 
 // -----------------------------------------------------------------------------
 // Underlying TCP / TLS transport
@@ -278,36 +280,39 @@ fn check_ctx(ctx: &Context) fails RedisError {
     return ok();
 }
 
-fn RedisClient.run_handshake(self: &mut Self, ctx: &Context) fails RedisError {
-    var authed = false;
-    var named = false;
+// HELLO has at most seven arguments, AUTH at most three. Reserve the
+// entire block before writing any password bytes. The array header takes
+// four bytes, each bulk prefix and its CRLFs at most 25 on a 64-bit host.
+fn handshake_wire(args: Slice<StringView>): SecretBytes fails RedisError {
+    assert(args.len() <= 7);
+    var room: usize = 4 + 25 * args.len();
+    for (i in 0..args.len()) {
+        if (args[i].byte_len() > ~(0 as usize) - room) { return err(RedisError.of(.invalid_argument)); }
+        room += args[i].byte_len();
+    }
+    var wire = ArrayList<u8>.with_capacity(room);
+    encode_str_command(args, &mut wire);
+    return ok(SecretBytes.from_list(move wire));
+}
 
+fn RedisClient.run_handshake(self: &mut Self, ctx: &Context) fails RedisError {
     if (self.cfg.prefer_resp3) {
-        var argc: usize = 2;
-        if (self.cfg.password != null) {
-            argc += 3;
-        }
-        if (self.cfg.client_name != null) {
-            argc += 2;
-        }
-        var wire = ArrayList<u8>.with_capacity(64);
-        encode_cmd_head(argc, &mut wire);
-        encode_cmd_arg("HELLO".bytes(), &mut wire);
-        encode_cmd_arg("3".bytes(), &mut wire);
+        var args: StringView[7] = ["HELLO", "3", "", "", "", "", ""];
+        var count: usize = 2;
         if let pass = &self.cfg.password {
-            encode_cmd_arg("AUTH".bytes(), &mut wire);
-            if let user = &self.cfg.username {
-                encode_cmd_arg(user.view().bytes(), &mut wire);
-            } else {
-                encode_cmd_arg("default".bytes(), &mut wire);
-            }
-            encode_cmd_arg(pass.view().bytes(), &mut wire);
+            args[2] = "AUTH";
+            let username = if let user = &self.cfg.username { user.view() } else { "default" };
+            args[3] = username;
+            args[4] = pass.expose();
+            count = 5;
         }
         if let cname = &self.cfg.client_name {
-            encode_cmd_arg("SETNAME".bytes(), &mut wire);
-            encode_cmd_arg(cname.view().bytes(), &mut wire);
+            args[count] = "SETNAME";
+            args[count + 1] = cname.view();
+            count += 2;
         }
-        match self.exec_wire_with_context(ctx, "HELLO", wire.as_slice()) {
+        let wire = try handshake_wire(&args[0..count]);
+        match self.exec_wire_with_context(ctx, "HELLO", wire.expose()) {
             ok(_) => {
                 self.proto_ver = 3;
                 return ok();
@@ -322,23 +327,20 @@ fn RedisClient.run_handshake(self: &mut Self, ctx: &Context) fails RedisError {
         }
     }
 
-    if (!authed) {
-        if let pass = &self.cfg.password {
-            if let user = &self.cfg.username {
-                let auth_args: StringView[3] = ["AUTH", user.view(), pass.view()];
-                try self.cmd_with_context(ctx, &auth_args[..]);
-            } else {
-                let auth_args: StringView[2] = ["AUTH", pass.view()];
-                try self.cmd_with_context(ctx, &auth_args[..]);
-            }
-        }
+    if let pass = &self.cfg.password {
+        let wire = if let user = &self.cfg.username {
+            let args: StringView[3] = ["AUTH", user.view(), pass.expose()];
+            try handshake_wire(&args[..])
+        } else {
+            let args: StringView[2] = ["AUTH", pass.expose()];
+            try handshake_wire(&args[..])
+        };
+        try self.exec_wire_with_context(ctx, "AUTH", wire.expose());
     }
 
-    if (!named) {
-        if let cname = &self.cfg.client_name {
-            let name_args: StringView[3] = ["CLIENT", "SETNAME", cname.view()];
-            try self.cmd_with_context(ctx, &name_args[..]);
-        }
+    if let cname = &self.cfg.client_name {
+        let name_args: StringView[3] = ["CLIENT", "SETNAME", cname.view()];
+        try self.cmd_with_context(ctx, &name_args[..]);
     }
 
     if (!self.cfg.prefer_resp3 && self.cfg.password == null && self.cfg.client_name == null) {
@@ -433,9 +435,16 @@ fn RedisClient.write_and_read_one(
     }
 }
 
-fn unwrap_server_reply(val: RespValue): RespValue fails RedisError {
+fn unwrap_server_reply(val: RespValue, command: StringView, has_password: bool): RespValue fails RedisError {
     match &val {
         .error { code, message } => {
+            if (command.eq_ignore_ascii_case("AUTH") || (has_password && command.eq_ignore_ascii_case("HELLO"))) {
+                // Keep recognized result categories without forwarding a
+                // server-provided credential echo to errors or tracing.
+                let c = code.view();
+                let safe = if (c == "NOAUTH" || c == "WRONGPASS" || c == "NOPERM" || c == "ERR") { c } else { "" };
+                return err(RedisError.from_server(safe, "credential exchange rejected"));
+            }
             return err(RedisError.from_server(code.view(), message.view()));
         },
         _ => {},
@@ -459,7 +468,7 @@ fn RedisClient.exec_wire_with_context(
 
     match self.write_and_read_one(ctx, wire) {
         ok(raw_val) => {
-            match unwrap_server_reply(move raw_val) {
+            match unwrap_server_reply(move raw_val, cmd_name, self.cfg.password != null) {
                 ok(v) => {
                     self.tel.finish_ok(move span, started, cmd_name);
                     return ok(v);
@@ -1401,7 +1410,7 @@ pub fn Pipeline.exec_results_with_context(
     while (i < n) {
         match self.client.reader.read_value(&mut self.client.src) {
             ok(val) => {
-                out.push(unwrap_server_reply(move val));
+                out.push(unwrap_server_reply(move val, "", false));
             },
             err(e) => {
                 self.client.src.clear_context();
