@@ -20,8 +20,11 @@ entry = "src/main.agni"
 
 [dependencies]
 rhift = { path = "../path/to/rhift", version = "0.2.0" }
+rhift_programs = { path = "../path/to/rhift/shaders/programs", version = "0.1.0" }
 rhift_shaders = { path = "../path/to/rhift/shaders", version = "0.1.0" }
 ```
+
+The two shader packages are optional checkout dependencies. Use `rhift_shaders` for the blobs and reflected types. Add `rhift_programs` for the ready-to-edit descriptors used in [the graphics and compute tutorial](02-graphics-and-compute.md). Keep the checkout layout, including Rhift’s sibling `jobs` package. A client supplying its own shaders can omit both shader packages.
 
 Before building offline with `--locked`, generate your package lockfile once:
 
@@ -36,9 +39,9 @@ agni build --offline --locked --manifest-path agni.toml
 
 Backends implement [`hal::backend::Backend`](../../src/hal/backend.agni). You pick the backend via a generic type parameter `B: Backend` on your renderer functions:
 
-- `rhift::Null` — Software/mock backend available everywhere. Ideal for fast CI, unit tests, and deterministic fault/timeline testing without GPU drivers.
-- `rhift::Vulkan` — Vulkan 1.3 backend (Windows & Linux).
-- `rhift::D3d12` — Direct3D 12 backend (**Windows only**, gated with `@target::os("windows")`).
+- `rhift::Null` â€” Software/mock backend available everywhere. Ideal for fast CI, unit tests, and deterministic fault/timeline testing without GPU drivers.
+- `rhift::Vulkan` â€” Vulkan 1.3 backend (Windows & Linux).
+- `rhift::D3d12` â€” Direct3D 12 backend (**Windows only**, gated with `@target::os("windows")`).
 
 Guard `D3d12` imports so your code stays portable to Linux:
 
@@ -111,40 +114,35 @@ When `inst.open` succeeds, it mints unforgeable capability tokens on `dev.featur
 
 ---
 
-## 5. GPU Resource Lifetimes (Linear Ownership)
+## 5. Resource ownership and completion
 
-In C/C++ GPU APIs, two classic bugs cause intermittent crashes:
-1. Forgetting to destroy a buffer/texture/pipeline (leak).
-2. Destroying a resource while a submitted GPU command list is still reading it (GPU use-after-free).
+A successful queue submission returns a `Submission`. Keep that receipt. Retirement consumes an owner immediately and queues its GPU resource for reclamation after the relevant work completes. You can bind one receipt when several resources have the same final use.
 
-Rhift makes both **compile-time errors (`E0208`)**:
+```agni
+let retire = dev.core.retire_after(sub);
+try retire.compute_pipeline(move pso);
+try retire.bind_group(move bg);
+try retire.bind_group_layout(move bgl);
+try retire.buffer(move params_ubo);
+try retire.buffer(move storage);
+try retire.buffer(move upload);
+try retire.buffer(move readback);
+```
 
-- Resource types (`Buffer`, `Texture`, `TextureView`, `Sampler`, `BindGroupLayout`, `BindGroup`, `GraphicsPipeline`, `ComputePipeline`, `CommandList<B>`, `FrameImage<B>`, `FrameRing<B>`) are `linear` structs. You **cannot** silently drop them or fall off the end of a scope with them still in variables.
-- Instead, you consume every resource by either:
-  1. **Retiring it with the last `Submission` that used it** (normal path):
-     ```agni
-     let sub = try dev.graphics.submit(&dev.core, move cl);
+Each call has its own result. If one fails, earlier operations stay committed. Never retry a moved owner. For best-effort cleanup that attempts every remaining operation and returns the first error, see [SceneGpu.retire](../../samples/lit_shadow_3d/src/main.agni). The equivalent single call is `try dev.core.retire_buffer(move readback, sub)`.
 
-     try dev.core.retire_graphics_pipeline(move pso, sub);
-     try dev.core.retire_texture_view(move color_view, sub);
-     try dev.core.retire_texture(move color_tex, sub);
-     try dev.core.retire_buffer(move readback, sub);
+Use a receipt from this device that follows **every** use. When multiple queues use a resource, explicitly join their dependencies before retiring it. The highest numeric serial alone says nothing about another queue. Keep the device alive for as long as its resources are in use.
 
-     // Once `sub` finishes (or during `FrameRing.begin`), reclaim finished handles:
-     discard try dev.core.wait(sub, 10000000000);
-     discard try dev.core.collect_retired(dev.graphics.id());
-     ```
-  2. **Abandoning it cleanly on an unsubmitted error path**:
-     If command recording fails *before* submission (or on an unused resource), call `(move res).abandon()` (or `(move cl).abandon()`). Calling `abandon()` releases the CPU/GPU object immediately without waiting on a fence, so never call `abandon()` on something a live GPU queue is currently reading.
+### Teardown
 
-### Teardown Order
+Discard a recording with `(move ctx).abandon()`. Abandoning a resource token leaves the tracked resource for device teardown. Use ordinary retirement to reclaim unused resources on a live device. A failed queue handoff can require device close. Check `ring.requires_device_close()` and stop using the ring in that case.
 
-Always wait for work (or retire & collect all resources) and close the device cleanly at shutdown:
+For normal shutdown, finish or cancel the active frame, drain outstanding work, collect completed resources for each used queue and close the swapchain before closing the device. This single-queue example has no swapchain.
 
 ```agni
 try dev.wait_idle();
-discard try dev.core.collect_retired(dev.graphics.id());
+try dev.core.collect_retired(dev.graphics.id());
 (move dev).close();
 ```
 
-If you opened a swapchain, drain the device (`try dev.wait_idle()`), close the `Swapchain<B>` (`(move sc).close()`), wait idle again if needed, and then `(move dev).close()`. You can inspect [`tests/reject/`](../../tests/reject/) to see the exact compile-time errors Rhift enforces against unconsumed buffers, unconsumed command lists, unconsumed frame images, nested render passes, and resizing a swapchain while a frame is held.
+[Ownership checks](../../tests/reject/) cover reuse after a move, overlapping recording loans and resizing a borrowed swapchain.

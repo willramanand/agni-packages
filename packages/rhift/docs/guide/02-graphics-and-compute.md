@@ -11,88 +11,62 @@ Follow along with the runnable code:
 
 ## 1. Graphics Rendering Basics (`01_hello_triangle.agni`)
 
-### Render Targets, Views, and Row-Pitch Alignment
+### Create a target and select a program
 
-When creating an offscreen texture that you plan to copy to a CPU `readback` buffer:
-
-1. Include both `.color_attachment` and `.copy_src` in `TextureUsage`:
-   ```agni
-   var tex_usage = Flags<TextureUsage>.empty();
-   tex_usage.insert(.color_attachment);
-   tex_usage.insert(.copy_src);
-   ```
-2. Create a `TextureView` for rendering:
-   ```agni
-   let color_view = try dev.core.create_texture_view(&color_tex, TextureViewDesc { .. });
-   ```
-3. Align your readback buffer's `row_pitch` to **256 bytes** (`D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`):
-   For a `64 x 64` `rgba8_unorm` image (`64 * 4 = 256` bytes per row), `row_pitch = 256` is already aligned (`readback.size = 256 * 64`). For wider textures (e.g., `128 px = 512 B`, already 256-aligned; or `100 px = 400 B -> round up to 512`), round `row_bytes` up to a multiple of `256`.
-
-### Creating a `GraphicsPipeline`
-
-Every `GraphicsPipelineDesc` carries both DXIL (`*_dxil`) and SPIR-V (`*_spv`) bytecode slices so the same descriptor compiles on D3D12 and Vulkan:
+The example uses a dedicated texture and default view. The application chooses readback usage, the optimized clear color and winding policy. Keep the texture and view separate for placed memory or a custom view range.
 
 ```agni
-let no_vb: VertexBinding[0] = [];
-let no_va: VertexAttribute[0] = [];
-let pdesc = GraphicsPipelineDesc {
-    vs_dxil: rhift_shaders::triangle_vs_dxil(),
-    ps_dxil: rhift_shaders::triangle_ps_dxil(),
-    vs_spirv: rhift_shaders::triangle_vs_spv(),
-    ps_spirv: rhift_shaders::triangle_ps_spv(),
-    color_format: Format.rgba8_unorm,
-    depth_stencil: DepthStencilState { .. },
-    blend: BlendState { .. },
-    topology: Topology.triangle_list,
-    cull: CullMode.none,
-    front_face: FrontFace.cw,
-    sample_count: 1,
-    push_constant_bytes: gen_triangle::PUSH_CONSTANT_BYTES, // e.g., 40 (max 128)
-    vertex_bindings: (&no_vb)[0..0],
-    vertex_attributes: (&no_va)[0..0],
-    bind_groups: PipelineBindGroups.none(),
-    cache: null, // Or pass &pipeline_cache.key()
-};
+let width: u32 = 64;
+let height: u32 = 64;
+let row_pitch: u32 = 256;
+
+// Step 3: Create the offscreen color Texture, its TextureView, and a CPU-readable Buffer.
+let blue: f32[4] = [0.0, 0.0, 1.0, 1.0];
+var desc = TextureExDesc.render_target(width, height, Format.rgba8_unorm);
+desc.usage.insert(.copy_src);
+desc.clear_color = blue;
+let target = try ColorTarget.create<B>(&dev.core, desc);
+let readback = try dev.core.create_buffer(BufferDesc.readback((row_pitch as u64) * (height as u64)));
+
+// Step 4: Create a GraphicsPipeline. Empty vertex bindings/attributes since vertices arrive via push constants.
+var pdesc = rhift_programs::triangle();
+pdesc.color_format = Format.rgba8_unorm;
+pdesc.cull = CullMode.none;
 let pso = try dev.core.create_graphics_pipeline(&pdesc);
 ```
 
-### Barriers and Scoped Render Passes
+The generated descriptor supplies both binaries, entry points and the active push range. Create the pipeline once. Validate `gen_triangle::verify_layout()` at setup as in the [complete example](../../samples/tutorials/tests/01_hello_triangle.agni). The readback pitch above applies to 64 RGBA8 pixels. Round wider rows up to a multiple of 256 bytes.
 
-Textures start in `ResourceState.undefined`. Transition them explicitly before rendering and before copying:
+### Record a draw
 
 ```agni
+let push_data = gen_triangle::Push {
+    color: [1.0, 0.0, 0.0, 1.0],
+    v0: [-0.75, 0.75],
+    v1: [0.75, 0.75],
+    v2: [0.0, -0.75],
+};
+
+// Step 5: Record GPU work. Note the scoped `{ var rp = cl.render(...); }` block:
+// the render pass closes automatically via RAII when `rp` goes out of scope.
 var pool = try dev.core.create_command_pool(QueueKind.graphics);
 var cl = try pool.begin(&dev.core);
-
-cl.texture_barrier(&color_tex, ResourceState.undefined, ResourceState.render_target);
+cl.texture_barrier(target.texture(), ResourceState.undefined, ResourceState.render_target);
 {
-    let rp_desc = RenderPassDesc {
-        color: ColorAttachment {
-            view: color_view.key(),
-            load: LoadOp.clear,
-            store: StoreOp.store,
-            clear_color: [0.0, 0.0, 1.0, 1.0],
-            resolve_target: null,
-        },
-        depth: null,
-        width: 64,
-        height: 64,
-    };
+    let rp_desc = RenderPassDesc.color_only(target.extent(), target.attachment(blue));
     var rp = cl.render(&rp_desc);
     rp.set_pipeline(&pso);
-    rp.set_viewport(Viewport { width: 64.0, height: 64.0, .. });
-    rp.set_scissor(Scissor { width: 64, height: 64, .. });
-    rp.set_push_constants(0, (&push_bytes)[0..40]);
+    rp.set_full_extent(target.extent());
+    rp.push(&push_data);
     rp.draw(DrawArgs { vertex_count: 3, .. });
-    // Scope exit drops `rp`, which automatically ends the render pass.
 }
-cl.texture_barrier(&color_tex, ResourceState.render_target, ResourceState.copy_src);
-cl.copy_texture_to_buffer(&color_tex, &readback, 64, 64, 256, 0);
-
-let sub = try dev.graphics.submit(&dev.core, move cl);
+cl.texture_barrier(target.texture(), ResourceState.render_target, ResourceState.copy_src);
+cl.copy_texture_to_buffer(target.texture(), &readback, width, height, row_pitch, 0);
 ```
 
-Because `rp: RenderPass<B>` holds `&mut cl`, Agni prevents calling `cl.copy_*`, `cl.buffer_barrier`, or opening a second `cl.render(...)` while `rp` is alive (`E0202`).
+The pass sets a viewport and scissor only when you ask for them. `push` checks the complete byte range against the pipeline bound in this pass. A matching byte count cannot identify a shader type. Use the reflected block for this program. For partial updates keep `set_push_constants(offset, bytes)`. A command fault surfaces through submission.
+
+The [tutorial](../../samples/tutorials/tests/01_hello_triangle.agni) submits once, waits for readback and checks the red center and blue corner. The target retires its view and parent together. Its receipt must cover both.
 
 ---
 
@@ -125,66 +99,85 @@ Then pass those constants into `VertexBinding` and `VertexAttribute` and bind ve
 
 ---
 
-## 3. Compute Pipelines & Bind Groups (`02_compute_buffer.agni`)
+## 3. Compute pipelines and bindings
 
-Compute pipelines require the `.compute` capability token (`dev.features.compute`):
+Request compute support at device creation and use the resulting capability. [The compute example](../../samples/tutorials/tests/02_compute_buffer.agni) uploads 256 unsigned integers, creates storage with explicit copy directions and initializes the full 256-byte uniform. `write_slice` and `write_value` take **byte offsets**. The caller owns synchronization for mapped writes.
 
-1. **Create a `BindGroupLayout`** matching your shader's bindings (slot numbers come directly from Slang reflection constants in `rhift_shaders::gen_compute_fill`):
-   ```agni
-   var cs_stage = Flags<ShaderStage>.empty();
-   cs_stage.insert(.compute);
-   let lentries: BindGroupLayoutEntry[2] = [
-       BindGroupLayoutEntry {
-           binding: gen_compute_fill::BINDING_PARAMS_SLOT,
-           kind: BindingKind.uniform_buffer,
-           stages: cs_stage,
-       },
-       BindGroupLayoutEntry {
-           binding: gen_compute_fill::BINDING_DATA_BUF_SLOT,
-           kind: BindingKind.storage_buffer,
-           stages: cs_stage,
-       },
-   ];
-   let ldesc = BindGroupLayoutDesc { entries: (&lentries)[0..2] };
-   let bgl = try dev.core.create_bind_group_layout(&ldesc);
-   ```
+```agni
+var upload = try dev.core.create_buffer(BufferDesc.upload(BYTE_LEN));
+var input: u32[256] = [0; 256];
+for (var i: u32 = 0; i < ELEM_COUNT; i += 1) {
+    input[i as usize] = i * 5 + 1;
+}
+try dev.core.write_slice(&mut upload, 0, (&input)[0..input.len()]);
 
-2. **Create a `BindGroup`** pointing those slots at live buffer `.key()` handles:
-   ```agni
-   let gentries: BindGroupEntry[2] = [
-       BindGroupEntry { binding: 0, resource: BindResource.buffer { key: ubo.key(), offset: 0, size: 256 } },
-       BindGroupEntry { binding: 1, resource: BindResource.buffer { key: storage.key(), offset: 0, size: BYTE_LEN } },
-   ];
-   let gdesc = BindGroupDesc { layout: bgl.key(), entries: (&gentries)[0..2] };
-   let bg = try dev.core.create_bind_group(&gdesc);
-   ```
+var storage_desc = BufferDesc.storage(BYTE_LEN);
+storage_desc.usage.insert(.copy_src);
+storage_desc.usage.insert(.copy_dst);
+let storage = try dev.core.create_buffer(storage_desc);
 
-3. **Create the `ComputePipeline`** and record `cl.compute(cap)`:
-   ```agni
-   let cp_desc = ComputePipelineDesc {
-       cs_dxil: rhift_shaders::compute_fill_cs_dxil(),
-       cs_spirv: rhift_shaders::compute_fill_cs_spv(),
-       push_constant_bytes: gen_compute_fill::PUSH_CONSTANT_BYTES,
-       bind_groups: PipelineBindGroups.one(bgl.key()),
-       cache: null,
-   };
-   let pso = try dev.core.create_compute_pipeline(cap, &cp_desc);
+var uniform = BufferDesc.uniform(256);
+uniform.memory = MemoryUsage.upload;
+var params_ubo = try dev.core.create_buffer(uniform);
+// Initialize the whole 256-byte uniform binding, including its unused tail.
+var params = memory::zeroed<gen_compute_fill::FillParams[16]>();
+params[0].mul_val = 3;
+try dev.core.write_value(&mut params_ubo, 0, &params);
 
-   cl.buffer_barrier(&storage, ResourceState.common, ResourceState.copy_dst);
-   cl.copy_buffer(&upload, 0, &storage, 0, BYTE_LEN);
-   cl.buffer_barrier(&storage, ResourceState.copy_dst, ResourceState.unordered_access);
-   {
-       var cpass = cl.compute(cap);
-       cpass.set_pipeline(&pso);
-       cpass.set_bind_group(0, &bg);
-       cpass.set_push_constants(0, (&push_bytes)[0..8]);
-       cpass.dispatch(ELEM_COUNT / gen_compute_fill::WORKGROUP_SIZE_X, 1, 1);
-   }
-   cl.buffer_barrier(&storage, ResourceState.unordered_access, ResourceState.copy_src);
-   cl.copy_buffer(&storage, 0, &readback, 0, BYTE_LEN);
-   cl.buffer_barrier(&readback, ResourceState.copy_dst, ResourceState.common);
-   ```
+let readback = try dev.core.create_buffer(BufferDesc.readback(BYTE_LEN));
+```
 
-> **Note on dynamic offsets & bindless**:
-> - For dynamic uniform/storage offsets, set `kind: BindingKind.dynamic_uniform_buffer` / `dynamic_storage_buffer` and pass `set_bind_group_with_offsets(...)`.
-> - For Tier-3 features (MRT, depth/stencil compare, dual-source blend, mesh shaders, ray queries, VRS, bindless), see the capability tokens on `dev.features` and examples in [`tests/p2_multi_workload.agni`](../../tests/p2_multi_workload.agni) and [`tests/p4_nextgen_tier3.agni`](../../tests/p4_nextgen_tier3.agni).
+Validate `gen_compute_fill::verify_layout()` once. The generated layout supplies binding kinds and visibility. The application still supplies resource keys, offsets, lengths and the bind group used by the pipeline.
+
+```agni
+let lentries = rhift_programs::compute_fill_layout();
+let ldesc = BindGroupLayoutDesc {
+    entries: (&lentries)[0..2],
+};
+let bgl = try dev.core.create_bind_group_layout(&ldesc);
+
+let gentries: BindGroupEntry[2] = [
+    BindGroupEntry {
+        binding: gen_compute_fill::BINDING_PARAMS_SLOT,
+        resource: BindResource.buffer { key: params_ubo.key(), offset: 0, size: 256 },
+    },
+    BindGroupEntry {
+        binding: gen_compute_fill::BINDING_DATA_BUF_SLOT,
+        resource: BindResource.buffer { key: storage.key(), offset: 0, size: BYTE_LEN },
+    },
+];
+let gdesc = BindGroupDesc {
+    layout: bgl.key(),
+    entries: (&gentries)[0..2],
+};
+let bg = try dev.core.create_bind_group(&gdesc);
+
+// Step 4: Create the ComputePipeline gated by `ComputeCap`.
+var cp_desc = rhift_programs::compute_fill();
+cp_desc.bind_groups = PipelineBindGroups.one(bgl.key());
+let pso = try dev.core.create_compute_pipeline(cap, &cp_desc);
+
+let push = gen_compute_fill::FillPush { count: ELEM_COUNT, add_val: 7 };
+```
+
+Record the dispatch between the explicit copy and readback transitions.
+
+```agni
+var pool = try dev.core.create_command_pool(QueueKind.graphics);
+var cl = try pool.begin(&dev.core);
+cl.buffer_barrier(&storage, ResourceState.common, ResourceState.copy_dst);
+cl.copy_buffer(&upload, 0, &storage, 0, BYTE_LEN);
+cl.buffer_barrier(&storage, ResourceState.copy_dst, ResourceState.unordered_access);
+{
+    var cpass = cl.compute(cap);
+    cpass.set_pipeline(&pso);
+    cpass.set_bind_group(0, &bg);
+    cpass.push(&push);
+    cpass.dispatch(ELEM_COUNT / gen_compute_fill::WORKGROUP_SIZE_X, 1, 1);
+}
+cl.buffer_barrier(&storage, ResourceState.unordered_access, ResourceState.copy_src);
+cl.copy_buffer(&storage, 0, &readback, 0, BYTE_LEN);
+cl.buffer_barrier(&readback, ResourceState.copy_dst, ResourceState.common);
+```
+
+The result for element `i` is `(i * 5 + 1) * 3 + 7`. The dispatch covers exactly 256 elements. Adjust workgroup rounding and bounds checks together for other inputs. For dynamic uniform or storage bindings use `set_bind_group_with_offsets` with offsets in layout order. See [multi-workload coverage](../../tests/p2_multi_workload.agni) for explicit sampler, attachment and view options.

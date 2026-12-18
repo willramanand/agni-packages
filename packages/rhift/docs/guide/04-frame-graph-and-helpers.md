@@ -13,6 +13,8 @@ Follow along with:
 
 [`FrameGraph`](../../src/graph.agni) compiles pass dependencies inside a frame-local bump `Arena`, culls unused passes, aliases transient GPU heaps via `OffsetAllocator`, inserts optimal pipeline/resource barriers (including UAV-to-UAV write hazards), and records all live passes into your `CommandList<B>`.
 
+Compute callbacks use the same names as a direct compute pass. Call `set_pipeline`, `set_bind_group`, `set_bind_group_with_offsets`, `push` and `dispatch` on the graph pass. Use `set_push_constants` for bytes. Declare all graph resources and accesses even if the bind group already refers to them. The graph uses those declarations to plan transitions, cull unused work and place transients. See the [direct and graph checks](../../tests/graph_compute.agni).
+
 ### Step-by-Step Usage (`03_frame_graph_and_uploads.agni`)
 
 1. **Create an `Arena` and begin the graph**:
@@ -69,6 +71,9 @@ You can also inspect graphs via `fg.last_aliasing_report()`, `fg.export_dot()`, 
 ---
 
 ## 2. Coalesced Uploads (`TransferBatch`, `src/transfer.agni`)
+
+Use a [frame recording](03-frames-swapchains-and-async.md) when a small upload belongs to a frame you already intend to submit. Use `TransferBatch` for a separately scheduled batch with explicit flush and ownership. Check `ring.upload_capacity()` before selecting a fallback for a fresh slot. The [Veyl renderer](../../../veyl/src/render/rhift_renderer.agni) uses one frame submission for either storage choice. It preserves write ordering between dirty rectangles and publishes the atlas only after a successful submission.
+
 
 [`TransferBatch`](../../src/transfer.agni) accumulates multiple buffer and texture (whole or sub-rect) uploads into **one** upload staging buffer, automatically pads D3D12/Vulkan 256-byte row pitches and 512-byte offsets, emits barriers, and flushes everything in a single command submission:
 

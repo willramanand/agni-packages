@@ -1,15 +1,27 @@
 # rhift
 
-Thin, zero-overhead GPU hardware abstraction layer for **Agni**, targeting **Direct3D 12** (Windows), **Vulkan 1.3** (Windows & Linux), and a deterministic headless **Null** backend for testing. Also exports a panic-free **C11 ABI** ([`capi/include/rhift.h`](capi/include/rhift.h)) and header-only **C++20 / C++23 RAII** wrapper ([`capi/include/rhift.hpp`](capi/include/rhift.hpp)).
+Rhift is a GPU hardware abstraction layer for **Agni** targeting **Direct3D 12** (Windows), **Vulkan 1.3** (Windows and Linux) and a deterministic headless **Null** backend for testing. It also exports a panic-free **C11 ABI** ([`capi/include/rhift.h`](capi/include/rhift.h)) and header-only **C++20 / C++23 RAII** wrapper ([`capi/include/rhift.hpp`](capi/include/rhift.hpp)).
 
 Use `rhift` when building custom 2D/3D renderers, compute pipelines, or desktop UI engines (such as `veyl`) that require explicit GPU lifetime control without virtual-dispatch overhead.
+
+## Start with a task
+
+| Task | Working example |
+|---|---|
+| Draw a triangle with a typed push block | [Triangle](samples/tutorials/tests/01_hello_triangle.agni) |
+| Dispatch compute with a generated binding layout | [Compute](samples/tutorials/tests/02_compute_buffer.agni) |
+| Upload an image or strided region into a frame | [Upload checks](tests/frame_upload.agni) and [Veyl](../veyl/src/render/rhift_renderer.agni) |
+| Record, cancel or present a drawable frame | [Window outcomes](tests/window_frame.agni) |
+| Retire related owners against a receipt | [Shadow scene](samples/lit_shadow_3d/src/main.agni) and [retirement tests](tests/retire_after.agni) |
+
+Read the [migration table](docs/guide/07-api-migration.md) for the corresponding low-level operations. The [verification report](docs/api-verification.md) records what has been measured.
 
 ## Key Characteristics
 
 - **Static monomorphization**: Backends implement [`hal::backend::Backend`](src/hal/backend.agni) (`D3d12`, `Vulkan`, `Null`, plus opt-in decorators `Validated<B>`, `Faulty<B>`, `Profiled<B>`, `Traced<B>`, `Budgeted<B>`) with zero virtual dispatch on hot draw/dispatch loops.
-- **Compile-time resource safety**: `Buffer`, `Texture`, `TextureView`, `Sampler`, pipelines, `CommandList`, and `FrameImage` are `linear` — dropping them without retiring (`retire_*` + fence serial) or calling `.abandon()` fails compilation. Active passes and acquired swapchain images prevent overlapping operations via mutable borrows.
+- **Compile-time resource safety**: `Buffer`, `Texture`, `TextureView`, `Sampler`, pipelines, `CommandList`, and `FrameImage` are `linear` â€” dropping them without retiring (`retire_*` + fence serial) or calling `.abandon()` fails compilation. Active passes and acquired swapchain images prevent overlapping operations via mutable borrows.
 - **Explicit control + opt-in conveniences**: Core types never hide synchronization or allocation. Opt in to [`FrameRing`](src/frame.agni), [`UploadRing`](src/frame.agni) + [`WriteSlice`](src/frame.agni), [`FrameGraph`](src/graph.agni), [`TransferBatch`](src/transfer.agni), [`GpuAllocator`](src/gpu_alloc.agni), [`PipelineCache`](src/cache.agni), and async waits ([`FenceWait`](src/async_wait.agni) / [`PresentWait`](src/async_wait.agni)).
-- **Audited C/C++ FFI**: Exported `rhift_*` functions validate pointers, descriptor `size_bytes`, bounds, and generation-tagged handles, verified by the `rhift_capi` manifest’s `deny-panic-from` check and a 1M-iteration C ABI fuzzer.
+- **Audited C/C++ FFI**: Exported `rhift_*` functions validate pointers, descriptor `size_bytes`, bounds, and generation-tagged handles, verified by the `rhift_capi` manifestâ€™s `deny-panic-from` check and a 1M-iteration C ABI fuzzer.
 
 ## Installation
 
@@ -135,14 +147,15 @@ Follow the guides in order alongside the runnable tutorials in [`samples/tutoria
 
 ## Repository Layout
 
-- [`src/`](src/) — Core Agni library (`lib.agni`, `core/`, `types/`, `graph/`, `hal/{null_backend,d3d12,vulkan}/`, `frame.agni`, `transfer.agni`, `gpu_alloc.agni`, `cache.agni`, `async_wait.agni`, `retire.agni`).
-- [`shaders/`](shaders/) — Precompiled Slang DXIL/SPIR-V shaders (`out/`), Agni reflection modules (`src/gen_*.agni`), and lockfile (`shaders.lock.json`).
-- [`bindings/`](bindings/) — Generated `rhift_d3d12` (`bind-c --com`) and `rhift_vulkan` bindings.
-- [`samples/`](samples/) — Runnable samples (`tutorials/`, `lit_shadow_3d/`, `consumer_smoke/`, `triangle/`, `vortex_demo/`).
-- [`capi/`](capi/) — Shared library (`rhift.dll` / `librhift.so`), C11 header (`include/rhift.h`), C++20/23 RAII header (`include/rhift.hpp`), and C/C++/fuzz tests.
-- [`tests/`](tests/) — Integration tests across Null, D3D12, and Vulkan 1.3, plus compile-fail fixtures (`tests/reject/`).
-- [`docs/architecture/rhift-design.md`](docs/architecture/rhift-design.md) — Architecture specification.
+- [`src/`](src/) â€” Core Agni library (`lib.agni`, `core/`, `types/`, `graph/`, `hal/{null_backend,d3d12,vulkan}/`, `frame.agni`, `transfer.agni`, `gpu_alloc.agni`, `cache.agni`, `async_wait.agni`, `retire.agni`).
+- [`shaders/programs/`](shaders/programs/) supplies optional editable pipeline descriptors and a compute layout.
+- [`shaders/`](shaders/) â€” Precompiled Slang DXIL/SPIR-V shaders (`out/`), Agni reflection modules (`src/gen_*.agni`), and lockfile (`shaders.lock.json`).
+- [`bindings/`](bindings/) â€” Generated `rhift_d3d12` (`bind-c --com`) and `rhift_vulkan` bindings.
+- [`samples/`](samples/) â€” Runnable samples (`tutorials/`, `lit_shadow_3d/`, `consumer_smoke/`, `triangle/`, `vortex_demo/`).
+- [`capi/`](capi/) â€” Shared library (`rhift.dll` / `librhift.so`), C11 header (`include/rhift.h`), C++20/23 RAII header (`include/rhift.hpp`), and C/C++/fuzz tests.
+- [`tests/`](tests/) â€” Integration tests across Null, D3D12, and Vulkan 1.3, plus compile-fail fixtures (`tests/reject/`).
+- [`docs/architecture/rhift-design.md`](docs/architecture/rhift-design.md) â€” Architecture specification.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT â€” see [LICENSE](LICENSE).

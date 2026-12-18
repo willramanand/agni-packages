@@ -12,7 +12,13 @@ Rhift compiles `.slang` sources in `shaders/` into:
 - **Agni reflection modules** (`shaders/src/gen_<name>.agni`) containing binding slot constants and C-layout structs with runtime `verify_layout()` checks
 - **A locked SHA-256 manifest** (`shaders/shaders.lock.json`)
 
+The [optional program package](../../shaders/programs/src/lib.agni) supplies static descriptors for the bundled examples. The shader package itself does not import Rhift. It exposes generated binding kinds as integer-backed enums and keeps slots, byte counts and workgroup sizes as quantities. Shader reflection happens during generation. There is no per-draw descriptor lookup.
+
+A generated `Plain` block has checked field offsets, size and initialization. Validate `verify_layout()` once before creating each program. For the triangle, SPIR-V reports a 48-byte aligned extent and DXIL reports 40 bytes. Both layouts have the same 40 occupied bytes. Upload exactly those bytes. If the targets disagree on a field or the host layout cannot be proved, keep explicit packing and update the generation tests.
+
 ### Commands
+
+Use the pinned Windows shader toolchain for regeneration. Set `RHIFT_TOOLCHAIN_DIR` to the toolchain root if it is outside the checkout. Run the commands below from the Rhift package. The current lock covers 85 files. The portable lock check verifies committed artifacts. A full regeneration comparison also requires the shader tools.
 
 ```powershell
 # Recompile all shaders/*.slang and update shaders/shaders.lock.json (Windows)
@@ -147,6 +153,14 @@ During development, open instances with `DebugLevel.validation` (or `DebugLevel.
 let msgs = dev.core.debug_message_count();
 assert(msgs == 0);
 ```
+
+### Reading typed diagnostics
+
+Use `validated_hazard_count<B>(&dev.core)` and `validated_last_hazard<B>(&dev.core)` on a `Device<Validated<B>>`. The latter returns `Hazard?`. An initial reading is `Hazard.none`. Unknown or unavailable readings return `null`. Raw observation hooks remain available to existing tooling.
+
+Use `NativeError.backend_kind()` for known backends and keep the original `backend` byte for telemetry. The diagnostic IDs are Null 0, D3D12 1 and Vulkan 2. Packed C handles use their own private tags. Never pass one encoding to the other.
+
+C declarations and public layouts are unchanged. Regenerate the header and library together with the same Agni version and rebuild hosts. The link guard covers the generator banner, which changed with the unified driver.
 
 ### Handling Device Lost & GPU Crash Diagnostics
 

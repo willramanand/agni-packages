@@ -18,6 +18,20 @@ Creating a new upload buffer and command pool every frame wastes driver memory. 
 var ring = try FrameRing<B>.new(&dev.core, 2, 65536); // 2 frames in flight, 64 KiB upload/slot
 ```
 
+### Upload an image in place
+
+For one complete, tightly packed sampled image, create the texture with `.copy_dst` and `.sampled` usage. Retain it through the returned receipt. This example initializes a new texture. A replacement in an existing texture needs its actual prior state.
+
+```agni
+var ctx = try ring.begin(&dev.core, timeout_ns);
+try ctx.upload_texture(&tex, pixels, .undefined, .shader_read);
+let sub = try (move ctx).submit(&mut dev.graphics);
+```
+
+The frame copies the source into mapped slot storage during the call. Only submission flushes and hands off the list. Use `upload_texture_region` with `TextureUpload` for a strided source or `copy_texture_region` when you own the transitions. Coordinates are texels. Offset and stride are bytes, measured between block rows for compressed formats. The last row needs only the bytes actually copied. Explicitly order consecutive writes, including overlapping rectangles.
+
+For device buffers, `ctx.upload_buffer(&dst, byte_offset, values, before, after)` records transitions and a typed copy. Use `copy_buffer` on the borrowed command list when managing the source yourself. Preflight failure consumes no bytes for that call. If a later call fails, abandon the recording and retry the whole group. Choose a larger slot or standalone transfer before recording a group that cannot fit. Rhift never submits an extra batch on your behalf.
+
 ### Record and submit a frame
 
 `begin` waits for the selected slot's last submission and collects completed work before lending the slot. The returned linear `FrameContext` owns its command list. Borrow the list and upload storage together, finish all writes, then consume the context.
@@ -46,48 +60,47 @@ try (move ring).retire(&dev.core, last_sub);
 
 ---
 
-## 2. Windowed Presentation (`Swapchain<B>`)
+## 2. Windowed presentation
 
-Request `.swapchain` when opening the device (`dev.features.swapchain`), then create a `Swapchain<B>` bound to a platform window (`NativeWindow.win32`, `NativeWindow.dcomp`, `NativeWindow.xcb`, `NativeWindow.wayland`, or `NativeWindow.headless` on `Null`):
+Create the swapchain from a live platform handle with the swapchain capability. The unsafe creation call requires the window to outlive the swapchain. [The shadow sample](../../samples/lit_shadow_3d/src/main.agni) shows native setup and explicit resize. [The window tests](../../tests/window_frame.agni) show a headless setup, cancellation and failure cases.
 
-```agni
-var sc = try dev.core.create_swapchain(cap, &mut dev.graphics, win.native(), SwapchainDesc {
-    width: 1280,
-    height: 720,
-    format: Format.rgba8_unorm, // Common SDR swapchain format; also bgra8_unorm / rgba16_float (HDR)
-    buffer_count: 2,
-    present_mode: PresentMode.fifo, // fifo, immediate, mailbox (when supported)
-    alpha_mode: AlphaMode.opaque,   // Use AlphaMode.premultiplied for NativeWindow.dcomp
-    waitable: true,                 // Enables DXGI frame-latency waitable handle on D3D12
-});
-```
-
-### Handling All 4 `AcquireStatus` Outcomes
+For a single graphics queue, `begin_window` starts a slot and spends the remaining timeout acquiring the image. Both ready and suboptimal states give you a drawable. Only the application decides when to recreate the swapchain. This branch intentionally cancels a frame before any work is submitted.
 
 ```agni
-if (try sc.wait_for_frame(10000000000)) {
-    match try sc.acquire(&dev.core, &mut dev.graphics, 10000000000) {
-        .ready { image } => {
-            // Render into `image.view()` / `image.texture()` ...
-            let sub = try dev.graphics.present(&dev.core, move image);
-        },
-        .suboptimal { image } => {
-            let sub = try dev.graphics.present(&dev.core, move image);
-            try sc.resize(&dev.core, &mut dev.graphics, new_w, new_h);
-        },
-        .out_of_date => {
-            try sc.resize(&dev.core, &mut dev.graphics, new_w, new_h);
-        },
-        .occluded => {
-            // Window minimized/occluded: skip rendering this frame.
-        },
-    }
+match try ring.begin_window(&dev.core, &mut dev.graphics, &mut sc, timeout_ns) {
+    .drawable { frame, suboptimal } => {
+        discard suboptimal;
+        try (move frame).cancel();
+    },
+    .occluded => {},
+    .out_of_date => {},
 }
 ```
 
-- **Linear `FrameImage<B>`**: Every acquired `image` **must** be consumed by either `dev.graphics.present(&dev.core, move image)` (or `present_dirty(..., dirty_rects)`) or `dev.graphics.skip(&dev.core, move image)`. Dropping `image` unconsumed fails compilation (`E0208`), and resizing the swapchain while `image` is held fails borrow checking (`E0202`).
-- **Dirty-rect presentation**: Use `dev.graphics.present_dirty(&dev.core, move image, dirty_slice)` for partial UI damage updates (uses `IDXGISwapChain3.Present1` natively on Windows with `FLIP_DISCARD` dirty rects, `VK_KHR_incremental_present` when available on Vulkan).
-- **Combined submit + present**: If you want to record commands and present in a single queue submission, use `dev.graphics.submit_present(&dev.core, move cl, move image)` (or `submit_present_dirty`).
+For a draw, move the frame into a mutable local and borrow the three recording values together. Here the acquired image starts in the present state. The application supplies the pipeline and any bindings required by it.
+
+```agni
+var f = move frame;
+{
+    let (cmd, _, image) = try f.recording();
+    let extent = image.extent();
+    cmd.frame_image_barrier(image, .present, .render_target);
+    {
+        let color = ColorAttachment { view: image.view_key(), .. };
+        let desc = RenderPassDesc.color_only(extent, color);
+        var pass = cmd.render(&desc);
+        pass.set_full_extent(extent);
+        pass.set_pipeline(&pipeline);
+        pass.draw(DrawArgs { vertex_count: 3, .. });
+    }
+    cmd.frame_image_barrier(image, .render_target, .present);
+}
+let receipt = try (move f).present();
+```
+
+Use `present_dirty(rects)` for dirty rectangles. A failed early return releases the acquired image through the held queue. Explicit cancellation lets you handle any skip error. Failed handoff or failed skip can require device close. Only a real receipt advances the slot. Let the event loop decide when to retry on occlusion, out-of-date, timeout or surface loss. Finish the frame borrow before resizing or closing.
+
+Manual acquisition stays available through `swap.acquire`. Handle `.ready`, `.suboptimal`, `.occluded` and `.out_of_date` separately. For a separately acquired image use `(move ctx).submit_present(&mut dev.graphics, move image)` or the dirty variant. Release an unused image with `Queue.skip`. The async tutorial keeps its reactor and direct presentation because it has no command list to submit.
 
 ---
 

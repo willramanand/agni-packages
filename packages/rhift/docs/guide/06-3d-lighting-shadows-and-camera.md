@@ -21,12 +21,12 @@ agni build --offline --locked --manifest-path samples/lit_shadow_3d/agni.toml
 ```
 
 Useful CLI flags:
-- `--backend vulkan` or `--backend d3d12` or `--backend null` — select the GPU backend explicitly
-- `--software` / `--warp` — force WARP (D3D12) or a software Vulkan adapter
-- `--frames N` — exit cleanly after rendering `N` frames (`0` runs continuously until the window closes)
-- `--hidden` — create an invisible window (useful in automated CI swapchain smoke checks)
-- `--offscreen` — render offscreen frames and run pixel/shadow assertions without opening a window
-- `--no-debug` — disable D3D12 debug / Vulkan validation layers
+- `--backend vulkan` or `--backend d3d12` or `--backend null` â€” select the GPU backend explicitly
+- `--software` / `--warp` â€” force WARP (D3D12) or a software Vulkan adapter
+- `--frames N` â€” exit cleanly after rendering `N` frames (`0` runs continuously until the window closes)
+- `--hidden` â€” create an invisible window (useful in automated CI swapchain smoke checks)
+- `--offscreen` â€” render offscreen frames and run pixel/shadow assertions without opening a window
+- `--no-debug` â€” disable D3D12 debug / Vulkan validation layers
 
 You can also run its automated verification suite (Null + D3D12 WARP vs Vulkan pixel parity + shadow contrast assertions + hidden-window swapchain smoke test):
 
@@ -74,9 +74,9 @@ Every frame, `build_frame_scene(t, aspect)` computes:
    - `light_pos` orbits at radius `2.15` (so the glowing bulb orbits through the camera view and sweeps shadows across the floor and cube)
    - `light_vp = Mat4.perspective_rh(1.85, 1.0, 0.35, 16.0) * Mat4.look_at_rh(light_pos, (0, -0.50, 0), up)` transforms world points into light clip space
 3. **Per-object `model` matrix push constants (`64` bytes)**:
-   - Each draw passes its column-major `Mat4` via `rp.set_push_constants(0, (&push)[0..64])`.
+   - `model_push` fills the generated `LitPush` columns explicitly. Each draw lends the initialized block to `rp.push(push)`.
 4. **Shared `SceneUbo` (`176` bytes padded to `256` bytes)**:
-   - Uploaded once per frame before recording commands (`dev.core.write_buffer(&mut ubo, ...)`).
+   - `SceneUbo` occupies 176 bytes. The host wrapper initializes 80 tail bytes and verifies a total size of 256 bytes. `dev.core.write_value(&mut gpu.ubo, 0, &scene.uniform)` writes the whole value before recording.
 
 ---
 
@@ -88,14 +88,15 @@ Each frame executes two graphics passes inside one `CommandList<B>`:
 
 1. Barrier `shadow_tex` into `ResourceState.depth_write` (`undefined -> depth_write` on frame 0; `shader_read -> depth_write` on subsequent frames).
 2. Begin a depth-only `cl.render(&RenderPassDesc.depth_only(shadow_view.key(), 1024, 1024))` pass using `shadow_pipe`:
-   - Constructed with `GraphicsPipelineDesc.depth_only(...)` (sets `color_format: Format.unknown`, empty pixel shader slices via `empty_bytes()`, and depth test/write enabled)
-   - Sets `desc.vs_entry = "shadow_vs"` so both D3D12 (DXIL) and Vulkan (`VkPipelineShaderStageCreateInfo.pName`) run the caster entry point in [`shaders/lit_shadow.slang`](../../shaders/lit_shadow.slang)
+   - `rhift_programs::lit_shadow_depth` selects `shadow_vs`, supplies no pixel shader and enables depth testing and writes. The sample supplies its own vertex bindings, attribute offsets, counterclockwise winding and depth bias.
    - Bind group layout `shadow_bgl` binds **only** `SceneUbo` at binding `0` (so `shadow_view` is never simultaneously bound as both DSV and SRV!)
    - `RasterState` applies small `depth_bias = 2` and `depth_bias_slope_scale = 2.0`
 3. Draw only the shadow-casting meshes (cube and crystal), excluding the floor and light bulb marker.
 4. Transition `shadow_tex` with `cl.texture_barrier(&shadow_tex, ResourceState.depth_write, ResourceState.shader_read)`.
 
-### Pass 2: Main Camera Pass + 3x3 Hardware PCF (`lit_pipe`)
+### Main camera pass with 3×3 hardware PCF
+
+`rhift_programs::lit_shadow` supplies the two shader stages. The caller owns the vertex layout, front face, color and depth formats, bind groups and sampler. `SceneGpu` owns both pipelines and their dependencies. On shutdown it attempts every cleanup in dependency order and preserves the first error. A failed queue handoff without a reliable receipt requires device teardown.
 
 1. Ensure the managed main depth buffer (`depth: DepthTarget`, `Format.d32_float`) is ready with `depth.ensure_ready(cl)` (transitions `undefined -> depth_write` on frame 0 or right after a resize).
 2. Transition the render target into `ResourceState.render_target` (`cl.frame_image_barrier` for swapchain images, `cl.texture_barrier` for offscreen targets).
