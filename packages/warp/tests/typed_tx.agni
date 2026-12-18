@@ -1,0 +1,276 @@
+module main;
+
+import sql_sqlite;
+import std::sql::conn::Connection;
+import std::sql::conn::Tx;
+import std::sql::conn::TxFailure;
+import std::sql::error::SqlError;
+import std::sql::pool::PoolConfig;
+import std::string::String;
+
+enum ProductError {
+    conflict { current: i64, name: String },
+    database wraps SqlError,
+}
+
+fn reject_product(tx: &mut Tx): i64 fails ProductError {
+    try tx.exec_args("INSERT INTO products VALUES(1)");
+    return err(ProductError.conflict { current: 2, name: String.from("bolt") });
+}
+
+fn unique_product(tx: &mut Tx): i64 fails ProductError {
+    try tx.exec_args("INSERT INTO products VALUES(1)");
+    try tx.exec_args("INSERT INTO products VALUES(1)");
+    return ok(1);
+}
+
+fn invalid_child(tx: &mut Tx): i64 fails ProductError {
+    try tx.exec_args("INSERT INTO children VALUES(77)");
+    return ok(1);
+}
+
+fn abort_early(tx: &mut Tx): i64 fails ProductError {
+    // Force a real cleanup error by ending the transaction underneath the runner.
+    try tx.exec_args("ROLLBACK");
+    return err(ProductError.conflict { current: 3, name: String.from("gear") });
+}
+
+fn retry_product(e: &TxFailure<ProductError>): bool {
+    match e {
+        .callback { cause, rollback_error } => {
+            if (*rollback_error != null) {
+                return false;
+            }
+            match cause {
+                .database { cause: sql } => {
+                    return sql.cause == .deadlock;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn run_product(
+    db: &mut Connection,
+    code: i32,
+    expected_attempts: usize,
+    expected_events: i64
+) fails SqlError {
+    var attempts: usize = 0;
+    var events: i64 = 0;
+    while (attempts < 2) {
+        attempts += 1;
+        let attempt = attempts;
+        match db.transaction_typed(
+            fn(tx: &mut Tx): Result<i64, ProductError> {
+                try tx.exec_args("INSERT INTO products VALUES(1)");
+                if (attempt == 1 && code != 0) {
+                    let cause = SqlError.server(.mssql, "", code, "injected first attempt");
+                    return err(ProductError.database { cause: move cause });
+                }
+                return ok(1);
+            }
+        ) {
+            ok(id) => {
+                assert(id == 1);
+                events += 1;
+                break;
+            },
+            err(e) => {
+                if (!retry_product(&e)) {
+                    break;
+                }
+            },
+        }
+    }
+    assert(attempts == expected_attempts && events == expected_events);
+    assert(try db.scalar_args<i64>("SELECT COUNT(*) FROM products") == events);
+    try db.exec_args("DELETE FROM products");
+    return ok();
+}
+
+enum AccountError {
+    stale { version: i64, etag: String },
+    database wraps SqlError,
+}
+
+fn reject_account(tx: &mut Tx): i64 fails AccountError {
+    let version = try tx.scalar_args<i64>("SELECT version FROM accounts WHERE id = 1");
+    try tx.exec_args("UPDATE accounts SET version = version + 1 WHERE id = 1");
+    return err(AccountError.stale { version: version, etag: String.from("v8") });
+}
+
+fn accounts() fails SqlError {
+    let pool = try sql_sqlite::open_memory_pool(PoolConfig.default());
+    {
+        var lease = try pool.acquire();
+        try lease.exec_args("CREATE TABLE accounts(id INTEGER PRIMARY KEY, version INTEGER)");
+        try lease.exec_args("INSERT INTO accounts VALUES(1, 8)");
+        match lease.conn().transaction_typed(reject_account) {
+            ok(_) => {
+                assert(false);
+            },
+            err(e) => {
+                match move e {
+                    .callback { cause, rollback_error } => {
+                        assert(rollback_error == null);
+                        match move cause {
+                            .stale { version, etag } => {
+                                assert(version == 8 && etag == "v8");
+                            },
+                            .database { cause: sql } => {
+                                return err(sql);
+                            },
+                        }
+                    },
+                    _ => {
+                        assert(false);
+                    },
+                }
+            },
+        }
+    }
+    var reused = try pool.acquire();
+    assert(try reused.scalar_args<i64>("SELECT version FROM accounts WHERE id = 1") == 8);
+    return ok();
+}
+
+fn main() fails SqlError {
+    var db = try sql_sqlite::open_memory();
+    try db.exec_args("CREATE TABLE products(id INTEGER PRIMARY KEY)");
+    match db.transaction_typed(reject_product) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            match move e {
+                .callback { cause, rollback_error } => {
+                    assert(rollback_error == null);
+                    match move cause {
+                        .conflict { current, name } => {
+                            assert(current == 2 && name == "bolt");
+                        },
+                        .database { cause: sql } => {
+                            return err(sql);
+                        },
+                    }
+                },
+                _ => {
+                    assert(false);
+                },
+            }
+        },
+    }
+    assert(try db.scalar_args<i64>("SELECT COUNT(*) FROM products") == 0);
+    match db.transaction_typed(unique_product) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(!retry_product(&e));
+            match move e {
+                .callback { cause, rollback_error } => {
+                    assert(rollback_error == null);
+                    match move cause {
+                        .database { cause: sql } => {
+                            assert(sql.cause == .unique_violation);
+                        },
+                        _ => {
+                            assert(false);
+                        },
+                    }
+                },
+                _ => {
+                    assert(false);
+                },
+            }
+        },
+    }
+    // A lost commit acknowledgement leaves the outcome unknown. Even a
+    // deadlock code must never enter the callback retry path from this phase.
+    let unknown = TxFailure<ProductError>.commit {
+        cause: SqlError.server(.mssql, "08S01", 0, "commit response lost"),
+        rollback_error: null,
+    };
+    assert(!retry_product(&unknown));
+    let commit_deadlock = TxFailure<ProductError>.commit {
+        cause: SqlError.server(.mssql, "", 1205, "commit error"),
+        rollback_error: null,
+    };
+    assert(!retry_product(&commit_deadlock));
+    try run_product(&mut db, 1222, 1, 0);
+    try run_product(&mut db, 1205, 2, 1);
+    try run_product(&mut db, 0, 1, 1);
+    try db.exec_args("BEGIN");
+    match db.transaction_typed(reject_product) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            match move e {
+                .begin { cause } => {
+                    assert(cause.code != 0);
+                },
+                _ => {
+                    assert(false);
+                },
+            }
+        },
+    }
+    try db.exec_args("ROLLBACK");
+    try db.exec_args("PRAGMA foreign_keys=ON");
+    try db.exec_args(
+        "CREATE TABLE children(id INTEGER REFERENCES products(id) DEFERRABLE INITIALLY DEFERRED)"
+    );
+    match db.transaction_typed(invalid_child) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(!retry_product(&e));
+            match move e {
+                .commit { cause, rollback_error } => {
+                    assert(cause.code != 0 && rollback_error == null);
+                },
+                _ => {
+                    assert(false);
+                },
+            }
+        },
+    }
+    assert(try db.scalar_args<i64>("SELECT COUNT(*) FROM children") == 0);
+    match db.transaction_typed(abort_early) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(!retry_product(&e));
+            match move e {
+                .callback { cause, rollback_error } => {
+                    assert(rollback_error != null);
+                    match move cause {
+                        .conflict { current, name } => {
+                            assert(current == 3 && name == "gear");
+                        },
+                        _ => {
+                            assert(false);
+                        },
+                    }
+                },
+                _ => {
+                    assert(false);
+                },
+            }
+        },
+    }
+    assert(!db.in_transaction());
+    try run_product(&mut db, 0, 1, 1);
+    try accounts();
+    return ok();
+}

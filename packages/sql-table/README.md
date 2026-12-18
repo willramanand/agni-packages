@@ -95,6 +95,10 @@ When you have a `std::sql::conn::Connection` or `Tx`, execute directly:
 | `insert_sql<T>` / `insert<T, E>` / `insert_auto<T, E>` | Builds or executes `INSERT INTO ...` (with optional `@AutoIncrement` skip) |
 | Errors | Returns `std::sql::error::SqlError` (`missing_table_metadata`, `unknown_field`, `unfiltered_update`, `unfiltered_delete`, `multiple_rows`, `unsupported_dialect_feature`, etc.) |
 
+## Table names
+
+`@sql_val::Table { schema: "main", name: "items" }` selects `"main"."items"` on SQLite. `@sql_val::Table { name: "main.items" }` instead selects a single table named `"main.items"`. Omitting the schema or setting it to the empty string leaves the name unqualified. Each component is quoted separately for the selected dialect.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

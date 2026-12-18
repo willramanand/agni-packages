@@ -1,0 +1,196 @@
+module main;
+
+import sql_sqlite;
+import std::collection::array_list::ArrayList;
+import std::json;
+import std::slice;
+import std::sql::conn::Connection;
+import std::sql::conn::SqlExecutor;
+import std::sql::conn::Tx;
+import std::sql::error::SqlError;
+import std::sql::value::SqlParam;
+import std::string::String;
+import warp;
+
+struct Team {
+    pub id: i64;
+    pub name: String;
+}
+
+struct Child {
+    pub team: i64;
+    pub id: i64;
+}
+
+struct View impl json::Encode {
+    pub id: i64;
+    pub title: String;
+    pub members: ArrayList<i64>;
+    pub roles: ArrayList<i64>;
+}
+
+struct Principal {
+    pub enabled: i64;
+    pub scope: i64;
+}
+
+fn permitted<ref E: SqlExecutor>(db: &mut E, actor: i64): bool fails SqlError {
+    let p: SqlParam[1] = [SqlParam.of_i64(actor)];
+    let permission = try warp::query_opt<
+        Principal,
+        E
+    >(db, "SELECT enabled, scope FROM grants WHERE actor = ?", &p[..]);
+    if let v = move permission {
+        return ok(v.enabled == 1 && v.scope == 8);
+    }
+    return ok(false);
+}
+
+fn collect(children: &ArrayList<Child>, pos: &mut usize, team: i64): ArrayList<i64> {
+    var ids = ArrayList<i64>.new();
+    while (*pos < children.len() && children[*pos].team == team) {
+        ids.push(children[*pos].id);
+        *pos += 1;
+    }
+    return ids;
+}
+
+fn response(tx: &mut Tx, batch: bool, calls: &mut i64): String fails SqlError {
+    let empty = slice::empty<SqlParam>();
+    let teams = try warp::query_as<
+        Team,
+        Tx
+    >(tx, "SELECT id, name FROM teams WHERE scope = 8 ORDER BY id", empty);
+    *calls += 1;
+    var members = ArrayList<Child>.new();
+    var roles = ArrayList<Child>.new();
+    // One authorized parent already gives both queries their exact key.
+    // Joins avoid per-parent round trips only when there is more than one.
+    let join_children = batch && teams.len() > 1;
+    if (join_children) {
+        members = try warp::query_as<
+            Child,
+            Tx
+        >(
+            tx,
+            "SELECT m.team, m.id FROM members m JOIN teams t ON t.id = m.team WHERE t.scope = 8 ORDER BY m.team, m.id",
+            empty
+        );
+        roles = try warp::query_as<
+            Child,
+            Tx
+        >(
+            tx,
+            "SELECT r.team, r.id FROM roles r JOIN teams t ON t.id = r.team WHERE t.scope = 8 ORDER BY r.team, r.id",
+            empty
+        );
+        *calls += 2;
+    }
+    var out = ArrayList<View>.with_capacity(teams.len());
+    var m: usize = 0;
+    var r: usize = 0;
+    var rows = (move teams).into_iter();
+    while let row = rows.next() {
+        let Team { id, name } = move row;
+        if (!join_children) {
+            let p: SqlParam[1] = [SqlParam.of_i64(id)];
+            members = try warp::query_as<
+                Child,
+                Tx
+            >(tx, "SELECT team, id FROM members WHERE team = ? ORDER BY id", &p[..]);
+            roles = try warp::query_as<
+                Child,
+                Tx
+            >(tx, "SELECT team, id FROM roles WHERE team = ? ORDER BY id", &p[..]);
+            *calls += 2;
+            m = 0;
+            r = 0;
+        }
+        out.push(
+            View {
+                id: id,
+                title: move name,
+                members: collect(&members, &mut m, id),
+                roles: collect(&roles, &mut r, id),
+            }
+        );
+    }
+    assert(m == members.len() && r == roles.len());
+    match json::encode(&out) {
+        ok(body) => {
+            return ok(body);
+        },
+        err(_) => {
+            assert(false, "response encoding failed");
+            return err(SqlError.of(.invalid_argument));
+        },
+    }
+}
+
+fn check(n: i64) fails SqlError {
+    var db = try sql_sqlite::open_memory();
+    try db.exec_args("CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT, scope INTEGER)");
+    try db.exec_args("CREATE TABLE members(team INTEGER, id INTEGER)");
+    try db.exec_args("CREATE TABLE roles(team INTEGER, id INTEGER)");
+    try db.exec_args(
+        "CREATE TABLE grants(actor INTEGER PRIMARY KEY, enabled INTEGER, scope INTEGER)"
+    );
+    try db.exec_args("INSERT INTO grants VALUES(1,1,8),(2,1,9)");
+    try db.exec_args("INSERT INTO teams VALUES(100,'other',9)");
+    try db.exec_args("INSERT INTO members VALUES(100,99)");
+    try db.exec_args("INSERT INTO roles VALUES(100,88)");
+    var id = n;
+    while (id > 0) {
+        try db.exec_args("INSERT INTO teams VALUES(?,'one',8)", &id);
+        if (id % 2 == 0) {
+            try db.exec_args("INSERT INTO members VALUES(?,5),(?,3)", &id, &id);
+        }
+        if (id % 3 == 0) {
+            try db.exec_args("INSERT INTO roles VALUES(?,7)", &id);
+        }
+        id -= 1;
+    }
+    assert(try permitted<Connection>(&mut db, 1));
+    assert(!try permitted<Connection>(&mut db, 2));
+    assert(!try permitted<Connection>(&mut db, 3));
+    {
+        var tx = try db.begin();
+        assert(try permitted<Tx>(&mut tx, 1));
+        var old_calls: i64 = 0;
+        var new_calls: i64 = 0;
+        let old = try response(&mut tx, false, &mut old_calls);
+        let batched = try response(&mut tx, true, &mut new_calls);
+        assert(old.view() == batched.view());
+        assert(old_calls == 1 + 2 * n);
+        assert(new_calls == (if (n == 0) { 1 } else { 3 }));
+        if (n == 0) {
+            assert(batched == "[]");
+        } else if (n == 1) {
+            assert(batched == "[{\"id\":1,\"title\":\"one\",\"members\":[],\"roles\":[]}]");
+        } else {
+            assert(batched.view().contains("\"members\":[3,5],\"roles\":[7]"));
+        }
+        try tx.exec_args("UPDATE grants SET enabled = 0 WHERE actor = 1");
+        assert(!try permitted<Tx>(&mut tx, 1));
+        try tx.rollback();
+    }
+    assert(try permitted<Connection>(&mut db, 1));
+    assert(try db.scalar_opt_args<i64>("SELECT id FROM teams WHERE id = -1") == null);
+    assert(try db.scalar_args<i64>("SELECT id FROM teams WHERE scope = 9") == 100);
+    match db.scalar_opt_args<i64>("SELECT 1 UNION ALL SELECT 2") {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == .multiple_rows);
+        },
+    }
+    return ok();
+}
+
+fn main() fails SqlError {
+    try check(0);
+    try check(1);
+    try check(50);
+    return ok();
+}

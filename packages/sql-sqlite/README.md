@@ -106,11 +106,16 @@ fn open_app_db() fails SqlError {
 |---|---|
 | `SqliteOptions` | `default()`, `read_only`, `busy_timeout`, `foreign_keys`, `wal`, `synchronous`, `cache_size_kib`, `mmap_size`, `stmt_cache_size` |
 | `SqliteSync` | `.off`, `.normal`, `.full`, `.extra` |
-| `SqliteConn` | `open`, `open_with`, `open_readonly`, `open_memory`, `open_memory_with`, `exec`, `exec_args`, `query_rows`, `query_as<T>`, `query_one_as<T>`, `scalar<T>`, `scalar_opt<T>`, `prepare`, `begin_tx`, `begin_deferred_tx`, `begin_tx_with`, `commit_tx`, `rollback_tx`, `last_insert_rowid`, `set_query_timeout`, `set_context`, `clear_context` |
-| `SqliteStmt` | `exec`, `exec_args`, `query_rows`, `query_as<T>`, `query_one_as<T>`, `scalar<T>`, `scalar_opt<T>`, `cursor` |
+| `SqliteConn` | `open`, `open_with`, `open_readonly`, `open_memory`, `open_memory_with`, `exec`, `exec_args`, `query_rows`, `query_as<T>`, `query_opt_as<T>`, `query_one_as<T>`, `scalar<T>`, `scalar_opt<T>`, `prepare`, `begin_tx`, `begin_deferred_tx`, `begin_tx_with`, `commit_tx`, `rollback_tx`, `last_insert_rowid`, `set_query_timeout`, `set_context`, `clear_context` |
+| `SqliteStmt` | `exec`, `exec_args`, `query_rows`, `query_as<T>`, `query_opt_as<T>`, `query_one_as<T>`, `scalar<T>`, `scalar_opt<T>`, `cursor` |
 | `SqliteRows` / `SqliteRowRef` | Streaming row cursor: `next()`, `next_ref()`, `next_as<T>()`, zero-copy `text(idx)` / `bytes(idx)` / `get<T>(idx)` / `decode<T>()` |
 | `SqliteConnector` | `WireConnect` factory (`SqliteConnector.file`, `SqliteConnector.memory`) |
 | Errors | All fallible operations return `std::sql::error::SqlError` |
+
+For a lookup that can miss, migrate `query_one_as<T>` to `query_opt_as<T>` on
+connections and prepared statements. Apply the same change to `_args`. An empty
+result now returns `not_found` from `query_one_as` and `null` from `query_opt_as`.
+Both reject duplicate rows. A record with a SQL NULL column counts as a row.
 
 ## License
 

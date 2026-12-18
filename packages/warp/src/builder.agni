@@ -2,6 +2,7 @@
 module builder;
 
 import std::collection::array_list::ArrayList;
+import std::memory::core as memory;
 import std::meta;
 import std::ops::Eq;
 import std::sql::conn::SqlExecutor;
@@ -13,8 +14,7 @@ import std::sql::value::SqlDecode;
 import std::sql::value::SqlEncode;
 import std::sql::value::SqlParam;
 import std::sql::value::SqlStatement;
-import std::string::String;
-import std::string::StringView;
+import std::string::{String, StringView};
 import std::string::view::Text;
 import sql_table::SortDir;
 import diag;
@@ -42,15 +42,20 @@ fn WhereOp.eq(self: &Self, other: &Self): bool {
 struct FilterPred {
     col: String;
     op: WhereOp;
-    values: ArrayList<SqlParam>;
+    arity: usize;
 }
 
 struct WhereClause {
     preds: ArrayList<FilterPred>;
+    // Values already follow predicate order. Rendering only needs each arity.
+    params: ArrayList<SqlParam>;
 }
 
 fn WhereClause.new(): WhereClause {
-    return WhereClause { preds: ArrayList<FilterPred>.new() };
+    return WhereClause {
+        preds: ArrayList<FilterPred>.new(),
+        params: ArrayList<SqlParam>.new()
+    };
 }
 
 fn WhereClause.is_empty(self: &Self): bool {
@@ -64,10 +69,35 @@ fn WhereClause.add_param<T: meta::Record>(
     param: SqlParam
 ) fails SqlError {
     let col = try query::resolve_column<T>(field);
-    var vals = ArrayList<SqlParam>.with_capacity(1);
-    vals.push(move param);
-    self.preds.push(FilterPred { col: String.from(col), op: op, values: move vals });
+    // Check the encoded value so absent optionals and custom encoders agree.
+    // Substituting IS NULL here could widen an existing UPDATE or DELETE.
+    if (op == .eq || op == .ne) {
+        match &param {
+            .null_val => {
+                let hint = if (op == .eq) {
+                    "where_eq cannot compare NULL. Use where_is_null for a null test."
+                } else {
+                    "where_ne cannot compare NULL. Use where_not_null for a non-null test."
+                };
+                var e = SqlError.for_column(.invalid_argument, field);
+                e.detail = String.from(hint);
+                return err(e);
+            },
+            _ => {},
+        }
+    }
+    self.add_resolved_param(col, op, move param);
     return ok();
+}
+
+fn WhereClause.add_resolved_param(
+    self: &mut Self,
+    col: StringView,
+    op: WhereOp,
+    param: SqlParam
+) {
+    self.params.push(move param);
+    self.preds.push(FilterPred { col: String.from(col), op: op, arity: 1 });
 }
 
 fn WhereClause.add_null<T: meta::Record>(
@@ -77,7 +107,7 @@ fn WhereClause.add_null<T: meta::Record>(
 ) fails SqlError {
     let col = try query::resolve_column<T>(field);
     let op: WhereOp = if (is_null) { .is_null } else { .is_not_null };
-    self.preds.push(FilterPred { col: String.from(col), op: op, values: ArrayList<SqlParam>.new() });
+    self.preds.push(FilterPred { col: String.from(col), op: op, arity: 0 });
     return ok();
 }
 
@@ -87,13 +117,24 @@ fn WhereClause.add_in<T: meta::Record, ref V: SqlEncode>(
     items: Slice<V>
 ) fails SqlError {
     let col = try query::resolve_column<T>(field);
-    var vals = ArrayList<SqlParam>.with_capacity(items.len());
+    let start = self.params.len();
+    self.params.reserve(items.len());
     var i: usize = 0;
     while (i < items.len()) {
-        vals.push(try items[i].to_sql_param());
+        match items[i].to_sql_param() {
+            ok(value) => {
+                self.params.push(move value);
+            },
+            err(e) => {
+                self.params.truncate(start);
+                return err(e);
+            },
+        }
         i += 1;
     }
-    self.preds.push(FilterPred { col: String.from(col), op: .in_list, values: move vals });
+    self.preds.push(
+        FilterPred { col: String.from(col), op: .in_list, arity: items.len() }
+    );
     return ok();
 }
 
@@ -106,12 +147,7 @@ fn clone_sql_error(e: &SqlError): SqlError {
     return copy;
 }
 
-fn WhereClause.append_sql(
-    self: &Self,
-    sql: &mut String,
-    params: &mut ArrayList<SqlParam>,
-    dialect: Dialect
-) {
+fn WhereClause.append_sql(self: &Self, sql: &mut String, dialect: Dialect) {
     if (self.preds.is_empty()) {
         return;
     }
@@ -122,12 +158,12 @@ fn WhereClause.append_sql(
             sql.push_str(" AND ");
         }
         let pred = &self.preds[i];
-        if (pred.op == .in_list && pred.values.is_empty()) {
+        if (pred.op == .in_list && pred.arity == 0) {
             sql.push_str("1 = 0");
             i += 1;
             continue;
         }
-        query::append_quoted_ident(sql, dialect, pred.col.view());
+        dialect.append_quoted_ident(sql, pred.col.view());
         match pred.op {
             .is_null => {
                 sql.push_str(" IS NULL");
@@ -137,41 +173,33 @@ fn WhereClause.append_sql(
             },
             .eq => {
                 sql.push_str(" = ?");
-                params.push(pred.values[0].clone_param());
             },
             .ne => {
                 sql.push_str(" <> ?");
-                params.push(pred.values[0].clone_param());
             },
             .lt => {
                 sql.push_str(" < ?");
-                params.push(pred.values[0].clone_param());
             },
             .lte => {
                 sql.push_str(" <= ?");
-                params.push(pred.values[0].clone_param());
             },
             .gt => {
                 sql.push_str(" > ?");
-                params.push(pred.values[0].clone_param());
             },
             .gte => {
                 sql.push_str(" >= ?");
-                params.push(pred.values[0].clone_param());
             },
             .like => {
                 sql.push_str(" LIKE ?");
-                params.push(pred.values[0].clone_param());
             },
             .in_list => {
                 sql.push_str(" IN (");
                 var j: usize = 0;
-                while (j < pred.values.len()) {
+                while (j < pred.arity) {
                     if (j > 0) {
                         sql.push_str(", ");
                     }
                     sql.push('?');
-                    params.push(pred.values[j].clone_param());
                     j += 1;
                 }
                 sql.push(')');
@@ -289,10 +317,48 @@ struct SetAssign {
     val: SqlParam;
 }
 
+fn copy_params(values: &ArrayList<SqlParam>): ArrayList<SqlParam> {
+    var out = ArrayList<SqlParam>.with_capacity(values.len());
+    for (i in 0..values.len()) {
+        out.push(values[i].clone_param());
+    }
+    return out;
+}
+
+fn WhereClause.take_params(self: &mut Self): ArrayList<SqlParam> {
+    return memory::replace(&mut self.params, ArrayList<SqlParam>.new());
+}
+
+fn copy_assignments(sets: &ArrayList<SetAssign>, extra: usize): ArrayList<SqlParam> {
+    var out = ArrayList<SqlParam>.with_capacity(sets.len() + extra);
+    for (i in 0..sets.len()) {
+        out.push(sets[i].val.clone_param());
+    }
+    return out;
+}
+
+fn take_assignments(sets: &mut ArrayList<SetAssign>, extra: usize): ArrayList<SqlParam> {
+    var out = ArrayList<SqlParam>.with_capacity(sets.len() + extra);
+    for (i in 0..sets.len()) {
+        out.push(memory::replace(&mut sets[i].val, SqlParam.null_val));
+    }
+    return out;
+}
+
+fn table_error<T: meta::Record>(): SqlError? {
+    match sql_val::Table.of<T>() {
+        ok(_) => {
+            return null;
+        },
+        err(e) => {
+            return e;
+        },
+    }
+}
+
 /// Composable, fluent dialect-aware `SELECT` query builder bound to `@sql::Table` model `T`.
-/// Validation errors from construction or chaining are deferred to terminal `to_sql`/`all`/`opt`/`one`/`count`/`exists`.
+/// Validation errors from construction or chaining are deferred to terminal `to_sql`/`all`/`opt`/`one`/`count_matches`/`has_matches`.
 pub struct Select<T: meta::Record> {
-    table: String;
     where_clause: WhereClause;
     orders: ArrayList<OrderByItem>;
     limit_val: u64?;
@@ -302,38 +368,23 @@ pub struct Select<T: meta::Record> {
 
 /// Constructs a fluent `Select<T>` builder; any missing `@sql::Table` error is deferred to execution.
 pub fn Select.new(): Select<T> {
-    match query::table_name<T>() {
-        ok(tbl) => {
-            return Select<T> {
-                table: String.from(tbl),
-                where_clause: WhereClause.new(),
-                orders: ArrayList<OrderByItem>.new(),
-                limit_val: null,
-                offset_val: null,
-                pending_err: null,
-            };
-        },
-        err(e) => {
-            return Select<T> {
-                table: String.new(),
-                where_clause: WhereClause.new(),
-                orders: ArrayList<OrderByItem>.new(),
-                limit_val: null,
-                offset_val: null,
-                pending_err: move e,
-            };
-        },
-    }
+    return Select<T> {
+        where_clause: WhereClause.new(),
+        orders: ArrayList<OrderByItem>.new(),
+        limit_val: null,
+        offset_val: null,
+        pending_err: table_error<T>(),
+    };
 }
 
-/// Adds `col = ?` to this builder (deferred error on invalid field or encode failure).
+/// Adds `col = ?`. A null parameter latches an error. Use `where_is_null` for a null test.
 pub fn Select.where_eq< ref V: SqlEncode>(self: Self, field: StringView, val: V): Self {
     var me = move self;
     me.pending_err = add_where_param_or_latch<T, V>(&mut me.where_clause, move me.pending_err, field, .eq, &val);
     return me;
 }
 
-/// Adds `col <> ?` to this builder.
+/// Adds `col <> ?`. A null parameter latches an error. Use `where_not_null` for a non-null test.
 pub fn Select.where_ne< ref V: SqlEncode>(self: Self, field: StringView, val: V): Self {
     var me = move self;
     me.pending_err = add_where_param_or_latch<T, V>(&mut me.where_clause, move me.pending_err, field, .ne, &val);
@@ -413,6 +464,7 @@ pub fn Select.order_by(self: Self, field: StringView, dir: SortDir): Self {
 }
 
 /// Sets the maximum number of returned rows.
+/// Applies to fetched rows only. `count_matches` and `has_matches` inspect the full filter.
 pub fn Select.limit(self: Self, n: u64): Self {
     var me = move self;
     me.limit_val = n;
@@ -420,6 +472,7 @@ pub fn Select.limit(self: Self, n: u64): Self {
 }
 
 /// Sets the pagination offset.
+/// Applies to fetched rows only. `count_matches` and `has_matches` inspect the full filter.
 pub fn Select.offset(self: Self, n: u64): Self {
     var me = move self;
     me.offset_val = n;
@@ -500,6 +553,15 @@ pub fn Select.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError
     if let e = &self.pending_err {
         return err(clone_sql_error(e));
     }
+    return self.render_sql(dialect, copy_params(&self.where_clause.params));
+}
+
+fn Select.render_sql(
+    self: &Self,
+    dialect: Dialect,
+    values: ArrayList<SqlParam>
+): SqlStatement fails SqlError {
+    var params = move values;
     var sql = String.from("SELECT ");
     if (dialect == .mssql && self.offset_val == null) {
         if let lim = self.limit_val {
@@ -511,10 +573,10 @@ pub fn Select.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError
     }
     try query::append_select_columns<T>(&mut sql, dialect);
     sql.push_str(" FROM ");
-    query::append_quoted_ident(&mut sql, dialect, self.table.view());
+    let table = try sql_val::Table.of<T>();
+    table.append_quoted(&mut sql, dialect);
 
-    var params = ArrayList<SqlParam>.new();
-    self.where_clause.append_sql(&mut sql, &mut params, dialect);
+    self.where_clause.append_sql(&mut sql, dialect);
 
     if (!self.orders.is_empty()) {
         sql.push_str(" ORDER BY ");
@@ -523,7 +585,7 @@ pub fn Select.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError
             if (i > 0) {
                 sql.push_str(", ");
             }
-            query::append_quoted_ident(&mut sql, dialect, self.orders[i].col.view());
+            dialect.append_quoted_ident(&mut sql, self.orders[i].col.view());
             match self.orders[i].dir {
                 .asc => {
                     sql.push_str(" ASC");
@@ -553,51 +615,82 @@ pub fn Select.to_count_sql(self: &Self, dialect: Dialect): SqlStatement fails Sq
     if let e = &self.pending_err {
         return err(clone_sql_error(e));
     }
-    var sql = String.from("SELECT COUNT(*) FROM ");
-    query::append_quoted_ident(&mut sql, dialect, self.table.view());
-    var params = ArrayList<SqlParam>.new();
-    self.where_clause.append_sql(&mut sql, &mut params, dialect);
-    return ok(SqlStatement { sql: move sql, params: move params });
+    return self.render_count_sql(dialect, copy_params(&self.where_clause.params));
 }
 
-/// Renders a `SELECT 1 ... LIMIT 1` (`SELECT TOP 1 1` on MSSQL) probe for `Select.exists`.
+fn Select.render_count_sql(
+    self: &Self,
+    dialect: Dialect,
+    values: ArrayList<SqlParam>
+): SqlStatement fails SqlError {
+    var sql = String.from("SELECT COUNT(*) FROM ");
+    let table = try sql_val::Table.of<T>();
+    table.append_quoted(&mut sql, dialect);
+    self.where_clause.append_sql(&mut sql, dialect);
+    return ok(SqlStatement { sql: move sql, params: move values });
+}
+
+/// Renders a `SELECT 1 ... LIMIT 1` (`SELECT TOP 1 1` on MSSQL) probe for `Select.has_matches`.
 /// @fails SqlError on deferred builder error.
 pub fn Select.to_exists_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
     if let e = &self.pending_err {
         return err(clone_sql_error(e));
     }
+    return self.render_exists_sql(dialect, copy_params(&self.where_clause.params));
+}
+
+fn Select.render_exists_sql(
+    self: &Self,
+    dialect: Dialect,
+    values: ArrayList<SqlParam>
+): SqlStatement fails SqlError {
     var sql = if (dialect == .mssql) {
         String.from("SELECT TOP 1 1 FROM ")
     } else {
         String.from("SELECT 1 FROM ")
     };
-    query::append_quoted_ident(&mut sql, dialect, self.table.view());
-    var params = ArrayList<SqlParam>.new();
-    self.where_clause.append_sql(&mut sql, &mut params, dialect);
+    let table = try sql_val::Table.of<T>();
+    table.append_quoted(&mut sql, dialect);
+    self.where_clause.append_sql(&mut sql, dialect);
     if (dialect != .mssql) {
         sql.push_str(" LIMIT 1");
     }
-    return ok(SqlStatement { sql: move sql, params: move params });
+    return ok(SqlStatement { sql: move sql, params: move values });
+}
+
+// Take the encoded values only after checking the first latched error. The
+// remaining predicate data describes the placeholders for the shared renderer.
+fn Select.take_params(self: &mut Self): ArrayList<SqlParam> fails SqlError {
+    if let e = memory::replace(&mut self.pending_err, null) {
+        return err(e);
+    }
+    return ok(self.where_clause.take_params());
+}
+
+fn Select.into_sql(self: Self, dialect: Dialect): SqlStatement fails SqlError {
+    var me = move self;
+    let params = try me.take_params();
+    return me.render_sql(dialect, move params);
 }
 
 /// Executes the `SELECT` query and decodes all matching rows directly into `T`.
 /// @fails SqlError on deferred builder error, SQL execution, or row mapping failure.
 pub fn Select.all<ref E: SqlExecutor>(self: Self, conn: &mut E): ArrayList<T> fails SqlError {
-    let stmt = try self.to_sql((*conn).dialect());
+    let stmt = try (move self).into_sql((*conn).dialect());
     return query::query_stmt<T, E>(conn, &stmt);
 }
 
 /// Executes the `SELECT` query expecting zero or one row (stops after checking 2 rows).
 /// @fails SqlError with `multiple_rows` if >1 rows match, deferred builder error, or SQL/mapping error.
 pub fn Select.opt<ref E: SqlExecutor>(self: Self, conn: &mut E): T? fails SqlError {
-    let stmt = try self.to_sql((*conn).dialect());
+    let stmt = try (move self).into_sql((*conn).dialect());
     return query::query_opt<T, E>(conn, stmt.sql.view(), stmt.params.as_slice());
 }
 
 /// Executes the `SELECT` query expecting exactly one row.
 /// @fails SqlError with `not_found` for 0 rows, `multiple_rows` for >1 rows, or SQL/mapping error.
 pub fn Select.one<ref E: SqlExecutor>(self: Self, conn: &mut E): T fails SqlError {
-    let stmt = try self.to_sql((*conn).dialect());
+    let stmt = try (move self).into_sql((*conn).dialect());
     return query::query_one<T, E>(conn, stmt.sql.view(), stmt.params.as_slice());
 }
 
@@ -619,17 +712,21 @@ fn count_stmt<ref E: SqlExecutor>(conn: &mut E, stmt: &SqlStatement): u64 fails 
     }
 }
 
-/// Executes `SELECT COUNT(*)` for this builder's `WHERE` predicates.
+/// Executes `SELECT COUNT(*)` for the full filter, ignoring order, limit and offset.
 /// @fails SqlError on deferred builder error, SQL, or integer decode failure.
-pub fn Select.count<ref E: SqlExecutor>(self: Self, conn: &mut E): u64 fails SqlError {
-    let stmt = try self.to_count_sql((*conn).dialect());
+pub fn Select.count_matches<ref E: SqlExecutor>(self: Self, conn: &mut E): u64 fails SqlError {
+    var me = move self;
+    let params = try me.take_params();
+    let stmt = try me.render_count_sql((*conn).dialect(), move params);
     return count_stmt(conn, &stmt);
 }
 
-/// Returns `true` when at least one row matches this builder's `WHERE` predicates (`SELECT 1 ... LIMIT 1`).
+/// Returns `true` when at least one row matches the full filter, ignoring order, limit and offset.
 /// @fails SqlError on deferred builder error or SQL failure.
-pub fn Select.exists<ref E: SqlExecutor>(self: Self, conn: &mut E): bool fails SqlError {
-    let stmt = try self.to_exists_sql((*conn).dialect());
+pub fn Select.has_matches<ref E: SqlExecutor>(self: Self, conn: &mut E): bool fails SqlError {
+    var me = move self;
+    let params = try me.take_params();
+    let stmt = try me.render_exists_sql((*conn).dialect(), move params);
     var scope = diag::begin_prepared_query();
     var st = try (*conn).prepare(stmt.sql.view());
     match st.scalar_opt<i64>(stmt.params.as_slice()) {
@@ -648,29 +745,16 @@ pub fn Select.exists<ref E: SqlExecutor>(self: Self, conn: &mut E): bool fails S
 
 /// Composable, fluent dialect-aware `INSERT` builder bound to `@sql::Table` model `T`.
 pub struct Insert<T: meta::Record> {
-    table: String;
     sets: ArrayList<SetAssign>;
     pending_err: SqlError?;
 }
 
 /// Constructs an empty fluent `Insert<T>` builder; missing `@sql::Table` errors are deferred.
 pub fn Insert.new(): Insert<T> {
-    match query::table_name<T>() {
-        ok(tbl) => {
-            return Insert<T> {
-                table: String.from(tbl),
-                sets: ArrayList<SetAssign>.new(),
-                pending_err: null,
-            };
-        },
-        err(e) => {
-            return Insert<T> {
-                table: String.new(),
-                sets: ArrayList<SetAssign>.new(),
-                pending_err: move e,
-            };
-        },
-    }
+    return Insert<T> {
+        sets: ArrayList<SetAssign>.new(),
+        pending_err: table_error<T>(),
+    };
 }
 
 /// Adds or replaces a `(column, value)` pair to insert.
@@ -683,6 +767,11 @@ pub fn Insert.set< ref V: SqlEncode>(self: Self, field: StringView, val: V): Sel
 /// Renders a dialect-parameterized `INSERT INTO ... VALUES (...)` statement.
 /// @fails SqlError on deferred builder error or when no columns were set.
 pub fn Insert.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
+    let sql = try self.render_insert(dialect);
+    return ok(SqlStatement { sql: move sql, params: copy_assignments(&self.sets, 0) });
+}
+
+fn Insert.render_insert(self: &Self, dialect: Dialect): String fails SqlError {
     if let e = &self.pending_err {
         return err(clone_sql_error(e));
     }
@@ -691,38 +780,38 @@ pub fn Insert.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError
     }
     var cols = String.new();
     var placeholders = String.new();
-    var params = ArrayList<SqlParam>.with_capacity(self.sets.len());
     var i: usize = 0;
     while (i < self.sets.len()) {
         if (i > 0) {
             cols.push_str(", ");
             placeholders.push_str(", ");
         }
-        query::append_quoted_ident(&mut cols, dialect, self.sets[i].col.view());
+        dialect.append_quoted_ident(&mut cols, self.sets[i].col.view());
         placeholders.push('?');
-        params.push(self.sets[i].val.clone_param());
         i += 1;
     }
     var sql = String.from("INSERT INTO ");
-    query::append_quoted_ident(&mut sql, dialect, self.table.view());
+    let table = try sql_val::Table.of<T>();
+    table.append_quoted(&mut sql, dialect);
     sql.push_str(" (");
     sql.push_str(cols.view());
     sql.push_str(") VALUES (");
     sql.push_str(placeholders.view());
     sql.push(')');
-    return ok(SqlStatement { sql: move sql, params: move params });
+    return ok(sql);
 }
 
 /// Executes this `INSERT` builder and returns affected rows.
 /// @fails SqlError on validation or database error.
 pub fn Insert.exec<ref E: SqlExecutor>(self: Self, conn: &mut E): u64 fails SqlError {
-    let stmt = try self.to_sql((*conn).dialect());
+    var me = move self;
+    let sql = try me.render_insert((*conn).dialect());
+    let stmt = SqlStatement { sql: move sql, params: take_assignments(&mut me.sets, 0) };
     return query::exec_stmt(conn, &stmt);
 }
 
 /// Guarded, fluent dialect-aware `UPDATE` builder bound to `@sql::Table` model `T`.
 pub struct Update<T: meta::Record> {
-    table: String;
     sets: ArrayList<SetAssign>;
     where_clause: WhereClause;
     pending_err: SqlError?;
@@ -730,24 +819,11 @@ pub struct Update<T: meta::Record> {
 
 /// Constructs an `Update<T>` builder; missing `@sql::Table` errors are deferred.
 pub fn Update.new(): Update<T> {
-    match query::table_name<T>() {
-        ok(tbl) => {
-            return Update<T> {
-                table: String.from(tbl),
-                sets: ArrayList<SetAssign>.new(),
-                where_clause: WhereClause.new(),
-                pending_err: null,
-            };
-        },
-        err(e) => {
-            return Update<T> {
-                table: String.new(),
-                sets: ArrayList<SetAssign>.new(),
-                where_clause: WhereClause.new(),
-                pending_err: move e,
-            };
-        },
-    }
+    return Update<T> {
+        sets: ArrayList<SetAssign>.new(),
+        where_clause: WhereClause.new(),
+        pending_err: table_error<T>(),
+    };
 }
 
 /// Sets `col = ?` in the `SET` clause.
@@ -757,14 +833,14 @@ pub fn Update.set< ref V: SqlEncode>(self: Self, field: StringView, val: V): Sel
     return me;
 }
 
-/// Adds `col = ?` to `WHERE`.
+/// Adds `col = ?`. A null parameter latches an error. Use `where_is_null` for a null test.
 pub fn Update.where_eq< ref V: SqlEncode>(self: Self, field: StringView, val: V): Self {
     var me = move self;
     me.pending_err = add_where_param_or_latch<T, V>(&mut me.where_clause, move me.pending_err, field, .eq, &val);
     return me;
 }
 
-/// Adds `col <> ?` to `WHERE`.
+/// Adds `col <> ?`. A null parameter latches an error. Use `where_not_null` for a non-null test.
 pub fn Update.where_ne< ref V: SqlEncode>(self: Self, field: StringView, val: V): Self {
     var me = move self;
     me.pending_err = add_where_param_or_latch<T, V>(&mut me.where_clause, move me.pending_err, field, .ne, &val);
@@ -831,7 +907,7 @@ fn render_update<T: meta::Record>(
     u: &Update<T>,
     dialect: Dialect,
     allow_unfiltered: bool
-): SqlStatement fails SqlError {
+): String fails SqlError {
     if let e = &u.pending_err {
         return err(clone_sql_error(e));
     }
@@ -842,84 +918,95 @@ fn render_update<T: meta::Record>(
         return err(SqlError.of(.unfiltered_update));
     }
     var sql = String.from("UPDATE ");
-    query::append_quoted_ident(&mut sql, dialect, u.table.view());
+    let table = try sql_val::Table.of<T>();
+    table.append_quoted(&mut sql, dialect);
     sql.push_str(" SET ");
-    var params = ArrayList<SqlParam>.new();
     var i: usize = 0;
     while (i < u.sets.len()) {
         if (i > 0) {
             sql.push_str(", ");
         }
-        query::append_quoted_ident(&mut sql, dialect, u.sets[i].col.view());
+        dialect.append_quoted_ident(&mut sql, u.sets[i].col.view());
         sql.push_str(" = ?");
-        params.push(u.sets[i].val.clone_param());
         i += 1;
     }
-    u.where_clause.append_sql(&mut sql, &mut params, dialect);
+    u.where_clause.append_sql(&mut sql, dialect);
+    return ok(sql);
+}
+
+fn Update.inspect(
+    self: &Self,
+    dialect: Dialect,
+    allow_unfiltered: bool
+): SqlStatement fails SqlError {
+    let sql = try render_update<T>(self, dialect, allow_unfiltered);
+    var params = copy_assignments(&self.sets, self.where_clause.params.len());
+    for (i in 0..self.where_clause.params.len()) {
+        params.push(self.where_clause.params[i].clone_param());
+    }
+    return ok(SqlStatement { sql: move sql, params: move params });
+}
+
+fn Update.into_sql(
+    self: Self,
+    dialect: Dialect,
+    allow_unfiltered: bool
+): SqlStatement fails SqlError {
+    var me = move self;
+    let sql = try render_update<T>(&me, dialect, allow_unfiltered);
+    var params = take_assignments(&mut me.sets, me.where_clause.params.len());
+    params.append(&mut me.where_clause.params);
     return ok(SqlStatement { sql: move sql, params: move params });
 }
 
 /// Renders a guarded `UPDATE ... SET ... WHERE ...` statement.
 /// @fails SqlError with `unfiltered_update` if no `WHERE` predicate was added, or deferred/argument error.
 pub fn Update.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
-    return render_update<T>(self, dialect, false);
+    return self.inspect(dialect, false);
 }
 
 /// Renders an explicit unfiltered `UPDATE ... SET ...` statement.
 /// @fails SqlError if no `SET` column was added or on deferred builder error.
 pub fn Update.to_sql_all(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
-    return render_update<T>(self, dialect, true);
+    return self.inspect(dialect, true);
 }
 
 /// Executes this guarded `UPDATE` builder and returns affected rows.
 /// @fails SqlError with `unfiltered_update` if no `WHERE` predicate was added, or database error.
 pub fn Update.exec<ref E: SqlExecutor>(self: Self, conn: &mut E): u64 fails SqlError {
-    let stmt = try self.to_sql((*conn).dialect());
+    let stmt = try (move self).into_sql((*conn).dialect(), false);
     return query::exec_stmt(conn, &stmt);
 }
 
 /// Executes this `UPDATE` builder even when no `WHERE` clause is present.
 /// @fails SqlError if no `SET` column was added, or database error.
 pub fn Update.exec_all<ref E: SqlExecutor>(self: Self, conn: &mut E): u64 fails SqlError {
-    let stmt = try self.to_sql_all((*conn).dialect());
+    let stmt = try (move self).into_sql((*conn).dialect(), true);
     return query::exec_stmt(conn, &stmt);
 }
 
 /// Guarded, fluent dialect-aware `DELETE` builder bound to `@sql::Table` model `T`.
 pub struct Delete<T: meta::Record> {
-    table: String;
     where_clause: WhereClause;
     pending_err: SqlError?;
 }
 
 /// Constructs a `Delete<T>` builder; missing `@sql::Table` errors are deferred.
 pub fn Delete.new(): Delete<T> {
-    match query::table_name<T>() {
-        ok(tbl) => {
-            return Delete<T> {
-                table: String.from(tbl),
-                where_clause: WhereClause.new(),
-                pending_err: null,
-            };
-        },
-        err(e) => {
-            return Delete<T> {
-                table: String.new(),
-                where_clause: WhereClause.new(),
-                pending_err: move e,
-            };
-        },
-    }
+    return Delete<T> {
+        where_clause: WhereClause.new(),
+        pending_err: table_error<T>(),
+    };
 }
 
-/// Adds `col = ?` to `WHERE`.
+/// Adds `col = ?`. A null parameter latches an error. Use `where_is_null` for a null test.
 pub fn Delete.where_eq< ref V: SqlEncode>(self: Self, field: StringView, val: V): Self {
     var me = move self;
     me.pending_err = add_where_param_or_latch<T, V>(&mut me.where_clause, move me.pending_err, field, .eq, &val);
     return me;
 }
 
-/// Adds `col <> ?` to `WHERE`.
+/// Adds `col <> ?`. A null parameter latches an error. Use `where_not_null` for a non-null test.
 pub fn Delete.where_ne< ref V: SqlEncode>(self: Self, field: StringView, val: V): Self {
     var me = move self;
     me.pending_err = add_where_param_or_latch<T, V>(&mut me.where_clause, move me.pending_err, field, .ne, &val);
@@ -986,7 +1073,7 @@ fn render_delete<T: meta::Record>(
     d: &Delete<T>,
     dialect: Dialect,
     allow_unfiltered: bool
-): SqlStatement fails SqlError {
+): String fails SqlError {
     if let e = &d.pending_err {
         return err(clone_sql_error(e));
     }
@@ -994,35 +1081,56 @@ fn render_delete<T: meta::Record>(
         return err(SqlError.of(.unfiltered_delete));
     }
     var sql = String.from("DELETE FROM ");
-    query::append_quoted_ident(&mut sql, dialect, d.table.view());
-    var params = ArrayList<SqlParam>.new();
-    d.where_clause.append_sql(&mut sql, &mut params, dialect);
+    let table = try sql_val::Table.of<T>();
+    table.append_quoted(&mut sql, dialect);
+    d.where_clause.append_sql(&mut sql, dialect);
+    return ok(sql);
+}
+
+fn Delete.inspect(
+    self: &Self,
+    dialect: Dialect,
+    allow_unfiltered: bool
+): SqlStatement fails SqlError {
+    let sql = try render_delete<T>(self, dialect, allow_unfiltered);
+    let params = copy_params(&self.where_clause.params);
+    return ok(SqlStatement { sql: move sql, params: move params });
+}
+
+fn Delete.into_sql(
+    self: Self,
+    dialect: Dialect,
+    allow_unfiltered: bool
+): SqlStatement fails SqlError {
+    var me = move self;
+    let sql = try render_delete<T>(&me, dialect, allow_unfiltered);
+    let params = me.where_clause.take_params();
     return ok(SqlStatement { sql: move sql, params: move params });
 }
 
 /// Renders a guarded `DELETE FROM ... WHERE ...` statement.
 /// @fails SqlError with `unfiltered_delete` if no `WHERE` predicate was added, or deferred error.
 pub fn Delete.to_sql(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
-    return render_delete<T>(self, dialect, false);
+    return self.inspect(dialect, false);
 }
 
 /// Renders an explicit unfiltered `DELETE FROM ...` statement.
 /// @fails SqlError on deferred builder error.
 pub fn Delete.to_sql_all(self: &Self, dialect: Dialect): SqlStatement fails SqlError {
-    return render_delete<T>(self, dialect, true);
+    return self.inspect(dialect, true);
 }
 
 /// Executes this guarded `DELETE` builder and returns affected rows.
 /// @fails SqlError with `unfiltered_delete` if no `WHERE` predicate was added, or database error.
 pub fn Delete.exec<ref E: SqlExecutor>(self: Self, conn: &mut E): u64 fails SqlError {
-    let stmt = try self.to_sql((*conn).dialect());
+    let stmt = try (move self).into_sql((*conn).dialect(), false);
     return query::exec_stmt(conn, &stmt);
 }
 
 /// Executes this `DELETE` builder even when no `WHERE` clause is present.
 /// @fails SqlError on database error.
 pub fn Delete.exec_all<ref E: SqlExecutor>(self: Self, conn: &mut E): u64 fails SqlError {
-    let stmt = try self.to_sql_all((*conn).dialect());
+    let stmt = try (move self).into_sql((*conn).dialect(), true);
     return query::exec_stmt(conn, &stmt);
 }
 
@@ -1133,8 +1241,15 @@ pub fn Repo.one<ref E: SqlExecutor>(
 /// @fails SqlError on metadata or database error.
 pub fn Repo.delete_by_id<ref E: SqlExecutor>(self: Self, conn: &mut E, id: i64): u64 fails SqlError {
     let pk = try query::primary_key_column<T>();
-    let stmt = try Delete<T>.new().where_eq(pk, id).to_sql((*conn).dialect());
-    return query::exec_stmt(conn, &stmt);
+    if (pk.is_empty()) {
+        return err(
+            SqlError.with_detail(.invalid_argument, 0, "column name must not be empty")
+        );
+    }
+    // The physical key comes from metadata. Its spelling may also name an unrelated field.
+    var deletion = Delete<T>.new();
+    deletion.where_clause.add_resolved_param(pk, .eq, SqlParam.of_i64(id));
+    return (move deletion).exec(conn);
 }
 
 @sql_val::Table { name: "items" }

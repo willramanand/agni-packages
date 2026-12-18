@@ -66,7 +66,20 @@ fn demo() fails SqlError {
 
 ### Fluent `Select`, `Insert`, `Update`, `Delete`
 
-Field names resolve against either the struct field name or its `@Column` override; unknown fields are caught at `.to_sql(...)` / execution time.
+`where_eq` and `where_ne` accept present optionals. An absent optional, an explicit
+`SqlParam.null_param()` or any encoder that produces SQL `NULL` records an
+`invalid_argument` error on the supplied field. Use `where_is_null("owner")`
+or `where_not_null("owner")` to test for a missing or present owner. These
+predicates consume no placeholder. A failed comparison stops rendering and
+execution, including `exec_all`, so a write cannot silently target more rows.
+Assignments such as `set("owner", absent)` can still store SQL `NULL`.
+
+Builders accept a struct field name or its `@Column` override. Unknown names fail with `unknown_field`.
+If the same name would select two different columns, rendering or executing the builder fails with
+`invalid_argument`. For example, with `legacy` mapped to `code` and `code` mapped to `current_code`,
+use `legacy` or `current_code` explicitly. The ambiguous spelling `code` fails in either declaration
+order. Matches that identify the same column are valid. Typed `Repo.delete_by_id` uses the declared
+primary key directly.
 
 ```agni
 import std::sql::conn::Connection;
@@ -196,7 +209,7 @@ fn traced_queries(conn: &mut Connection) fails SqlError {
     let _count = try tel.with_tx(
         conn,
         fn(tx: &mut warp::TracedTx): Result<u64, SqlError> {
-            return warp::Select<User>.new().count(tx);
+            return warp::Select<User>.new().count_matches(tx);
         }
     );
     return ok();
@@ -208,7 +221,7 @@ fn traced_queries(conn: &mut Connection) fails SqlError {
 | Type / Function | Key Methods / Purpose |
 | --- | --- |
 | `Repo<T>` | `new()`, `select()`, `insert_builder()`, `update_builder()`, `delete_builder()`, `find(conn, key)`, `find_by_id(conn, id)`, `all(conn)`, `count(conn)`, `insert(conn, &val)`, `insert_auto(conn, &val)`, `delete_by_id(conn, id)`, `query(...)`, `opt(...)`, `one(...)` |
-| `Select<T>` | `new()`, `where_eq`/`ne`/`lt`/`lte`/`gt`/`gte`/`like`/`in`/`is_null`/`not_null`, `order_by(field, dir)`, `limit(n)`, `offset(n)`, `to_sql(dialect)`, `to_count_sql(dialect)`, `to_exists_sql(dialect)`, `all(conn)`, `opt(conn)`, `one(conn)`, `count(conn)`, `exists(conn)` |
+| `Select<T>` | `new()`, `where_eq`/`ne`/`lt`/`lte`/`gt`/`gte`/`like`/`in`/`is_null`/`not_null`, `order_by(field, dir)`, `limit(n)`, `offset(n)`, `to_sql(dialect)`, `to_count_sql(dialect)`, `to_exists_sql(dialect)`, `all(conn)`, `opt(conn)`, `one(conn)`, `count_matches(conn)`, `has_matches(conn)` |
 | `Insert<T>` | `new()`, `set(field, val)`, `to_sql(dialect)`, `exec(conn)` |
 | `Update<T>` | `new()`, `set(field, val)`, `where_*`, `to_sql(dialect)`, `to_sql_all(dialect)`, `exec(conn)`, `exec_all(conn)` |
 | `Delete<T>` | `new()`, `where_*`, `to_sql(dialect)`, `to_sql_all(dialect)`, `exec(conn)`, `exec_all(conn)` |
@@ -217,6 +230,35 @@ fn traced_queries(conn: &mut Connection) fails SqlError {
 | `Migrator` / `Migration` | `Migrator.new()`, `Migrator.with_table(name)`, `with_strict_ledger(bool)`, `with_applied_by(actor)`, `with_advisory_lock(bool)`, `with_lock_name(name)`, `add(m)`, `ensure_table(conn)`, `applied(conn)`, `is_current(db)`, `status(conn)`, `migrate_up(conn)`, `migrate(&mut traced)`, `rollback_last(conn)`; `Migration.new(...)`, `Migration.reversible(...)`; `split_sql_statements_for_dialect(dialect, sql)`, `advisory_lock_sql`, `advisory_unlock_sql` |
 | `WarpTelemetry` | `new()`, `with_name(name)`, `wrap(&mut conn) -> Traced<E>`, `with_tx`, `with_tx_iso`, `with_tx_opts` (yields `&mut TracedTx`) |
 | Error type | `SqlError` (re-exported from `std::sql::error::SqlError`; inspect `err.kind`, `err.column`, `err.description()`) |
+
+Warp keeps its existing cardinality rules. Use `.opt()` or `query_opt` for a
+lookup that can miss and `.one()` or `query_one` for a required record. Both
+reject a second row. When dropping down to a synchronous standard-library
+statement, use the same names. Older optional statement calls must migrate
+from `query_one` to `query_opt`.
+
+## Table names
+
+`@warp::Table { schema: "main", name: "items" }` selects `"main"."items"` on SQLite. `@warp::Table { name: "main.items" }` instead selects a single table named `"main.items"`. Omitting the schema or setting it to the empty string leaves the name unqualified. Each component is quoted separately for the selected dialect.
+`table_name<T>()` returns only the literal name. For both components use `Table.of<T>()` and render with `append_quoted`.
+
+## Filter totals and pages
+
+`Select.count_matches` and `Select.has_matches` apply the filters and ignore order, limit and offset. For example, a query with three matches and an offset of 100 returns an empty page, a count of three and a positive existence check. A zero limit also leaves the totals alone. Check `rows.is_empty()` for the page you already fetched. Each terminal runs only its own query.
+
+Migrate `Select.count(conn)` to `Select.count_matches(conn)` and `Select.exists(conn)` to `Select.has_matches(conn)`. Keep `Repo.count(conn)` for the whole table. Borrowed SQL inspection still uses `to_count_sql` and `to_exists_sql`. SQL Server requires an order for a page with an offset.
+
+## Inspecting and executing queries
+
+Borrowed inspection with `to_sql` produces an independent statement. You can inspect more than once and still execute the builder. Execution consumes the encoded values. SET assignments come first in the statement, followed by filters in call order and then dialect-specific pagination arguments. Reassigning a column replaces its value in place.
+
+## Transactions with domain errors
+
+Use `Connection.transaction_typed(callback)` when a write can fail with a domain error. A callback can return its own enum and declare `database wraps SqlError` to propagate query failures. Return a conflict as an error so the runner rolls back. A success value commits. A pooled caller can use `lease.conn().transaction_typed(callback)`.
+
+A failure distinguishes begin, callback and commit. Inspect any rollback error before considering another attempt. A lost commit response can mean the write succeeded. Publish effects after success and do not replay an uncertain commit. Keep `with_tx` for SQL-only callbacks. See [typed transactions](tests/typed_tx.agni) for a rejected change, retry policy, failed cleanup and a pooled version check.
+
+For reads, [batch projection](tests/batch_projection.agni) uses a single executor for permissions and two ordered child queries for all teams in a nonempty scope. A single team uses its authorized ID directly. Multiple teams share two queries joined to the authorized scope. For paginated results, restrict both child queries to the team IDs on the selected page so the ordered merge visits the same parents. Consuming the rows transfers strings into the response.
 
 ## License
 
