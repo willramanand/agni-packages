@@ -126,6 +126,14 @@ For styled design-system field wrappers (`LmTextField`, `MdTextField`, `FlInput`
 
 ## 5. Events, Key Contexts, Overlays & Drag-and-Drop
 
+In an imported component handler, read the fields declared by its event. For example, a child declaring `@event select(i64 id)` can be used as follows.
+
+```uix
+<SelectItem id="42" label="Display" on:select="selected = event.id; emit navigated(selected)" />
+```
+
+Here `selected` is an `i64` state slot. The emission reads the assignment made earlier in the same handler. Field names are local to that subscription. An unknown field is a compile error. The [two-component example](../../tests/data/events/fixed/) includes the parent and child. An explicit child `id` prop takes precedence over a wrapper identifier.
+
 - **Handlers:** `on:click="count = count + 1; emit changed(count)"`
   - Handler statements support assignment to `@state` slots, `emit event(...)`, and `if (...) { ... } else { ... }`.
 - **Key contexts & chord actions:**
