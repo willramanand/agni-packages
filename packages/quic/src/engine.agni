@@ -124,6 +124,7 @@ struct StreamState {
     /// The app sent STOP_SENDING: unread bytes are dropped and later data is discarded, so
     /// the stream drains (and returns its peer credit) without being read.
     pub read_shut: bool;
+    pub write_shut: bool;
     pub reset_by_peer: bool;
     pub reset_code: u64;
     pub closed: bool;
@@ -142,6 +143,7 @@ fn new_stream_state(id: i64): own StreamState {
         recv_head: 0,
         peer_fin: false,
         read_shut: false,
+        write_shut: false,
         reset_by_peer: false,
         reset_code: 0,
         closed: false,
@@ -968,6 +970,20 @@ extern C fn cb_stream_reset(
     }
 }
 
+// STOP_SENDING and a local reset close only the send direction. Drop the
+// unsent tail. ngtcp2 may still borrow any partially sent chunk until ACK
+// or stream close, even when no more writes are allowed.
+fn stop_writes(strm: &mut StreamState) {
+    strm.write_shut = true;
+    strm.needs_writable = false;
+    while (!strm.send_chunks.is_empty()) {
+        if (strm.send_chunks[strm.send_chunks.len() - 1].sent != 0) {
+            break;
+        }
+        discard strm.send_chunks.pop();
+    }
+}
+
 extern C fn cb_recv_stop_sending(
     conn: ngtcp2::ngtcp2_conn*?,
     stream_id: i64,
@@ -979,6 +995,9 @@ extern C fn cb_recv_stop_sending(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
+            if let idx = slot_find_stream(&*slot, stream_id) {
+                stop_writes(&mut **(*slot).streams.index_mut(idx));
+            }
             if let eng = (*slot).engine_raw {
                 let st = eng.cast<EngineState>();
                 push_event(
@@ -2319,7 +2338,7 @@ fn slot_write_one_stream(
     ts: ngtcp2::ngtcp2_tstamp
 ): (ngtcp2::ngtcp2_ssize, c_int) {
     let strm = &mut **slot.streams.index_mut(s_idx);
-    if (strm.closed) {
+    if (strm.closed || strm.write_shut) {
         return (0, 0);
     }
     var vecs: ngtcp2::ngtcp2_vec[16] = [memory_core::c_zeroed<ngtcp2::ngtcp2_vec>(); 16];
@@ -2402,6 +2421,14 @@ fn slot_write_one_stream(
     let accepted = nwrite > 0 || nwrite == (ngtcp2::NGTCP2_ERR_WRITE_MORE as ngtcp2::ngtcp2_ssize);
     if (accepted && (flags & ngtcp2::NGTCP2_WRITE_STREAM_FLAG_FIN) != 0 && datalen >= 0 && (datalen as usize) == total_vec_bytes) { // ffi: range checked for C ABI / wire boundary
         strm.fin_sent = true;
+    }
+    if (
+        nwrite == (ngtcp2::NGTCP2_ERR_STREAM_SHUT_WR as ngtcp2::ngtcp2_ssize) ||
+            nwrite == (ngtcp2::NGTCP2_ERR_STREAM_NOT_FOUND as ngtcp2::ngtcp2_ssize)
+    ) {
+        // A retired stream cannot contribute to this packet. Keep packing siblings.
+        stop_writes(strm);
+        return (0, 0);
     }
     if (nwrite == (ngtcp2::NGTCP2_ERR_STREAM_DATA_BLOCKED as ngtcp2::ngtcp2_ssize) || nwrite == (ngtcp2::NGTCP2_ERR_FLOW_CONTROL as ngtcp2::ngtcp2_ssize)) {
         strm.needs_writable = true;
@@ -2824,7 +2851,7 @@ pub fn Engine.write(
             return err(QuicError.new(.stale));
         }
         let strm = &mut **slot.streams.index_mut(s_idx);
-        if (strm.closed || strm.fin_queued) {
+        if (strm.closed || strm.write_shut || strm.fin_queued) {
             return err(QuicError.new(.closed));
         }
         let accept = bytes.len();
@@ -2889,6 +2916,9 @@ pub fn Engine.stream_queued_bytes(self: &Self, conn: ConnId, stream: StreamId): 
     if let slot = &st.slots[idx].slot {
         if let found_s = slot_find_stream(&**slot, stream.raw) {
             let strm = &*slot.streams[found_s];
+            if (strm.write_shut) {
+                return 0;
+            }
             var total: usize = 0;
             var ci: usize = 0;
             while (ci < strm.send_chunks.len()) {
@@ -3034,6 +3064,9 @@ pub fn Engine.reset_stream(self: &mut Self, conn: ConnId, stream: StreamId, code
                 if (rc != 0) {
                     return err(QuicError.with_code(.protocol, rc));
                 }
+            }
+            if let s_idx = slot_find_stream(&**slot, stream.raw) {
+                stop_writes(&mut **slot.streams.index_mut(s_idx));
             }
             did_reset = true;
         }
