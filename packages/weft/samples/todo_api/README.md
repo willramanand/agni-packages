@@ -40,3 +40,7 @@ Open <http://localhost:8080/docs> for the explorer. WebSocket handshakes from an
 ## Test
 
 `agni test` (in-memory + live HTTP; no fixed ports).
+
+## API key storage
+
+The sample binds the API key into a `SecretString` and validates its length as 16 to 256 Unicode scalar values. It borrows the key while registering its authentication hash. Formatting the owner and displaying the registered configuration summary redact the value. Configuration sources, snapshots and incoming HTTP headers can still contain ordinary text. Keep those separate from logs.
