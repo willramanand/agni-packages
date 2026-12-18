@@ -228,6 +228,79 @@ fn test_app(configure: fn(&mut HostBuilder)) {
 
 For a full multi-file application showcase (config, DI, filters, error advice, auth, OpenAPI, ops, WebSockets, and tests), see [samples/todo_api/README.md](samples/todo_api/README.md).
 
+## Binding optional fields
+
+For a query field `tag: ArrayList<String>?`, an omitted key binds to `null`,
+`?tag=` binds to one empty string, and `?tag=red&tag=blue` preserves both values
+in order. Repeated headers work the same way. Every supplied item must parse.
+Plain lists still bind to an empty list when omitted, and scalar fields still
+use the first value.
+
+With an attached DI scope, an optional `@FromServices` field is absent only
+when its registration is missing. A missing scope, failed factory or missing
+dependency of a registered service yields a binding error (HTTP 500).
+`RequestContext.try_service<T>()` still returns `null` on lookup errors.
+
+If you construct a `DiScopeHandle` yourself, replace the `try_borrow` callback
+with `has_id`, a registration check that never constructs a service. A custom
+`BindField` service wrapper should override `service_type_id()` when its key
+differs from the wrapper type. For example, `ServiceRef<T>` uses the
+`AtomicShared<T>` registration.
+
+After a nonfatal parse failure the binder checks successfully bound fields
+with the same Validate rules used for complete requests. Cross-field
+`validate_struct` hooks run only on complete records. For field rules alone,
+a JSON body used with automatic controller registration can implement `Decode`
+without an empty validation hook. For cross-field rules on this path, expose
+`pub fn MyBody.validate_struct(self: &Self, out: &mut validate::ValidationErrors)`
+even on a private record. Automatic registration and reflective record binding
+cannot discover private methods from another module and will skip them.
+The explicit `controller::mount_json` entry requires `validate::Validate`
+and calls its method through the interface, including private implementations
+on module-local records.
+
+## Media negotiation and test requests
+
+Register a bare codec media type or add a single `charset=utf-8` parameter.
+The same registration replaces its encoder. Adding or dropping the charset
+on an existing custom codec, supplying a profile or choosing another charset
+fails registration. `HostBuilder.add_codec` reports the error when building
+the host. An Accept range with unsupported constraints matches no candidate.
+A requested UTF-8 charset matches only candidates that emit it. Extensions
+after `q` do not affect ranking.
+
+In the test client, a per-request `Content-Type` wins in either call order.
+Otherwise the selected body helper sets the type, including any multipart
+boundary. The client default applies when neither supplies a value.
+
+## Validation and generated schemas
+
+The binder uses Unicode whitespace for blank and trimmed-length checks.
+OpenAPI enums preserve spaces and empty choices from `OneOf` and list each
+value once. The wholly empty declaration excludes all strings, while a
+nullable property can still be null. `Length` describes raw input.
+`TrimmedLength` appears in the description and can raise the raw minimum.
+Padding does not count toward a trimmed maximum.
+
+### Checking a generated client against a controller
+
+Register each request and response record with `HostBuilder.openapi_register_record<T>()`
+before generating the document. Check the emitted properties, required fields and nullable
+members against an actual response. A client generated from an anonymous object schema
+can compile while losing those details.
+
+For a domain conflict, register a shared `on_error_response` handler and test the public
+status, typed details and headers together. Keep private causes in the handler. Test the
+unconfigured host separately. A missing registration and a failed service lookup have
+different meanings even when a convenience accessor returns `null` for both.
+
+Review the document alongside HTTP tests. In a controller with typed catalog responses, the 201 response
+described `Location`, while the 200 response's `ETag`, the raw file payload, a manually
+parsed query limit and the automatic 415 response needed separate checks. The document
+covered 503 only through its default response. Declare such details explicitly where
+supported and verify that the generated client handles the remaining cases. Test policy
+decisions independently of any capability metadata.
+
 ## API Quick Reference
 
 | Area / Type | Key Methods / Purpose |

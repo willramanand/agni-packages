@@ -93,6 +93,26 @@ fn main(): i32 {
 | `@validate::Range { min, max }` | Signed/unsigned ints, optional | Inclusive integer bounds `[min, max]` (`i64`) |
 | `@validate::FloatRange { min, max }` | `f32`, `f64`, optional | Finite inclusive bounds `[min, max]` (`f64`) |
 
+Checking or building a call to `validate_fields` or `validate` checks the declared field
+types even for absent optionals. Use `Range` for integers and `FloatRange`
+for floats. Reversed bounds and incompatible annotations fail specialization
+with `E0835`. An unused declaration alone need not instantiate validation.
+To run the positive and negative check and build probes from this directory, run
+`python tests/check_rules.py --compiler agnic`.
+
+Binders can validate initialized values individually. For example,
+`Email.check(value, field, &mut errors)` accepts a string view. A `Range`
+value has `check_signed` and `check_unsigned` methods. These append the
+same issues as `validate_fields` without requiring a complete record.
+
+`NonBlank` and `TrimmedLength` both use Unicode whitespace. A non-breaking
+space or em space on its own now fails `NonBlank`. A zero-width space
+(U+200B) still counts as content. Both checks leave the input unchanged.
+
+`OneOf.segments()` borrows each choice as written. In `low| high||urgent`
+the second value starts with a space and the third is empty. A wholly empty
+declaration has no choices and rejects every string.
+
 ### Core Types & Functions
 
 | Symbol | Purpose |

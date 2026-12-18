@@ -406,6 +406,9 @@ pub struct MediaRange {
     pub type_part: String;
     pub subtype_part: String;
     pub q_milli: u16;
+    /// True when a pre-quality parameter explicitly requires UTF-8.
+    pub requires_utf8: bool = false;
+    /// Number of representation constraints before q. Only tested ones can rank.
     pub param_count: usize;
     pub raw_idx: usize;
 }
@@ -414,6 +417,10 @@ pub struct MediaRange {
 ///
 /// @fails Returns `NegotiationError` (`.invalid_content_type`) when malformed or containing wildcards.
 pub fn parse_media_type(header: StringView): MediaType fails NegotiationError {
+    return parse_concrete_type(header, false);
+}
+
+fn parse_concrete_type(header: StringView, codec: bool): MediaType fails NegotiationError {
     if (header.byte_len() > MAX_ACCEPT_BYTES) {
         return err(NegotiationError.invalid_content_type("Content-Type header exceeds maximum length"));
     }
@@ -460,7 +467,12 @@ pub fn parse_media_type(header: StringView): MediaType fails NegotiationError {
                 return err(NegotiationError.invalid_content_type("invalid media-type parameter value"));
             }
             if (pkey.eq_ignore_ascii_case("charset")) {
+                if (codec && (charset != null || !pval.view().eq_ignore_ascii_case("utf-8"))) {
+                    return err(NegotiationError.invalid_content_type("only one UTF-8 codec charset is supported"));
+                }
                 charset = lower_ascii_string(pval.view());
+            } else if (codec) {
+                return err(NegotiationError.invalid_content_type("unsupported codec parameter"));
             }
         }
         pi += 1;
@@ -490,19 +502,31 @@ pub fn parse_accept(header: StringView): ArrayList<MediaRange> fails Negotiation
         return ok(ranges);
     }
 
-    let items = split_unquoted_owned(trimmed_all, b',');
-    if (items.len() > MAX_ACCEPT_RANGES) {
-        return err(NegotiationError.invalid_accept("Accept header exceeds 32 media ranges"));
+    // Check the range limit before parsing, keeping only offsets into the header.
+    var ends: usize[MAX_ACCEPT_RANGES] = [0; MAX_ACCEPT_RANGES];
+    var count: usize = 0;
+    var start: usize = 0;
+    while (start <= trimmed_all.byte_len()) {
+        if (count == MAX_ACCEPT_RANGES) {
+            return err(NegotiationError.invalid_accept("Accept header exceeds 32 media ranges"));
+        }
+        let end = find_char_unquoted(trimmed_all.bytes(), b',', start) ?? trimmed_all.byte_len();
+        ends[count] = end;
+        count += 1;
+        start = end + 1;
     }
 
+    ranges.reserve(count);
+    start = 0;
     var ri: usize = 0;
-    while (ri < items.len()) {
-        let item = trim_ows_crlf(items[ri].view());
+    while (ri < count) {
+        let item = trim_ows_crlf(trimmed_all.slice(start, ends[ri]));
+        start = ends[ri] + 1;
         if (item.byte_len() == 0) {
             return err(NegotiationError.invalid_accept("empty media range in Accept header"));
         }
-        let params = split_unquoted_owned(item, b';');
-        let main = trim_ows_crlf(params[0].view());
+        let main_end = find_char_unquoted(item.bytes(), b';', 0) ?? item.byte_len();
+        let main = trim_ows_crlf(item.slice(0, main_end));
         var slash: usize = 0;
         if let p = find_char_unquoted(main.bytes(), b'/', 0) {
             slash = p;
@@ -520,10 +544,12 @@ pub fn parse_accept(header: StringView): ArrayList<MediaRange> fails Negotiation
 
         var q_milli: u16 = 1000;
         var seen_q = false;
+        var requires_utf8 = false;
         var param_count: usize = 0;
-        var pi: usize = 1;
-        while (pi < params.len()) {
-            let p = trim_ows_crlf(params[pi].view());
+        var pi = main_end + 1;
+        while (pi <= item.byte_len()) {
+            let param_end = find_char_unquoted(item.bytes(), b';', pi) ?? item.byte_len();
+            let p = trim_ows_crlf(item.slice(pi, param_end));
             if (p.byte_len() == 0) {
                 return err(NegotiationError.invalid_accept("empty media range parameter"));
             }
@@ -549,14 +575,18 @@ pub fn parse_accept(header: StringView): ArrayList<MediaRange> fails Negotiation
                     return err(NegotiationError.invalid_accept("invalid q quality value"));
                 }
             } else {
-                if (unquote_param_value(v_raw) == null) {
+                if let value = unquote_param_value(v_raw) {
+                    if (!seen_q) {
+                        param_count += 1;
+                        if (k.eq_ignore_ascii_case("charset") && value.view().eq_ignore_ascii_case("utf-8")) {
+                            requires_utf8 = true;
+                        }
+                    }
+                } else {
                     return err(NegotiationError.invalid_accept("invalid media range parameter value"));
                 }
-                if (!seen_q) {
-                    param_count += 1;
-                }
             }
-            pi += 1;
+            pi = param_end + 1;
         }
 
         ranges.push(
@@ -564,6 +594,7 @@ pub fn parse_accept(header: StringView): ArrayList<MediaRange> fails Negotiation
                 type_part: lower_ascii_string(raw_type),
                 subtype_part: lower_ascii_string(raw_sub),
                 q_milli: q_milli,
+                requires_utf8: requires_utf8,
                 param_count: param_count,
                 raw_idx: ri,
             }
@@ -731,18 +762,21 @@ pub fn CodecRegistry.new(): Self {
 ///
 /// When `media_type` matches an existing built-in essence (`application/json`, `text/plain`, `text/html`),
 /// the custom encoder overrides the built-in renderer for `T`; otherwise it extends the negotiated formats for `T`.
+/// A registration can specify one UTF-8 charset. Other parameters or a different
+/// charset declaration for an existing custom codec return false without replacing it.
 pub fn CodecRegistry.register_for<T, F: Fn(&T): Result<ArrayList<u8>, String> + Share + Transfer>(
     self: &mut Self,
     media_type: StringView,
     encoder: F
 ): bool {
-    let mt = match parse_media_type(media_type) {
+    let mt = match parse_concrete_type(media_type, true) {
         ok(m) => move m,
-        err(_) => {
+        err(_) => { // Registration reports invalid declarations through its boolean result.
             return false;
         },
     };
     let boxed: CustomEncodeFn = new fn [move encoder](raw: const u8*): Result<ArrayList<u8>, String> {
+        /// SAFETY(pun): the registry invokes this encoder only with a borrowed value of its registered T.
         unsafe {
             let ptr = memory::transmute<const T*>(raw);
             return encoder(&*ptr);
@@ -753,6 +787,9 @@ pub fn CodecRegistry.register_for<T, F: Fn(&T): Result<ArrayList<u8>, String> + 
         var i: usize = 0;
         while (i < existing.len()) {
             if (existing[i].media.essence.view() == mt.essence.view()) {
+                if ((existing[i].media.charset == null) != (mt.charset == null)) {
+                    return false;
+                }
                 existing[i] = TypeCodec { media: move mt, encode_fn: move boxed };
                 return true;
             }
@@ -805,8 +842,15 @@ fn match_specificity(
     type_part: StringView,
     subtype_part: StringView,
     essence: StringView,
+    charset: StringView,
     allow_json_suffix: bool
 ): (u8, usize)? {
+    // A range with any untested constraint cannot match, even when q is zero.
+    // Multiple parameters necessarily include an unsupported one or a duplicate.
+    if (range.param_count != 0 &&
+        (range.param_count != 1 || !range.requires_utf8 || !charset.eq_ignore_ascii_case("utf-8"))) {
+        return null;
+    }
     if (range.type_part.view() == "*" && range.subtype_part.view() == "*") {
         return (1 as u8, range.param_count);
     }
@@ -831,6 +875,7 @@ fn evaluate_ranges(
     type_part: StringView,
     subtype_part: StringView,
     essence: StringView,
+    charset: StringView,
     ranges: Slice<MediaRange>,
     allow_json_suffix: bool
 ): (u16, u8, usize)? {
@@ -848,6 +893,7 @@ fn evaluate_ranges(
             type_part,
             subtype_part,
             essence,
+            charset,
             allow_json_suffix
         ) {
             let (spec, params) = m;
@@ -882,10 +928,12 @@ fn evaluate_candidate_score(
     allow_json_suffix: bool
 ): (u16, u8, usize)? {
     let m = cand_media(cand, builtins, extras, customs);
+    let charset: StringView = if let value = &m.charset { value.view() } else { "" };
     return evaluate_ranges(
         m.type_part.view(),
         m.subtype_part.view(),
         m.essence.view(),
+        charset,
         ranges,
         allow_json_suffix
     );
@@ -1234,7 +1282,8 @@ fn render_builtin_header_and_body<T: Negotiable>(
     var bi: usize = 0;
     while (bi < 3) {
         let (tp, sp, ess) = builtin_triple(bi);
-        if let score = evaluate_ranges(tp, sp, ess, parsed_ranges.as_slice(), true) {
+        let charset: StringView = if (bi == 0) { "" } else { "utf-8" };
+        if let score = evaluate_ranges(tp, sp, ess, charset, parsed_ranges.as_slice(), true) {
             let (q, spec, params) = score;
             if (score_is_better(q, spec, params, found, best_q, best_spec, best_params)) {
                 found = true;
