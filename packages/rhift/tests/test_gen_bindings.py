@@ -1,9 +1,12 @@
 """Unit and trust-boundary refusal tests for tools/gen-bindings.py."""
+import hashlib
 import importlib.util
 import json
 import sys
 import tempfile
+import tomllib
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -143,9 +146,93 @@ reason = "forbidden"
     def test_refuses_empty_lockfile(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "bindings.lock.json"
-            p.write_text(json.dumps({"schema": 1, "files": {}}), encoding="utf-8")
+            p.write_text(json.dumps({"schema": 2, "files": {}}), encoding="utf-8")
             with self.assertRaises(GB.Refused):
                 GB.verify_lock_hashes(p, REPO)
+
+
+class TestReviewedBindings(unittest.TestCase):
+    """Offline checks of all three shipped pairs on either host."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pairs = {}
+        for module in GB.RECEIPTS:
+            path = GB.binding_path(REPO, module)
+            derived = path.read_bytes()
+            manifest = path.with_suffix(".bind-c.toml").read_bytes()
+            cls.pairs[module] = (GB.recover_raw(module, derived, manifest), derived, manifest)
+
+    def test_native_receipts_and_lossless_derivation(self):
+        lock = json.loads(GB.LOCK_FILE.read_bytes())
+        self.assertEqual(2, lock["schema"])
+        for module, (raw, derived, manifest) in self.pairs.items():
+            with self.subTest(module=module):
+                self.assertEqual(derived, GB.derive(module, raw, manifest))
+                entry = lock["raw_inputs"][module]
+                self.assertEqual(entry["sha256"], hashlib.sha256(raw).hexdigest())
+                self.assertEqual(entry["bytes"], len(raw))
+                self.assertEqual(entry["output"], tomllib.loads(manifest.decode())["output"])
+                self.assertNotEqual(entry["sha256"], hashlib.sha256(derived).hexdigest())
+
+    def test_preserve_com_moves_and_noncopy_ownership(self):
+        raw, derived, manifest = self.pairs["d3d12"]
+        moves = [line for line in raw.splitlines() if b"move " in line]
+        self.assertTrue(moves)
+        self.assertEqual(moves, [line for line in derived.splitlines() if b"move " in line])
+        wrappers = [line for line in raw.splitlines() if line.startswith(b"pub struct ")]
+        self.assertEqual(216, len(wrappers))
+        self.assertEqual(wrappers, [line for line in derived.splitlines() if line.startswith(b"pub struct ")])
+        for changed in (derived.replace(b"move ", b"", 1), derived + b"ID3D12Device impl Copy;\n"):
+            with self.assertRaises(GB.Refused):
+                GB.recover_raw("d3d12", changed, manifest)
+
+    def test_vulkan_os_handles_and_plain_traits(self):
+        for module, os_name in (("linux", b"linux"), ("win32", b"windows")):
+            raw, derived, manifest = self.pairs[module]
+            prefix = b'@target::os("' + os_name + b'")\n'
+            self.assertIn(prefix + b"module " + module.encode() + b";", derived)
+            self.assertIn(b"pub distinct VkBuffer: u64;\nVkBuffer impl Copy;", derived)
+            self.assertEqual(4, derived.count(b" impl Copy, Plain {"))
+            self.assertIn(b"pub c struct VkExtent3D impl Copy, Plain {", derived)
+            with self.assertRaises(GB.Refused):
+                GB.recover_raw(module, derived.replace(prefix, b""), manifest)
+            with self.assertRaises(GB.Refused):
+                GB.recover_raw(module, derived.replace(b" impl Copy, Plain {", b" impl Copy {", 1), manifest)
+            with self.assertRaises(GB.Refused):
+                GB.derive(module, raw, self.pairs["d3d12"][2])
+
+    def test_reject_unreviewed_raw_and_independent_inventory_drift(self):
+        raw, _, manifest = self.pairs["linux"]
+        with self.assertRaisesRegex(GB.Refused, "raw source"):
+            GB.derive("linux", raw + b"\n", manifest)
+        with self.assertRaisesRegex(GB.Refused, "manifest"):
+            GB.derive("linux", raw, manifest + b"\n")
+        for changed in (
+            raw.replace(b"pub distinct VkBuffer: u64;", b"pub distinct VkBuffer: u32;"),
+            raw + b"pub c struct Extra {\n    value: u32,\n}\n",
+            raw.replace(b"pub distinct VkBuffer: u64;", b""),
+        ):
+            with self.assertRaisesRegex(GB.Refused, "policy drift"):
+                GB._apply_traits("linux", changed.decode())
+
+    def test_host_validation_precedes_publication(self):
+        # Use the actual reviewed D3D pair, then force the second Windows
+        # input to drift. Neither output nor the shared lock may be written.
+        def replay(_agni, _work, dest):
+            raw, _, manifest = self.pairs[dest.stem]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw if dest.stem == "d3d12" else raw + b"\n")
+            dest.with_suffix(".bind-c.toml").write_bytes(manifest)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.multiple(
+            GB, REPO=Path(td) / "repo", WINDOWS=True, gen_d3d12=replay, gen_vulkan_win32=replay,
+            verify_layout_parity=mock.DEFAULT,
+        ) as mocked:
+            with self.assertRaisesRegex(GB.Refused, "win32"):
+                GB.run_host(Path("unused"), Path(td), True, False)
+            mocked["verify_layout_parity"].assert_called_once()
+            self.assertFalse(GB.REPO.exists())
 
 
 if __name__ == "__main__":

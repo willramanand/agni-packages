@@ -1,4 +1,4 @@
-"""Generate and verify Rhift C/COM bindings via `crux bind-c`.
+"""Generate and verify Rhift C/COM bindings via `agni bind-c`.
 
 Targets:
   - D3D12 + DXGI (COM, windows-x64): bindings/d3d12/src/d3d12.agni (+ .bind-c.toml)
@@ -8,12 +8,12 @@ Targets:
   - Vulkan Linux (linux-x64, xcb surface): bindings/vulkan/src/linux.agni (+ .bind-c.toml)
 
 Modes:
-  --generate       Generate bindings for the current OS and update bindings/bindings.lock.json.
-  --check          Regenerate into an isolated scratch dir, assert byte-identical .agni outputs
-                   and manifest items/inputs, verify lockfile hashes, clang layout parity, and
-                   D-C360/D-C362/D-C363 COM safety invariants.
-  --verify-layout  Fast gate check: verify all lockfile hashes, check 100% struct/union layout
-                   parity via `cruxc check --emit-layout`, and verify COM safety invariants.
+  --generate       Stage and validate raw inputs, then write host modules and native manifests.
+  --finalize-lock  Validate all three pairs across both hosts and write the shared lock.
+  --recover-raw    Recover the exact three raw pairs into a new directory.
+  --check          Verify the lock and COM invariants, regenerate this host and compare
+                   both files byte for byte, then verify derived layout parity.
+  --verify-layout  Verify the lock, COM invariants and derived layouts on this host.
 """
 import argparse
 import hashlib
@@ -27,6 +27,7 @@ import tempfile
 import time
 import tomllib
 from pathlib import Path
+from typing import NamedTuple
 from xml.parsers import expat
 
 REPO = Path(__file__).resolve().parent.parent
@@ -35,10 +36,6 @@ LOCK_FILE = BINDINGS / "bindings.lock.json"
 COM_OVERLAY = BINDINGS / "com-overlay.toml"
 
 WINDOWS = os.name == "nt"
-DEFAULT_WIN_CRUX = Path("C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/crux.exe")
-DEFAULT_WIN_CRUXC = Path("C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/cruxc.exe")
-DEFAULT_LINUX_CRUX = Path("/mnt/c/repos/cairn/.claude/worktrees/rhift-cc/build-linux-release/crux")
-DEFAULT_LINUX_CRUXC = Path("/mnt/c/repos/cairn/.claude/worktrees/rhift-cc/build-linux-release/cruxc")
 
 WIN_SDK_VERSION = "10.0.26100.0"
 VULKAN_SDK_VERSION = "1.4.341.1"
@@ -129,20 +126,6 @@ def sha256_file(path: Path) -> str:
         while chunk := f.read(1 << 20):
             h.update(chunk)
     return h.hexdigest()
-
-
-def resolve_tools(crux_arg: str | None, cruxc_arg: str | None) -> tuple[Path, Path]:
-    if WINDOWS:
-        crux = Path(crux_arg or os.environ.get("CRUX_BIN") or DEFAULT_WIN_CRUX)
-        cruxc = Path(cruxc_arg or os.environ.get("CRUXC_BIN") or DEFAULT_WIN_CRUXC)
-    else:
-        crux = Path(crux_arg or os.environ.get("CRUX_LINUX_BIN") or DEFAULT_LINUX_CRUX)
-        cruxc = Path(cruxc_arg or os.environ.get("CRUXC_LINUX_BIN") or DEFAULT_LINUX_CRUXC)
-    if not crux.is_file():
-        raise SystemExit(f"crux not found: {crux}")
-    if not cruxc.is_file():
-        raise SystemExit(f"cruxc not found: {cruxc}")
-    return crux, cruxc
 
 
 def clang_builtin_include() -> Path:
@@ -369,10 +352,10 @@ def generate_vk_overlay(vk_xml: Path, out_toml: Path) -> None:
     out_toml.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def run_bind_c(crux: Path, header: Path, module: str, target: str, out_cx: Path, extra_args: list[str]) -> str:
+def run_bind_c(agni: Path, header: Path, module: str, target: str, out_cx: Path, extra_args: list[str]) -> str:
     out_cx.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        str(crux),
+        str(agni),
         "bind-c",
         "--header",
         str(header),
@@ -396,7 +379,7 @@ def run_bind_c(crux: Path, header: Path, module: str, target: str, out_cx: Path,
     return res.stderr
 
 
-def gen_d3d12(crux: Path, work: Path, out_cx: Path) -> None:
+def gen_d3d12(agni: Path, work: Path, out_cx: Path) -> None:
     bound_roots, sys_roots = windows_sdk_roots()
     com_root = work / "d3d12_inc"
     com_root.mkdir(parents=True, exist_ok=True)
@@ -420,7 +403,7 @@ def gen_d3d12(crux: Path, work: Path, out_cx: Path) -> None:
     ]
     for root in bound_roots + sys_roots:
         args += ["--system-include", str(root)]
-    stderr = run_bind_c(crux, umbrella, "d3d12", "windows-x64", out_cx, args)
+    stderr = run_bind_c(agni, umbrella, "d3d12", "windows-x64", out_cx, args)
     stale = [
         line
         for line in stderr.splitlines()
@@ -430,7 +413,7 @@ def gen_d3d12(crux: Path, work: Path, out_cx: Path) -> None:
         raise SystemExit("stale/unused COM overlay entries reported by bind-c:\n" + "\n".join(stale[:20]))
 
 
-def gen_vulkan_win32(crux: Path, work: Path, out_cx: Path) -> None:
+def gen_vulkan_win32(agni: Path, work: Path, out_cx: Path) -> None:
     vk_inc = VULKAN_SDK_ROOT_WIN / "Include"
     vk_xml = VULKAN_SDK_ROOT_WIN / "share" / "vulkan" / "registry" / "vk.xml"
     if not (vk_inc / "vulkan" / "vulkan.h").is_file():
@@ -453,10 +436,10 @@ def gen_vulkan_win32(crux: Path, work: Path, out_cx: Path) -> None:
     ]
     for root in bound_roots + sys_roots:
         args += ["--system-include", str(root)]
-    run_bind_c(crux, umbrella, "win32", "windows-x64", out_cx, args)
+    run_bind_c(agni, umbrella, "win32", "windows-x64", out_cx, args)
 
 
-def gen_vulkan_linux(crux: Path, work: Path, out_cx: Path) -> None:
+def gen_vulkan_linux(agni: Path, work: Path, out_cx: Path) -> None:
     vk_inc_src = VULKAN_SDK_ROOT_LINUX / "Include"
     vk_xml = VULKAN_SDK_ROOT_LINUX / "share" / "vulkan" / "registry" / "vk.xml"
     if not (vk_inc_src / "vulkan" / "vulkan.h").is_file():
@@ -485,7 +468,7 @@ def gen_vulkan_linux(crux: Path, work: Path, out_cx: Path) -> None:
         "--overlay",
         str(overlay),
     ]
-    run_bind_c(crux, umbrella, "linux", "linux-x64", out_cx, args)
+    run_bind_c(agni, umbrella, "linux", "linux-x64", out_cx, args)
 
 
 def validate_com_overlay(overlay_path: Path) -> None:
@@ -676,7 +659,7 @@ def check_d3d12_safety_invariants(d3d12_cx: Path, overlay_path: Path = COM_OVERL
     )
 
 
-def verify_layout_parity(cruxc: Path, cx_path: Path, module: str, target: str, work: Path) -> int:
+def verify_layout_parity(agni: Path, cx_path: Path, module: str, target: str, work: Path) -> int:
     manifest_path = cx_path.with_suffix(".bind-c.toml")
     if not manifest_path.is_file():
         raise SystemExit(f"missing bind-c manifest: {manifest_path}")
@@ -692,7 +675,7 @@ def verify_layout_parity(cruxc: Path, cx_path: Path, module: str, target: str, w
     t0 = time.perf_counter()
     res = subprocess.run(
         [
-            str(cruxc),
+            str(agni),
             "check",
             str(app / "main.agni"),
             "--target",
@@ -709,10 +692,10 @@ def verify_layout_parity(cruxc: Path, cx_path: Path, module: str, target: str, w
     ms = int((time.perf_counter() - t0) * 1000)
     if res.returncode != 0:
         raise SystemExit(
-            f"cruxc layout check failed for {module} ({target}) in {ms} ms:\n{res.stdout}\n{res.stderr}"
+            f"agni layout check failed for {module} ({target}) in {ms} ms:\n{res.stdout}\n{res.stderr}"
         )
 
-    crux_records = {
+    agni_records = {
         r["name"].split(".", 1)[1]: r
         for r in json.loads(layout_json.read_text(encoding="utf-8"))["records"]
         if r["name"].startswith(module + ".")
@@ -723,9 +706,9 @@ def verify_layout_parity(cruxc: Path, cx_path: Path, module: str, target: str, w
         raise SystemExit(f"layout parity FAILED for {module} ({target}): manifest has 0 records")
     diffs = []
     for item in records:
-        mine = crux_records.get(item["name"])
+        mine = agni_records.get(item["name"])
         if mine is None:
-            diffs.append(f"{item['name']}: missing in cruxc layout output")
+            diffs.append(f"{item['name']}: missing in agni layout output")
             continue
         if (mine["size"], mine["align"]) != (item["size"], item["align"]):
             diffs.append(
@@ -747,19 +730,150 @@ def verify_layout_parity(cruxc: Path, cx_path: Path, module: str, target: str, w
     return len(records)
 
 
+# A receipt binds one reviewed binder output to the complete historical Rhift
+# declaration inventory. Never learn these pins from --generate or --finalize-lock.
+# See bindings/README.md for the review procedure and digest encoding.
+class Receipt(NamedTuple):
+    target: str
+    raw_sha256: str
+    manifest_sha256: str
+    policy_sha256: str
+
+
+OVERLAY_SHA256 = "25babcabfbb27f8ee4ac57a41aa1e10608b31675324b83e1febb408cac31d138"
+RECEIPTS = {
+    "d3d12": Receipt(
+        "windows-x64",
+        "0c933354f73683e2d2155280161dd1b1ece14b5f31449b02c7f5c3b3a82784ec",
+        "a6b79650c8dd677a3206e77ebd0da561333aa5f7c4de539b7e0a2832a8200f8c",
+        "6dee9a3d8056dfc9e25d8011307c3dd37a0ccb050fcdf972b69acdd303dd4266",
+    ),
+    "win32": Receipt(
+        "windows-x64",
+        "fceec7748f5b4fce93ae053a5cf611d43ba12f46abbcdaf340189c1ad226ef44",
+        "ad11fae106ab70a8ac20218778ebe7e0211dc8791231f148882f8741be63b03a",
+        "239ab273824102503eb8c12e625e3afff37c84e519c82dcae8813efb353e78f8",
+    ),
+    "linux": Receipt(
+        "linux-x64",
+        "e26ce867074ee3934d9e386d7b7589eb7832b33ce5dd6dca17c7983d9c5fe023",
+        "15b706517434a57b9035a1d9fcbfc50d5e126f328f54cce1abdff0ec484ffbb6",
+        "5ee9d492fcc7735fc18d12d1cd35a8340f89b17b743571fa77a8d4abb3e1b20f",
+    ),
+}
+PLAIN_RECORDS = {"VkExtent3D", "VkQueueFamilyProperties", "VkExtensionProperties", "VkLayerProperties"}
+DECLARATION = re.compile(
+    r"(?m)^pub (?P<kind>c struct|c union|c enum|distinct|struct) (?P<name>[A-Za-z_][A-Za-z_0-9]*)"
+    r"(?:[^{;\n]+)?(?:;| \{\n(?:[^\n]*\n)*?^\})"
+)
+
+
+def binding_path(repo: Path, module: str) -> Path:
+    package = "d3d12" if module == "d3d12" else "vulkan"
+    return repo / "bindings" / package / "src" / f"{module}.agni"
+
+
+def _module_header(module: str) -> str:
+    os_attr = "" if module == "d3d12" else f'@target::os("{RECEIPTS[module].target.split("-")[0]}")\n'
+    return f"// Rhift traits applied by tools/gen-bindings.py. See bindings/README.md.\n{os_attr}module {module};"
+
+
+def _apply_traits(module: str, text: str) -> str:
+    """Compute a candidate in memory. Release it only for the exact audited inventory."""
+    decisions = {}
+
+    def annotate(match: re.Match) -> str:
+        kind, name = match["kind"], match["name"]
+        if name in decisions:
+            raise Refused(f"{module}: duplicate declaration {name}")
+        traits = "unchanged"
+        changed = match[0]
+        if kind in ("c struct", "c union"):
+            traits = "Copy, Plain" if name in PLAIN_RECORDS else "Copy"
+            changed = changed.replace(" {\n", f" impl {traits} {{\n", 1)
+        elif kind in ("c enum", "distinct"):
+            traits = "Copy, Plain" if kind == "c enum" else "Copy"
+            changed += f"\n{name} impl {traits};"
+        # Plain Agni structs include the sealed COM wrappers. Leave them alone.
+        shape = hashlib.sha256(match[0].encode()).hexdigest()
+        decisions[name] = f"{kind}\t{name}\t{shape}\t{traits}\n"
+        return changed
+
+    result = DECLARATION.sub(annotate, text)
+    inventory = "".join(decisions[name] for name in sorted(decisions))
+    if hashlib.sha256(inventory.encode()).hexdigest() != RECEIPTS[module].policy_sha256:
+        raise Refused(f"{module}: declaration policy drift, review every changed declaration")
+    return result
+
+
+def derive(module: str, raw: bytes, manifest: bytes) -> bytes:
+    receipt = RECEIPTS[module]
+    if hashlib.sha256(raw).hexdigest() != receipt.raw_sha256:
+        raise Refused(f"{module}: unreviewed raw source")
+    if hashlib.sha256(manifest).hexdigest() != receipt.manifest_sha256:
+        raise Refused(f"{module}: unreviewed bind-c manifest")
+    text = _apply_traits(module, raw.decode("utf-8"))
+    return text.replace(f"module {module};", _module_header(module), 1).encode("utf-8")
+
+
+def recover_raw(module: str, derived: bytes, manifest: bytes) -> bytes:
+    """Undo only the Rhift additions, then prove both byte streams exactly."""
+    try:
+        text = derived.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise Refused(f"{module}: invalid derived source") from err
+    text = text.replace(_module_header(module), f"module {module};", 1)
+    text = re.sub(r"(?m)^(pub c (?:struct|union) \w+) impl Copy(?:, Plain)? \{$", r"\1 {", text)
+    text = re.sub(r"(?m)^\w+ impl Copy(?:, Plain)?;\n", "", text)
+    raw = text.encode("utf-8")
+    if derive(module, raw, manifest) != derived:
+        raise Refused(f"{module}: derived module differs from reviewed transformation")
+    return raw
+
+
+def validate_overlay_pin(repo: Path) -> None:
+    overlay = repo / "bindings/com-overlay.toml"
+    if overlay.is_symlink() or not overlay.is_file() or sha256_file(overlay) != OVERLAY_SHA256:
+        raise Refused("unreviewed COM overlay")
+
+
+def validated_inputs(repo: Path) -> dict:
+    validate_overlay_pin(repo)
+    inputs = {}
+    for module, receipt in RECEIPTS.items():
+        path = binding_path(repo, module)
+        manifest = path.with_suffix(".bind-c.toml").read_bytes()
+        raw = recover_raw(module, path.read_bytes(), manifest)
+        # Keep the binder's own output digest verbatim. The SHA-256 pins
+        # authenticate the entire raw pair without a third-party hash library.
+        data = tomllib.loads(manifest.decode("utf-8"))
+        if (data["module"], data["target"], data["generator"]) != (module, receipt.target, 10):
+            raise Refused(f"{module}: wrong bind-c receipt")
+        inputs[module] = {
+            "target": receipt.target,
+            "sha256": receipt.raw_sha256,
+            "bytes": len(raw),
+            "output": data["output"],
+            "policy_sha256": receipt.policy_sha256,
+        }
+    check_d3d12_safety_invariants(binding_path(repo, "d3d12"), repo / "bindings/com-overlay.toml")
+    return inputs
+
+
 def collect_lock_entries(repo: Path = REPO) -> dict:
     files = {}
     missing = []
     for rel in TRACKED_LOCK_FILES:
         p = repo / rel
-        if not p.is_file():
+        if not p.is_file() or p.is_symlink():
             missing.append(rel)
             continue
         files[rel] = {"sha256": sha256_file(p), "bytes": p.stat().st_size}
     if missing:
         raise SystemExit(f"cannot write lockfile, missing tracked binding files: {missing}")
     return {
-        "schema": 1,
+        "schema": 2,
+        "raw_inputs": validated_inputs(repo),
         "windows_sdk_version": WIN_SDK_VERSION,
         "vulkan_sdk_version": VULKAN_SDK_VERSION,
         "files": files,
@@ -777,8 +891,8 @@ def verify_lock_hashes(lock_path: Path = LOCK_FILE, repo: Path = REPO) -> None:
         lock = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as err:
         raise Refused(f"invalid lock JSON: {err}") from err
-    if not isinstance(lock, dict) or type(lock.get("schema")) is not int or lock.get("schema") != 1:
-        raise Refused(f"lock schema must be 1, got {lock.get('schema') if isinstance(lock, dict) else None!r}")
+    if not isinstance(lock, dict) or type(lock.get("schema")) is not int or lock.get("schema") != 2:
+        raise Refused(f"lock schema must be 2, got {lock.get('schema') if isinstance(lock, dict) else None!r}")
     files = lock.get("files")
     if not isinstance(files, dict):
         raise Refused("lock 'files' must be a JSON object")
@@ -807,105 +921,111 @@ def verify_lock_hashes(lock_path: Path = LOCK_FILE, repo: Path = REPO) -> None:
             raise Refused(
                 f"lock mismatch for {rel}: got ({got_size}, {got_hash}), expected ({meta['bytes']}, {meta['sha256']})"
             )
+    if lock.get("raw_inputs") != validated_inputs(repo):
+        raise Refused("raw binding receipt mismatch")
+    if lock.get("windows_sdk_version") != WIN_SDK_VERSION or lock.get("vulkan_sdk_version") != VULKAN_SDK_VERSION:
+        raise Refused("lock SDK version mismatch")
     print(f"[lock] {lock_path.name} verified ({len(TRACKED_LOCK_FILES)}/7 entries)")
 
 
+def run_host(agni: Path, work: Path, generate: bool, verify_only: bool) -> None:
+    targets = {"d3d12": gen_d3d12, "win32": gen_vulkan_win32} if WINDOWS else {"linux": gen_vulkan_linux}
+    staged = {}
+    for module, emit in targets.items():
+        dest = binding_path(REPO, module)
+        path = dest
+        if not verify_only:
+            raw_path = work / "raw" / dest.name
+            emit(agni, work, raw_path)
+            manifest = raw_path.with_suffix(".bind-c.toml").read_bytes()
+            source = derive(module, raw_path.read_bytes(), manifest)
+            path = work / "derived" / dest.name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(source)
+            path.with_suffix(".bind-c.toml").write_bytes(manifest)
+            if module == "d3d12":
+                check_d3d12_safety_invariants(raw_path)
+                check_d3d12_safety_invariants(path)
+            for out, data in ((dest, source), (dest.with_suffix(".bind-c.toml"), manifest)):
+                if generate:
+                    if out.is_symlink():
+                        raise Refused(f"unexpected symlink: {out}")
+                    staged[out] = data
+                elif out.read_bytes() != data:
+                    raise Refused(f"regen mismatch for {out}")
+                else:
+                    print(f"[regen] {out.name} byte-identical")
+        verify_layout_parity(agni, path, module, RECEIPTS[module].target, work)
+
+    # A failed host check must not overwrite the previous good artifacts.
+    if generate:
+        for out, data in staged.items():
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+        print("[regen] host files written. Run --finalize-lock after combining both hosts.")
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--generate", action="store_true")
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--verify-layout", action="store_true")
-    ap.add_argument("--crux", default=None)
-    ap.add_argument("--cruxc", default=None)
-    ap.add_argument("--work-dir", default=None)
+    mode.add_argument("--finalize-lock", action="store_true")
+    mode.add_argument("--recover-raw", type=Path, metavar="DIR")
+    ap.add_argument("--agni", help="Path or command name for the Agni executable")
+    ap.add_argument("--work-dir", help="Keep a fresh work directory under this path")
     args = ap.parse_args()
 
-    crux, cruxc = resolve_tools(args.crux, args.cruxc)
-    if args.work_dir:
-        work = Path(args.work_dir)
-        work.mkdir(parents=True, exist_ok=True)
-        cleanup = False
+    if args.finalize_lock:
+        if LOCK_FILE.is_symlink():
+            raise Refused(f"unexpected symlink: {LOCK_FILE}")
+        lock = collect_lock_entries()
+        LOCK_FILE.write_bytes((json.dumps(lock, indent=2, sort_keys=True) + "\n").encode())
+        print(f"[lock] wrote {LOCK_FILE}")
+        return 0
+
+    if args.generate:
+        validate_overlay_pin(REPO)
     else:
-        base = Path("C:/repos/tmp/rhift") if WINDOWS else Path.home() / "tmp" / "rhift"
-        base.mkdir(parents=True, exist_ok=True)
-        work = Path(tempfile.mkdtemp(prefix="rhift-bind-", dir=str(base)))
-        cleanup = True
+        verify_lock_hashes()
 
+    if args.recover_raw:
+        if args.recover_raw.exists():
+            raise Refused("select a new directory for raw output")
+        args.recover_raw.mkdir(parents=True)
+        for module in RECEIPTS:
+            path = binding_path(REPO, module)
+            manifest = path.with_suffix(".bind-c.toml").read_bytes()
+            out = args.recover_raw / path.name
+            out.write_bytes(recover_raw(module, path.read_bytes(), manifest))
+            out.with_suffix(".bind-c.toml").write_bytes(manifest)
+        return 0
+
+    requested = args.agni if args.agni is not None else (
+        os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni"
+    )
+    selected = shutil.which(requested)
+    if not selected:
+        ap.error(f"Agni executable not found: {requested!r}")
+    agni = Path(selected).absolute()
+    base = Path(args.work_dir) if args.work_dir else (
+        Path("C:/repos/tmp/rhift") if WINDOWS else Path.home() / "tmp" / "rhift"
+    )
+    base.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="rhift-bind-", dir=base.resolve()))
     try:
-        d3d12_cx = BINDINGS / "d3d12" / "src" / "d3d12.agni"
-        vk_win_cx = BINDINGS / "vulkan" / "src" / "win32.agni"
-        vk_lin_cx = BINDINGS / "vulkan" / "src" / "linux.agni"
-
-        if args.generate:
-            if WINDOWS:
-                gen_d3d12(crux, work, d3d12_cx)
-                check_d3d12_safety_invariants(d3d12_cx)
-                verify_layout_parity(cruxc, d3d12_cx, "d3d12", "windows-x64", work)
-                gen_vulkan_win32(crux, work, vk_win_cx)
-                verify_layout_parity(cruxc, vk_win_cx, "win32", "windows-x64", work)
-            else:
-                gen_vulkan_linux(crux, work, vk_lin_cx)
-                verify_layout_parity(cruxc, vk_lin_cx, "linux", "linux-x64", work)
-            lock = collect_lock_entries()
-            LOCK_FILE.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            print(f"[lock] wrote {LOCK_FILE}")
-            return 0
-
-        if args.verify_layout:
-            try:
-                verify_lock_hashes()
-            except Refused as err:
-                raise SystemExit(f"lock verification failed: {err}") from err
-            if WINDOWS:
-                check_d3d12_safety_invariants(d3d12_cx)
-                verify_layout_parity(cruxc, d3d12_cx, "d3d12", "windows-x64", work)
-                verify_layout_parity(cruxc, vk_win_cx, "win32", "windows-x64", work)
-            else:
-                verify_layout_parity(cruxc, vk_lin_cx, "linux", "linux-x64", work)
-            return 0
-
-        if args.check:
-            try:
-                verify_lock_hashes()
-            except Refused as err:
-                raise SystemExit(f"lock verification failed: {err}") from err
-            regen = work / "regen"
-            if WINDOWS:
-                r_d3d = regen / "d3d12.agni"
-                r_vk = regen / "win32.agni"
-                gen_d3d12(crux, work, r_d3d)
-                gen_vulkan_win32(crux, work, r_vk)
-                for label, checked_in, fresh in (("d3d12.agni", d3d12_cx, r_d3d), ("win32.agni", vk_win_cx, r_vk)):
-                    if checked_in.read_bytes() != fresh.read_bytes():
-                        raise SystemExit(f"regen NOT byte-identical for {label}")
-                    print(f"[regen] {label} byte-identical")
-                for label, checked_in, fresh in (
-                    ("d3d12.bind-c.toml", d3d12_cx.with_suffix(".bind-c.toml"), r_d3d.with_suffix(".bind-c.toml")),
-                    ("win32.bind-c.toml", vk_win_cx.with_suffix(".bind-c.toml"), r_vk.with_suffix(".bind-c.toml")),
-                ):
-                    if checked_in.read_bytes() != fresh.read_bytes():
-                        raise SystemExit(f"regen manifest mismatch for {label}")
-                    print(f"[regen] {label} byte-identical")
-                check_d3d12_safety_invariants(d3d12_cx)
-                verify_layout_parity(cruxc, d3d12_cx, "d3d12", "windows-x64", work)
-                verify_layout_parity(cruxc, vk_win_cx, "win32", "windows-x64", work)
-            else:
-                r_vk = regen / "linux.agni"
-                gen_vulkan_linux(crux, work, r_vk)
-                if vk_lin_cx.read_bytes() != r_vk.read_bytes():
-                    raise SystemExit("regen NOT byte-identical for linux.agni")
-                print("[regen] linux.agni byte-identical")
-                if vk_lin_cx.with_suffix(".bind-c.toml").read_bytes() != r_vk.with_suffix(".bind-c.toml").read_bytes():
-                    raise SystemExit("regen manifest mismatch for linux.bind-c.toml")
-                print("[regen] linux.bind-c.toml byte-identical")
-                verify_layout_parity(cruxc, vk_lin_cx, "linux", "linux-x64", work)
-            return 0
+        if args.work_dir:
+            print(f"[work] {work}")
+        run_host(agni, work, args.generate, args.verify_layout)
     finally:
-        if cleanup:
+        if not args.work_dir:
             shutil.rmtree(work, ignore_errors=True)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Refused as err:
+        raise SystemExit(str(err)) from err
