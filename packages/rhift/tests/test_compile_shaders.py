@@ -522,6 +522,14 @@ class TestTypedReflection(unittest.TestCase):
         for value, name in enumerate(names):
             self.assertIn(f"    {name} = {value},", compute)
 
+    def test_format_presets_only_for_color_programs(self):
+        source = CS.generate_program_adapters().decode()
+        self.assertIn("pub fn triangle_for(color_format: Format): GraphicsPipelineDesc", source)
+        self.assertIn("pub fn lit_shadow_for(color_format: Format, bindings:", source)
+        self.assertEqual(source.count("color_format: color_format,"), 2)
+        self.assertNotIn("compute_fill_for(", source)
+        self.assertNotIn("lit_shadow_depth_for(", source)
+
     def test_companion_and_all_target_outputs_are_locked(self):
         self.assertIn("shaders/programs/src/lib.agni", CS.TRACKED_LOCK_FILES)
         self.assertEqual(CS.generate_program_adapters(), (REPO / "shaders/programs/src/lib.agni").read_bytes())

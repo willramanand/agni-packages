@@ -416,6 +416,9 @@ VARIANTS = {
     "lit_shadow": {"graphics": ("lit_shadow_vs", "lit_shadow_ps"), "depth": ("lit_shadow_depth_vs",)},
 }
 TYPED_PROGRAMS = set(VARIANTS)
+# A no-input signature is an API promise. Reject reflection drift instead
+# of silently changing the arguments of the generated constructors.
+EMPTY_VERTEX_INPUTS = {("triangle", "graphics")}
 BINDING_KINDS = (
     "uniform_buffer", "storage_buffer", "sampled_texture", "sampler", "read_only_storage_buffer",
     "dynamic_uniform_buffer", "dynamic_storage_buffer", "storage_texture", "accel_struct",
@@ -564,8 +567,8 @@ def _program_lines(program: str, spv: list, dx: list) -> list[str]:
                 slots[where] = key, kind, shape
                 if active:
                     visibility.setdefault(key, []).append(stage)
-        if program == "triangle" and inputs:
-            raise Refused("triangle vertex vs_main: empty-input preset requires no vertex attributes")
+        if (program, variant) in EMPTY_VERTEX_INPUTS and inputs:
+            raise Refused(f"{program} vertex {stages[selected[0]][1]}: empty-input preset requires no vertex attributes")
         if variant != "compute":
             lines.append(f"pub const {prefix}_INPUT_COUNT: u32 = {len(inputs)};")
             for field, location, width in inputs:
@@ -960,20 +963,25 @@ def generate_program_adapters() -> bytes:
                 continue
             graphics = variant == "graphics"
             result = "GraphicsPipelineDesc" if graphics else "ComputePipelineDesc"
-            args = vertex if graphics and program != "triangle" else ""
-            lines.append(f"pub fn {program}({args}): {result} {{")
-            lines.append(f"    return {result} {{")
+            args = vertex if graphics and (program, variant) not in EMPTY_VERTEX_INPUTS else ""
+            fields = []
             for name in entries:
                 stage = next(STAGES[s] for n, _, _, s in ENTRIES if n == name)
-                lines.append(f"        {stage}_dxil: rhift_shaders::{name.upper()}_DXIL,")
-                lines.append(f"        {stage}_spirv: rhift_shaders::{name.upper()}_SPV,")
-                lines.append(f"        {stage}_entry: {module}::{prefix}_{stage.upper()}_ENTRY,")
-            lines.append(f"        push_constant_bytes: {module}::PUSH_CONSTANT_BYTES,")
+                fields.append(f"        {stage}_dxil: rhift_shaders::{name.upper()}_DXIL,")
+                fields.append(f"        {stage}_spirv: rhift_shaders::{name.upper()}_SPV,")
+                fields.append(f"        {stage}_entry: {module}::{prefix}_{stage.upper()}_ENTRY,")
+            fields.append(f"        push_constant_bytes: {module}::PUSH_CONSTANT_BYTES,")
             if graphics:
                 bindings = "bindings" if args else "(slice::empty<VertexBinding>())[0..0]"
                 attrs = "attrs" if args else "(slice::empty<VertexAttribute>())[0..0]"
-                lines.extend([f"        vertex_bindings: {bindings},", f"        vertex_attributes: {attrs},"])
-            lines.extend(["        ..", "    };", "}"])
+                fields.extend([f"        vertex_bindings: {bindings},", f"        vertex_attributes: {attrs},"])
+            lines.extend([f"pub fn {program}({args}): {result} {{", f"    return {result} {{",
+                          *fields, "        ..", "    };", "}"])
+            if graphics:
+                params = "color_format: Format" + (", " + args if args else "")
+                lines.extend(["", f"pub fn {program}_for({params}): {result} {{",
+                              f"    return {result} {{", *fields, "        color_format: color_format,",
+                              "        ..", "    };", "}"])
 
     # _program_lines checks this exact two-entry shape on every regeneration.
     lines.extend([
