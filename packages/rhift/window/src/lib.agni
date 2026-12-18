@@ -1,7 +1,14 @@
 // Optional Win32 and XCB window ownership for Rhift.
 module lib;
 
-import rhift::Backend;
+import rhift::{Backend, DefaultBackend, DeviceDesc, GraphicsPipeline, GraphicsPipelineDesc};
+import rhift::{Instance, InstanceDesc, InvalidKind, Serial, Submission, WindowFrame};
+@build::test
+import rhift::{AcquireStatus, Null, null_swapchain_inject_status, null_swapchain_stats};
+import std::fmt;
+import std::string::StringView;
+import std::thread;
+import std::time::Duration;
 import rhift::ColorSpace;
 import rhift::Device;
 import rhift::DeviceCore;
@@ -20,9 +27,37 @@ pub import sample_common::WindowConfig;
 pub import sample_common::WindowError;
 pub import sample_common::WindowEvent;
 
-pub enum SurfaceError impl Copy {
+pub enum SurfaceError impl Copy, fmt::Describe {
     window wraps WindowError,
     gpu wraps GpuError,
+}
+
+/// A concise default diagnostic for a fallible main. The typed cause remains
+/// available for detailed native error codes and application-specific recovery.
+pub fn SurfaceError.description(self: &SurfaceError): StringView {
+    return match *self {
+        .window { cause } => match cause {
+            .invalid_dimensions => "Window dimensions must be nonzero",
+            .display_connect_failed => "Cannot connect to the window system",
+            .library_load_failed => "Window system library is unavailable",
+            .symbol_lookup_failed => "Window system library is missing a required function",
+            .window_create_failed => "Native window creation failed",
+            _ => "Window allocation failed",
+        },
+        .gpu { cause } => match cause {
+            .timeout => "Timed out waiting for the window or GPU",
+            .surface_lost => "Surface lost or format changed. Recreate the surface and pipeline",
+            .unsupported { feature } => "Requested GPU feature is unavailable",
+            .invalid { what } => "Invalid GPU configuration or recording state",
+            .device_lost { reason } => "GPU device lost. Close the device before continuing",
+            .validation_messages { count } => "GPU validation reported messages",
+            .validation_unavailable => "GPU validation layer is unavailable",
+            .no_suitable_adapter => "No adapter supports the requested GPU features",
+            .library_unavailable => "Graphics library is unavailable",
+            .native { cause } => "Native graphics operation failed",
+            _ => "GPU allocation failed",
+        },
+    };
 }
 
 @target::os("windows")
@@ -131,4 +166,271 @@ pub fn WindowSurface.begin_window(
 /// Release the swapchain before destroying the window. No device wait is added.
 pub fn WindowSurface.close(self: WindowSurface<B>) {
     discard move self;
+}
+
+/// Own one instance and device for a dedicated window renderer. Reverse field
+/// destruction closes the device first, including rollback on a failing try.
+pub struct Gpu<B: Backend> {
+    instance: Instance<B>;
+    device: Device<B>;
+}
+
+pub type DefaultGpu = Gpu<DefaultBackend>;
+
+pub fn Gpu.open(config: InstanceDesc): Gpu<B> fails GpuError {
+    return Gpu<B>.open_with(config, DeviceDesc.presenting());
+}
+
+pub fn Gpu.open_with(config: InstanceDesc, desc: DeviceDesc): Gpu<B> fails GpuError {
+    let inst = try Instance<B>.create(config);
+    let dev = try inst.open_default(desc);
+    return ok(Gpu<B> { instance: move inst, device: move dev });
+}
+
+pub fn Gpu.core(self: &Gpu<B>): &DeviceCore<B> { return &self.device.core; }
+
+/// The device cannot be shut down or replaced while a display borrows it.
+/// Use WindowSurface directly for disjoint queue access or multiple windows.
+pub linear ref struct Display<B: Backend> {
+    dev: &mut Device<B>;
+    surface: WindowSurface<B>;
+    ring: FrameRing<B>;
+    // The backend may clamp the actual swapchain extent independently.
+    requested: Extent2D;
+    timeout_ns: u64;
+    recreate: bool;
+    visible: bool;
+}
+
+/// Use the default FIFO swapchain and a five second acquisition budget.
+pub fn Gpu.open_window(
+    self: &mut Gpu<B>, config: WindowConfig,
+): Display<B> fails SurfaceError from self {
+    return self.open_window_with(config, SwapchainDesc { .. }, 2, Duration.from_secs(5));
+}
+
+/// Convert a finite duration once at setup. Keep the raw API's infinite
+/// sentinel distinct from every finite duration, including overflow.
+fn finite_timeout(timeout: Duration): u64 fails GpuError {
+    if let ns = timeout.as_nanos() {
+        if (ns != 0xFFFFFFFFFFFFFFFF) { return ok(ns); }
+    }
+    return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+}
+
+pub fn Gpu.open_window_with(
+    self: &mut Gpu<B>, config: WindowConfig, swap: SwapchainDesc, slots: u32, timeout: Duration,
+): Display<B> fails SurfaceError from self {
+    let ns = try finite_timeout(timeout);
+    let window = try Window.open(config);
+    let surface = try WindowSurface<B>.attach(&mut self.device, move window, swap);
+    let ring = try FrameRing<B>.presentation(&self.device.core, slots);
+    let requested = surface.client_extent();
+    let extent = surface.extent();
+    return ok(Display<B> {
+        dev: &mut self.device, surface: move surface, ring: move ring,
+        requested: requested, timeout_ns: ns, visible: config.visible,
+        recreate: extent.width == 0 || extent.height == 0,
+    });
+}
+
+pub fn Gpu.shutdown(self: Gpu<B>) fails GpuError {
+    let count = self.device.core.debug_message_count();
+    discard move self;
+    if (count != 0) { return err(GpuError.validation_messages { count: count }); }
+    return ok();
+}
+
+pub fn Display.format(self: &Display<B>): Format { return self.surface.format(); }
+pub fn Display.extent(self: &Display<B>): Extent2D { return self.surface.extent(); }
+pub fn Display.frame_number(self: &Display<B>): u64 { return self.ring.frame_number(); }
+pub fn Display.core(self: &Display<B>): &DeviceCore<B> { return &self.dev.core; }
+
+pub fn Display.create_pipeline(
+    self: &Display<B>, desc: &GraphicsPipelineDesc,
+): GraphicsPipeline fails GpuError {
+    return self.dev.core.create_graphics_pipeline(desc);
+}
+
+pub fn Display.request_resize(self: &mut Display<B>, width: u32, height: u32): bool {
+    return self.surface.request_resize(width, height);
+}
+pub fn Display.request_close(self: &mut Display<B>) { self.surface.request_close(); }
+pub fn Display.poll_event(self: &mut Display<B>): WindowEvent { return self.surface.poll_event(); }
+
+/// Recreate only when no drawable is held. The caller can replace a
+/// format-dependent pipeline before the next draw if the format changed.
+pub fn Display.resize(self: &mut Display<B>, width: u32, height: u32) fails GpuError {
+    if (self.requires_device_close()) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    try self.surface.resize(&self.dev.core, &mut self.dev.graphics, width, height);
+    self.requested = Extent2D { width: width, height: height };
+    let extent = self.surface.extent();
+    self.recreate = extent.width == 0 || extent.height == 0;
+    return ok();
+}
+
+/// Manual acquisition. No event pumping, retries, sleeps or automatic resize.
+pub fn Display.begin_frame(self: &mut Display<B>): WindowStart<B> fails GpuError {
+    return self.surface.begin_window(&mut self.ring, &self.dev.core, &mut self.dev.graphics, self.timeout_ns);
+}
+
+pub fn Display.requires_device_close(self: &Display<B>): bool {
+    return self.ring.requires_device_close();
+}
+
+// Drain the current batch of events, coalescing native resize notifications.
+fn Display.update(self: &mut Display<B>): bool fails GpuError {
+    while (true) {
+        match self.surface.poll_event() {
+            .close_requested => { return ok(false); },
+            .resized { width, height } => { continue; },
+            .none => {},
+        }
+        let size = self.surface.client_extent();
+        if (size.width == 0 || size.height == 0) {
+            if (!self.visible || self.timeout_ns == 0) { return err(GpuError.timeout); }
+            thread::sleep(Duration.from_millis(16));
+            continue;
+        }
+        if (self.recreate || size != self.requested) {
+            let format = self.surface.format();
+            try self.resize(size.width, size.height);
+            if (self.surface.format() != format) { return err(GpuError.surface_lost); }
+            if (self.recreate) {
+                if (!self.visible || self.timeout_ns == 0) { return err(GpuError.timeout); }
+                thread::sleep(Duration.from_millis(16));
+                continue;
+            }
+        }
+        return ok(true);
+    }
+    return ok(false);
+}
+
+/// Convenience loop for a dedicated window. Null means close requested.
+/// A suboptimal image belongs to the caller until presented or cancelled.
+/// Recreate on the next call. The finite timeout is per acquisition attempt.
+pub fn Display.next_frame(self: &mut Display<B>): WindowFrame<B>? fails GpuError {
+    if (self.requires_device_close()) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    var retries: u32 = 0;
+    while (try self.update()) {
+        let start = try self.surface.begin_window(
+            &mut self.ring, &self.dev.core, &mut self.dev.graphics, self.timeout_ns,
+        );
+        match move start {
+            .drawable { frame, suboptimal } => {
+                self.recreate = suboptimal;
+                return ok(move frame);
+            },
+            .out_of_date => {
+                self.recreate = true;
+                retries += 1;
+                if (retries > 8) { return err(GpuError.surface_lost); }
+                if (self.timeout_ns == 0) { return err(GpuError.timeout); }
+                if (retries > 1) { thread::sleep(Duration.from_millis(16)); }
+            },
+            .occluded => {
+                if (!self.visible || self.timeout_ns == 0) { return err(GpuError.timeout); }
+                if (!(try self.surface.wait_for_visible(0))) { thread::sleep(Duration.from_millis(16)); }
+            },
+        }
+    }
+    return ok(null);
+}
+
+/// A single exclusive graphics queue has submitted all frames. No frame
+/// number or foreign serial is used as a completion receipt.
+fn Display.drain(self: &Display<B>): Submission fails GpuError {
+    if (self.requires_device_close()) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    let queue = self.dev.graphics.id();
+    if (self.frame_number() == 0) { return ok(Submission { queue: queue, serial: Serial.from_repr(0) }); }
+    let receipt = Submission { queue: queue, serial: self.dev.graphics.last_submitted() };
+    if (!(try self.dev.core.wait(receipt, self.timeout_ns))) { return err(GpuError.timeout); }
+    return ok(receipt);
+}
+
+/// Consume the presentation ring and optionally a pipeline used exclusively
+/// by this display. Wait at shutdown only. On failure close the dedicated GPU.
+fn Display.retire(self: Display<B>, pipeline: GraphicsPipeline?) fails GpuError {
+    let last = try self.drain();
+    let Display { dev, surface, ring, .. } = move self;
+    var first: GpuError? = null;
+    match (move ring).retire(&dev.core, last) {
+        ok() => {},
+        err(e) => { first = e; },
+    }
+    if let p = move pipeline {
+        match dev.core.retire_graphics_pipeline(move p, last) {
+            ok() => {},
+            err(e) => { if (first == null) { first = e; } },
+        }
+    }
+    match dev.core.collect_retired(last.queue) {
+        ok(_) => {},
+        err(e) => { if (first == null) { first = e; } },
+    }
+    (move surface).close();
+    if let e = first { return err(e); }
+    return ok();
+}
+
+pub fn Display.finish(self: Display<B>, pipeline: GraphicsPipeline) fails GpuError {
+    return (move self).retire(move pipeline);
+}
+
+pub fn Display.close(self: Display<B>) fails GpuError {
+    return (move self).retire(null);
+}
+
+@build::test
+fn lifecycle() fails SurfaceError {
+    var gpu = try Gpu<Null>.open(InstanceDesc { .. });
+    var window = try gpu.open_window(WindowConfig { visible: false, .. });
+    null_swapchain_inject_status(&window.surface.swap, AcquireStatus.suboptimal);
+    if let frame = try window.next_frame() {
+        var f = move frame;
+        { var pass = try f.clear([1.0, 0.0, 0.0, 1.0]); }
+        discard try (move f).present();
+    } else { assert(false); }
+    assert(window.frame_number() == 1 && null_swapchain_stats(&window.surface.swap).resize_count == 0);
+    if let frame = try window.next_frame() {
+        try (move frame).cancel();
+    } else { assert(false); }
+    assert(null_swapchain_stats(&window.surface.swap).resize_count == 1);
+    null_swapchain_inject_status(&window.surface.swap, AcquireStatus.out_of_date);
+    if let frame = try window.next_frame() {
+        try (move frame).cancel();
+    } else { assert(false); }
+    assert(null_swapchain_stats(&window.surface.swap).resize_count == 2);
+    null_swapchain_inject_status(&window.surface.swap, AcquireStatus.occluded);
+    match window.next_frame() {
+        ok(value) => {
+            if let frame = move value { try (move frame).cancel(); }
+            assert(false);
+        },
+        err(e) => { assert(match e { .timeout => true, _ => false, }); },
+    }
+    assert(window.frame_number() == 1);
+    // Simulate a negotiated extent smaller than the unchanged client.
+    try window.surface.resize(&window.dev.core, &mut window.dev.graphics, 320, 240);
+    assert(window.surface.extent() != window.requested);
+    assert(try window.update());
+    assert(try window.update());
+    let stats = null_swapchain_stats(&window.surface.swap);
+    assert(stats.resize_count == 3);
+    assert(stats.skip_count == 2 && stats.present_count == 1);
+    try (move window).close();
+    try (move gpu).shutdown();
+    return ok();
+}
+
+@build::test
+test "suboptimal_recreates_after_present_and_occlusion_never_submits" {
+    match lifecycle() { ok() => {}, err(_) => { assert(false); }, }
 }
