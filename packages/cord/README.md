@@ -10,6 +10,18 @@ Zero-friction CLI framework, `@meta`-driven typed argument parser, shell complet
 - **Shell Completions**: `generate_completions(&cmd, Shell.bash | .zsh | .fish | .powershell)`.
 - **TUI Widgets (`std::term`)**: bounds-clipped `Buffer` with minimal ANSI cell-diff output (`render_diff_to` / `diff_to_string`), `Panel`, `Table`, `ProgressBar`, `Spinner`, and `SelectList`.
 
+### Flag values
+
+Both the builder and typed parser choose an explicit argument first, then a
+nonempty environment value, then a configured default. Flags accept `true`,
+`false`, `1`, `0`, and ASCII case-insensitive `yes` or `no`. An invalid
+winning value returns `invalid_value`, even for a default. Replace any other
+fallback spelling with one of these values. Use `get_bool` for the result. When converting a manually parsed option or positional argument to `bool` or `bool?`, `from_matches` applies the same grammar and reports `invalid_value` for unrecognized text.
+String access now returns canonical `true` or `false` for all three sources.
+Typed positional booleans use the same grammar. Boolean `possible_vals` and
+`@cord::Values` restrict the parsed value, so a list containing `true`
+accepts `yes` and rejects explicit negation.
+
 ## Quickstart (Builder API)
 
 ```agni
@@ -86,16 +98,46 @@ fn main() {
 }
 ```
 
+## Presence, repetitions and spelling ownership
+
+`matches.contains("color")` reports a resolved value. `matches.occurrences("color")`
+counts only mentions on the command line. A false environment value or default
+gives `true` and `0`. An explicit `--no-color` gives `true` and `1`. A cluster
+`-vvv` counts three times. A global option keeps its count across subcommands.
+
+A typed `ArrayList<String>` starts empty on omission. A nonempty `@cord::Env`
+value wins over `@cord::Default`. Each fallback supplies one item, so `a|b`
+remains one string and a configured empty string remains one empty item.
+An empty environment variable is unset. Explicit entries replace the entire
+fallback in command-line order, including an empty entry like `--tag=`.
+Each parse owns a fresh list. Native field initializers must be constant, which
+currently excludes `ArrayList<String>.new()` and nonempty list builders.
+
+A child deliberately overrides a global by declaring the **same internal ID**.
+For example, a root `Arg.flag("color").global_arg()` can become a local
+`Arg.flag("color").long_name("local-color")` on a child. The root's `--color`
+then applies before that child only. Sibling scopes may reuse spellings.
+Two effective arguments claiming the same long, short or generated negative
+spelling fail with `invalid_usage` naming both IDs. To assign `--no-color`
+its own meaning, use `Arg.flag("color").no_negate()` alongside
+`Arg.flag("literal").long_name("no-color")`.
+
 ## Shell Completions
+
+`Command.render_help`, `cord::render_help` and `generate_completions` now
+return `String fails CordError`. Use `try` in a function that propagates
+`CordError` or handle the result with `match`. Help validates the requested
+scope. Completion generation checks every command in the tree before emitting
+the script.
 
 ```agni
 import cord::Shell;
 import cord::generate_completions;
 
-let bash_script = generate_completions(&app, Shell.bash);
-let zsh_script = generate_completions(&app, Shell.zsh);
-let fish_script = generate_completions(&app, Shell.fish);
-let ps_script = generate_completions(&app, Shell.powershell);
+let bash_script = try generate_completions(&app, Shell.bash);
+let zsh_script = try generate_completions(&app, Shell.zsh);
+let fish_script = try generate_completions(&app, Shell.fish);
+let ps_script = try generate_completions(&app, Shell.powershell);
 ```
 
 ## TUI Widgets (`std::term`)
