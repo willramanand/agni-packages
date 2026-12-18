@@ -19,6 +19,11 @@ Update monitoring filters that group connections by these names. Explicit
 PostgreSQL `application_name` and SQL Server `app` and `wsid` options still
 take precedence. An empty SQL Server workstation uses the default.
 
+Nested batches reserve the internal savepoint name `agni_batch_sp`
+(previously `crux_batch_sp`). Avoid using this name for application
+savepoints. Update both the Agni standard library and native drivers
+when matching statements in database traces.
+
 ## Installation
 
 Add `sql-wire` to your `agni.toml`:
