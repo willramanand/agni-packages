@@ -18,6 +18,7 @@ import std::flags::Flags;
 import std::memory;
 import types::BufferDesc;
 import types::BufferUsage;
+import types::ColorAttachment;
 import types::DepthAttachment;
 import types::DirtyRect;
 import types::Extent2D;
@@ -31,9 +32,9 @@ import types::ResourceState;
 import types::Serial;
 import types::StoreOp;
 import types::Submission;
-import types::TextureDesc;
+import types::TextureDim;
+import types::TextureExDesc;
 import types::TextureUsage;
-import types::TextureViewDesc;
 
 fn is_pow2(v: u64): bool {
     return v != 0 && (v & (v - 1)) == 0;
@@ -655,6 +656,97 @@ pub fn FrameRing.abandon(self: FrameRing<B>) {
     abandon_slot_opt<B>(move slot3);
 }
 
+// A newly tracked texture is still unused if creating its view fails.
+// Queue it for immediate collection, preserving the original creation error.
+fn create_target_pair<B: Backend>(
+    core: &DeviceCore<B>, desc: TextureExDesc,
+): (Texture, TextureView) fails GpuError {
+    let tex = try core.create_texture_ex(desc);
+    match core.create_view(&tex) {
+        ok(view) => { return ok((move tex, move view)); },
+        err(e) => {
+            let unused = Submission { queue: QueueId.from_repr(0), serial: Serial.from_repr(0) };
+            try core.retire_texture(move tex, unused);
+            discard core.collect_retired(unused.queue);
+            return err(e);
+        },
+    }
+}
+
+/// Dedicated 2D color texture and its default view. State transitions and
+/// last-use synchronization are explicit. Use separate owners for heap resources.
+pub linear struct ColorTarget {
+    tex: Texture;
+    color_view: TextureView;
+    desc: TextureExDesc;
+}
+
+pub fn ColorTarget.create<B: Backend>(
+    core: &DeviceCore<B>, desc: TextureExDesc,
+): ColorTarget fails GpuError {
+    if (desc.dim != TextureDim.d2 || desc.depth_or_layers != 1 || desc.mip_levels != 1
+        || !desc.usage.contains(.color_attachment))
+    {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    let (tex, view) = try create_target_pair<B>(core, desc);
+    return ok(ColorTarget { tex: move tex, color_view: move view, desc: desc });
+}
+
+pub fn ColorTarget.texture(self: &ColorTarget): &Texture { return &self.tex; }
+pub fn ColorTarget.view(self: &ColorTarget): &TextureView { return &self.color_view; }
+pub fn ColorTarget.extent(self: &ColorTarget): Extent2D { return self.tex.extent(); }
+pub fn ColorTarget.format(self: &ColorTarget): Format { return self.tex.format(); }
+
+/// Clear and store. Edit the returned attachment to load, discard or resolve.
+pub fn ColorTarget.attachment(self: &ColorTarget, clear_color: f32[4]): ColorAttachment {
+    return ColorAttachment { view: self.color_view.key(), clear_color: clear_color, .. };
+}
+
+/// Replace the pair only after both new resources exist. Pass a last-use
+/// submission from this queue, ordered after all work referencing the old pair.
+/// Queue and serial alone cannot establish the receipt's device provenance.
+pub fn ColorTarget.resize<B: Backend>(
+    self: &mut ColorTarget, core: &DeviceCore<B>, queue: &Queue<B>,
+    width: u32, height: u32, after: Submission,
+) fails GpuError {
+    if (self.tex.key().device_id.repr() != core.id().repr() || queue.owner_device().repr() != core.id().repr()) {
+        return err(GpuError.invalid { what: InvalidKind.device_mismatch });
+    }
+    if (queue.id().repr() != after.queue.repr()) {
+        return err(GpuError.invalid { what: InvalidKind.queue_mismatch });
+    }
+    if (after.serial.repr() == 0 || after.serial.repr() > queue.last_submitted().repr()) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    if (width == self.desc.width && height == self.desc.height) { return ok(); }
+    var next = self.desc;
+    next.width = width;
+    next.height = height;
+    let (tex, view) = try create_target_pair<B>(core, next);
+    try core.replace_target_pair(&mut self.tex, &mut self.color_view, move tex, move view, after);
+    self.desc = next;
+    return ok();
+}
+
+/// Consume the pair after its last use. Supply the owning device and a receipt
+/// covering every use of both resources, including explicitly joined queues.
+/// A bare receipt cannot prove that ordering. Failure consumes the tokens and
+/// the owning device retains unqueued resources for teardown. Never retry them.
+pub fn ColorTarget.retire<B: Backend>(
+    self: ColorTarget, core: &DeviceCore<B>, after: Submission,
+) fails GpuError {
+    let ColorTarget { tex, color_view, .. } = move self;
+    return core.retire_target_pair(move tex, move color_view, after);
+}
+
+/// Only for a device being torn down after an uncertain queue handoff.
+pub fn ColorTarget.abandon(self: ColorTarget) {
+    let ColorTarget { tex, color_view, .. } = move self;
+    (move color_view).abandon();
+    (move tex).abandon();
+}
+
 // =========================================================================
 // DepthTarget: managed depth-stencil texture + view with safe swapchain resize
 // =========================================================================
@@ -681,35 +773,18 @@ pub fn DepthTarget.create<B: Backend>(
     }
     var usage = Flags<TextureUsage>.empty();
     usage.insert(.depth_stencil);
-    let tex = try core.create_texture(TextureDesc {
-        width: width,
-        height: height,
-        format: format,
-        usage: usage,
-        clear_depth: clear_depth,
-        ..
+    var desc = TextureExDesc.d2(width, height, format, usage);
+    desc.clear_depth = clear_depth;
+    let (tex, view) = try create_target_pair<B>(core, desc);
+    return ok(DepthTarget {
+        dt_tex: move tex,
+        dt_view: move view,
+        dt_width: width,
+        dt_height: height,
+        dt_format: format,
+        dt_clear_depth: clear_depth,
+        dt_initialized: false,
     });
-    match core.create_texture_view(&tex, TextureViewDesc { .. }) {
-        ok(view) => {
-            return ok(DepthTarget {
-                dt_tex: move tex,
-                dt_view: move view,
-                dt_width: width,
-                dt_height: height,
-                dt_format: format,
-                dt_clear_depth: clear_depth,
-                dt_initialized: false,
-            });
-        },
-        err(e) => {
-            let zero_sub = Submission { queue: QueueId.from_repr(0), serial: Serial.from_repr(0) };
-            match core.retire_texture(move tex, zero_sub) {
-                ok() => { discard core.collect_retired(QueueId.from_repr(0)); },
-                err(_) => {},
-            }
-            return err(e);
-        },
-    }
 }
 
 pub fn DepthTarget.create_d32<B: Backend>(
@@ -774,36 +849,16 @@ pub fn DepthTarget.resize<B: Backend>(
         return ok();
     }
     let next = try DepthTarget.create<B>(core, width, height, self.dt_format, self.dt_clear_depth);
-    match core.retire_depth_for_resize(&self.dt_tex, &self.dt_view, after) {
-        ok() => {},
-        err(e) => {
-            // The replacement was never submitted. Its tracked view and
-            // texture are safe to retire at serial zero on this device.
-            try (move next).retire(core, Submission { queue: after.queue, serial: Serial.from_repr(0) });
-            return err(e);
-        },
-    }
-    let DepthTarget {
-        dt_tex: new_tex,
-        dt_view: new_view,
-        ..
-    } = move next;
-    let old_view = move self.dt_view;
-    let old_tex = move self.dt_tex;
-    self.dt_view = move new_view;
-    self.dt_tex = move new_tex;
+    let DepthTarget { dt_tex: new_tex, dt_view: new_view, .. } = move next;
+    try core.replace_target_pair(&mut self.dt_tex, &mut self.dt_view, move new_tex, move new_view, after);
     self.dt_width = width;
     self.dt_height = height;
     self.dt_initialized = false;
-    // Both entries are already queued at exactly the caller's serial.
-    (move old_view).abandon();
-    (move old_tex).abandon();
-    // Collection is opportunistic. On allocation failure the retire queue
-    // still owns both entries and the next collection can retry.
-    discard core.collect_retired(after.queue);
     return ok();
 }
 
+/// Supply the owning device and a last-use receipt covering both resources
+/// across all queues. Both tokens are consumed even when retirement fails.
 pub fn DepthTarget.retire<B: Backend>(
     self: DepthTarget,
     core: &DeviceCore<B>,
