@@ -98,6 +98,10 @@ fn send_batch(ctx: &Context, cfg: &smtp::SmtpConfig, msgs: Slice<smtp::Message>)
 | Constants | `DEFAULT_SMTP_PORT` (25), `DEFAULT_SUBMISSION_PORT` (587), `DEFAULT_SMTPS_PORT` (465), `DEFAULT_*_TIMEOUT_SECS`, `MAX_*` safety caps |
 | `SmtpError` / `SmtpErrorKind` | Structured errors (`kind`, `reply_code`, `enhanced_code`, `io_error`, `detail`, `description`) |
 
+An XOAUTH2 command reserves the complete input before copying a token. The
+client clears the raw input after encoding and the encoded command after use.
+The caller owns the original token. TLS and server storage are separate.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
