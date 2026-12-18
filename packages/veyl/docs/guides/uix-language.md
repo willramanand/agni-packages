@@ -55,6 +55,25 @@ Every `.uix` file begins with `@ui 1` and `@component`:
 
 ---
 
+### Named rows shared by components
+
+Use a [type module](../../tests/data/events/keyed/Types.uix) to give a keyed list one row definition. Both the parent and child import the same module. A module contributes declarations to the bundle and has no mounted instance. A list prop takes a direct slot expression. Its key comes from the child loop and must refer to a non-optional scalar field.
+
+```uix
+@ui 1
+@component demo.Tabs
+@import "./Types.uix" as types
+@prop list<types.Tab> tabs
+@event select(i64 id)
+<row>
+    @foreach (tab in tabs key tab.id) {
+        <button on:click="emit select(tab.id)"><text>@tab.label</text></button>
+    }
+</row>
+```
+
+The [parent](../../tests/data/events/keyed/Parent.uix) passes its list and uses `event.id` to track selection across reorder. Row identity follows the key even if labels repeat.
+
 ## 2. Built-in Elements
 
 | Tag | Role / Runtime Element | Accessibility & Notes |
