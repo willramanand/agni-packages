@@ -1,4 +1,5 @@
 """Trust-boundary refusal tests for tools/compile-shaders.py."""
+import copy
 import hashlib
 import importlib.util
 import json
@@ -91,6 +92,14 @@ class TestShaderTrustBoundaries(unittest.TestCase):
             lock_path = root / "shaders" / "shaders.lock.json"
             lock_path.write_text(json.dumps({"schema": 1, "files": lock_files}), encoding="utf-8")
             CS.verify_lock(lock_path, root)  # baseline ok
+
+            for rel in ("shaders/lit_shadow.slang", "shaders/src/gen_triangle.agni", "shaders/programs/src/lib.agni"):
+                path = root / rel
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                with self.assertRaisesRegex(CS.Refused, "hash/size mismatch"):
+                    CS.verify_lock(lock_path, root)
+                path.write_bytes(original)
 
             # Tamper same-size byte -> must fail hash check.
             (root / "shaders/out/triangle_vs.dxil").write_bytes(_make_valid_dxil(0x22))
@@ -374,6 +383,153 @@ class TestTypedReflection(unittest.TestCase):
                     dx.pop()
                 with self.assertRaisesRegex(CS.Refused, "triangle"):
                     self.generate(vk, dx)
+
+
+    def lit_fixture(self):
+        vk, dx = self.fixture()
+        for target, pair in (("SPIRV", vk), ("DXIL", dx)):
+            pair.insert(0, copy.deepcopy(pair[0]))
+            pair[0]["entryPoints"][0]["name"] = "shadow_vs"
+            for index, doc in enumerate(pair):
+                ep = doc["entryPoints"][0]
+                if ep["stage"] == "vertex":
+                    ep["parameters"] = [{
+                        "name": "input", "binding": {"kind": "varyingInput", "index": 0},
+                        "type": {"kind": "struct", "fields": [{
+                            "name": "pos", "semanticName": "TEXCOORD",
+                            "binding": {"kind": "varyingInput", "index": 0},
+                            "type": {"kind": "vector", "elementCount": 3,
+                                     "elementType": {"kind": "scalar", "scalarType": "float32"}},
+                        }]},
+                    }]
+                for slot, name in enumerate(("material", "map")):
+                    b = {"kind": "descriptorTableSlot", "index": slot}
+                    if target == "DXIL":
+                        b.update(kind="shaderResource", space=1)
+                    doc["parameters"].append({
+                        "name": name, "binding": b,
+                        "type": {"kind": "resource", "baseShape": "texture2D",
+                                 "sizes": [{"kind": b["kind"], "value": 1}]},
+                    })
+                    ep["bindings"].append({"name": name, "binding": dict(b, used=int(index == 2))})
+        return vk, dx
+
+    def lit(self, vk, dx):
+        return CS.generate_agni_reflection("lit_shadow", "lit_shadow.slang", vk, dx)
+
+    def test_separate_programs_and_changed_input(self):
+        vk, dx = self.lit_fixture()
+        original = self.lit(vk, dx)
+        self.assertIn(b'DEPTH_VS_ENTRY: StringView = "shadow_vs"', original)
+        self.assertIn(b"DEPTH_BINDING_COUNT: u32 = 0", original)
+        self.assertNotIn(b"DEPTH_PS_ENTRY", original)
+        self.assertNotIn(b"DEPTH_BINDING_MAP", original)
+        self.assertIn(b"GRAPHICS_BINDING_MAP_FRAGMENT: bool = true", original)
+        self.assertIn(b"binding_map_kind(): BindingKind { return BindingKind.sampled_texture;", original)
+        self.assertIn(b"BINDING_MAP_KIND: u32 = 2", original)
+        self.assertIn(b"GRAPHICS_INPUT_POS_FLOAT32_COMPONENTS: u32 = 3", original)
+        for pair in (vk, dx):
+            vertex = pair[1]["entryPoints"][0]["parameters"][0]["type"]["fields"][0]
+            vertex["type"]["elementCount"] = 2
+            for doc in pair:
+                doc["parameters"][2]["binding"]["index"] = 3
+                doc["entryPoints"][0]["bindings"][2]["binding"]["index"] = 3
+                doc["parameters"][0]["type"]["elementType"]["fields"][0]["name"] = "tint"
+        changed = self.lit(vk, dx)
+        self.assertIn(b"GRAPHICS_INPUT_POS_FLOAT32_COMPONENTS: u32 = 2", changed)
+        self.assertIn(b"BINDING_MAP_SLOT: u32 = 3", changed)
+        self.assertIn(b"PUSH_TINT_OFFSET", changed)
+        self.assertNotEqual(original, changed)
+
+    def test_program_rejects_ambiguous_stage_inputs_and_bindings(self):
+        for case in ("conflict", "location", "width", "used", "count", "slot", "space", "resource",
+                     "stage", "name", "unknown", "push"):
+            with self.subTest(case=case):
+                vk, dx = self.lit_fixture()
+                doc = dx[1]
+                ep = doc["entryPoints"][0]
+                param = doc["parameters"][2]
+                usage = ep["bindings"][2]["binding"]
+                field = ep["parameters"][0]["type"]["fields"][0]
+                if case == "conflict":
+                    for pair in (vk, dx):
+                        pair[1]["parameters"][2]["binding"]["index"] = 0
+                        pair[1]["entryPoints"][0]["bindings"][2]["binding"]["index"] = 0
+                elif case == "location":
+                    field["binding"]["index"] = 2
+                elif case == "width":
+                    field["type"]["elementCount"] = 2
+                elif case == "used":
+                    usage["used"] = 1
+                elif case == "count":
+                    param["type"]["sizes"][0]["value"] = 2
+                elif case == "slot":
+                    usage["index"] = 4
+                elif case == "space":
+                    usage["space"] = param["binding"]["space"] = 2
+                elif case == "resource":
+                    param["type"]["baseShape"] = "texture3D"
+                elif case == "stage":
+                    ep["stage"] = "fragment"
+                elif case == "name":
+                    doc["parameters"][0]["type"]["elementType"]["fields"][0]["name"] = "tint"
+                elif case == "unknown":
+                    ep["bindings"].pop()
+                else:
+                    ep["bindings"][0]["binding"]["index"] = 7
+                with self.assertRaisesRegex(CS.Refused, "lit_shadow vertex vs_main:"):
+                    self.lit(vk, dx)
+
+    def test_sparse_vertex_locations_follow_semantics_not_dx_registers(self):
+        vk, dx = self.lit_fixture()
+        param = vk[1]["entryPoints"][0]["parameters"][0]
+        param["binding"]["count"] = 4
+        param["type"]["fields"][0]["binding"]["index"] = 3
+        dx_param = dx[1]["entryPoints"][0]["parameters"][0]
+        dx_param["type"]["fields"][0]["semanticIndex"] = 3
+        self.assertIn(b"GRAPHICS_INPUT_POS_LOCATION: u32 = 3;", self.lit(vk, dx))
+        dx_param["type"]["fields"][0]["semanticIndex"] = 2
+        with self.assertRaisesRegex(CS.Refused, "vertex attributes differ"):
+            self.lit(vk, dx)
+
+    def test_push_limit_applies_to_occupied_range_only(self):
+        _, dx = self.fixture()
+        block = dx[0]["parameters"][0]
+        t = block["type"]
+        record = t["elementType"]
+        item = record["fields"][0]
+        for count in (32, 33):
+            record["fields"] = [
+                dict(item, name=f"value{i}", binding=dict(item["binding"], offset=i * 4, size=4, elementStride=0),
+                     type={"kind": "scalar", "scalarType": "float32",
+                           "sizes": [{"kind": "uniform", "value": 4, "alignment": 4}]})
+                for i in range(count)
+            ]
+            record["sizes"][0]["value"] = t["elementVarLayout"]["binding"]["size"] = count * 4
+            if count == 32:
+                self.assertEqual(CS._record_layout(block, "DXIL", True)[2][0], 128)
+            else:
+                with self.assertRaisesRegex(CS.Refused, "128-byte limit"):
+                    CS._record_layout(block, "DXIL", True)
+
+    def test_neutral_binding_tags_track_rhift(self):
+        # Agni's BindingKind.eq and the native backends depend on this order.
+        pipeline = (REPO / "src/types/pipeline.agni").read_text(encoding="utf-8")
+        body = pipeline.split("pub enum BindingKind ", 1)[1].split("{", 1)[1].split("}", 1)[0]
+        names = tuple(name.strip() for name in body.split(",") if name.strip())
+        self.assertEqual(names, CS.BINDING_KINDS)
+        compute = (REPO / "shaders/src/gen_compute_fill.agni").read_text(encoding="utf-8")
+        for value, name in enumerate(names):
+            self.assertIn(f"    {name} = {value},", compute)
+
+    def test_companion_and_all_target_outputs_are_locked(self):
+        self.assertIn("shaders/programs/src/lib.agni", CS.TRACKED_LOCK_FILES)
+        self.assertEqual(CS.generate_program_adapters(), (REPO / "shaders/programs/src/lib.agni").read_bytes())
+        for _, variants in CS.VARIANTS.items():
+            for stages in variants.values():
+                for stage in stages:
+                    for suffix in ("dxil", "spv"):
+                        self.assertIn(f"shaders/out/{stage}.{suffix}", CS.TRACKED_LOCK_FILES)
 
 
 if __name__ == "__main__":

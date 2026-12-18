@@ -179,6 +179,7 @@ TRACKED_LOCK_FILES = (
     "shaders/src/gen_mesh_tri.agni",
     "shaders/src/gen_rayquery_hit.agni",
     "shaders/src/gen_lit_shadow.agni",
+    "shaders/programs/src/lib.agni",
 )
 
 
@@ -408,8 +409,181 @@ def _require_u32(val: object, label: str, min_val: int = 0) -> int:
     return val
 
 
-# Only these programs opt into the contiguous, scalar-only GPU byte contract.
-TYPED_PROGRAMS = {"triangle", "compute_fill"}
+# Each variant selects actual stage blobs. Depth-only cannot inherit a PS.
+VARIANTS = {
+    "triangle": {"graphics": ("triangle_vs", "triangle_ps")},
+    "compute_fill": {"compute": ("compute_fill_cs",)},
+    "lit_shadow": {"graphics": ("lit_shadow_vs", "lit_shadow_ps"), "depth": ("lit_shadow_depth_vs",)},
+}
+TYPED_PROGRAMS = set(VARIANTS)
+BINDING_KINDS = (
+    "uniform_buffer", "storage_buffer", "sampled_texture", "sampler", "read_only_storage_buffer",
+    "dynamic_uniform_buffer", "dynamic_storage_buffer", "storage_texture", "accel_struct",
+)
+STAGES = {"vertex": "vs", "fragment": "ps", "compute": "cs"}
+
+
+def _vertex_inputs(ep: dict, target: str) -> list:
+    inputs = []
+    if not isinstance(ep.get("parameters"), list):
+        raise Refused("missing vertex inputs")
+    for param in ep["parameters"]:
+        if param.get("semanticName") == "SV_VERTEXID":
+            continue
+        base = param.get("binding", {})
+        fields = param.get("type", {}).get("fields")
+        if not isinstance(fields, list) or not fields or base.get("kind") != "varyingInput":
+            raise Refused(f"{param.get('name')}: unsupported vertex input")
+        indices = set()
+        for field in fields:
+            name = field.get("name")
+            binding = field.get("binding", {})
+            if not isinstance(name, str) or not IDENT_RE.fullmatch(name) or binding.get("kind") != "varyingInput":
+                raise Refused(f"unsupported vertex attribute {name!r}")
+            index = _require_u32(binding.get("index"), name)
+            if index in indices:
+                raise Refused(f"{name}: duplicate vertex register {index}")
+            indices.add(index)
+            # DXIL may pack sequential registers even with sparse TEXCOORD
+            # semantics. D3D12 uses SemanticIndex, Vulkan uses Location.
+            if field.get("semanticName") != "TEXCOORD":
+                raise Refused(f"{name}: expected TEXCOORD")
+            semantic = _require_u32(field.get("semanticIndex", 0), name)
+            slot = _require_u32(_require_u32(base.get("index"), name) + index, name)
+            location = semantic if target == "DXIL" else slot
+            t = field.get("type", {})
+            if (t.get("kind") != "vector" or t.get("elementType", {}).get("kind") != "scalar"
+                    or t["elementType"].get("scalarType") != "float32" or t.get("elementCount") not in (2, 3, 4)):
+                raise Refused(f"{name}: expected float32 vector vertex input")
+            if any(n == name or loc == location for n, loc, _ in inputs):
+                raise Refused(f"{name}: duplicate vertex location or name {location}")
+            inputs.append((name, location, t["elementCount"]))
+        if _require_u32(base.get("count", 1), "vertex count") != max(indices) + 1:
+            raise Refused(f"{param.get('name')}: vertex input extent mismatch")
+    return inputs
+
+
+def _resource(param: dict, usage: dict, target: str) -> tuple:
+    name = param["name"]
+    t = param["type"]
+    kind = _classify_binding_kind(t)
+    register = {0: "constantBuffer", 1: "unorderedAccess", 2: "shaderResource", 3: "samplerState"}.get(kind)
+    if register is None or t.get("kind") == "array":
+        raise Refused(f"{name}: unsupported descriptor type or array")
+    expected = register if target == "DXIL" else "descriptorTableSlot"
+    b = param["binding"]
+    used = usage["binding"]
+    if b.get("kind") != expected or {k: v for k, v in used.items() if k != "used"} != b:
+        raise Refused(f"{name}: {target} binding differs from entry usage")
+    active = _require_u32(used.get("used"), name + ".used")
+    if active > 1:
+        raise Refused(f"{name}: invalid entry usage")
+    sizes = t.get("sizes")
+    if sizes != [{"kind": expected, "value": 1}] or b.get("count", 1) != 1:
+        raise Refused(f"{name}: expected exactly one descriptor")
+    group = _require_u32(b.get("space", 0), name + ".space") - int(target == "DXIL")
+    slot = _require_u32(b.get("index"), name + ".index")
+    if group < 0:
+        raise Refused(f"{name}: DXIL space0 reserved for push constants")
+    # Keep the nominal UBO and exact resource interpretation in the comparison.
+    shape = (t.get("kind"), t.get("baseShape"), t.get("access"), t.get("resultType"),
+             t.get("elementType", {}).get("name"))
+    return group, slot, kind, shape, active
+
+
+def _stage_metadata(program: str, name: str, spv: dict, dx: dict) -> tuple:
+    _, _, entry, stage = next(spec for spec in ENTRIES if spec[0] == name)
+    try:
+        vk_ep, dx_ep = spv["entryPoints"][0], dx["entryPoints"][0]
+        inputs = []
+        if stage == "vertex":
+            inputs = _vertex_inputs(vk_ep, "SPIRV")
+            dx_inputs = _vertex_inputs(dx_ep, "DXIL")
+            if inputs != dx_inputs:
+                raise Refused(f"SPIR-V and DXIL vertex attributes differ: {inputs} vs {dx_inputs}")
+        if stage == "compute" and vk_ep.get("threadGroupSize") is None:
+            raise Refused("missing compute threadGroupSize")
+        vk_use = _index_named(vk_ep.get("bindings"), "SPIR-V usage")
+        dx_use = _index_named(dx_ep.get("bindings"), "DXIL usage")
+        resources = {}
+        dx_params = {p["name"]: p for p in dx["parameters"]}
+        if vk_use.keys() != dx_params.keys() or dx_use.keys() != dx_params.keys():
+            raise Refused("missing or unexpected entry binding")
+        for p in spv["parameters"]:
+            key = p["name"]
+            push = [b for b in _extract_param_bindings(p) if b.get("kind") == "pushConstantBuffer"]
+            if push:
+                if len(push) != 1 or push[0].get("index") != 0 or push[0].get("space", 0) != 0:
+                    raise Refused(f"{key}: expected one push range at 0")
+                for target, declaration, usage in (
+                    ("SPIR-V", p, vk_use[key]), ("DXIL", dx_params[key], dx_use[key]),
+                ):
+                    active = _extract_param_bindings(usage)
+                    expected = _extract_param_bindings(declaration)
+                    if (len(active) != len(expected)
+                            or any(b.get("used", 1) not in (0, 1) for b in active)
+                            or [{k: v for k, v in b.items() if k != "used"} for b in active] != expected):
+                        raise Refused(f"{key}: {target} push binding differs from entry usage")
+                continue
+            vk = _resource(p, vk_use[key], "SPIRV")
+            d3d = _resource(dx_params[key], dx_use[key], "DXIL")
+            if vk != d3d:
+                raise Refused(f"{key}: target binding mismatch {vk} vs {d3d}")
+            resources[key] = vk
+        return stage, entry, inputs, resources
+    except (Refused, KeyError, TypeError, AttributeError) as err:
+        raise Refused(f"{program} {stage} {entry}: {err}") from err
+
+
+def _program_lines(program: str, spv: list, dx: list) -> list[str]:
+    names = next(names for p, _, names in PROGRAMS if p == program)
+    stages = {name: _stage_metadata(program, name, vk, d3d) for name, vk, d3d in zip(names, spv, dx)}
+    lines = []
+    declarations = {}
+    for variant, selected in VARIANTS[program].items():
+        prefix = variant.upper()
+        slots = {}
+        visibility = {}
+        inputs = []
+        expected = {"graphics": ["vertex", "fragment"], "depth": ["vertex"], "compute": ["compute"]}
+        if [stages[n][0] for n in selected] != expected[variant]:
+            raise Refused(f"{program} {variant}: incorrect stage combination")
+        lines.append("")
+        for name in selected:
+            stage, entry, attributes, resources = stages[name]
+            lines.append(f'pub const {prefix}_{STAGES[stage].upper()}_ENTRY: StringView = "{entry}";')
+            inputs.extend(attributes)
+            for key, (group, slot, kind, shape, active) in resources.items():
+                where = (group, slot)
+                identity = (where, kind, shape)
+                if key in declarations and declarations[key] != identity:
+                    raise Refused(f"{program} {stage} {entry}: {key} changes descriptor type or slot")
+                declarations[key] = identity
+                if where in slots and slots[where] != (key, kind, shape):
+                    raise Refused(f"{program} {stage} {entry}: conflicting descriptor {key} at {where}")
+                slots[where] = key, kind, shape
+                if active:
+                    visibility.setdefault(key, []).append(stage)
+        if program == "triangle" and inputs:
+            raise Refused("triangle vertex vs_main: empty-input preset requires no vertex attributes")
+        if variant != "compute":
+            lines.append(f"pub const {prefix}_INPUT_COUNT: u32 = {len(inputs)};")
+            for field, location, width in inputs:
+                label = f"{prefix}_INPUT_{_to_upper_snake(field)}"
+                lines.append(f"pub const {label}_LOCATION: u32 = {location};")
+                lines.append(f"pub const {label}_FLOAT32_COMPONENTS: u32 = {width};")
+        lines.append(f"pub const {prefix}_BINDING_COUNT: u32 = {len(visibility)};")
+        for key, visible in sorted(visibility.items()):
+            label = f"{prefix}_BINDING_{_to_upper_snake(key)}"
+            lines.append(f"pub const {label}_COUNT: u32 = 1;")
+            for stage in expected[variant]:
+                lines.append(f"pub const {label}_{stage.upper()}: bool = {str(stage in visible).lower()};")
+        if variant == "compute":
+            required = {"params": 0, "data_buf": 1}
+            kinds = {key: kind for (group, _), (key, kind, _) in slots.items() if group == 0}
+            if kinds != required or visibility.keys() != required.keys():
+                raise Refused(f"{program} compute {entry}: expected params UBO and data_buf storage in set 0")
+    return lines
 
 
 def _uniform(type_obj: dict, label: str) -> tuple[int, int]:
@@ -465,6 +639,8 @@ def _record_layout(param: dict, target: str, is_push: bool) -> tuple:
         layout.append((f["name"], cty, offset, width))
         field_alignments.append(field_align)
         end = _require_u32(end + width, label + ".end")
+    if is_push and end > 128:
+        raise Refused(f"{name}: {end} push bytes exceed Rhift's 128-byte limit")
     # Slang includes SPIR-V aggregate tail rounding (e.g. 48 for triangle).
     # Only the occupied field range [0, 40) is sent. No field or host padding
     # can be part of that range. Uniform buffers must match the full extent.
@@ -550,6 +726,7 @@ def generate_agni_reflection(
         raise Refused(f"invalid shader source filename: {src_rel!r}")
 
     typed = _typed_layouts(prog_name, src_rel, refl_docs, dx_docs or []) if prog_name in TYPED_PROGRAMS else {}
+    program_lines = _program_lines(prog_name, refl_docs, dx_docs) if typed else []
     push_bytes = 0
     workgroup: tuple[int, int, int] | None = None
     bindings: dict[str, tuple[int, int, int]] = {}  # name -> (set, slot, kind_id)
@@ -655,6 +832,7 @@ def generate_agni_reflection(
         f"module gen_{prog_name};",
         "",
         "import std::memory;",
+        *(["import std::string::StringView;"] if typed else []),
         "",
         f"pub const PUSH_CONSTANT_BYTES: u32 = {push_bytes};",
         f"pub const BINDING_COUNT: u32 = {len(bindings)};",
@@ -664,12 +842,22 @@ def generate_agni_reflection(
         lines.append(f"pub const WORKGROUP_SIZE_Y: u32 = {workgroup[1]};")
         lines.append(f"pub const WORKGROUP_SIZE_Z: u32 = {workgroup[2]};")
 
+    if typed:
+        lines.extend(program_lines)
+        if bindings:
+            lines.extend(["", "pub c enum BindingKind: u32 {"])
+            for tag, kind in enumerate(BINDING_KINDS):
+                lines.append(f"    {kind} = {tag},")
+            lines.extend(["}", "BindingKind impl Copy;"])
+
     if bindings:
         lines.append("")
         for bname, (b_set, b_slot, b_kind) in sorted(bindings.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0])):
             up = _to_upper_snake(bname)
             lines.append(f"pub const BINDING_{up}_SET: u32 = {b_set};")
             lines.append(f"pub const BINDING_{up}_SLOT: u32 = {b_slot};")
+            if typed:
+                lines.append(f"pub fn binding_{bname}_kind(): BindingKind {{ return BindingKind.{BINDING_KINDS[b_kind]}; }}")
             lines.append(f"pub const BINDING_{up}_KIND: u32 = {b_kind};")
 
     for sname in sorted(structs.keys()):
@@ -720,6 +908,84 @@ def generate_agni_reflection(
     lines.append("}")
     lines.append("")
     return ("\n".join(lines)).encode("utf-8")
+
+
+def generate_program_adapters() -> bytes:
+    """Reference existing static shader blobs, borrowing only the caller's vertex slices."""
+    lines = [
+        "// AUTO-GENERATED by tools/compile-shaders.py. Do not edit.",
+        "module lib;",
+        "",
+        "import rhift::BindGroupLayoutEntry;",
+        "import rhift::BindingKind;",
+        "import rhift::ComputePipelineDesc;",
+        "import rhift::Format;",
+        "import rhift::GraphicsPipelineDesc;",
+        "import rhift::ShaderStage;",
+        "import rhift::VertexAttribute;",
+        "import rhift::VertexBinding;",
+        "import rhift_shaders;",
+        *[f"import rhift_shaders::gen_{p};" for p in VARIANTS],
+        "import std::flags::Flags;",
+        "import std::slice;",
+    ]
+    for program, variants in VARIANTS.items():
+        module = f"gen_{program}"
+        for variant, entries in variants.items():
+            prefix = variant.upper()
+            vertex = "bindings: Slice<VertexBinding>, attrs: Slice<VertexAttribute>"
+            lines.append("")
+            if variant == "depth":
+                vs, = entries
+                lines.extend([
+                    f"pub fn {program}_depth(depth_format: Format, {vertex}): GraphicsPipelineDesc {{",
+                    "    var desc = GraphicsPipelineDesc.depth_only(",
+                    f"        rhift_shaders::{vs.upper()}_DXIL, rhift_shaders::{vs.upper()}_SPV,",
+                    "        depth_format, bindings, attrs,",
+                    "    );",
+                    f"    desc.vs_entry = {module}::{prefix}_VS_ENTRY;",
+                    f"    desc.push_constant_bytes = {module}::PUSH_CONSTANT_BYTES;",
+                    "    return desc;",
+                    "}",
+                ])
+                continue
+            graphics = variant == "graphics"
+            result = "GraphicsPipelineDesc" if graphics else "ComputePipelineDesc"
+            args = vertex if graphics and program != "triangle" else ""
+            lines.append(f"pub fn {program}({args}): {result} {{")
+            lines.append(f"    return {result} {{")
+            for name in entries:
+                stage = next(STAGES[s] for n, _, _, s in ENTRIES if n == name)
+                lines.append(f"        {stage}_dxil: rhift_shaders::{name.upper()}_DXIL,")
+                lines.append(f"        {stage}_spirv: rhift_shaders::{name.upper()}_SPV,")
+                lines.append(f"        {stage}_entry: {module}::{prefix}_{stage.upper()}_ENTRY,")
+            lines.append(f"        push_constant_bytes: {module}::PUSH_CONSTANT_BYTES,")
+            if graphics:
+                bindings = "bindings" if args else "(slice::empty<VertexBinding>())[0..0]"
+                attrs = "attrs" if args else "(slice::empty<VertexAttribute>())[0..0]"
+                lines.extend([f"        vertex_bindings: {bindings},", f"        vertex_attributes: {attrs},"])
+            lines.extend(["        ..", "    };", "}"])
+
+    # _program_lines checks this exact two-entry shape on every regeneration.
+    lines.extend([
+        "",
+        "pub fn compute_fill_layout(): BindGroupLayoutEntry[2] {",
+        "    var stages = Flags<ShaderStage>.empty();",
+        "    stages.insert(.compute);",
+        "    return [",
+        "        BindGroupLayoutEntry {",
+        "            binding: gen_compute_fill::BINDING_PARAMS_SLOT,",
+        "            kind: BindingKind.uniform_buffer, stages: stages,",
+        "        },",
+        "        BindGroupLayoutEntry {",
+        "            binding: gen_compute_fill::BINDING_DATA_BUF_SLOT,",
+        "            kind: BindingKind.storage_buffer, stages: stages,",
+        "        },",
+        "    ];",
+        "}",
+        "",
+    ])
+    return "\n".join(lines).encode("utf-8")
 
 
 def _compile_entry(
@@ -866,6 +1132,7 @@ def compile_all(work: Path) -> dict[str, bytes]:
         dx_docs = [dx_by_entry[e] for e in entry_names] if prog_name in TYPED_PROGRAMS else []
         built[f"shaders/src/gen_{prog_name}.agni"] = generate_agni_reflection(prog_name, src_rel, docs, dx_docs)
 
+    built["shaders/programs/src/lib.agni"] = generate_program_adapters()
     return built
 
 
@@ -942,6 +1209,7 @@ def main() -> int:
                 built = compile_all(work)
                 OUT_DIR.mkdir(parents=True, exist_ok=True)
                 for rel, data in built.items():
+                    (REPO / rel).parent.mkdir(parents=True, exist_ok=True)
                     (REPO / rel).write_bytes(data)
                     print(f"[shaders] wrote {rel} ({len(data)} B, sha256={sha256_bytes(data)[:12]}..)")
                 lock = collect_lock()
