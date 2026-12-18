@@ -53,6 +53,8 @@ import core::validation::validate_import_dmabuf_desc;
 import core::validation::validate_mesh_pipeline_desc;
 import core::validation::validate_texture_ex_desc;
 import core::validation::validate_texture_view_ex;
+import data::push_error;
+import data::slice_bytes;
 import error::GpuError;
 import error::InvalidKind;
 import error::LostReason;
@@ -63,6 +65,7 @@ import retire::RetireEntry;
 import retire::RetireQueue;
 import std::atomic::Atomic;
 import std::collection::ArrayList;
+import std::memory;
 import std::string::StringView;
 import std::sync::Mutex;
 import types::AcquireStatus;
@@ -938,6 +941,37 @@ pub fn DeviceCore.write_buffer(
         }
     }
     return err(GpuError.invalid { what: InvalidKind.invalid_state });
+}
+
+/// Write one initialized value at a naturally aligned byte offset. As with write_buffer,
+/// the destination must be CPU writable. No staging, queue work or implicit waits.
+pub fn DeviceCore.write_value<T: Plain>(
+    self: &DeviceCore<B>,
+    buf: &mut Buffer,
+    byte_offset: u64,
+    value: &T,
+) fails GpuError {
+    if (memory::size_of<T>() == 0) {
+        return err(GpuError.invalid { what: InvalidKind.zero_size });
+    }
+    if (byte_offset % (memory::align_of<T>() as u64) != 0) {
+        return err(GpuError.invalid { what: InvalidKind.alignment });
+    }
+    return self.write_buffer(buf, byte_offset, memory::bytes_of(value));
+}
+
+/// Write contiguous initialized elements in native layout. Nonempty writes require
+/// natural alignment. Empty writes still check the device, memory class and byte offset.
+pub fn DeviceCore.write_slice<T: Plain>(
+    self: &DeviceCore<B>,
+    buf: &mut Buffer,
+    byte_offset: u64,
+    values: Slice<T>,
+) fails GpuError {
+    if (values.len() != 0 && byte_offset % (memory::align_of<T>() as u64) != 0) {
+        return err(GpuError.invalid { what: InvalidKind.alignment });
+    }
+    return self.write_buffer(buf, byte_offset, try slice_bytes(&values));
 }
 
 pub fn DeviceCore.read_buffer(
@@ -2757,6 +2791,7 @@ pub fn CommandList.copy_frame_image_to_buffer(
 // ends rendering (making nested passes or barriers inside a pass a compile-time E0202 error).
 pub ref struct RenderPass<B: Backend> {
     cl: &mut CommandList<B>;
+    push_bytes: u32;
 }
 
 drop fn RenderPass(self: &mut RenderPass<B>) {
@@ -2827,7 +2862,7 @@ pub fn CommandList.render_ex(
             B.cmd_begin_render_pass(self.raw, desc);
         }
     }
-    return RenderPass<B> { cl: move self };
+    return RenderPass<B> { cl: move self, push_bytes: 0 };
 }
 
 pub fn RenderPass.set_pipeline(self: &mut RenderPass<B>, pipe: &GraphicsPipeline) {
@@ -2835,6 +2870,7 @@ pub fn RenderPass.set_pipeline(self: &mut RenderPass<B>, pipe: &GraphicsPipeline
         unsafe { B.cmd_fault(self.cl.raw, GpuError.invalid { what: InvalidKind.device_mismatch }); }
         return;
     }
+    self.push_bytes = pipe.push_constant_bytes();
     unsafe {
         B.cmd_set_graphics_pipeline(self.cl.raw, pipe.res_key.slot, pipe.res_key.generation);
     }
@@ -2862,6 +2898,17 @@ pub fn RenderPass.set_blend_constants(self: &mut RenderPass<B>, constants: f32[4
     unsafe {
         B.cmd_set_blend_constants(self.cl.raw, constants[0], constants[1], constants[2], constants[3]);
     }
+}
+
+/// Push one complete block for the pipeline bound in this pass. Plain excludes
+/// padding but cannot prove shader identity. A size or alignment error faults
+/// the command list before encoding. Use set_push_constants for partial writes.
+pub fn RenderPass.push<T: Plain>(self: &mut RenderPass<B>, value: &T) {
+    if let reason = push_error<T>(self.push_bytes) {
+        unsafe { B.cmd_fault(self.cl.raw, GpuError.invalid { what: reason }); }
+        return;
+    }
+    self.set_push_constants(0, memory::bytes_of(value));
 }
 
 pub fn RenderPass.set_push_constants(self: &mut RenderPass<B>, offset: u32, data: Slice<u8>) {
@@ -2972,6 +3019,7 @@ pub fn RenderPass.set_mesh_pipeline(self: &mut RenderPass<B>, pipe: &MeshPipelin
         unsafe { B.cmd_fault(self.cl.raw, GpuError.invalid { what: InvalidKind.device_mismatch }); }
         return;
     }
+    self.push_bytes = pipe.push_constant_bytes();
     unsafe {
         B.cmd_set_mesh_pipeline(self.cl.raw, pipe.res_key.slot, pipe.res_key.generation);
     }
@@ -3110,6 +3158,7 @@ pub fn RenderPass.draw_indexed_indirect_count(
 // Scoped compute pass gated by `ComputeCap` capability token.
 pub ref struct ComputePass<B: Backend> {
     cl: &mut CommandList<B>;
+    push_bytes: u32;
 }
 
 pub fn CommandList.compute(
@@ -3121,7 +3170,7 @@ pub fn CommandList.compute(
     } else if (self.cmd_kind == QueueKind.copy) {
         unsafe { B.cmd_fault(self.raw, GpuError.invalid { what: InvalidKind.queue_mismatch }); }
     }
-    return ComputePass<B> { cl: move self };
+    return ComputePass<B> { cl: move self, push_bytes: 0 };
 }
 
 pub fn ComputePass.set_pipeline(self: &mut ComputePass<B>, pipe: &ComputePipeline) {
@@ -3129,9 +3178,21 @@ pub fn ComputePass.set_pipeline(self: &mut ComputePass<B>, pipe: &ComputePipelin
         unsafe { B.cmd_fault(self.cl.raw, GpuError.invalid { what: InvalidKind.device_mismatch }); }
         return;
     }
+    self.push_bytes = pipe.push_constant_bytes();
     unsafe {
         B.cmd_set_compute_pipeline(self.cl.raw, pipe.res_key.slot, pipe.res_key.generation);
     }
+}
+
+/// Push one complete block for the pipeline bound in this pass. Plain excludes
+/// padding but cannot prove shader identity. A size or alignment error faults
+/// the command list before encoding. Use set_push_constants for partial writes.
+pub fn ComputePass.push<T: Plain>(self: &mut ComputePass<B>, value: &T) {
+    if let reason = push_error<T>(self.push_bytes) {
+        unsafe { B.cmd_fault(self.cl.raw, GpuError.invalid { what: reason }); }
+        return;
+    }
+    self.set_push_constants(0, memory::bytes_of(value));
 }
 
 pub fn ComputePass.set_push_constants(self: &mut ComputePass<B>, offset: u32, data: Slice<u8>) {
