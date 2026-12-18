@@ -1,6 +1,7 @@
 """Compare complete tutorials at Null's HAL boundary in throwaway package trees.
 
-Run with python -I tests/tutorial_parity.py --out PATH. Never use the
+Run with python -I tests/tutorial_parity.py. Pass --out DIR to keep the logs
+and JSON traces. Scratch package trees are always removed. Never use the
 instrumented programs for timings. Each program creates a fresh Null instance,
 so its deterministic (slot, generation) pairs are creation-order identities.
 """
@@ -129,10 +130,15 @@ def collect(output):
     for line in output.splitlines():
         if line.startswith("RHIFT|"):
             value = line.split("|", 1)[1]
+            if not value.strip():
+                raise ValueError("Empty trace event")
             if value.startswith("byte "):
                 if not events or events[-1][0] not in PAYLOAD:
                     raise ValueError("Orphan payload byte")
-                events[-1][-1].append(int(value.split()[1]))
+                parts = value.split()
+                if len(parts) != 2 or not 0 <= int(parts[1]) <= 255:
+                    raise ValueError(f"Invalid payload byte: {value}")
+                events[-1][-1].append(int(parts[1]))
             else:
                 row = value.split()
                 if row[0] in PAYLOAD:
@@ -158,7 +164,14 @@ def collect(output):
         if len(submits) != (3 if case == "03" else 1):
             raise ValueError(f"{case} submission count changed")
         pushes = [r for r in rows if r[0] in PAYLOAD and r[0] != "write_buffer"]
+        push_kind = "cmd_set_compute_push_constants" if case == "02" else "cmd_set_push_constants"
+        if any(row[0] != push_kind for row in pushes):
+            raise ValueError(f"{case} push stage changed")
         if case == "02":
+            if [r[1:] for r in rows if r[0] == "binding"] != [
+                ["0", "uniform_buffer", "4"], ["1", "storage_buffer", "4"],
+            ]:
+                raise ValueError("Compute binding layout changed")
             expected = struct.pack("<II", 256, 7)
             if [r[1:] for r in rows if r[0] == "cmd_dispatch"] != [["4", "1", "1"]]:
                 raise ValueError("Dispatch size changed")
@@ -166,6 +179,13 @@ def collect(output):
             if writes != [struct.pack("<256I", *(i * 5 + 1 for i in range(256))), b"\x03" + bytes(255)]:
                 raise ValueError("Compute input or uniform bytes changed")
         else:
+            draws = [r[1:] for r in rows if r[0] == "cmd_draw"]
+            if draws != [["3", "1", "0", "0"]] * (2 if case == "03" else 1):
+                raise ValueError(f"{case} draw geometry changed")
+            if case == "03":
+                writes = [bytes(r[-1]) for r in rows if r[0] == "write_buffer"]
+                if writes != [bytes((i * 7 + 3) & 255 for i in range(64))]:
+                    raise ValueError("FrameGraph upload seed changed")
             color = (1, 0, 0, 1) if case == "01" else (0, 1, 0, 1)
             expected = struct.pack("<10f", *color, -.75, .75, .75, .75, 0, -.75)
         if len(pushes) != (2 if case == "03" else 1) or any(
@@ -179,18 +199,19 @@ PAYLOAD = {"write_buffer", "cmd_set_push_constants", "cmd_set_compute_push_const
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--agni", default=os.environ.get("AGNI_BIN", "agni"))
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--agni", default=os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni")
+    parser.add_argument("--out", type=Path, help="Keep both logs and JSON traces in DIR")
     args = parser.parse_args()
-    out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=True)
     agni = shutil.which(args.agni)
     if not agni:
         parser.error("Set AGNI_BIN or supply --agni")
+    agni = str(Path(agni).absolute())  # Subprocess cwd is the scratch project.
     results = []
     with tempfile.TemporaryDirectory(prefix="rhift-proof-") as tmp:
         root = Path(tmp)
-        ignore = shutil.ignore_patterns(".agni", ".git", ".local", "target", "__pycache__")
+        out = args.out.resolve() if args.out else root
+        out.mkdir(parents=True, exist_ok=True)
+        ignore = shutil.ignore_patterns(".agni", ".crux", ".git", ".local", "build", "target", "__pycache__")
         for folder in ("jobs", "rhift"):
             shutil.copytree(ROOT.parent / folder, root / folder, ignore=ignore)
         package = root / "rhift"
@@ -214,7 +235,10 @@ def main():
             with log.open("wb") as stream:
                 result = subprocess.run(cmd, cwd=suite, stdout=stream, stderr=subprocess.STDOUT)
             if result.returncode:
-                raise SystemExit(f"{label} failed, see {log}")
+                if args.out:
+                    raise SystemExit(f"{label} failed, see {log}")
+                tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
+                raise SystemExit(f"{label} failed ({result.returncode})\n" + "\n".join(tail))
             traces = collect(log.read_text(encoding="utf-8"))
             text = json.dumps(traces, indent=2)
             (out / f"{label}.json").write_text(text + "\n", encoding="utf-8")

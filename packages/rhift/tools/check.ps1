@@ -5,6 +5,7 @@ param(
     [switch]$SkipSamples,
     [switch]$SkipCapi,
     [switch]$Fast,
+    [switch]$TutorialParity,
     [int]$Jobs = 4,
     [string]$AgniBin = ""
 )
@@ -173,6 +174,14 @@ Invoke-LoggedStep 'Stage 2b: rhift test' {
     if ($LASTEXITCODE -ne 0) { throw "agni test failed ($LASTEXITCODE)" }
 }
 
+# Optional two-build Null comparison. Independent of the GPU sample stage.
+if ($TutorialParity) {
+    Invoke-LoggedStep 'Stage 2c: Ordered tutorial parity (release)' {
+        & python -I (Join-Path $repoRoot 'tests\tutorial_parity.py') --agni $AgniBin
+        if ($LASTEXITCODE -ne 0) { throw "tutorial_parity.py failed ($LASTEXITCODE)" }
+    }
+}
+
 # Stage 3: Parallel downstream builds (samples + capi each have isolated .agni/ dirs)
 $buildJobs = [string]([Math]::Max(2, [int][Math]::Floor($cpuCount / [Math]::Min($Jobs, 4))))
 $downstreamBuildSpecs = @()
@@ -180,6 +189,7 @@ $downstreamBuildSpecs = @()
 if (-not $SkipSamples) {
     $downstreamBuildSpecs += @(
         @{ Name = 'rhift_shaders test'; Exe = $AgniBin; Args = (@('test', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'shaders\agni.toml')) + $extra) },
+        @{ Name = 'rhift_programs test'; Exe = $AgniBin; Args = (@('test', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'shaders\programs\agni.toml')) + $extra) },
         @{ Name = 'sample_common build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\common\agni.toml')) + $extra) },
         @{ Name = 'rhift_triangle build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\triangle\agni.toml')) + $extra) },
         @{ Name = 'vortex_demo build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\vortex_demo\agni.toml')) + $extra) },
@@ -311,6 +321,7 @@ if (-not $SkipLinux) {
         }
         $linuxArgs = @('--jobs', "$Jobs")
         if ($Release) { $linuxArgs += '--release' }
+        if ($TutorialParity) { $linuxArgs += '--tutorial-parity' }
         if ($SkipSamples) { $linuxArgs += '--skip-samples' }
         if ($SkipCapi) { $linuxArgs += '--skip-capi' }
         Invoke-LoggedStep 'Stage 6: WSL Linux gate' {

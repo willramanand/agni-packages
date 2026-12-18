@@ -7,6 +7,7 @@ agni_bin="${AGNI_BIN:-${AGNI:-agni}}"
 extra=()
 jobs=4
 skip_samples=0
+tutorial_parity=0
 skip_capi=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -14,9 +15,10 @@ while [[ $# -gt 0 ]]; do
     --jobs)
       [[ $# -ge 2 ]] || { printf 'missing value for --jobs\n' >&2; exit 2; }
       jobs="$2"; shift 2 ;;
+    --tutorial-parity) tutorial_parity=1; shift ;;
     --skip-samples) skip_samples=1; shift ;;
     --skip-capi) skip_capi=1; shift ;;
-    *) printf 'usage: check-linux.sh [--release] [--jobs N] [--skip-samples] [--skip-capi]\n' >&2; exit 2 ;;
+    *) printf 'usage: check-linux.sh [--release] [--jobs N] [--skip-samples] [--skip-capi] [--tutorial-parity]\n' >&2; exit 2 ;;
   esac
 done
 
@@ -132,12 +134,21 @@ else
 fi
 record_timing "Stage 2b: rhift test" "$t0"
 
+# Optional two-build Null comparison. Independent of the GPU sample stage.
+if [[ "$tutorial_parity" -eq 1 ]]; then
+  t0="$(date +%s)"
+  printf '[check-linux] Stage 2c: ordered tutorial parity (release)\n'
+  python3 -I "$repo_root/tests/tutorial_parity.py" --agni "$agni_bin"
+  record_timing "Stage 2c: Ordered tutorial parity (release)" "$t0"
+fi
+
 # Stage 3: Parallel downstream builds (isolated .agni/ dirs)
 extra_str="${extra[*]:-}"
 build_pairs=()
 if [[ "$skip_samples" -eq 0 ]]; then
   build_pairs+=(
     "rhift_shaders test" "\"$agni_bin\" test --offline --locked -j $build_jobs --manifest-path \"$repo_root/shaders/agni.toml\" $extra_str"
+    "rhift_programs test" "\"$agni_bin\" test --offline --locked -j $build_jobs --manifest-path \"$repo_root/shaders/programs/agni.toml\" $extra_str"
     "sample_common build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/common/agni.toml\" $extra_str"
     "rhift_triangle build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/triangle/agni.toml\" $extra_str"
     "vortex_demo build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/vortex_demo/agni.toml\" $extra_str"
