@@ -286,5 +286,95 @@ class TestShaderTrustBoundaries(unittest.TestCase):
         self.assertEqual(CS._classify_binding_kind({"kind": "samplerComparisonState"}), 3)
 
 
+class TestTypedReflection(unittest.TestCase):
+    def fixture(self):
+        # Three 32-bit lanes occupy 12 bytes. Only the SPIR-V *aggregate*
+        # rounds up to 16. Neither target reads the remaining four bytes.
+        def stage(target, stage_name, entry):
+            spv = target == "SPIRV"
+            extent = 16 if spv else 12
+            field = {
+                "name": "color",
+                "type": {"kind": "vector", "elementCount": 3,
+                         "elementType": {"kind": "scalar", "scalarType": "float32"},
+                         "sizes": [{"kind": "uniform", "value": 12, "alignment": 16 if spv else 4}]},
+                "binding": {"kind": "uniform", "offset": 0, "size": 12, "elementStride": 4},
+            }
+            record = {
+                "kind": "struct", "name": "Push", "fields": [field],
+                "sizes": [{"kind": "uniform", "value": extent, "alignment": 16}],
+            }
+            binding = {"kind": "pushConstantBuffer" if spv else "constantBuffer", "index": 0}
+            param = {
+                "name": "push", "binding": binding,
+                "type": {
+                    "kind": "constantBuffer", "elementType": record,
+                    "elementVarLayout": {"binding": {"kind": "uniform", "offset": 0, "size": extent, "elementStride": 0}},
+                },
+            }
+            return {
+                "parameters": [param],
+                "entryPoints": [{"name": entry, "stage": stage_name, "parameters": [],
+                                 "bindings": [{"name": "push", "binding": dict(binding, used=1)}]}],
+            }
+        return tuple([stage(target, "vertex", "vs_main"), stage(target, "fragment", "ps_main")]
+                     for target in ("SPIRV", "DXIL"))
+
+    def generate(self, vk, dx):
+        return CS.generate_agni_reflection("triangle", "triangle.slang", vk, dx)
+
+    def test_occupied_extent_and_static_guards(self):
+        result = self.generate(*self.fixture())
+        self.assertEqual(result, self.generate(*self.fixture()))
+        for line in (
+            b"PUSH_CONSTANT_BYTES: u32 = 12;", b"PUSH_SPIRV_EXTENT: usize = 16;",
+            b"PUSH_DXIL_EXTENT: usize = 12;", b"PUSH_COLOR_DXIL_STRIDE: usize = 4;",
+            b"pub c struct Push impl Copy, Plain", b"static_assert(memory::size_of<Push>()",
+            b"static_assert(memory::offset_of<Push>(.color)",
+        ):
+            self.assertIn(line, result)
+
+    def test_reject_incompatible_fields_on_either_target(self):
+        for target in (0, 1):
+            for change in ("bool", "pointer", "array", "vector", "stride", "gap", "overflow", "size", "offset", "type"):
+                with self.subTest(target=target, change=change):
+                    docs = self.fixture()
+                    field = docs[target][0]["parameters"][0]["type"]["elementType"]["fields"][0]
+                    if change in ("pointer", "array", "vector"):
+                        field["type"]["elementType"]["kind"] = change
+                    elif change in ("bool", "type"):
+                        field["type"]["elementType"]["scalarType"] = "bool" if change == "bool" else "uint32"
+                    else:
+                        key, value = {"stride": ("elementStride", 8), "gap": ("offset", 16),
+                                      "offset": ("offset", 2), "size": ("size", 16),
+                                      "overflow": ("offset", 1 << 32)}[change]
+                        field["binding"][key] = value
+                    with self.assertRaisesRegex(CS.Refused, "triangle vertex vs_main: .*color"):
+                        self.generate(*docs)
+
+    def test_reject_unexplained_tail_and_mismatched_entries(self):
+        for change in ("tail", "register", "double", "entry", "target", "identity"):
+            with self.subTest(change=change):
+                vk, dx = self.fixture()
+                block = dx[0]["parameters"][0]
+                if change == "tail":
+                    block["type"]["elementVarLayout"]["binding"]["size"] = 16
+                    block["type"]["elementType"]["sizes"][0]["value"] = 16
+                elif change == "register":
+                    block["binding"]["space"] = 1
+                elif change == "double":
+                    for stage in (vk[0], dx[0]):
+                        stage["parameters"].append(dict(stage["parameters"][0], name="second"))
+                elif change == "entry":
+                    dx[0]["entryPoints"][0]["name"] = "other_vs"
+                elif change == "identity":
+                    for stage in (vk[0], dx[0]):
+                        stage["parameters"][0]["type"]["elementType"]["name"] = "Different"
+                else:
+                    dx.pop()
+                with self.assertRaisesRegex(CS.Refused, "triangle"):
+                    self.generate(vk, dx)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -408,13 +408,148 @@ def _require_u32(val: object, label: str, min_val: int = 0) -> int:
     return val
 
 
-def generate_agni_reflection(prog_name: str, src_rel: str, refl_docs: list[dict]) -> bytes:
+# Only these programs opt into the contiguous, scalar-only GPU byte contract.
+TYPED_PROGRAMS = {"triangle", "compute_fill"}
+
+
+def _uniform(type_obj: dict, label: str) -> tuple[int, int]:
+    sizes = type_obj.get("sizes")
+    if not isinstance(sizes, list) or len(sizes) != 1 or not isinstance(sizes[0], dict):
+        raise Refused(f"{label}: expected one uniform size")
+    size = sizes[0]
+    align = _require_u32(size.get("alignment"), label + ".alignment")
+    if size.get("kind") != "uniform" or align not in (4, 8, 16):
+        raise Refused(f"{label}: unsupported uniform alignment {align}")
+    return _require_u32(size.get("value"), label + ".size", 1), align
+
+
+def _record_layout(param: dict, target: str, is_push: bool) -> tuple:
+    block = param["type"]
+    elem = block.get("elementType")
+    if not isinstance(elem, dict) or elem.get("kind") != "struct":
+        raise Refused(f"{param['name']}: expected a record")
+    name = elem.get("name")
+    if not isinstance(name, str) or not IDENT_RE.fullmatch(name):
+        raise Refused(f"invalid record name {name!r}")
+    size, align = _uniform(elem, name)
+    root = block.get("elementVarLayout", {}).get("binding", {})
+    if (root.get("kind"), root.get("offset"), root.get("size"), root.get("elementStride")) != ("uniform", 0, size, 0):
+        raise Refused(f"{name}: inconsistent aggregate range")
+    fields = elem.get("fields")
+    if not isinstance(fields, list) or not fields:
+        raise Refused(f"{name}: empty record")
+    layout = []
+    end = 0
+    field_alignments = []
+    for f in fields:
+        if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not IDENT_RE.fullmatch(f["name"]):
+            raise Refused(f"{name}: invalid field")
+        label = f"{name}.{f['name']}"
+        t = f.get("type")
+        binding = f.get("binding")
+        if not isinstance(t, dict) or not isinstance(binding, dict) or binding.get("kind") != "uniform":
+            raise Refused(f"{label}: missing uniform layout")
+        vector = t.get("kind") == "vector"
+        scalar = t.get("elementType") if vector else t
+        if (not isinstance(scalar, dict) or scalar.get("kind") != "scalar"
+                or scalar.get("scalarType") not in ("float32", "int32", "uint32")):
+            raise Refused(f"{label}: expected a 32-bit numeric scalar or vector")
+        cty, width = _agni_field_type(t)
+        declared, field_align = _uniform(t, label)
+        offset = _require_u32(binding.get("offset"), label + ".offset")
+        stride = _require_u32(binding.get("elementStride"), label + ".elementStride")
+        if offset != end or offset % field_align or field_align > align:
+            raise Refused(f"{label}: misaligned or noncontiguous field at {offset}, expected {end}")
+        if stride != (4 if vector else 0) or width != declared or binding.get("size") != width:
+            raise Refused(f"{label}: incompatible width or stride")
+        layout.append((f["name"], cty, offset, width))
+        field_alignments.append(field_align)
+        end = _require_u32(end + width, label + ".end")
+    # Slang includes SPIR-V aggregate tail rounding (e.g. 48 for triangle).
+    # Only the occupied field range [0, 40) is sent. No field or host padding
+    # can be part of that range. Uniform buffers must match the full extent.
+    expected = (end + align - 1) & -align if target == "SPIRV" and is_push else end
+    if size != expected:
+        raise Refused(f"{name}: reflected extent {size}, expected {expected} for {end} occupied bytes")
+    return name, layout, (size, align, field_alignments)
+
+
+def _index_named(items: list, label: str) -> dict:
+    result = {}
+    if not isinstance(items, list):
+        raise Refused(f"missing {label}")
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not IDENT_RE.fullmatch(item["name"]):
+            raise Refused(f"invalid {label} name")
+        if item["name"] in result:
+            raise Refused(f"duplicate {label} {item['name']}")
+        result[item["name"]] = item
+    return result
+
+
+def _typed_layouts(program: str, src_rel: str, spv_docs: list, dx_docs: list) -> dict:
+    names = next(names for p, _, names in PROGRAMS if p == program)
+    specs = {n: (src, ep, stage) for n, src, ep, stage in ENTRIES}
+    if len(spv_docs) != len(names) or len(dx_docs) != len(names):
+        raise Refused(f"{program}: require DXIL and SPIR-V reflection for every stage")
+    layouts = {}
+    push_identity = None
+    for name, spv, dx in zip(names, spv_docs, dx_docs):
+        src, entry, stage = specs[name]
+        try:
+            for doc in (spv, dx):
+                if not isinstance(doc, dict) or not isinstance(doc.get("entryPoints"), list) or len(doc["entryPoints"]) != 1:
+                    raise Refused("expected one entry point per target")
+                ep = doc["entryPoints"][0]
+                if src_rel != src or not isinstance(ep, dict) or (ep.get("name"), ep.get("stage")) != (entry, stage):
+                    raise Refused("source, entry or stage mismatch")
+            if spv["entryPoints"][0].get("threadGroupSize") != dx["entryPoints"][0].get("threadGroupSize"):
+                raise Refused("target threadGroupSize mismatch")
+            vk = _index_named(spv.get("parameters"), "SPIR-V parameter")
+            d3d = _index_named(dx.get("parameters"), "DXIL parameter")
+            if vk.keys() != d3d.keys():
+                raise Refused("target parameter names differ")
+            push = [p for p, param in vk.items()
+                    if any(b.get("kind") == "pushConstantBuffer" for b in _extract_param_bindings(param))]
+            if len(push) != 1:
+                raise Refused("expected exactly one push block")
+            for p, param in vk.items():
+                is_push = p == push[0]
+                if is_push:
+                    b = d3d[p].get("binding", {})
+                    if (b.get("kind"), b.get("index"), b.get("space", 0)) != ("constantBuffer", 0, 0):
+                        raise Refused(f"{p}: expected DXIL push at b0, space0")
+                if not is_push and param.get("type", {}).get("kind") != "constantBuffer":
+                    continue
+                if any(item.get("type", {}).get("kind") != "constantBuffer" for item in (param, d3d[p])):
+                    raise Refused(f"{p}: constant buffer mismatch")
+                record, fields, spirv = _record_layout(param, "SPIRV", is_push)
+                dx_record, dx_fields, dxil = _record_layout(d3d[p], "DXIL", is_push)
+                if dx_record != record or fields != dx_fields:
+                    raise Refused(f"{p}.{record}: DXIL and SPIR-V fields differ: {dx_fields} vs {fields}")
+                if is_push:
+                    if push_identity not in (None, (p, record)):
+                        raise Refused(f"{p}.{record}: conflicting push identity")
+                    push_identity = (p, record)
+                data = (fields, {"DXIL": dxil, "SPIRV": spirv})
+                if record in layouts and layouts[record] != data:
+                    raise Refused(f"{p}.{record}: layout varies across stages")
+                layouts[record] = data
+        except (Refused, AttributeError, KeyError, TypeError) as err:
+            raise Refused(f"{program} {stage} {entry}: {err}") from err
+    return layouts
+
+
+def generate_agni_reflection(
+    prog_name: str, src_rel: str, refl_docs: list[dict], dx_docs: list[dict] | None = None,
+) -> bytes:
     """Deterministically generate an Agni reflection module from Slang reflection JSON documents."""
     if not IDENT_RE.match(prog_name):
         raise Refused(f"invalid shader program identifier: {prog_name!r}")
     if not isinstance(src_rel, str) or not SRC_REL_RE.match(src_rel):
         raise Refused(f"invalid shader source filename: {src_rel!r}")
 
+    typed = _typed_layouts(prog_name, src_rel, refl_docs, dx_docs or []) if prog_name in TYPED_PROGRAMS else {}
     push_bytes = 0
     workgroup: tuple[int, int, int] | None = None
     bindings: dict[str, tuple[int, int, int]] = {}  # name -> (set, slot, kind_id)
@@ -545,10 +680,28 @@ def generate_agni_reflection(prog_name: str, src_rel: str, refl_docs: list[dict]
         for fname, _cty, off, _fsz in fields_out:
             lines.append(f"pub const {up_s}_{_to_upper_snake(fname)}_OFFSET: usize = {off};")
         lines.append("")
-        lines.append(f"pub c struct {sname} {{")
+        if typed:
+            layout, targets = typed[sname]
+            if layout != fields_out:
+                raise Refused(f"{prog_name}.{sname}: inconsistent emitted fields")
+            for target, (extent, alignment, field_alignments) in targets.items():
+                lines.append(f"pub const {up_s}_{target}_EXTENT: usize = {extent};")
+                lines.append(f"pub const {up_s}_{target}_ALIGN: usize = {alignment};")
+                for (field, cty, _, _), align in zip(fields_out, field_alignments):
+                    prefix = f"{up_s}_{_to_upper_snake(field)}_{target}"
+                    lines.append(f"pub const {prefix}_ALIGN: usize = {align};")
+                    lines.append(f"pub const {prefix}_STRIDE: usize = {4 if '[' in cty else 0};")
+            lines.append("")
+        traits = " impl Copy, Plain" if typed else ""
+        lines.append(f"pub c struct {sname}{traits} {{")
         for fname, cty, _off, _fsz in fields_out:
             lines.append(f"    pub {fname}: {cty};")
         lines.append("}")
+        if typed:
+            lines.append(f'static_assert(memory::size_of<{sname}>() == {up_s}_SIZE, "{sname} size");')
+            for fname, _, _, _ in fields_out:
+                off = f"{up_s}_{_to_upper_snake(fname)}_OFFSET"
+                lines.append(f'static_assert(memory::offset_of<{sname}>(.{fname}) == {off}, "{sname}.{fname} offset");')
 
     lines.append("")
     lines.append("pub fn verify_layout(): bool {")
@@ -576,7 +729,7 @@ def _compile_entry(
     spirv_val: Path,
     run_cwd: Path,
     work_root: Path,
-) -> tuple[str, bytes, bytes, dict]:
+) -> tuple[str, bytes, bytes, dict, dict | None]:
     name, src_rel, entry, stage = spec
     src = (SHADERS_DIR / src_rel).resolve()
     if not src.is_file():
@@ -606,6 +759,9 @@ def _compile_entry(
         "-o",
         str(dxil_out),
     ]
+    dx_refl = entry_work / f"{name}.dx.json"
+    if any(p in TYPED_PROGRAMS and name in entries for p, _, entries in PROGRAMS):
+        dxil_cmd.extend(["-reflection-json", str(dx_refl)])
     res = subprocess.run(
         dxil_cmd,
         cwd=str(run_cwd),
@@ -659,6 +815,9 @@ def _compile_entry(
     refl_raw = read_capped(refl_out, MAX_LOCK_BYTES, f"{name}.refl.json")
     try:
         refl_doc = json.loads(refl_raw.decode("utf-8"))
+        dx_doc = None
+        if "-reflection-json" in dxil_cmd:
+            dx_doc = json.loads(read_capped(dx_refl, MAX_LOCK_BYTES, dx_refl.name).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as err:
         raise Refused(f"invalid reflection JSON for {name}: {err}") from err
 
@@ -675,7 +834,7 @@ def _compile_entry(
         raise Refused(
             f"spirv-val failed for {name} (rc={val_res.returncode}):\n{val_res.stdout}\n{val_res.stderr}"
         )
-    return name, dxil_bytes, spv_bytes, refl_doc
+    return name, dxil_bytes, spv_bytes, refl_doc, dx_doc
 
 
 def compile_all(work: Path) -> dict[str, bytes]:
@@ -686,6 +845,7 @@ def compile_all(work: Path) -> dict[str, bytes]:
     run_cwd.mkdir(parents=True, exist_ok=True)
     built: dict[str, bytes] = {}
     refl_by_entry: dict[str, dict] = {}
+    dx_by_entry: dict[str, dict] = {}
     workers = max(1, min(8, os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(
@@ -694,14 +854,17 @@ def compile_all(work: Path) -> dict[str, bytes]:
                 ENTRIES,
             )
         )
-    for name, dxil_bytes, spv_bytes, refl_doc in results:
+    for name, dxil_bytes, spv_bytes, refl_doc, dx_doc in results:
         built[f"shaders/out/{name}.dxil"] = dxil_bytes
         built[f"shaders/out/{name}.spv"] = spv_bytes
         refl_by_entry[name] = refl_doc
+        if dx_doc is not None:
+            dx_by_entry[name] = dx_doc
 
     for prog_name, src_rel, entry_names in PROGRAMS:
         docs = [refl_by_entry[e] for e in entry_names]
-        built[f"shaders/src/gen_{prog_name}.agni"] = generate_agni_reflection(prog_name, src_rel, docs)
+        dx_docs = [dx_by_entry[e] for e in entry_names] if prog_name in TYPED_PROGRAMS else []
+        built[f"shaders/src/gen_{prog_name}.agni"] = generate_agni_reflection(prog_name, src_rel, docs, dx_docs)
 
     return built
 
