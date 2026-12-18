@@ -116,6 +116,7 @@ run_parallel_stage "Stage 1: Pre-flight (parallel)" "$jobs" \
   "test_compile_shaders.py" "python3 -I \"$repo_root/tests/test_compile_shaders.py\"" \
   "compile-shaders.py --verify-lock" "python3 -I \"$repo_root/tools/compile-shaders.py\" --verify-lock" \
   "gen-bindings.py --verify-layout" "python3 -I \"$repo_root/tools/gen-bindings.py\" --verify-layout --agni \"$agni_bin\"" \
+  "window-reject.py" "python3 -I \"$repo_root/window/tests/check-reject.py\" --agni \"$agni_bin\""
   "check-reject.py" "python3 -I \"$repo_root/tools/check-reject.py\" --agni \"$agni_bin\""
 
 # Stage 2: Root rhift build + integration tests
@@ -152,6 +153,7 @@ if [[ "$skip_samples" -eq 0 ]]; then
     "sample_common build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/common/agni.toml\" $extra_str"
     "rhift_triangle build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/triangle/agni.toml\" $extra_str"
     "vortex_demo build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/vortex_demo/agni.toml\" $extra_str"
+    "first_window build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/first_window/agni.toml\" $extra_str"
     "lit_shadow_3d build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/lit_shadow_3d/agni.toml\" $extra_str"
     "consumer_smoke build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/consumer_smoke/agni.toml\" $extra_str"
     "rhift_tutorials build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/tutorials/agni.toml\" $extra_str"
@@ -183,7 +185,14 @@ if [[ "$skip_samples" -eq 0 ]]; then
   run_sample_test "sample_common test" "$repo_root/samples/common/agni.toml"
   run_sample_test "rhift_triangle test" "$repo_root/samples/triangle/agni.toml"
   run_sample_test "vortex_demo test" "$repo_root/samples/vortex_demo/agni.toml"
+  run_sample_test "rhift_window test" "$repo_root/window/agni.toml"
   run_sample_test "lit_shadow_3d test" "$repo_root/samples/lit_shadow_3d/agni.toml"
+  first="$repo_root/samples/first_window/.agni/build/$profile_dir/first_window"
+  if command -v xvfb-run >/dev/null 2>&1; then
+    xvfb-run -a "$first" --hidden
+  else
+    "$first" --hidden
+  fi
 
   printf '[check-linux] consumer_smoke + rhift_tutorials\n'
   "$repo_root/samples/consumer_smoke/.agni/build/$profile_dir/consumer_smoke"

@@ -10,6 +10,8 @@ Start with the task in the middle column. Existing entry points stay available. 
 | `UploadRing.write_bytes` | `upload.write_value(&value, align)` or `upload.write_slice(values, align)` | Alignment and subsequent copies using the returned range |
 | `UploadRing.alloc` and `WriteSlice` | Keep for parallel filling | Split disjoint ranges and join all writers before submit |
 | `set_push_constants(offset, bytes)` | `pass.push(&block)` on direct and graph render and compute passes | Bind the pipeline first. Partial writes use bytes. |
+| Draw three vertices with default offsets | `pass.draw_vertices(3)` | Use `draw(DrawArgs)` for instancing and offsets on direct or graph passes |
+| Assign the color format after building a descriptor | `rhift_programs::triangle_for(format)` or `lit_shadow_for(format, bindings, attrs)` | Raster, depth, pipeline creation and cache |
 | Manual pipeline stage assembly | `rhift_programs::triangle()`, `compute_fill()`, `lit_shadow(bindings, attrs)` or `lit_shadow_depth(format, bindings, attrs)` | Color and depth policy, buffers, attributes, raster state, layout keys and cache |
 | Handwritten compute layout entries | `rhift_programs::compute_fill_layout()` | Populate resources, ranges and dynamic offsets yourself |
 | `GraphComputePass.set_compute_pipeline` | `set_pipeline` | Graph resource declarations and dependencies |
@@ -47,6 +49,11 @@ The [Veyl integration](../../../veyl/src/render/rhift_renderer.agni) takes the c
 |---|---|---|
 | `Queue.submit_and_present` and `submit_and_present_dirty` | `submit_present` and `submit_present_dirty` | Existing spellings still forward |
 | Submit a frame with an empty dirty slice | `(move ctx).submit_present(&mut queue, move image)` | Use `submit_present_dirty` when supplying rectangles |
+| Separate dedicated texture and default view | `TextureWithView.create(&core, desc)` and `(move pair).retire(&core, receipt)` | Transition explicitly. Retire dependent groups first. Use separate owners for custom views and placed resources. |
+| Pick an adapter and request presentation | `inst.open_default(DeviceDesc.presenting())` | Explicit selection via `open`. No automatic fallback after device creation fails. |
+| Own native handles and swapchain separately | [`WindowSurface<B>.open` or `attach`](../../window/src/lib.agni) | Events, resize, device and graphics queue stay under caller control |
+| Allocate upload memory for push-only draws | `FrameRing<B>.presentation(&core, slots)` | 1–4 slots, command pools, acquisition and pacing. Use `new` for uploads. |
+| Full discard, color pass, viewport, scissor and present transition | `frame.clear(color)` then `(move frame).present()` | Use `commands()` or upload-backed `recording()` for explicit transitions, loads, depth and additional passes |
 | Separate slot start, image acquisition, skip and present | `ring.begin_window(&core, &mut queue, &mut sc, timeout_ns)` | Slot first. The acquire uses the remaining budget. No implicit resize or retry. |
 | Separate list, upload and image borrows | `try frame.recording()` | Release the loans before consuming the frame with `present()`, `present_dirty(rects)` or `cancel()` |
 | `BACKEND_*` and raw error byte | `NativeBackend`, `native.backend_kind()` and `NativeBackend.vulkan.failure(code, site)` | Preserve unknown vendor codes in `NativeError.backend` |

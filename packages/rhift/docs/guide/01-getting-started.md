@@ -2,6 +2,15 @@
 
 This guide walks through creating a new Agni project that uses Rhift, discovering GPUs, opening a device safely, and understanding Rhift's ownership rules.
 
+For a real window, start with [First window](../../samples/first_window/README.md). The optional `rhift_window` package owns the platform window and swapchain together. Headless applications only need `rhift`.
+
+```agni
+let inst = try Instance<B>.create(InstanceDesc { .. });
+var dev = try inst.open_default(DeviceDesc.presenting());
+```
+
+`presenting()` adds swapchain support to the normal request. Edit the descriptor before opening to request other queues or features. The first adapter advertising the whole request wins in backend order. No match returns `no_suitable_adapter`. If opening the selected adapter fails, the original error is returned. Use `inst.adapters()` and `inst.open(...)` for explicit selection. Surface creation can still fail for the chosen platform window.
+
 See runnable code for this chapter in:
 - [`samples/tutorials/src/main.agni`](../../samples/tutorials/src/main.agni) (adapter discovery)
 - [`samples/tutorials/tests/01_hello_triangle.agni`](../../samples/tutorials/tests/01_hello_triangle.agni) (first device & resource lifecycle)

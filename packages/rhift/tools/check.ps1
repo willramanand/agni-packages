@@ -154,6 +154,7 @@ $preflightSpecs = @(
     @{ Name = 'test_compile_shaders.py'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tests\test_compile_shaders.py')) },
     @{ Name = "compile-shaders.py $shaderFlag"; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tools\compile-shaders.py'), $shaderFlag) },
     @{ Name = 'gen-bindings.py --verify-layout'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tools\gen-bindings.py'), '--verify-layout', '--agni', $AgniBin) },
+    @{ Name = 'window-reject.py'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'window\tests\check-reject.py'), '--agni', $AgniBin) },
     @{ Name = 'check-reject.py'; Exe = 'python'; Args = @('-I', (Join-Path $repoRoot 'tools\check-reject.py'), '--agni', $AgniBin) }
 )
 Invoke-ParallelProcessBatch -Specs $preflightSpecs -MaxConcurrent $Jobs -StageName 'Stage 1: Pre-flight (parallel)'
@@ -193,6 +194,7 @@ if (-not $SkipSamples) {
         @{ Name = 'sample_common build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\common\agni.toml')) + $extra) },
         @{ Name = 'rhift_triangle build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\triangle\agni.toml')) + $extra) },
         @{ Name = 'vortex_demo build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\vortex_demo\agni.toml')) + $extra) },
+        @{ Name = 'first_window build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\first_window\agni.toml')) + $extra) },
         @{ Name = 'lit_shadow_3d build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\lit_shadow_3d\agni.toml')) + $extra) },
         @{ Name = 'consumer_smoke build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\consumer_smoke\agni.toml')) + $extra) },
         @{ Name = 'rhift_tutorials build'; Exe = $AgniBin; Args = (@('build', '--offline', '--locked', '-j', $buildJobs, '--manifest-path', (Join-Path $repoRoot 'samples\tutorials\agni.toml')) + $extra) }
@@ -217,6 +219,7 @@ if (-not $SkipSamples) {
             @{ Name = 'sample_common test'; Manifest = 'samples\common\agni.toml' },
             @{ Name = 'rhift_triangle test'; Manifest = 'samples\triangle\agni.toml' },
             @{ Name = 'vortex_demo test'; Manifest = 'samples\vortex_demo\agni.toml' },
+            @{ Name = 'rhift_window test'; Manifest = 'window\agni.toml' },
             @{ Name = 'lit_shadow_3d test'; Manifest = 'samples\lit_shadow_3d\agni.toml' }
         )
         foreach ($st in $sampleTests) {
@@ -225,6 +228,11 @@ if (-not $SkipSamples) {
             if ($LASTEXITCODE -ne 0) { throw "$($st.Name) failed ($LASTEXITCODE)" }
         }
 
+        $first = Join-Path $repoRoot "samples\first_window\.agni\build\$profileDir\first_window.exe"
+        & $first --hidden
+        if ($LASTEXITCODE -ne 0) { throw "first_window D3D12 failed ($LASTEXITCODE)" }
+        & $first --hidden --vulkan
+        if ($LASTEXITCODE -ne 0) { throw "first_window Vulkan failed ($LASTEXITCODE)" }
         Write-Host "[check] lit_shadow_3d offscreen run + consumer_smoke + rhift_tutorials"
         & (Join-Path $repoRoot "samples\lit_shadow_3d\.agni\build\$profileDir\lit_shadow_3d.exe") --offscreen --frames 2
         if ($LASTEXITCODE -ne 0) { throw "lit_shadow_3d offscreen run failed ($LASTEXITCODE)" }

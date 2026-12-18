@@ -29,8 +29,7 @@ let target = try ColorTarget.create<B>(&dev.core, desc);
 let readback = try dev.core.create_buffer(BufferDesc.readback((row_pitch as u64) * (height as u64)));
 
 // Step 4: Create a GraphicsPipeline. Empty vertex bindings/attributes since vertices arrive via push constants.
-var pdesc = rhift_programs::triangle();
-pdesc.color_format = Format.rgba8_unorm;
+var pdesc = rhift_programs::triangle_for(Format.rgba8_unorm);
 pdesc.cull = CullMode.none;
 let pso = try dev.core.create_graphics_pipeline(&pdesc);
 ```
@@ -38,6 +37,8 @@ let pso = try dev.core.create_graphics_pipeline(&pdesc);
 The generated descriptor supplies both binaries, entry points and the active push range. Create the pipeline once. Validate `gen_triangle::verify_layout()` at setup as in the [complete example](../../samples/tutorials/tests/01_hello_triangle.agni). The readback pitch above applies to 64 RGBA8 pixels. Round wider rows up to a multiple of 256 bytes.
 
 ### Record a draw
+
+Use `draw_vertices(count)` for one instance starting at zero. Direct and graph passes both keep `draw(DrawArgs { .. })` for offsets and instancing.
 
 ```agni
 let push_data = gen_triangle::Push {
@@ -58,7 +59,7 @@ cl.texture_barrier(target.texture(), ResourceState.undefined, ResourceState.rend
     rp.set_pipeline(&pso);
     rp.set_full_extent(target.extent());
     rp.push(&push_data);
-    rp.draw(DrawArgs { vertex_count: 3, .. });
+    rp.draw_vertices(3);
 }
 cl.texture_barrier(target.texture(), ResourceState.render_target, ResourceState.copy_src);
 cl.copy_texture_to_buffer(target.texture(), &readback, width, height, row_pitch, 0);

@@ -12,7 +12,7 @@ See runnable code in:
 
 ## 1. Per-Frame Pacing with `FrameRing`, `UploadRing`, and `WriteSlice`
 
-Creating a new upload buffer and command pool every frame wastes driver memory. `FrameRing<B>` manages `frames_in_flight` slots (1..4), giving each slot its own `CommandPool<B>` and bump-allocated mapped `UploadRing`:
+Creating a new upload buffer and command pool every frame wastes driver memory. `FrameRing<B>.new` manages `frames_in_flight` slots (1..4), giving each slot its own `CommandPool<B>` and bump-allocated mapped `UploadRing`:
 
 ```agni
 var ring = try FrameRing<B>.new(&dev.core, 2, 65536); // 2 frames in flight, 64 KiB upload/slot
@@ -62,7 +62,7 @@ try (move ring).retire(&dev.core, last_sub);
 
 ## 2. Windowed presentation
 
-Create the swapchain from a live platform handle with the swapchain capability. The unsafe creation call requires the window to outlive the swapchain. [The shadow sample](../../samples/lit_shadow_3d/src/main.agni) shows native setup and explicit resize. [The window tests](../../tests/window_frame.agni) show a headless setup, cancellation and failure cases.
+[First window](../../samples/first_window/README.md) uses `WindowSurface<B>.open` for a new window. Use `attach` to take ownership of an existing one. Both keep the native handle valid through swapchain teardown. For a renderer with its own window lifetime, create the swapchain from a live platform handle with the swapchain capability. The unsafe creation call requires the window to outlive the swapchain. [The shadow sample](../../samples/lit_shadow_3d/src/main.agni) shows native setup and explicit resize. [The window tests](../../tests/window_frame.agni) show a headless setup, cancellation and failure cases.
 
 For a single graphics queue, `begin_window` starts a slot and spends the remaining timeout acquiring the image. Both ready and suboptimal states give you a drawable. Only the application decides when to recreate the swapchain. This branch intentionally cancels a frame before any work is submitted.
 
@@ -77,7 +77,28 @@ match try ring.begin_window(&dev.core, &mut dev.graphics, &mut sc, timeout_ns) {
 }
 ```
 
-For a draw, move the frame into a mutable local and borrow the three recording values together. Here the acquired image starts in the present state. The application supplies the pipeline and any bindings required by it.
+A presentation-only ring uses one graphics command pool per slot and allocates no mapped upload storage. Choose one recording path per drawable.
+
+```agni
+var ring = try FrameRing<B>.presentation(&dev.core, 2);
+```
+
+Inside the drawable arm, a full clear discards the old contents, begins a color pass and sets the full viewport and scissor. Leaving the scope ends the pass. Presentation records the final transition.
+
+```agni
+var f = move frame;
+{
+    var pass = try f.clear([0.0, 0.0, 1.0, 1.0]);
+    pass.set_pipeline(&pipeline);
+    pass.push(&data);
+    pass.draw_vertices(3);
+}
+let receipt = try (move f).present();
+```
+
+For manual transitions, `f.commands()` returns the list and image on either ring. `f.recording()` additionally borrows upload storage and requires a ring built with `new`. Never reset or replace referenced upload storage before completion. The presentation ring rejects upload-dependent calls. Once manual recording has started, `clear` returns an invalid-state error. A clear also excludes a second pass or manual recording on that frame.
+
+For a manual draw with uploads, move the frame into a mutable local and borrow the three recording values together. Here the acquired image starts in the present state. The application supplies the pipeline and any bindings required by it.
 
 ```agni
 var f = move frame;

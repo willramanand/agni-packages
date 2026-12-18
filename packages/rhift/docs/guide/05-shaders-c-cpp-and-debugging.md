@@ -16,6 +16,12 @@ The [optional program package](../../shaders/programs/src/lib.agni) supplies sta
 
 A generated `Plain` block has checked field offsets, size and initialization. Validate `verify_layout()` once before creating each program. For the triangle, SPIR-V reports a 48-byte aligned extent and DXIL reports 40 bytes. Both layouts have the same 40 occupied bytes. Upload exactly those bytes. If the targets disagree on a field or the host layout cannot be proved, keep explicit packing and update the generation tests.
 
+### From Slang to a descriptor
+
+`rhift_programs::triangle_for(surface.format())` is an ordinary Agni function in [the generated module](../../shaders/programs/src/lib.agni). It constructs a `GraphicsPipelineDesc` with references to the existing shader binaries, reflected entry points, the 40-byte push range, empty vertex input slices and the color format supplied by the caller. The application edits raster policy and calls `create_graphics_pipeline` once. The descriptor does no shader compilation, reflection lookup or GPU allocation. `triangle()` keeps the default color format.
+
+`slangc` emits per-target reflection JSON during regeneration. [The generator](../../tools/compile-shaders.py) checks layouts and stage combinations and emits the typed data and descriptor functions. Changing a shader can require regeneration. Building or running the committed application needs neither Python nor Slang. The repository verification scripts still use Python.
+
 ### Commands
 
 Use the pinned Windows shader toolchain for regeneration. Set `RHIFT_TOOLCHAIN_DIR` to the toolchain root if it is outside the checkout. Run the commands below from the Rhift package. The current lock covers 85 files. The portable lock check verifies committed artifacts. A full regeneration comparison also requires the shader tools.

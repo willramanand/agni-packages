@@ -6,6 +6,10 @@ Design: `docs/architecture/rhift-design.md` (G0, accepted 2026-11-21; Â§2 Prin
 Archived C3 reference history: git tag `c3-final`.
 Friction log: `docs/crux-friction.md`.
 
+## First window
+
+The [first-window lesson](samples/first_window/README.md) covers the next eight API changes. It brings together the optional window package, default device selection, a presentation ring without uploads, a frame-owned clear pass, single-count draws, format-aware generated programs, typed ownership groups and the runnable example. [Migration notes](docs/guide/07-api-migration.md) cover the explicit paths. The generator still uses Python and Slang for maintainer rebuilds. Ordinary application builds use the checked-in outputs.
+
 ## G1: Direct D3D12 + Vulkan from Crux (window + triangle, Windows + Linux)
 
 - [x] **G1.0 Repo skeleton**: Crux package `rhift` (`crux.toml`, `src/`, `tests/`, gate scripts `tools/check.ps1` and `tools/check-linux.sh`), `.gitignore` clean, C3 archived at tag `c3-final`.
