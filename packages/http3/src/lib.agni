@@ -810,32 +810,6 @@ fn remove_req_at(sc: &mut H3ServerConn, idx: usize): H3ReqStream {
     return removed;
 }
 
-fn read_all_stream_bytes(
-    eng: &mut quic_engine::Engine,
-    conn: quic_error::ConnId,
-    stream: quic_error::StreamId,
-    dst: &mut ArrayList<u8>
-): bool {
-    var scratch: u8[8192] = [0; 8192];
-    while (true) {
-        match eng.read(conn, stream, &mut scratch[..]) {
-            ok(n) => {
-                if (n == 0) {
-                    break;
-                }
-                dst.extend_from_slice((&scratch)[0..n]);
-            },
-            err(_) => { // non-fatal: caller handles fallback state directly
-                return false;
-            },
-        }
-    }
-    return match eng.stream_finished(conn, stream) {
-        ok(done) => done,
-        err(_) => false, // fallback: error mapped to sentinel return status
-    };
-}
-
 // Incremental control-stream decoder (design review B1): SETTINGS capped at
 // `H3_MAX_CONTROL_FRAME`, id frames at one varint, unknown frames skipped without buffering.
 fn process_control_stream(sc: &mut H3ServerConn): u64? {
@@ -2800,7 +2774,14 @@ pub fn serve<S: Service + Share + Transfer>(
     return ok();
 }
 
+// Match std::http::client::ClientConfig.default().max_response_bytes
+// without importing the HTTP/1.1 and HTTP/2 transport dependencies.
+const H3_DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 struct H3CliRespStream {
+    max_body_bytes: usize;
+    data_rem: u64;
+    skip_rem: u64;
     stream: quic_error::StreamId;
     buf: ArrayList<u8>;
     pos: usize;
@@ -2815,6 +2796,9 @@ struct H3CliRespStream {
 fn H3CliRespStream.new(stream: quic_error::StreamId): Self {
     return {
         stream: stream,
+        max_body_bytes: H3_DEFAULT_MAX_RESPONSE_BYTES,
+        data_rem: 0,
+        skip_rem: 0,
         buf: ArrayList<u8>.new(),
         pos: 0,
         status: null,
@@ -2870,6 +2854,7 @@ pub struct H3Client {
     saw_srv_settings: bool;
     goaway_id: u64?;
     uni_streams: ArrayList<H3UniStream>;
+    max_response_bytes: usize;
     responses: ArrayList<H3CliRespStream>;
     readable: ArrayList<usize>;
     terminal: quic_error::QuicError?;
@@ -2993,6 +2978,7 @@ pub fn H3Client.connect(
             saw_srv_settings: false,
             goaway_id: null,
             uni_streams: ArrayList<H3UniStream>.new(),
+            max_response_bytes: H3_DEFAULT_MAX_RESPONSE_BYTES,
             responses: ArrayList<H3CliRespStream>.new(),
             readable: ArrayList<usize>.new(),
             terminal: null,
@@ -3009,6 +2995,12 @@ pub fn H3Client.endpoint(self: &mut Self): &mut quic_endpoint::Endpoint {
 /// Returns the active QUIC connection handle `ConnId`.
 pub fn H3Client.conn_id(self: &Self): quic_error::ConnId {
     return self.conn;
+}
+
+/// Limit the cumulative DATA bytes of each subsequently started or tracked
+/// response. Defaults to 16 MiB. Zero permits responses without content.
+pub fn H3Client.set_max_response_bytes(self: &mut Self, limit: usize) {
+    self.max_response_bytes = limit;
 }
 
 /// Starts sending HTTP/3 request `req` on a newly opened bidirectional stream without blocking for its response,
@@ -3133,21 +3125,46 @@ fn apply_cli_headers(rs: &mut H3CliRespStream, fields: Slice<QpackHeader>): bool
     return true;
 }
 
+// Decode a bounded input chunk. Keep the declared remainder, not the
+// payload, for unknown frames. Only a bounded QPACK block waits for all bytes.
 fn drain_cli_resp_frames(rs: &mut H3CliRespStream, fin: bool): u64? {
-    while (true) {
-        let sl = rs.buf.as_slice();
-        var peek = rs.pos;
-        if let h = parse_frame_header(sl, &mut peek) {
-            if (h.0 == FRAME_HEADERS && h.1 > max_headers_frame(65536)) {
+    while (rs.pos < rs.buf.len()) {
+        if (rs.data_rem != 0 || rs.skip_rem != 0) {
+            let keep = rs.data_rem != 0;
+            let remaining = if (keep) { rs.data_rem } else { rs.skip_rem };
+            let available = rs.buf.len() - rs.pos;
+            let n = if (remaining < (available as u64)) { remaining as usize } else { available };
+            if (keep) {
+                rs.body.extend_from_slice(&rs.buf.as_slice()[rs.pos..(rs.pos + n)]);
+                rs.data_rem -= n as u64;
+            } else {
+                rs.skip_rem -= n as u64;
+            }
+            rs.pos += n;
+            continue;
+        }
+        var start = rs.pos;
+        let header = parse_frame_header(rs.buf.as_slice(), &mut start);
+        if let frame = header {
+            let t = frame.0;
+            let length = frame.1;
+            let available = (rs.buf.len() - start) as u64;
+            if (fin && length > available) { return H3_FRAME_ERROR; }
+            if (t == FRAME_DATA && (rs.status == null || rs.saw_trailers)) { return H3_FRAME_UNEXPECTED; }
+            if (t == FRAME_HEADERS && rs.saw_trailers) { return H3_FRAME_UNEXPECTED; }
+            // Check the whole DATA frame before appending. The subtraction
+            // is guarded and the peer's 62-bit length is never narrowed.
+            if ((t == FRAME_HEADERS && length > max_headers_frame(65536)) ||
+                (t == FRAME_DATA && (rs.body.len() > rs.max_body_bytes ||
+                    length > ((rs.max_body_bytes - rs.body.len()) as u64)))) {
+                // A clean FIN could already be queued beyond this chunk.
+                if (length > available) { rs.skip_rem = length - available; }
                 return H3_EXCESSIVE_LOAD;
             }
-        }
-        if let frame = parse_next_frame(sl, &mut rs.pos) {
-            let t = frame.0;
-            let payload = &sl[frame.1..(frame.1 + frame.2)];
             if (t == FRAME_HEADERS) {
-                if (rs.saw_trailers) { return H3_FRAME_UNEXPECTED; }
-                match qpack::decode_field_section(payload, 256, 65536) {
+                if (length > available) { break; }
+                rs.pos = start + (length as usize);
+                match qpack::decode_field_section(&rs.buf.as_slice()[start..rs.pos], 256, 65536) {
                     ok(fields) => {
                         if (!apply_cli_headers(rs, fields.as_slice())) { return H3_MESSAGE_ERROR; }
                     },
@@ -3157,11 +3174,14 @@ fn drain_cli_resp_frames(rs: &mut H3CliRespStream, fin: bool): u64? {
                     },
                 }
             } else if (t == FRAME_DATA) {
-                if (rs.status == null || rs.saw_trailers) { return H3_FRAME_UNEXPECTED; }
-                rs.body.extend_from_slice(payload);
+                rs.pos = start;
+                rs.data_rem = length;
             } else if (is_reserved_h2_frame_type(t) || t == FRAME_SETTINGS || t == FRAME_GOAWAY
                 || t == FRAME_CANCEL_PUSH || t == FRAME_MAX_PUSH_ID) {
                 return H3_FRAME_UNEXPECTED;
+            } else {
+                rs.pos = start;
+                rs.skip_rem = length;
             }
         } else {
             break;
@@ -3169,9 +3189,8 @@ fn drain_cli_resp_frames(rs: &mut H3CliRespStream, fin: bool): u64? {
     }
     compact_buf(&mut rs.buf, &mut rs.pos);
     if (fin) {
-        // RFC 9114 section 7.1: only a clean FIN turns an incomplete frame into a
-        // connection error. Empty input while the stream is open is temporary.
-        if (rs.pos != rs.buf.len()) { return H3_FRAME_ERROR; }
+        // A fully consumed chunk can still leave an unfinished DATA or skip.
+        if (rs.data_rem != 0 || rs.skip_rem != 0 || rs.pos != rs.buf.len()) { return H3_FRAME_ERROR; }
         if (rs.status == null) { return H3_MESSAGE_ERROR; }
         rs.complete = true;
     }
@@ -3194,18 +3213,110 @@ fn read_cli_response(cli: &mut H3Client, idx: usize) fails quic_error::QuicError
     var scratch: u8[8192] = [0; 8192];
     while (true) {
         let n = try cli.ep.engine().read(cli.conn, stream, &mut scratch[..]);
-        if (n == 0) { break; }
         cli.responses[idx].buf.extend_from_slice((&scratch)[0..n]);
-    }
-    let fin = try cli.ep.engine().stream_finished(cli.conn, stream);
-    if let code = drain_cli_resp_frames(&mut cli.responses[idx], fin) {
-        let kind = if (code == H3_EXCESSIVE_LOAD) { quic_error::ErrorKind.too_large } else { quic_error::ErrorKind.protocol };
-        let cause = quic_error::QuicError.with_code(kind, code as i64); // bounded: HTTP/3 error constants
-        if (code == H3_MESSAGE_ERROR || code == H3_EXCESSIVE_LOAD) {
-            fail_cli_stream(cli, idx, cause, code);
-        } else {
+        let fin = try cli.ep.engine().stream_finished(cli.conn, stream);
+        if let code = drain_cli_resp_frames(&mut cli.responses[idx], fin) {
+            if (code == H3_EXCESSIVE_LOAD) {
+                // Check only the tail already queued in QUIC. Never wait for
+                // further payload or allocate storage for a rejected frame.
+                var missing = cli.responses[idx].skip_rem;
+                while (missing > 0) {
+                    let got = try cli.ep.engine().read(cli.conn, stream, &mut scratch[..]);
+                    let tail_fin = try cli.ep.engine().stream_finished(cli.conn, stream);
+                    if (truncated_cli_tail(missing, got, tail_fin)) {
+                        return err(quic_error::QuicError.with_code(.protocol, H3_FRAME_ERROR as i64));
+                    }
+                    if ((got as u64) >= missing || got < scratch.len()) { break; }
+                    missing -= got as u64;
+                }
+            }
+            let kind = if (code == H3_EXCESSIVE_LOAD) { quic_error::ErrorKind.too_large } else { quic_error::ErrorKind.protocol };
+            let cause = quic_error::QuicError.with_code(kind, code as i64); // bounded: HTTP/3 error constants
+            if (code == H3_MESSAGE_ERROR || code == H3_EXCESSIVE_LOAD) {
+                fail_cli_stream(cli, idx, cause, code);
+                return ok();
+            }
             return err(cause);
         }
+        if (fin) {
+            cli.responses[idx].buf = ArrayList<u8>.new();
+            break;
+        }
+        if (n < scratch.len()) { break; }
+    }
+    return ok();
+}
+
+fn truncated_cli_tail(missing: u64, got: usize, fin: bool): bool {
+    return fin && (got as u64) < missing;
+}
+
+fn drain_cli_control(cli: &mut H3Client) fails quic_error::QuicError {
+    while (true) {
+        let sl = cli.srv_ctrl_buf.as_slice();
+        var peek = cli.srv_ctrl_pos;
+        if let h = parse_frame_header(sl, &mut peek) {
+            if (h.1 > H3_MAX_CONTROL_FRAME) {
+                return err(quic_error::QuicError.with_code(.protocol, H3_EXCESSIVE_LOAD as i64));
+            }
+        }
+        if let frame = parse_next_frame(sl, &mut cli.srv_ctrl_pos) {
+            if (frame.0 == FRAME_SETTINGS) {
+                cli.saw_srv_settings = true;
+            } else if (frame.0 == FRAME_GOAWAY) {
+                var p = frame.1;
+                let end = p + frame.2;
+                if let id = qpack::decode_varint(&sl[0..end], &mut p) {
+                    if (p == end) { cli.goaway_id = id; }
+                }
+            }
+        } else { break; }
+    }
+    compact_buf(&mut cli.srv_ctrl_buf, &mut cli.srv_ctrl_pos);
+    return ok();
+}
+
+// Classify a fragmented stream type using at most one QUIC varint. Once
+// classified, only the control stream needs any pending input buffer.
+fn read_cli_uni(cli: &mut H3Client, stream: quic_error::StreamId, opened: bool) fails quic_error::QuicError {
+    if (cli.srv_ctrl_stream == null) {
+        if (opened) {
+            cli.uni_streams.push(H3UniStream { stream: stream, buf: ArrayList<u8>.new() });
+        }
+        for (i in 0..cli.uni_streams.len()) {
+            if (cli.uni_streams[i].stream != stream) { continue; }
+            while (true) {
+                let got = read_stream_bounded(cli.ep.engine(), cli.conn, stream, &mut cli.uni_streams[i].buf, 1) ?? 0;
+                var p: usize = 0;
+                if let kind = qpack::decode_varint(cli.uni_streams[i].buf.as_slice(), &mut p) {
+                    cli.uni_streams.swap_remove(i);
+                    if (kind == STREAM_TYPE_CONTROL) {
+                        cli.srv_ctrl_stream = stream.raw;
+                        cli.uni_streams.clear();
+                    }
+                    break;
+                }
+                if (got == 0) {
+                    if (try cli.ep.engine().stream_finished(cli.conn, stream)) { cli.uni_streams.swap_remove(i); }
+                    return ok();
+                }
+            }
+            break;
+        }
+    }
+    if ((cli.srv_ctrl_stream ?? -1) != stream.raw) {
+        discard_stream_bytes(cli.ep.engine(), cli.conn, stream);
+        return ok();
+    }
+    let cap = (H3_MAX_CONTROL_FRAME as usize) + H3_MAX_FRAME_HEADER;
+    while (true) {
+        let unread = cli.srv_ctrl_buf.len() - cli.srv_ctrl_pos;
+        let got = read_stream_bounded(cli.ep.engine(), cli.conn, stream, &mut cli.srv_ctrl_buf, cap - unread) ?? 0;
+        try drain_cli_control(cli);
+        if (got == 0) { break; }
+    }
+    if (try cli.ep.engine().stream_finished(cli.conn, stream)) {
+        return err(quic_error::QuicError.with_code(.protocol, H3_CLOSED_CRITICAL_STREAM as i64));
     }
     return ok();
 }
@@ -3220,89 +3331,33 @@ fn poll_cli_events(cli: &mut H3Client) fails quic_error::QuicError {
             match move ev {
                 .stream_opened { conn: _, stream } => {
                     if (stream.is_uni()) {
-                        var tmp = ArrayList<u8>.new();
-                        read_all_stream_bytes(
-                            cli.ep.engine(),
-                            cli.conn,
-                            stream,
-                            &mut tmp
-                        );
-                        if (cli.srv_ctrl_stream == null) {
-                            var p: usize = 0;
-                            if let st = qpack::decode_varint(tmp.as_slice(), &mut p) {
-                                if (st == STREAM_TYPE_CONTROL) {
-                                    cli.srv_ctrl_stream = stream.raw;
-                                    if (p < tmp.len()) {
-                                        cli.srv_ctrl_buf.extend_from_slice(
-                                            &tmp.as_slice()[p..tmp.len()]
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                        try read_cli_uni(cli, stream, true);
                     } else if let ri = find_cli_resp_idx(&cli.resp_index, stream) {
                         cli.readable.push(ri);
                     }
                 },
                 .readable { conn: _, stream } => {
                     if (stream.is_uni()) {
-                        var matched_ctrl = false;
-                        if let sc_id = cli.srv_ctrl_stream {
-                            if (sc_id == stream.raw) {
-                                matched_ctrl = true;
-                            }
-                        }
-                        if (matched_ctrl) {
-                            read_all_stream_bytes(
-                                cli.ep.engine(),
-                                cli.conn,
-                                stream,
-                                &mut cli.srv_ctrl_buf
-                            );
-                            while (true) {
-                                let sl = cli.srv_ctrl_buf.as_slice();
-                                var peek = cli.srv_ctrl_pos;
-                                if let h = parse_frame_header(sl, &mut peek) {
-                                    if (h.1 > H3_MAX_CONTROL_FRAME) {
-                                        return err(quic_error::QuicError.with_code(.protocol, H3_EXCESSIVE_LOAD as i64));
-                                    }
-                                }
-                                if let f = parse_next_frame(sl, &mut cli.srv_ctrl_pos) {
-                                    if (f.0 == FRAME_SETTINGS) {
-                                        cli.saw_srv_settings = true;
-                                    } else if (f.0 == FRAME_GOAWAY) {
-                                        var gp = f.1;
-                                        let g_end = f.1 + f.2;
-                                        if let gid = qpack::decode_varint(
-                                            &sl[0..g_end],
-                                            &mut gp
-                                        ) {
-                                            if (gp == g_end) {
-                                                cli.goaway_id = gid;
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                            compact_buf(&mut cli.srv_ctrl_buf, &mut cli.srv_ctrl_pos);
-                        } else {
-                            var tmp = ArrayList<u8>.new();
-                            read_all_stream_bytes(
-                                cli.ep.engine(),
-                                cli.conn,
-                                stream,
-                                &mut tmp
-                            );
-                        }
+                        try read_cli_uni(cli, stream, false);
                     } else if let ri = find_cli_resp_idx(&cli.resp_index, stream) {
                         cli.readable.push(ri);
                     }
                 },
                 .stream_reset { conn, stream, code } => {
                     if (conn == cli.conn) {
-                        if let ri = find_cli_resp_idx(&cli.resp_index, stream) {
+                        if (stream.is_uni()) {
+                            if ((cli.srv_ctrl_stream ?? -1) == stream.raw) {
+                                return err(quic_error::QuicError.with_code(.protocol, H3_CLOSED_CRITICAL_STREAM as i64));
+                            }
+                            // A reset during a fragmented type may have no
+                            // further readable event to retire the prefix.
+                            for (i in 0..cli.uni_streams.len()) {
+                                if (cli.uni_streams[i].stream == stream) {
+                                    cli.uni_streams.swap_remove(i);
+                                    break;
+                                }
+                            }
+                        } else if let ri = find_cli_resp_idx(&cli.resp_index, stream) {
                             fail_cli_stream(cli, ri, quic_error::QuicError.with_code(.closed, code as i64), code); // bounded: 62-bit QUIC stream error
                         }
                     }
@@ -3336,6 +3391,7 @@ fn finish_cli_connection(cli: &mut H3Client, cause: quic_error::QuicError) {
     cli.resp_index.clear();
     cli.readable.clear();
     cli.srv_ctrl_buf = ArrayList<u8>.new();
+    cli.uni_streams.clear();
 }
 
 fn drain_cli_events(cli: &mut H3Client) fails quic_error::QuicError {
@@ -3355,14 +3411,16 @@ fn drain_cli_events(cli: &mut H3Client) fails quic_error::QuicError {
 /// Track an externally opened bidirectional stream. The caller owns its send-side FIN.
 pub fn H3Client.track_stream(self: &mut Self, stream: quic_error::StreamId) {
     if (self.terminal == null && find_cli_resp_idx(&self.resp_index, stream) == null) {
-        self.responses.push(H3CliRespStream.new(stream));
+        var rs = H3CliRespStream.new(stream);
+        rs.max_body_bytes = self.max_response_bytes;
+        self.responses.push(move rs);
         self.resp_index.insert(stream, self.responses.len() - 1);
     }
 }
 
 /// Waits under `ctx` (up to `timeout`) for the HTTP/3 response on `stream` to complete and returns `Response`.
 ///
-/// @fails Returns `quic::QuicError` on cancellation, timeout, connection closure, or malformed response frames.
+/// @fails Returns `quic::QuicError` on cancellation, timeout, connection closure, malformed response frames, or a response exceeding the configured budget.
 pub fn H3Client.await_response(
     self: &mut Self,
     ctx: &Context,
@@ -3624,4 +3682,60 @@ test "h3 status and response frame sequencing" {
         let expected = if (kind < 6) { H3_MESSAGE_ERROR } else { H3_FRAME_UNEXPECTED };
         assert((drain_cli_resp_frames(&mut rs, true) ?? 0) == expected && !rs.complete);
     }
+}
+
+test "h3 default response limit rejects cumulative overflow" {
+    var rs = H3CliRespStream.new(quic_error::StreamId.from_raw(0));
+    let status: u8[3] = [0, 0, 0xd9];
+    write_frame(&mut rs.buf, FRAME_HEADERS, &status[..]);
+    assert(drain_cli_resp_frames(&mut rs, false) == null);
+    rs.body.resize_zeroed(16777215);
+    write_frame(&mut rs.buf, FRAME_DATA, "x".bytes());
+    assert(drain_cli_resp_frames(&mut rs, false) == null && rs.body.len() == 16777216);
+    write_frame(&mut rs.buf, FRAME_DATA, "x".bytes());
+    assert((drain_cli_resp_frames(&mut rs, false) ?? 0) == H3_EXCESSIVE_LOAD, "accepted body over 16 MiB");
+    assert(rs.body.len() == 16777216);
+}
+
+test "h3 empty response budget and maximum varint declarations" {
+    let status: u8[3] = [0, 0, 0xd9];
+    for (kind in 0..(4 as usize)) {
+        var rs = H3CliRespStream.new(quic_error::StreamId.from_raw(0));
+        rs.max_body_bytes = 0;
+        write_frame(&mut rs.buf, FRAME_HEADERS, &status[..]);
+        write_frame(&mut rs.buf, FRAME_DATA, "".bytes());
+        if (kind == 0) {
+            assert(drain_cli_resp_frames(&mut rs, true) == null && rs.complete);
+        } else {
+            rs.buf.push(if (kind == 3) { 0x21 } else { 0 });
+            assert(qpack::encode_varint(&mut rs.buf, 0x3fffffffffffffff));
+            if (kind == 3) {
+                rs.buf.push(42);
+                assert(drain_cli_resp_frames(&mut rs, false) == null && rs.buf.len() == 0);
+                assert(rs.skip_rem == 0x3ffffffffffffffe);
+                assert((drain_cli_resp_frames(&mut rs, true) ?? 0) == H3_FRAME_ERROR);
+            } else {
+                let want = if (kind == 1) { H3_EXCESSIVE_LOAD } else { H3_FRAME_ERROR };
+                assert((drain_cli_resp_frames(&mut rs, kind == 2) ?? 0) == want);
+            }
+        }
+        assert(rs.body.len() == 0);
+    }
+}
+
+test "h3 over-limit declaration at a read boundary" {
+    let status: u8[3] = [0, 0, 0xd9];
+    var rs = H3CliRespStream.new(quic_error::StreamId.from_raw(0));
+    rs.max_body_bytes = 2;
+    write_frame(&mut rs.buf, FRAME_HEADERS, &status[..]);
+    rs.buf.push(0x21);
+    assert(qpack::encode_varint(&mut rs.buf, 8182));
+    rs.buf.resize_zeroed(8190);
+    rs.buf.push(0);
+    rs.buf.push(4);
+    assert((drain_cli_resp_frames(&mut rs, false) ?? 0) == H3_EXCESSIVE_LOAD);
+    assert(rs.skip_rem == 4 && rs.body.len() == 0);
+    assert(truncated_cli_tail(rs.skip_rem, 2, true));
+    assert(!truncated_cli_tail(rs.skip_rem, 4, true));
+    assert(!truncated_cli_tail(rs.skip_rem, 0, false));
 }

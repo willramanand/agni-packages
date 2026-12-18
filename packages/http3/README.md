@@ -95,6 +95,7 @@ fn fetch_h3(ctx: &Context, remote: net::SocketAddr, trust: quic::Trust) fails qu
 | Symbol | Purpose |
 |---|---|
 | `H3Client` | Multiplexed HTTP/3 client: `connect(ctx, remote, server_name, trust)`, `send(ctx, &req, timeout)`, `start_request(&req)`, `track_stream(sid)`, `await_response(ctx, sid, timeout)`, `await_goaway(ctx, timeout)`, `conn_id()`, `endpoint()`, `close()` |
+| `H3Client.set_max_response_bytes(limit)` | Sets the cumulative DATA limit for each subsequently started or tracked response. The default is 16 MiB. |
 | `server_config(identity)` / `client_config(trust)` | Builds `quic::ServerConfig` / `quic::ClientConfig` preconfigured with ALPN `"h3"` |
 | `alt_svc_value(port, max_age)` | Re-exported helper formatting an `Alt-Svc: h3=":<port>"; ma=<secs>` header value |
 | `H3_ALPN` | `"h3"` ALPN string constant |
@@ -113,6 +114,14 @@ fn fetch_h3(ctx: &Context, remote: net::SocketAddr, trust: quic::Trust) fails qu
 | Caller cancellation or deadline | The client returns `.io` with `H3_CLIENT_CANCELLED` or `H3_CLIENT_DEADLINE_EXCEEDED`. |
 
 For callers upgrading from a version that returned `.io` with code zero for both context outcomes, match the named constants to distinguish the two. These local codes are outside the range of OS error codes and never appear on the wire. A cancelled or timed-out response wait abandons the stream and releases its buffered response. Start a new request if a retry is appropriate.
+
+### Response limits
+
+Each stream captures its byte limit when the client starts or first tracks it. If your application needs larger responses, call `client.set_max_response_bytes(32 * 1024 * 1024)` before starting those requests for a 32 MiB limit. A limit of zero permits only empty bodies. The default matches `std::http::client::ClientConfig` without requiring the HTTP/1.1 and HTTP/2 transports. Callers using `track_stream` for an externally opened stream must finish its send side themselves.
+
+The client checks each DATA declaration against the remaining budget before appending any payload from that frame. A response exceeding the limit returns `.too_large` with `H3_EXCESSIVE_LOAD` and releases its buffers. Other requests on the same connection can continue. A clean FIN already queued inside an incomplete frame takes precedence and produces `H3_FRAME_ERROR`. An open stream declaring too much data fails immediately.
+
+The limit counts payload bytes per response. Allow extra memory for QUIC queues, array capacity, headers and other active streams. Completed bodies stay in the client until their callers collect them. The client reads responses in chunks of up to 8 KiB, skips unknown payloads incrementally and keeps the existing static QPACK limits of 256 fields and 64 KiB per decoded field section. A control frame larger than 16 KiB closes the connection with `.protocol` and `H3_EXCESSIVE_LOAD`.
 
 ## License
 
