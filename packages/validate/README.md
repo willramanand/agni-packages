@@ -113,6 +113,19 @@ space or em space on its own now fails `NonBlank`. A zero-width space
 the second value starts with a space and the third is empty. A wholly empty
 declaration has no choices and rejects every string.
 
+### Scope and issue counts
+
+`validate_fields` checks the annotated fields of the supplied record once.
+It does not descend into nested records or collections. Each built-in rule
+can add at most one issue per field, with a fixed message. A longer input
+can take longer to check without adding more issues for that rule.
+
+`validate` then invokes the record's hook once, even when a field failed.
+A hook that validates children must bound its own traversal and the number
+and size of messages it adds. Prefer a short summary for a collection.
+The public `items` list accepts arbitrary entries and has no automatic
+truncation. Avoid copying input values into diagnostic messages.
+
 ### Core Types & Functions
 
 | Symbol | Purpose |
