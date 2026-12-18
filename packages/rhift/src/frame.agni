@@ -7,8 +7,10 @@ import core::CommandPool;
 import core::DeviceCore;
 import core::FrameImage;
 import core::Queue;
+import core::Swapchain;
 import core::Texture;
 import core::TextureView;
+import core::validation::validate_dirty_rects;
 import data::slice_bytes;
 import error::GpuError;
 import error::InvalidKind;
@@ -16,6 +18,8 @@ import error::MemoryKind;
 import hal::backend::Backend;
 import std::flags::Flags;
 import std::memory;
+import std::slice;
+import std::time::Instant;
 import transfer::TextureFootprint;
 import transfer::TextureUpload;
 import transfer::texture_footprint;
@@ -552,6 +556,28 @@ pub fn FrameContext.submit(self: FrameContext<B>, queue: &mut Queue<B>): Submiss
     return finish_frame<B>(core, slot, pacing, queue.submit(core, move list));
 }
 
+/// Present a full frame using the same flush and receipt handling as dirty presentation.
+pub fn FrameContext.submit_present(
+    self: FrameContext<B>, queue: &mut Queue<B>, image: FrameImage<B>,
+): Submission fails GpuError {
+    return (move self).submit_present_dirty(queue, move image, slice::empty<DirtyRect>());
+}
+
+fn cancel_recording<B: Backend>(
+    core: &DeviceCore<B>, pacing: &mut FramePacing, list: CommandList<B>,
+    queue: &mut Queue<B>, image: FrameImage<B>,
+) fails GpuError {
+    (move list).abandon();
+    match queue.skip(core, move image) {
+        ok() => { return ok(); },
+        err(e) => {
+            pacing.close_only = true;
+            core.hold_until_close();
+            return err(e);
+        },
+    }
+}
+
 /// Flush, submit and present a frame. Release the acquired image if flushing fails.
 pub fn FrameContext.submit_present_dirty(
     self: FrameContext<B>,
@@ -563,15 +589,8 @@ pub fn FrameContext.submit_present_dirty(
     match slot.upload.flush<B>(core) {
         ok() => {},
         err(e) => {
-            (move list).abandon();
-            match queue.skip(core, move image) {
-                ok() => {},
-                // Preserve the flush error. Failed cleanup makes the slot unusable until close.
-                err(_) => {
-                    pacing.close_only = true;
-                    core.hold_until_close();
-                },
-            }
+            // Preserve the flush error even if cleanup requires device teardown.
+            discard cancel_recording<B>(core, pacing, move list, queue, move image);
             return err(e);
         },
     }
@@ -740,6 +759,118 @@ pub fn FrameRing.begin(
         if let s = &mut self.slot3 { return begin_slot<B>(core, s, &mut self.pacing, timeout_ns); }
     }
     return err(GpuError.invalid { what: InvalidKind.invalid_state });
+}
+
+// One acquired image and one frame slot. Only the selected graphics queue is
+// borrowed, so handling cancellation never needs a raw handle or a second acquire.
+linear ref struct Drawable<B: Backend> {
+    ctx: FrameContext<B>;
+    image: FrameImage<B>;
+    queue: &mut Queue<B>;
+}
+
+pub linear ref struct WindowFrame<B: Backend> {
+    // Always present until a consuming operation or rollback takes the owner.
+    pending: Drawable<B>?;
+}
+
+pub linear ref enum WindowStart<B: Backend> {
+    drawable { pub frame: WindowFrame<B>, pub suboptimal: bool },
+    out_of_date,
+    occluded,
+}
+
+fn Drawable.cancel(self: Drawable<B>) fails GpuError {
+    let Drawable { ctx, image, queue } = move self;
+    let FrameContext { core, list, pacing, .. } = move ctx;
+    return cancel_recording<B>(core, pacing, move list, queue, move image);
+}
+
+// On an early error, preserve the original error. A failed skip has already
+// made the ring close-only. Normal presentation and cancellation disarm this.
+drop fn WindowFrame(self: &mut WindowFrame<B>) {
+    let pending = memory::replace(&mut self.pending, null);
+    if let draw = move pending { discard (move draw).cancel(); }
+}
+
+/// Borrow the list, upload storage and acquired image together. The caller
+/// chooses the entry state, barriers, attachment and presentation transition.
+pub fn WindowFrame.recording(
+    self: &mut WindowFrame<B>,
+): (&mut CommandList<B>, &mut UploadRing, &FrameImage<B>) fails GpuError {
+    if let draw = &mut self.pending {
+        return ok((&mut draw.ctx.list, &mut draw.ctx.slot.upload, &draw.image));
+    }
+    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+}
+
+/// Discard commands and skip the image exactly once without advancing the ring.
+pub fn WindowFrame.cancel(self: WindowFrame<B>) fails GpuError {
+    let WindowFrame { pending } = move self;
+    if let draw = move pending { return (move draw).cancel(); }
+    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+}
+
+pub fn WindowFrame.present(self: WindowFrame<B>): Submission fails GpuError {
+    return (move self).present_dirty(slice::empty<DirtyRect>());
+}
+
+/// Flush, submit and present once. The returned submission is the actual slot
+/// receipt. After an error check requires_device_close before reusing the ring.
+pub fn WindowFrame.present_dirty(
+    self: WindowFrame<B>, rects: Slice<DirtyRect>,
+): Submission fails GpuError {
+    let WindowFrame { pending } = move self;
+    if let draw = move pending {
+        match validate_dirty_rects(rects, draw.image.extent()) {
+            ok() => {},
+            err(e) => {
+                discard (move draw).cancel();
+                return err(e);
+            },
+        }
+        let Drawable { ctx, queue, image } = move draw;
+        return (move ctx).submit_present_dirty(queue, move image, rects);
+    }
+    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+}
+
+fn start_drawable<B: Backend>(
+    ctx: FrameContext<B>, image: FrameImage<B>, queue: &mut Queue<B>, suboptimal: bool,
+): WindowStart<B> from ctx, image, queue {
+    let draw = Drawable<B> { ctx: move ctx, image: move image, queue: move queue };
+    return WindowStart<B>.drawable { frame: WindowFrame<B> { pending: move draw }, suboptimal: suboptimal };
+}
+
+/// Pace one frame slot, then spend only the remaining timeout acquiring an image.
+/// A zero timeout polls both operations. No implicit resize, retry or queue switch.
+/// An out-of-date or occluded swapchain releases the slot without submitting it.
+pub fn FrameRing.begin_window(
+    self: &mut FrameRing<B>, core: &DeviceCore<B>, queue: &mut Queue<B>,
+    swap: &mut Swapchain<B>, timeout_ns: u64,
+): WindowStart<B> fails GpuError from self, core, queue, swap {
+    // Polling and an infinite wait need no clock reads. Finite waits share
+    // a single budget. Saturate at zero so the second operation can still poll.
+    var started: Instant? = null;
+    if (timeout_ns != 0 && timeout_ns != 0xFFFFFFFFFFFFFFFF) { started = Instant.now(); }
+    let ctx = try self.begin(core, timeout_ns);
+    var remaining = timeout_ns;
+    if let start = started {
+        let elapsed = start.elapsed().as_nanos() ?? timeout_ns;
+        if (elapsed >= timeout_ns) { remaining = 0; } else { remaining = timeout_ns - elapsed; }
+    }
+    match try swap.acquire(core, queue, remaining) {
+        .ready { image } => { return ok(start_drawable<B>(move ctx, move image, queue, false)); },
+        .suboptimal { image } => { return ok(start_drawable<B>(move ctx, move image, queue, true)); },
+        .out_of_date => {
+            (move ctx).abandon();
+            return ok(WindowStart<B>.out_of_date);
+        },
+        .occluded => {
+            (move ctx).abandon();
+            return ok(WindowStart<B>.occluded);
+        },
+    }
 }
 
 // A caller cleaning up after a post-submit error may only have the preceding
