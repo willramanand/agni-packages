@@ -102,6 +102,10 @@ An XOAUTH2 command reserves the complete input before copying a token. The
 client clears the raw input after encoding and the encoded command after use.
 The caller owns the original token. TLS and server storage are separate.
 
+Authentication failures now retain the reply code and enhanced status while
+omitting the server's free-form text from error details and descriptions.
+Use the structured codes to classify these failures.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
