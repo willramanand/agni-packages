@@ -1,0 +1,151 @@
+// Direct and graph passes must submit equivalent compute work and preserve
+// deferred validation. The legacy graph spellings remain source-compatible.
+module graph_compute_test;
+
+import rhift::Submission;
+import rhift::BindGroupDesc;
+import rhift::BindGroupEntry;
+import rhift::BindGroupLayoutDesc;
+import rhift::BindGroupLayoutEntry;
+import rhift::BufUse;
+import rhift::ComputePipelineDesc;
+import rhift::DeviceDesc;
+import rhift::FrameGraph;
+import rhift::GpuError;
+import rhift::GraphComputePass;
+import rhift::GraphError;
+import rhift::GraphExecution;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import rhift::Null;
+import rhift::PipelineBindGroups;
+import rhift::QueueKind;
+import rhift::Resolved;
+import rhift::TexUse;
+import rhift::null_resource_stats;
+import std::memory;
+import std::memory::AllocRef;
+import std::memory::Arena;
+import std::slice;
+
+enum Route: u8 {
+    direct = 0,
+    graph = 1,
+    legacy = 2,
+}
+
+
+fn check(route: Route) fails GraphError {
+    let inst = try Instance<Null>.create(InstanceDesc { .. });
+    let ads = inst.adapters();
+    var dev = try inst.open(&ads[0], DeviceDesc { .. });
+    var other = try inst.open(&ads[0], DeviceDesc { .. });
+    if let cap = dev.features.compute {
+        let ld = BindGroupLayoutDesc { entries: slice::empty<BindGroupLayoutEntry>() };
+        let layout = try dev.core.create_bind_group_layout(&ld);
+        let gd = BindGroupDesc { layout: layout.key(), entries: slice::empty<BindGroupEntry>() };
+        let group = try dev.core.create_bind_group(&gd);
+        let foreign_layout = try other.core.create_bind_group_layout(&ld);
+        let fg = BindGroupDesc { layout: foreign_layout.key(), entries: slice::empty<BindGroupEntry>() };
+        let foreign = try other.core.create_bind_group(&fg);
+        let pd = ComputePipelineDesc {
+            cs_dxil: slice::empty<u8>(), cs_spirv: slice::empty<u8>(), push_constant_bytes: 8,
+            bind_groups: PipelineBindGroups.one(layout.key()), ..
+        };
+        let pipeline = try dev.core.create_compute_pipeline(cap, &pd);
+        var pool = try dev.core.create_command_pool(QueueKind.graphics);
+        let pair: u32[2] = [256, 7];
+        let offsets: u32[1] = [0];
+        let before = null_resource_stats(&dev.core);
+        for (var i: u32 = 0; i < 4; i += 1) {
+            let set: u32 = if (i == 1) { 4 } else { 0 };
+            let count: usize = if (i == 2) { 1 } else { 0 };
+            var cl = try pool.begin(&dev.core);
+            var pending: GraphExecution? = null;
+            match route {
+                .direct => {
+                    var pass = cl.compute(cap);
+                    pass.set_pipeline(&pipeline);
+                    if (i == 3) { pass.set_bind_group(0, &foreign); }
+                    pass.set_bind_group(set, &group);
+                    pass.set_bind_group_with_offsets(0, &group, (&offsets)[0..count]);
+                    pass.push(&pair);
+                    pass.dispatch(4, 1, 1);
+                },
+                _ => {
+                    var arena = Arena.new(AllocRef.heap());
+                    var graph = FrameGraph<Null>.begin(&arena);
+                    let run = fn(p: &mut GraphComputePass<Null>, r: &Resolved) {
+                        discard r;
+                        match route {
+                            .legacy => {
+                                p.set_compute_pipeline(&pipeline);
+                                if (i == 3) { p.set_compute_bind_group(0, &foreign); }
+                                p.set_compute_bind_group(set, &group);
+                                p.set_compute_bind_group_dynamic(0, &group, (&offsets)[0..count]);
+                                p.set_compute_push_constants(0, memory::bytes_of(&pair));
+                            },
+                            _ => {
+                                p.set_pipeline(&pipeline);
+                                if (i == 3) { p.set_bind_group(0, &foreign); }
+                                p.set_bind_group(set, &group);
+                                p.set_bind_group_with_offsets(0, &group, (&offsets)[0..count]);
+                                p.push(&pair);
+                            },
+                        }
+                        p.dispatch(4, 1, 1);
+                    };
+                    try graph.add_compute_pass("fill", true, slice::empty<TexUse>(), slice::empty<BufUse>(), &run);
+                    pending = try graph.execute(&dev.core, &mut cl);
+                },
+            }
+            match dev.graphics.submit(&dev.core, move cl) {
+                ok(done) => {
+                    assert(i == 0);
+                    if let exec = move pending {
+                        let stats = try (move exec).retire<Null>(&dev.core, done);
+                        assert(stats.executed_passes == 1 && stats.culled_passes == 0);
+                    }
+                    assert(try dev.core.wait(done, 10000000000));
+                },
+                err(e) => {
+                    if let exec = move pending { discard (move exec).abandon(); }
+                    match e {
+                        .invalid { what } => {
+                            assert(match what {
+                                .out_of_bounds => i == 1,
+                                .invalid_state => i == 2,
+                                .device_mismatch => i == 3,
+                                _ => false,
+                            });
+                        },
+                        _ => { assert(false); },
+                    }
+                },
+            }
+        }
+        let after = null_resource_stats(&dev.core);
+        assert(after.submit_count == before.submit_count + 1);
+        assert(after.dispatch_count == before.dispatch_count + 1);
+        assert(after.barrier_count == before.barrier_count);
+        let receipt = Submission { queue: dev.graphics.id(), serial: dev.graphics.last_submitted() };
+        try dev.core.retire_compute_pipeline(move pipeline, receipt);
+        try dev.core.retire_bind_group(move group, receipt);
+        try dev.core.retire_bind_group_layout(move layout, receipt);
+        let empty = Submission { queue: other.graphics.id(), serial: other.graphics.last_submitted() };
+        try other.core.retire_bind_group(move foreign, empty);
+        try other.core.retire_bind_group_layout(move foreign_layout, empty);
+    } else {
+        assert(false);
+    }
+    (move other).close();
+    (move dev).close();
+    return ok();
+}
+
+fn main(): i32 {
+    match check(.direct) { ok() => {}, err(_) => { return 1; }, }
+    match check(.graph) { ok() => {}, err(_) => { return 2; }, }
+    match check(.legacy) { ok() => {}, err(_) => { return 3; }, }
+    return 0;
+}
