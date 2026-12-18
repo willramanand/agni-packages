@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import shutil
 import statistics
 import subprocess
 from collections import defaultdict
@@ -121,7 +122,7 @@ def run(args):
             raise ValueError("Give each variant a distinct simple name")
         variants[name] = Path(folder).resolve()
     if args.mode == "build":
-        return int(any([build(args.compiler.resolve(), pkgs, args.work / name, args.suite)
+        return int(any([build(args.agni.resolve(), pkgs, args.work / name, args.suite)
                         for name, pkgs in variants.items()]))
     cases = args.cases or (["flag"] if args.suite == "cord" else list(CASES)[:-1])
     smoke = args.mode == "check"
@@ -129,7 +130,7 @@ def run(args):
     if not smoke and (args.samples < 5 or args.warmups < 1):
         raise ValueError("Timed runs need a warmup and at least five observations")
     # Verify every label before opening the log or starting any child process.
-    exes = {name: verified_exe(args.work / name, pkgs, args.suite, args.compiler)
+    exes = {name: verified_exe(args.work / name, pkgs, args.suite, args.agni)
             for name, pkgs in variants.items()}
     rng = random.Random(20261216)
     results = defaultdict(list)
@@ -159,13 +160,18 @@ if __name__ == "__main__":
     ap.add_argument("mode", choices=["build", "check", "time"])
     ap.add_argument("--variant", action="append", required=True, help="label=path/to/packages")
     ap.add_argument("--work", required=True, type=Path)
-    ap.add_argument("--compiler", type=Path)
+    ap.add_argument("--agni", help="Agni executable, required for build")
     ap.add_argument("--suite", choices=["sql", "cord"], default="sql")
     ap.add_argument("--cases", nargs="+", choices=CASES)
     ap.add_argument("--warmups", type=int, default=2)
     ap.add_argument("--samples", type=int, default=10)
     options = ap.parse_args()
     options.work = options.work.resolve()
-    if options.mode == "build" and not options.compiler:
-        ap.error("--compiler is required for build")
+    if options.mode == "build" and options.agni is None:
+        ap.error("--agni is required for build")
+    if options.agni is not None:
+        selected = shutil.which(options.agni)
+        if not selected:
+            ap.error(f"Agni executable not found: {options.agni!r}")
+        options.agni = Path(selected).resolve()
     raise SystemExit(run(options))

@@ -5,14 +5,14 @@ Run from the package repository. Use a fixed release compiler with its staged ve
 The following PowerShell example compares the reviewed RC with the current checkout. Supply the local SQL_BENCH_URL in the shell environment before running the SQL cases. The sibling compiler's scripts/sql_servers.py can provision a disposable server for this purpose.
 
 ~~~powershell
-$cc = (Resolve-Path ../cairn/build-release/agnic.exe).Path
+$agni = (Get-Command agni -CommandType Application -ErrorAction Stop).Source
 $root = Join-Path $env:TEMP ("agni-runtime-" + [guid]::NewGuid())
 New-Item -ItemType Directory "$root/rc"
 git archive --format=tar -o "$root/rc.tar" fa639cab -- packages/cord packages/sql-wire packages/sql-sqlite
 tar -xf "$root/rc.tar" -C "$root/rc"
 $variants = @('--variant', "rc=$root/rc/packages", '--variant', "final=$PWD/packages")
 foreach ($suite in 'cord','sql') {
-    python benchmarks/sql_runtime/run.py build --compiler $cc --suite $suite --work "$root/$suite" @variants
+    python benchmarks/sql_runtime/run.py build --agni $agni --suite $suite --work "$root/$suite" @variants
     python benchmarks/sql_runtime/run.py check --suite $suite --work "$root/$suite" @variants
 }
 # Only after checks pass and the machine is quiet

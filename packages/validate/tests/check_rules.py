@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 
 # Rule, valid type and value, invalid type and value. Each is also checked on an absent optional.
@@ -54,9 +56,15 @@ def cases():
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", default="agnic")
+    parser.add_argument("--agni", help="Agni executable (default: AGNI_BIN, AGNI, then agni on PATH)")
     parser.add_argument("--package", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
+    requested = args.agni if args.agni is not None else os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni"
+    selected = shutil.which(requested)
+    if not selected:
+        print(f"Agni executable not found: {requested!r}", file=sys.stderr)
+        return 2
+    agni = str(Path(selected).absolute())
     root = args.package.resolve()
     failures = 0
     with tempfile.TemporaryDirectory(prefix="validate-check-") as temp:
@@ -82,7 +90,7 @@ root = "{root.as_posix()}"
 source_root = "src"
 entry = "src/lib.agni"
 ''', encoding="utf-8")
-        print("Checking", root, "with", args.compiler)
+        print("Checking", root, "with", agni)
         binary = folder / ("probe.exe" if os.name == "nt" else "probe")
         for case, (name, label, text, valid) in enumerate(cases()):
             entry.write_text(text, encoding="utf-8")
@@ -91,7 +99,7 @@ entry = "src/lib.agni"
             for phase in ("cold check", "warm check", "build"):
                 build = phase == "build"
                 cache = folder / ("build-cache" if build else f"check-{case}")
-                cmd = [args.compiler, "build" if build else "check", str(entry),
+                cmd = [agni, "build" if build else "check", str(entry),
                        "--source-plan", str(plan), "--cache-root", str(cache),
                        "--no-daemon", "--color=never"]
                 if build:

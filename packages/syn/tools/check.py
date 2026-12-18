@@ -8,7 +8,7 @@
 3. `agni test` (host target) unless `--no-test`.
 
 Usage: python tools/check.py [--agni PATH] [--no-test]
-  agni: --agni, else $AGNI, else `agni` on PATH. agnic is taken from the same directory.
+  Use one agni executable for project checks and standalone fixtures.
 """
 import argparse
 import os
@@ -65,25 +65,25 @@ def plan(syn_root: Path, fixture_dir: Path) -> str:
     ])
 
 
-def check_source(agnic: str, syn_root: Path, text: str) -> tuple[int, str]:
+def check_source(agni: str, syn_root: Path, text: str) -> tuple[int, str]:
     with tempfile.TemporaryDirectory(prefix="syn-reject-") as td:
         tdp = Path(td)
         (tdp / "main.agni").write_text(text, encoding="utf-8")
         (tdp / "plan.toml").write_text(plan(syn_root, tdp), encoding="utf-8")
         proc = subprocess.run(
-            [agnic, "check", "--color=never", "--source-plan", str(tdp / "plan.toml"), str(tdp / "main.agni")],
+            [agni, "check", "--color=never", "--source-plan", str(tdp / "plan.toml"), str(tdp / "main.agni")],
             capture_output=True, text=True)
         return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
 
 
-def run_reject(agnic: str, syn_root: Path, fx: Path) -> tuple[bool, str]:
+def run_reject(agni: str, syn_root: Path, fx: Path) -> tuple[bool, str]:
     text = fx.read_text(encoding="utf-8")
     first = text.splitlines()[0].strip() if text else ""
     m = EXPECT_RE.match(first)
     if not m:
         return False, f"{fx.name}: missing '// expect-error: E####' on line 1"
     want = m.group(1)
-    code, out = check_source(agnic, syn_root, text)
+    code, out = check_source(agni, syn_root, text)
     got = set(DIAG_ERR_RE.findall(out))
     if code == 0:
         return False, f"{fx.name}: compiled, expected {want}"
@@ -94,15 +94,15 @@ def run_reject(agnic: str, syn_root: Path, fx: Path) -> tuple[bool, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--agni", default=os.environ.get("AGNI") or shutil.which("agni"))
+    ap.add_argument("--agni", help="Agni executable (default: AGNI_BIN, AGNI, then agni on PATH)")
     ap.add_argument("--no-test", action="store_true")
     args = ap.parse_args()
-    if not args.agni:
-        print("agni not found: pass --agni or set AGNI", file=sys.stderr)
+    requested = args.agni if args.agni is not None else os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni"
+    selected = shutil.which(requested)
+    if not selected:
+        print(f"Agni executable not found: {requested!r}", file=sys.stderr)
         return 2
-    agni = str(Path(args.agni).resolve())
-    exe = ".exe" if agni.lower().endswith(".exe") else ""
-    agnic = str(Path(agni).with_name("agnic" + exe))
+    agni = str(Path(selected).absolute())
     syn_root = Path(__file__).resolve().parent.parent
     failed = 0
 
@@ -118,14 +118,14 @@ def main() -> int:
 
     fixtures = sorted((syn_root / "tests" / "reject").glob("*.agni"))
     if fixtures:
-        code, out = check_source(agnic, syn_root, CONTROL)
+        code, out = check_source(agni, syn_root, CONTROL)
         if code != 0:
             print(f"[reject] FAIL control program does not compile:\n{out}")
             failed += 1
         else:
             print("[reject] ok   control compiles")
     with ThreadPoolExecutor(max_workers=max(1, min(len(fixtures), os.cpu_count() or 4))) as pool:
-        results = list(pool.map(lambda fx: run_reject(agnic, syn_root, fx), fixtures))
+        results = list(pool.map(lambda fx: run_reject(agni, syn_root, fx), fixtures))
     for ok, msg in results:
         failed += 0 if ok else 1
         print(f"[reject] {'ok  ' if ok else 'FAIL'} {msg}")

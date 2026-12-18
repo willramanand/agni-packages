@@ -98,7 +98,7 @@ types even for absent optionals. Use `Range` for integers and `FloatRange`
 for floats. Reversed bounds and incompatible annotations fail specialization
 with `E0835`. An unused declaration alone need not instantiate validation.
 To run the positive and negative check and build probes from this directory, run
-`python tests/check_rules.py --compiler agnic`.
+`python tests/check_rules.py --agni agni`.
 
 Binders can validate initialized values individually. For example,
 `Email.check(value, field, &mut errors)` accepts a string view. A `Range`

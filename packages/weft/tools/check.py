@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Weft CI gate.
 
-1. `crux/agni check --target T` (with and without `--test`) for all six target profiles.
+1. `agni check --target T` (with and without `--test`) for all six target profiles.
 2. Compile-fail fixtures `tests/reject/*.agni`: each must fail with the code named on line 1
    (`// expect-error: E####`), paired with a compiling control program.
 3. `@build::embed_dir` + `StaticAssets.from_embedded` fixture in `tests/fixtures/embed_dir/`.
-4. `crux/agni test` (host target) with optional symlink probe dir, unless `--no-test`.
+4. `agni test` (host target) with optional symlink probe dir, unless `--no-test`.
 
 Usage: python tools/check.py [--agni PATH] [--no-test]
 """
@@ -78,28 +78,28 @@ def plan(weft_root: Path, fixture_dir: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def check_source(compiler: str, weft_root: Path, text: str) -> tuple[int, str]:
+def check_source(agni: str, weft_root: Path, text: str) -> tuple[int, str]:
     exe_ext = ".exe" if os.name == "nt" else ""
     with tempfile.TemporaryDirectory(prefix="weft-reject-") as td:
         tdp = Path(td)
         (tdp / "main.agni").write_text(text, encoding="utf-8")
         (tdp / "plan.toml").write_text(plan(weft_root, tdp), encoding="utf-8")
         proc = subprocess.run(
-            [compiler, "build", "--color=never", "--source-plan", str(tdp / "plan.toml"),
+            [agni, "build", "--color=never", "--source-plan", str(tdp / "plan.toml"),
              str(tdp / "main.agni"), "-o", str(tdp / f"out{exe_ext}")],
             capture_output=True, text=True,
         )
         return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
 
 
-def run_reject(compiler: str, weft_root: Path, fx: Path) -> tuple[bool, str]:
+def run_reject(agni: str, weft_root: Path, fx: Path) -> tuple[bool, str]:
     text = fx.read_text(encoding="utf-8")
     first = text.splitlines()[0].strip() if text else ""
     m = EXPECT_RE.match(first)
     if not m:
         return False, f"{fx.name}: missing '// expect-error: E####' on line 1"
     want = m.group(1)
-    code, out = check_source(compiler, weft_root, text)
+    code, out = check_source(agni, weft_root, text)
     got = set(DIAG_ERR_RE.findall(out))
     if code == 0:
         return False, f"{fx.name}: compiled, expected {want}"
@@ -108,7 +108,7 @@ def run_reject(compiler: str, weft_root: Path, fx: Path) -> tuple[bool, str]:
     return True, f"{fx.name} -> {want}"
 
 
-def run_embed_fixture(compiler: str, weft_root: Path) -> tuple[bool, str]:
+def run_embed_fixture(agni: str, weft_root: Path) -> tuple[bool, str]:
     fx_src = weft_root / "tests" / "fixtures" / "embed_dir"
     exe_ext = ".exe" if os.name == "nt" else ""
     with tempfile.TemporaryDirectory(prefix="weft-embed-") as td:
@@ -121,7 +121,7 @@ def run_embed_fixture(compiler: str, weft_root: Path) -> tuple[bool, str]:
         (pkg / "plan.toml").write_text(plan(weft_root, pkg), encoding="utf-8")
         exe = pkg / f"embed_app{exe_ext}"
         b = subprocess.run(
-            [compiler, "build", "--color=never", "--source-plan", str(pkg / "plan.toml"),
+            [agni, "build", "--color=never", "--source-plan", str(pkg / "plan.toml"),
              str(pkg / "main.agni"), "-o", str(exe)],
             capture_output=True, text=True,
         )
@@ -151,20 +151,15 @@ def setup_symlink_dir(base: Path) -> str | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--agni",
-        default=os.environ.get("AGNI") or os.environ.get("CRUX") or shutil.which("agni") or shutil.which("crux"),
-    )
+    ap.add_argument("--agni", help="Agni executable (default: AGNI_BIN, AGNI, then agni on PATH)")
     ap.add_argument("--no-test", action="store_true")
     args = ap.parse_args()
-    if not args.agni:
-        print("agni/crux not found: pass --agni or set AGNI/CRUX", file=sys.stderr)
+    requested = args.agni if args.agni is not None else os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni"
+    selected = shutil.which(requested)
+    if not selected:
+        print(f"Agni executable not found: {requested!r}", file=sys.stderr)
         return 2
-    cli_path = Path(args.agni).resolve()
-    agni = str(cli_path)
-    exe = ".exe" if agni.lower().endswith(".exe") else ""
-    compiler_name = ("cruxc" if cli_path.stem.lower() == "crux" else "agnic") + exe
-    compiler = str(cli_path.with_name(compiler_name))
+    agni = str(Path(selected).absolute())
     weft_root = Path(__file__).resolve().parent.parent
     failed = 0
 
@@ -180,33 +175,33 @@ def main() -> int:
 
     fixtures = sorted((weft_root / "tests" / "reject").glob("*.agni"))
     if fixtures:
-        code, out = check_source(compiler, weft_root, CONTROL)
+        code, out = check_source(agni, weft_root, CONTROL)
         if code != 0:
             print(f"[reject] FAIL control program does not compile:\n{out}")
             failed += 1
         else:
             print("[reject] ok   control compiles")
     with ThreadPoolExecutor(max_workers=max(1, min(len(fixtures), os.cpu_count() or 4))) as pool:
-        results = list(pool.map(lambda fx: run_reject(compiler, weft_root, fx), fixtures))
+        results = list(pool.map(lambda fx: run_reject(agni, weft_root, fx), fixtures))
     for ok, msg in results:
         failed += 0 if ok else 1
         print(f"[reject] {'ok  ' if ok else 'FAIL'} {msg}")
 
     if not args.no_test:
-        ok, msg = run_embed_fixture(compiler, weft_root)
+        ok, msg = run_embed_fixture(agni, weft_root)
         failed += 0 if ok else 1
         print(f"[embed]  {'ok  ' if ok else 'FAIL'} {msg}")
 
         with tempfile.TemporaryDirectory(prefix="weft-sym-") as sym_tmp:
             env = dict(os.environ)
-            env.setdefault("CRUX_TEST_SCALE_PCT", "200")
+            env.setdefault("AGNI_TEST_SCALE_PCT", "200")
             sym_dir = setup_symlink_dir(Path(sym_tmp))
             if sym_dir:
-                env["CRUX_THOTH_SYMLINK_DIR"] = sym_dir
+                env["AGNI_WEFT_SYMLINK_DIR"] = sym_dir
             p = subprocess.run([agni, "test", "--color=never"], cwd=weft_root, env=env)
             ok = p.returncode == 0
             failed += 0 if ok else 1
-            print(f"[test]   {'ok  ' if ok else 'FAIL'} {cli_path.stem} test")
+            print(f"[test]   {'ok  ' if ok else 'FAIL'} agni test")
 
     sample_dir = weft_root / "samples" / "todo_api"
     if sample_dir.is_dir():
@@ -220,7 +215,7 @@ def main() -> int:
                 print(p.stdout + p.stderr)
         if not args.no_test:
             env = dict(os.environ)
-            env.setdefault("CRUX_TEST_SCALE_PCT", "200")
+            env.setdefault("AGNI_TEST_SCALE_PCT", "200")
             p = subprocess.run([agni, "test", "--color=never"], cwd=sample_dir, env=env,
                                capture_output=True, text=True)
             ok = p.returncode == 0

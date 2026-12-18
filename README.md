@@ -4,7 +4,11 @@
 
 # Agni Packages
 
-First-party libraries and frameworks for the **Agni** programming language (`agni` / `agnic`), licensed under MIT and published via the sparse Agni package registry at [`https://pkg.agnilang.org`](https://pkg.agnilang.org).
+First-party libraries and frameworks for the **Agni** programming language, licensed under MIT and published via the sparse Agni package registry at [`https://pkg.agnilang.org`](https://pkg.agnilang.org).
+
+Use `agni` for both packages and standalone source files. Run `agni check` in a package
+or `agni check path/to/main.agni` for a file. The Syn, Weft, Validate and lockfile checks
+select the executable via `--agni`, then `AGNI_BIN`, then `AGNI`, and finally `agni` on `PATH`.
 
 ## Packages
 
