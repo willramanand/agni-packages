@@ -4,6 +4,10 @@ Pure-Agni wire-protocol SQL drivers for **PostgreSQL**, **MySQL**, and **Microso
 
 Use `sql-wire` when connecting to network SQL servers without installing native client libraries (`libpq`, `libmysqlclient`, or ODBC drivers).
 
+The driver keeps credentials as bytes, including non-UTF-8 input. Moving a
+buffer into a secret transfers its entire allocation. Explicit wipe and drop
+clear the spare capacity too. Callers remain responsible for any earlier copies.
+
 ## Installation
 
 Add `sql-wire` to your `agni.toml`:
