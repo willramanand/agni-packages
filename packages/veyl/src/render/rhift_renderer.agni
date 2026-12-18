@@ -43,6 +43,7 @@ import rhift::ExternalInteropCaps;
 import rhift::ExternalSyncKind;
 import rhift::Format;
 import rhift::FrameRing;
+import rhift::TextureUpload;
 import rhift::GpuError;
 import rhift::GraphExecution;
 import rhift::GraphStats;
@@ -318,6 +319,28 @@ pub fn RhiftRenderer.close(self: RhiftRenderer<B>) {
     (move dev).close();
 }
 
+// Table selection is independent of the texture format. The legacy integer
+// selector is converted only at the boundary.
+enum TextureTableKind: u32 {
+    image = 0,
+    glyph_atlas = 1,
+}
+
+fn RhiftRenderer.submit_frame_texture(
+    self: &mut RhiftRenderer<B>, tex: &Texture, pixels: Slice<u8>,
+) fails GpuError {
+    var ctx = try self.frame_ring.begin(&self.dev.core, DEFAULT_WAIT_NS);
+    match ctx.upload_texture(tex, pixels, .undefined, .shader_read) {
+        ok() => {},
+        err(e) => {
+            (move ctx).abandon();
+            return err(e);
+        },
+    }
+    self.last_sub = try (move ctx).submit(&mut self.dev.graphics);
+    return ok();
+}
+
 fn RhiftRenderer.submit_texture_upload(
     self: &mut RhiftRenderer<B>,
     stage: &Buffer,
@@ -337,7 +360,7 @@ fn RhiftRenderer.submit_texture_upload(
 
 fn RhiftRenderer.upload_texture_bytes(
     self: &mut RhiftRenderer<B>,
-    table_kind: u32,
+    table_kind: TextureTableKind,
     id: u32,
     width: u32,
     height: u32,
@@ -345,9 +368,16 @@ fn RhiftRenderer.upload_texture_bytes(
     pixels: Slice<u8>,
 ) fails GpuError {
     let bpp = fmt.byte_size();
-    if (width == 0 || height == 0 || bpp == 0 || pixels.len() < ((width as usize) * (height as usize) * (bpp as usize))) {
+    if (width == 0 || height == 0 || bpp == 0) {
         return err(GpuError.invalid { what: InvalidKind.zero_size });
     }
+    let row = (width as u64) * (bpp as u64);
+    if (row > 0xFFFFFF00 || row > (pixels.len() as u64) / (height as u64)) {
+        return err(GpuError.invalid { what: InvalidKind.zero_size });
+    }
+    let prefix = pixels[0..((row * (height as u64)) as usize)];
+    let pitch = align_up_u32(row as u32, 256);
+    let total_bytes = (pitch as u64) * (height as u64);
     var tu = Flags<TextureUsage>.empty();
     tu.insert(.sampled);
     tu.insert(.copy_dst);
@@ -356,34 +386,60 @@ fn RhiftRenderer.upload_texture_bytes(
         format: fmt, usage: tu,
         clear_color: CLEAR_COLOR_UNSPECIFIED, clear_depth: 1.0,
     });
-    let view = match self.dev.core.create_texture_view(&tex, TextureViewDesc { .. }) {
+    let view = match self.dev.core.create_view(&tex) {
         ok(v) => move v,
         err(e) => {
             discard self.dev.core.retire_texture(move tex, self.last_sub);
             return err(e);
         },
     };
-    let pitch = align_up_u32(width * bpp, 256);
-    let total_bytes = (pitch as u64) * (height as u64);
-    var bu = Flags<BufferUsage>.empty();
-    bu.insert(.copy_src);
-    var stage = match self.dev.core.create_buffer(BufferDesc {
-        size: total_bytes, usage: bu, memory: MemoryUsage.upload,
-    }) {
-        ok(b) => move b,
+    let upload = if (total_bytes <= self.frame_ring.upload_capacity()) {
+        self.submit_frame_texture(&tex, prefix)
+    } else {
+        self.submit_large_texture(&tex, prefix, pitch, total_bytes)
+    };
+    match upload {
+        ok() => {},
         err(e) => {
-            discard self.dev.core.retire_texture_view(move view, self.last_sub);
-            discard self.dev.core.retire_texture(move tex, self.last_sub);
+            if (self.frame_ring.requires_device_close()) {
+                // No reliable receipt. The device retains both tracked resources
+                // until its close-only drain after the queue is idle.
+                (move view).abandon();
+                (move tex).abandon();
+            } else {
+                // Also covers a successful large submit followed by staging
+                // retirement failure. Only this graphics queue uses the pair.
+                let after = Submission { queue: self.dev.graphics.id(), serial: self.dev.graphics.last_submitted() };
+                discard self.dev.core.retire_texture_view(move view, after);
+                discard self.dev.core.retire_texture(move tex, after);
+            }
             return err(e);
         },
-    };
+    }
+    match table_kind {
+        .image => { return self.res.images.insert<B>(&self.dev.core, id, move tex, move view, .shader_read, self.last_sub, bpp); },
+        .glyph_atlas => { return self.res.glyph_atlas.insert<B>(&self.dev.core, GLYPH_ATLAS_SLOT_ID, move tex, move view, .shader_read, self.last_sub, bpp); },
+    }
+}
+
+// Deliberate fallback for a full image larger than a fresh slot. The same
+// caller-owned graphics queue submits once, without acquiring a second slot.
+fn RhiftRenderer.submit_large_texture(
+    self: &mut RhiftRenderer<B>, tex: &Texture, pixels: Slice<u8>, pitch: u32, total_bytes: u64,
+) fails GpuError {
+    let width = tex.width();
+    let height = tex.height();
+    let bpp = tex.format().byte_size();
+    var bu = Flags<BufferUsage>.empty();
+    bu.insert(.copy_src);
+    var stage = try self.dev.core.create_buffer(BufferDesc {
+        size: total_bytes, usage: bu, memory: MemoryUsage.upload,
+    });
     var padded = ArrayList<u8>.new();
     match padded.try_resize_zeroed(total_bytes as usize) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(move stage, self.last_sub);
-            discard self.dev.core.retire_texture_view(move view, self.last_sub);
-            discard self.dev.core.retire_texture(move tex, self.last_sub);
+            discard self.dev.core.retire_buffer(move stage, empty_submission(self.dev.graphics.id()));
             return err(GpuError.alloc { cause: e });
         },
     }
@@ -398,36 +454,24 @@ fn RhiftRenderer.upload_texture_bytes(
     match self.dev.core.write_buffer(&mut stage, 0, padded.as_slice()) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(move stage, self.last_sub);
-            discard self.dev.core.retire_texture_view(move view, self.last_sub);
-            discard self.dev.core.retire_texture(move tex, self.last_sub);
+            discard self.dev.core.retire_buffer(move stage, empty_submission(self.dev.graphics.id()));
             return err(e);
         },
     }
 
-    match self.submit_texture_upload(&stage, &tex, width, height, pitch) {
+    match self.submit_texture_upload(&stage, tex, width, height, pitch) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(move stage, self.last_sub);
-            discard self.dev.core.retire_texture_view(move view, self.last_sub);
-            discard self.dev.core.retire_texture(move tex, self.last_sub);
+            if (self.frame_ring.requires_device_close()) {
+                (move stage).abandon();
+            } else {
+                discard self.dev.core.retire_buffer(move stage, empty_submission(self.dev.graphics.id()));
+            }
             return err(e);
         },
     }
 
-    match self.dev.core.retire_buffer(move stage, self.last_sub) {
-        ok() => {},
-        err(e) => {
-            discard self.dev.core.retire_texture_view(move view, self.last_sub);
-            discard self.dev.core.retire_texture(move tex, self.last_sub);
-            return err(e);
-        },
-    }
-    if (table_kind == 0) {
-        return self.res.images.insert<B>(&self.dev.core, id, move tex, move view, ResourceState.shader_read, self.last_sub, bpp);
-    } else {
-        return self.res.glyph_atlas.insert<B>(&self.dev.core, GLYPH_ATLAS_SLOT_ID, move tex, move view, ResourceState.shader_read, self.last_sub, bpp);
-    }
+    return self.dev.core.retire_buffer(move stage, self.last_sub);
 }
 
 pub fn RhiftRenderer.upload_rgba_texture(
@@ -438,7 +482,10 @@ pub fn RhiftRenderer.upload_rgba_texture(
     height: u32,
     rgba: Slice<u8>,
 ) fails GpuError {
-    return self.upload_texture_bytes(table_kind, id, width, height, Format.rgba8_unorm, rgba);
+    if (table_kind == 0) {
+        return self.upload_image_rgba(id, width, height, rgba);
+    }
+    return self.upload_glyph_atlas_rgba(width, height, rgba);
 }
 
 pub fn RhiftRenderer.upload_image_rgba(
@@ -448,7 +495,7 @@ pub fn RhiftRenderer.upload_image_rgba(
     height: u32,
     rgba: Slice<u8>,
 ) fails GpuError {
-    return self.upload_texture_bytes(0, image_id, width, height, Format.rgba8_unorm, rgba);
+    return self.upload_texture_bytes(.image, image_id, width, height, Format.rgba8_unorm, rgba);
 }
 
 pub fn RhiftRenderer.upload_decoded_image(
@@ -456,7 +503,7 @@ pub fn RhiftRenderer.upload_decoded_image(
     image_id: ImageId,
     img: &DecodedImage,
 ) fails GpuError {
-    return self.upload_texture_bytes(0, image_id.raw(), img.width, img.height, Format.rgba8_unorm, img.rgba.as_slice());
+    return self.upload_texture_bytes(.image, image_id.raw(), img.width, img.height, Format.rgba8_unorm, img.rgba.as_slice());
 }
 
 pub fn RhiftRenderer.evict_image(self: &mut RhiftRenderer<B>, image_id: u32) fails GpuError {
@@ -469,7 +516,7 @@ pub fn RhiftRenderer.upload_glyph_atlas_rgba(
     height: u32,
     rgba: Slice<u8>,
 ) fails GpuError {
-    return self.upload_texture_bytes(1, GLYPH_ATLAS_SLOT_ID, width, height, Format.rgba8_unorm, rgba);
+    return self.upload_texture_bytes(.glyph_atlas, GLYPH_ATLAS_SLOT_ID, width, height, Format.rgba8_unorm, rgba);
 }
 
 pub fn RhiftRenderer.upload_glyph_atlas_a8(
@@ -478,7 +525,7 @@ pub fn RhiftRenderer.upload_glyph_atlas_a8(
     height: u32,
     alpha: Slice<u8>,
 ) fails GpuError {
-    return self.upload_texture_bytes(1, GLYPH_ATLAS_SLOT_ID, width, height, Format.r8_unorm, alpha);
+    return self.upload_texture_bytes(.glyph_atlas, GLYPH_ATLAS_SLOT_ID, width, height, Format.r8_unorm, alpha);
 }
 
 pub fn RhiftRenderer.upload_glyph_atlas_a8_regions(
@@ -489,13 +536,7 @@ pub fn RhiftRenderer.upload_glyph_atlas_a8_regions(
     rects: Slice<AtlasDirtyRect>,
 ) fails GpuError {
     if (rects.len() == 0) { return ok(); }
-    var can_subrect = false;
-    if let info = self.res.glyph_atlas.info(GLYPH_ATLAS_SLOT_ID) {
-        if (info.width == page_w && info.height == page_h) {
-            can_subrect = true;
-        }
-    }
-    if (!can_subrect) {
+    if (!self.res.glyph_atlas.is_alpha_page(GLYPH_ATLAS_SLOT_ID, page_w, page_h)) {
         return self.upload_glyph_atlas_a8(page_w, page_h, alpha);
     }
 
@@ -507,15 +548,26 @@ pub fn RhiftRenderer.upload_glyph_atlas_a8_regions(
         let ry = r.y as u32;
         let rw = r.w as u32;
         let rh = r.h as u32;
-        if (rx + rw > page_w || ry + rh > page_h) {
+        // Rect coordinates are u16. Only the last copied byte must exist,
+        // including when the final row lacks the rest of the page stride.
+        if (rx + rw > page_w || ry + rh > page_h ||
+            ((ry + rh - 1) as u64) * (page_w as u64) + ((rx + rw) as u64) > (alpha.len() as u64)) {
             return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
         }
-        let pitch = align_up_u32(rw, 256);
-        let bytes = (pitch as u64) * (rh as u64);
-        total_bytes += align_up_u64(bytes, 512);
+        let bytes = (align_up_u32(rw, 256) as u64) * (rh as u64);
+        let off = align_up_u64(total_bytes, 512);
+        let limit = ((~(0 as usize)) >> 1) as u64;
+        if (off > limit || bytes > limit - off) {
+            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+        }
+        total_bytes = off + bytes;
     }
     if (total_bytes == 0) { return ok(); }
+    if (total_bytes <= self.frame_ring.upload_capacity()) {
+        return self.submit_glyph_regions(page_w, alpha, rects, null);
+    }
 
+    // A group too large for a fresh slot still uses a single submission.
     var staging = ArrayList<u8>.new();
     match staging.try_resize_zeroed(total_bytes as usize) {
         ok() => {},
@@ -548,56 +600,93 @@ pub fn RhiftRenderer.upload_glyph_atlas_a8_regions(
     match self.dev.core.write_buffer(&mut stg_buf, 0, staging.as_slice()) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(move stg_buf, self.last_sub);
+            if (self.frame_ring.requires_device_close()) {
+                (move stg_buf).abandon();
+            } else {
+                discard self.dev.core.retire_buffer(move stg_buf, empty_submission(self.dev.graphics.id()));
+            }
             return err(e);
         },
     }
 
-    match self.submit_glyph_regions(&stg_buf, rects) {
+    match self.submit_glyph_regions(page_w, alpha, rects, &stg_buf) {
         ok() => { return self.dev.core.retire_buffer(move stg_buf, self.last_sub); },
         err(e) => {
-            discard self.dev.core.retire_buffer(move stg_buf, self.last_sub);
+            if (self.frame_ring.requires_device_close()) {
+                (move stg_buf).abandon();
+            } else {
+                discard self.dev.core.retire_buffer(move stg_buf, empty_submission(self.dev.graphics.id()));
+            }
             return err(e);
         },
     }
 }
 
+// Both storage choices record the same barriers, preserve source order
+// and publish counters only after obtaining a real queue receipt.
 fn RhiftRenderer.submit_glyph_regions(
-    self: &mut RhiftRenderer<B>,
-    stg_buf: &Buffer,
-    rects: Slice<AtlasDirtyRect>,
+    self: &mut RhiftRenderer<B>, page_w: u32, alpha: Slice<u8>,
+    rects: Slice<AtlasDirtyRect>, staging: (&Buffer)?,
 ) fails GpuError {
+    var before = ResourceState.shader_read;
+    if let info = self.res.glyph_atlas.info(GLYPH_ATLAS_SLOT_ID) {
+        before = info.state;
+    } else {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
     var ctx = try self.frame_ring.begin(&self.dev.core, DEFAULT_WAIT_NS);
-    let (cl, _) = ctx.recording();
     var submitted: u32 = 0;
-    var cl_err: GpuError? = null;
-    self.res.glyph_atlas.barrier<B>(GLYPH_ATLAS_SLOT_ID, cl, ResourceState.copy_dst);
-    var copy_off: u64 = 0;
-    var first_copy = true;
+    var off: u64 = 0;
     for (var i: usize = 0; i < rects.len(); i += 1) {
         let r = rects[i];
         if (r.w == 0 || r.h == 0) { continue; }
-        if (!first_copy) {
-            // Insert WAW barrier between consecutive overlapping sub-rect writes on Vulkan.
-            self.res.glyph_atlas.barrier_same<B>(GLYPH_ATLAS_SLOT_ID, cl, ResourceState.copy_dst);
+        {
+            let (cl, _) = ctx.recording();
+            if (submitted == 0 && before != ResourceState.copy_dst) {
+                self.res.glyph_atlas.barrier<B>(GLYPH_ATLAS_SLOT_ID, cl, .copy_dst);
+            } else {
+                self.res.glyph_atlas.barrier_same<B>(GLYPH_ATLAS_SLOT_ID, cl, .copy_dst);
+            }
         }
-        first_copy = false;
-        let pitch = align_up_u32(r.w, 256);
-        match self.res.glyph_atlas.copy_region_from_buffer<B>(
-            GLYPH_ATLAS_SLOT_ID, cl, stg_buf,
-            r.x as u32, r.y as u32, r.w as u32, r.h as u32, pitch, copy_off,
-        ) {
-            ok() => { submitted += 1; },
-            err(e) => { if (cl_err == null) { cl_err = e; } },
+        let region = TextureUpload {
+            x: r.x as u32, y: r.y as u32, width: r.w as u32, height: r.h as u32,
+            offset: (r.y as u64) * (page_w as u64) + (r.x as u64), stride: page_w as u64,
+        };
+        var failed: GpuError? = null;
+        if let buf = staging {
+            let (cl, _) = ctx.recording();
+            let pitch = align_up_u32(region.width, 256);
+            match self.res.glyph_atlas.copy_region_from_buffer<B>(
+                GLYPH_ATLAS_SLOT_ID, cl, buf, region.x, region.y, region.width, region.height, pitch, off,
+            ) {
+                ok() => {},
+                err(e) => { failed = e; },
+            }
+            off += align_up_u64((pitch as u64) * (region.height as u64), 512);
+        } else {
+            match self.res.glyph_atlas.copy_region<B>(GLYPH_ATLAS_SLOT_ID, &mut ctx, region, alpha) {
+                ok() => {},
+                err(e) => { failed = e; },
+            }
         }
-        copy_off += align_up_u64((pitch as u64) * (r.h as u64), 512);
+        if let e = failed {
+            (move ctx).abandon();
+            self.res.glyph_atlas.restore_recording_state(GLYPH_ATLAS_SLOT_ID, before);
+            return err(e);
+        }
+        submitted += 1;
     }
-    self.res.glyph_atlas.barrier<B>(GLYPH_ATLAS_SLOT_ID, cl, ResourceState.shader_read);
-    if let e = cl_err {
-        (move ctx).abandon();
-        return err(e);
+    {
+        let (cl, _) = ctx.recording();
+        self.res.glyph_atlas.barrier<B>(GLYPH_ATLAS_SLOT_ID, cl, .shader_read);
     }
-    self.last_sub = try (move ctx).submit(&mut self.dev.graphics);
+    match (move ctx).submit(&mut self.dev.graphics) {
+        ok(receipt) => { self.last_sub = receipt; },
+        err(e) => {
+            self.res.glyph_atlas.restore_recording_state(GLYPH_ATLAS_SLOT_ID, before);
+            return err(e);
+        },
+    }
     self.last_atlas_subrect_uploads += submitted;
     return ok();
 }
@@ -613,12 +702,7 @@ pub fn RhiftRenderer.sync_glyph_atlas(
     }
     let pw = atlas.page_width as u32;
     let ph = atlas.page_height as u32;
-    var has_matching_tex = false;
-    if let info = self.res.glyph_atlas.info(GLYPH_ATLAS_SLOT_ID) {
-        if (info.width == pw && info.height == ph) {
-            has_matching_tex = true;
-        }
-    }
+    let has_matching_tex = self.res.glyph_atlas.is_alpha_page(GLYPH_ATLAS_SLOT_ID, pw, ph);
     if (!has_matching_tex || atlas.page_needs_full_upload(0)) {
         try self.upload_glyph_atlas_a8(pw, ph, atlas.page_pixels_a8(0));
     } else {
