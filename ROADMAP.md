@@ -1,5 +1,7 @@
 # Agni ecosystem roadmap (std gaps + first-party packages)
 
+The [Agni API implementation roadmap](https://github.com/willramanand/agni/blob/main/docs/architecture/agni-api-cleanup-roadmap.md) coordinates library and first-party package changes. Use its work IDs for regressions, migrations and verification.
+
 Gap scan 2026-12-08 against Go / .NET standard libraries plus ecosystem. Rule: **std** gets unopinionated building blocks
 (batteries included, no forced route); **packages** get app-shaping frameworks, big protocol clients, codegen stacks.
 Per-package detail lives in `packages/<name>/ROADMAP.md`. Each item needs a design doc before it is built.
