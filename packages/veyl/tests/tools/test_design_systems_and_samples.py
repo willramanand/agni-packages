@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_bindgen import CRUXC, REPO_ROOT
+from test_bindgen import agni_executable, REPO_ROOT
 
 
 PROJECTS = [
@@ -21,7 +21,7 @@ PROJECTS = [
     ("examples/samples/settings_app/veyl.json", "sample.SettingsApp", 13),
     ("examples/samples/tasks_app/veyl.json", "sample.TasksApp", 12),
     ("examples/samples/system_monitor/veyl.json", "sample.SystemMonitor", 11),
-    ("examples/samples/hello_crux/ui/veyl.json", "hello.App", 1),
+    ("examples/samples/hello_agni/ui/veyl.json", "hello.App", 1),
 ]
 
 
@@ -35,7 +35,7 @@ class DesignSystemsAndSamplesTest(unittest.TestCase):
         cls.veyl_exe = pathlib.Path(cls._tmp_dir_obj.name) / "veyl.exe"
         build = subprocess.run(
             [
-                CRUXC,
+                agni_executable(),
                 "build",
                 str(REPO_ROOT / "tools" / "veyl-cli" / "main.agni"),
                 "--module-root",
@@ -50,7 +50,7 @@ class DesignSystemsAndSamplesTest(unittest.TestCase):
             check=False,
         )
         if build.returncode != 0:
-            raise AssertionError(f"cruxc build veyl.exe failed:\n{build.stdout}\n{build.stderr}")
+            raise AssertionError(f"agni build veyl.exe failed:\n{build.stdout}\n{build.stderr}")
 
     @classmethod
     def tearDownClass(cls) -> None:

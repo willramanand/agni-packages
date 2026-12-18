@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end test: .uix -> Crux compile_uix -> .uib + .meta.json -> bindgen -> C11 / C++17 / Crux."""
+"""End-to-end test: .uix -> Agni compile_uix -> .uib + .meta.json -> bindgen -> C11 / C++17 / Agni."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_bindgen import CLANG, CLANGXX, CRUXC, GEN_PY, PYTHON, REPO_ROOT, _vcvars64_env
+from test_bindgen import CLANG, CLANGXX, agni_executable, GEN_PY, PYTHON, REPO_ROOT, _vcvars64_env
 
 
 COUNTER_UIX = """@ui 1
@@ -39,7 +39,7 @@ class UixE2ETest(unittest.TestCase):
             out_uib = (tdir / "demo_counter.uib").as_posix()
             out_meta = (tdir / "demo_counter.meta.json").as_posix()
 
-            # Escape COUNTER_UIX as a single-line Crux string literal
+            # Escape COUNTER_UIX as a single-line Agni string literal
             esc = (
                 COUNTER_UIX.replace("\\", "\\\\")
                 .replace('"', '\\"')
@@ -77,12 +77,12 @@ class UixE2ETest(unittest.TestCase):
             )
 
             run = subprocess.run(
-                [CRUXC, "run", str(driver), "--module-root", str(REPO_ROOT / "src")],
+                [agni_executable(), "run", str(driver), "--module-root", str(REPO_ROOT / "src")],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(run.returncode, 0, f"cruxc run failed:\n{run.stdout}\n{run.stderr}")
+            self.assertEqual(run.returncode, 0, f"agni run failed:\n{run.stdout}\n{run.stderr}")
 
             uib_bytes = pathlib.Path(out_uib).read_bytes()
             self.assertGreater(len(uib_bytes), 64, "compiled .uib should be non-trivial")
@@ -96,11 +96,11 @@ class UixE2ETest(unittest.TestCase):
             self.assertEqual([s["kind"] for s in meta["slots"]], ["state", "derived", "prop"])
             self.assertEqual([e["name"] for e in meta["events"]], ["increment"])
 
-            # Run bindgen against compiler-emitted .meta.json for C11, C++17, and Crux
+            # Run bindgen against compiler-emitted .meta.json for C11, C++17, and Agni
             c_hdr = tdir / "demo_counter.h"
             cpp_hdr = tdir / "demo_counter.hpp"
             cx_ven = tdir / "demo_counter.agni"
-            for lang, out_p in [("c", c_hdr), ("cpp", cpp_hdr), ("crux", cx_ven)]:
+            for lang, out_p in [("c", c_hdr), ("cpp", cpp_hdr), ("agni", cx_ven)]:
                 gen = subprocess.run(
                     [PYTHON, str(GEN_PY), "--meta", out_meta, "--lang", lang, "--out", str(out_p)],
                     capture_output=True,
@@ -164,9 +164,9 @@ class UixE2ETest(unittest.TestCase):
             )
             self.assertEqual(cpp_chk.returncode, 0, f"clang++ C++17 failed:\n{cpp_chk.stderr}")
 
-            # Verify Crux veneer typechecks against standalone bindings/crux/veyl.agni
+            # Verify Agni veneer typechecks against standalone bindings/agni/veyl.agni
             (tdir / "veyl.agni").write_text(
-                (REPO_ROOT / "bindings" / "crux" / "veyl.agni").read_text(encoding="utf-8"),
+                (REPO_ROOT / "bindings" / "agni" / "veyl.agni").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
             cx_user = tdir / "check_cx.agni"
@@ -178,12 +178,12 @@ class UixE2ETest(unittest.TestCase):
                 encoding="utf-8",
             )
             cx_chk = subprocess.run(
-                [CRUXC, "check", str(cx_user), "--module-root", str(tdir), "--cache-root", str(tdir / ".cache")],
+                [agni_executable(), "check", str(cx_user), "--module-root", str(tdir), "--cache-root", str(tdir / ".cache")],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(cx_chk.returncode, 0, f"cruxc check failed:\n{cx_chk.stdout}\n{cx_chk.stderr}")
+            self.assertEqual(cx_chk.returncode, 0, f"agni check failed:\n{cx_chk.stdout}\n{cx_chk.stderr}")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,10 @@
 # Getting Started with Veyl
 
-This guide covers building the `veyl` CLI, authoring and inspecting `.uix` UI files, and running a native desktop window in Crux.
+This guide covers building the `veyl` CLI, authoring and inspecting `.uix` UI files, and running a native desktop window in Agni.
 
 ## Prerequisites (Windows)
 
-- **Agni compiler / driver:** `agni` (`agnic` for single-file builds) on `PATH`
+- **Agni:** `agni` on `PATH` for both package and single-file builds
 - **Sibling Rhift checkout:** `packages/rhift` in this monorepo (referenced via `../rhift` in `agni.toml`)
 - **Python 3.13+**, MSVC / LLVM, and Vulkan SDK / `slangc` (for tool tests and shader checks)
 
@@ -13,7 +13,7 @@ On Linux (WSL Ubuntu), you also need `clang`, `libfontconfig1`, `libharfbuzz0b`,
 ## 1. Build the `veyl` CLI
 
 ```powershell
-agnic build `
+agni build `
   tools/veyl-cli/main.agni `
   --module-root src `
   -o build/veyl.exe
@@ -26,7 +26,7 @@ veyl check <file.uix|veyl.json> [--json]
 veyl build <file.uix|veyl.json> -o <out.uib> [--meta <out.meta.json>] [--meta-dir <dir>]
 veyl inspect <file.uib> [--a11y] [--json]
 veyl watch <file.uix> -o <out.uib> [--meta <out.meta.json>] [--interval-ms <N>] [--max-ticks <N>]
-veyl bindgen --meta <file.meta.json> --lang <c|cpp|crux|csharp> --out <path>
+veyl bindgen --meta <file.meta.json> --lang <c|cpp|agni|csharp> --out <path>
 veyl lsp
 ```
 
@@ -85,10 +85,10 @@ build/veyl.exe build veyl.json -o app.uib --meta-dir meta/
 
 ## 4. Run a Native Desktop Window
 
-Look at [examples/samples/hello_crux/](../examples/samples/hello_crux/README.md) for a minimal runnable Crux desktop app:
+Look at [examples/samples/hello_agni/](../../examples/samples/hello_agni/README.md) for a minimal runnable Agni desktop app:
 
 ```powershell
-agni run --offline --release --manifest-path examples/samples/hello_crux/agni.toml
+agni run --offline --release --manifest-path examples/samples/hello_agni/agni.toml
 ```
 
 Or launch the built-in multi-design-system GPU showcase:
@@ -110,5 +110,5 @@ Showcase hotkeys (when no text input is focused):
 ## 5. Hot Reload & Live Diagnostics
 
 - Use `veyl watch App.uix -o App.uib` during iteration; it polls file metadata/content and emits JSON events (`{"event":"reloaded",...}` or diagnostics).
-- In Crux host code, call `scene.hot_reload_uix(new_source)` on `SceneHost` to recompile and remount while preserving compatible `@state` slot values (see `HotReloadReport`).
+- In Agni host code, call `scene.hot_reload_uix(new_source)` on `SceneHost` to recompile and remount while preserving compatible `@state` slot values (see `HotReloadReport`).
 - Run `veyl lsp` over stdio for editor diagnostics on `.uix` files.

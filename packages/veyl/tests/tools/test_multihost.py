@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-host ABI gate (P2.3): real C11, C++17, Crux external host, host_loop.c, and never-abort check."""
+"""Multi-host ABI gate (P2.3): real C11, C++17, Agni external host, host_loop.c, and never-abort check."""
 
 from __future__ import annotations
 
@@ -12,18 +12,13 @@ import subprocess
 import tempfile
 import unittest
 
-from test_bindgen import _vcvars64_env
+from test_bindgen import PYTHON, _vcvars64_env, agni_executable
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 GEN_PY = REPO_ROOT / "tools" / "bindgen" / "gen.py"
 META_SAMPLE = REPO_ROOT / "tests" / "data" / "bindgen" / "demo_counter.meta.json"
 CLANG = r"C:\Program Files\LLVM\bin\clang.exe"
 CLANGXX = r"C:\Program Files\LLVM\bin\clang++.exe"
-CRUXC = r"C:\repos\cairn\.claude\worktrees\rhift-cc\build-release\cruxc.exe"
-CRUX_PANIC_OBJ = r"C:\repos\cairn\.claude\worktrees\rhift-cc\build-release\generated\runtime\panic-O0.o"
-CRUX_BUILTINS_LIB = r"C:\repos\cairn\.claude\worktrees\rhift-cc\build-release\generated\runtime\builtins.a"
-PYTHON = r"C:\Users\willr\AppData\Local\Programs\Python\Python313\python.exe"
-
 SYS_LIBS = ["-lkernel32", "-ladvapi32", "-lbcrypt", "-lws2_32", "-luserenv", "-lntdll", "-lsynchronization", "-ldbghelp"]
 
 
@@ -38,6 +33,13 @@ class MultiHostGateTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls._agni = agni_executable()
+        runtime = pathlib.Path(cls._agni).resolve().parent / "generated" / "runtime"
+        cls._panic_obj = str(runtime / "panic-O0.o")
+        cls._builtins = str(runtime / "builtins.a")
+        for artifact in (cls._panic_obj, cls._builtins):
+            if not pathlib.Path(artifact).is_file():
+                raise FileNotFoundError(f"Multihost tests require an Agni development build. Missing {artifact}")
         cls._tmpdir = tempfile.TemporaryDirectory()
         cls._work = pathlib.Path(cls._tmpdir.name)
         cls._obj_dir = cls._work / "eng_obj"
@@ -62,7 +64,7 @@ class MultiHostGateTest(unittest.TestCase):
         )
         build_eng = subprocess.run(
             [
-                CRUXC,
+                cls._agni,
                 "build",
                 str(shim),
                 "--module-root",
@@ -78,7 +80,7 @@ class MultiHostGateTest(unittest.TestCase):
             check=False,
         )
         if build_eng.returncode != 0:
-            raise RuntimeError(f"cruxc engine emit-obj failed:\n{build_eng.stdout}\n{build_eng.stderr}")
+            raise RuntimeError(f"agni engine emit-obj failed:\n{build_eng.stdout}\n{build_eng.stderr}")
         cls._engine_objs = sorted(str(p) for p in cls._obj_dir.glob("*.o"))
         if not cls._engine_objs:
             raise RuntimeError("no engine .o files emitted")
@@ -212,7 +214,7 @@ class MultiHostGateTest(unittest.TestCase):
         )
         run_uib = subprocess.run(
             [
-                CRUXC,
+                cls._agni,
                 "run",
                 str(uib_emit),
                 "--module-root",
@@ -235,8 +237,8 @@ class MultiHostGateTest(unittest.TestCase):
         real_meta = cls._work / "demo_counter.real.meta.json"
         real_meta.write_text(json.dumps(meta_obj), encoding="utf-8")
 
-        # 3. Emit C11, C++17, Crux veneers matching real demo_counter.uib hash
-        for lang, ext in (("c", "demo_counter.veyl.h"), ("cpp", "demo_counter.veyl.hpp"), ("crux", "demo_counter.agni")):
+        # 3. Emit C11, C++17, Agni veneers matching real demo_counter.uib hash
+        for lang, ext in (("c", "demo_counter.veyl.h"), ("cpp", "demo_counter.veyl.hpp"), ("agni", "demo_counter.agni")):
             r = subprocess.run(
                 [PYTHON, str(GEN_PY), "--meta", str(real_meta), "--lang", lang, "--out", str(cls._gen_dir / ext)],
                 capture_output=True,
@@ -253,7 +255,7 @@ class MultiHostGateTest(unittest.TestCase):
     def test_never_abort_deny_panic_from(self) -> None:
         res = subprocess.run(
             [
-                CRUXC,
+                self._agni,
                 "check",
                 str(REPO_ROOT / "src" / "abi" / "runtime.agni"),
                 "--module-root",
@@ -285,8 +287,8 @@ class MultiHostGateTest(unittest.TestCase):
                 str(self._gen_dir),
                 str(REPO_ROOT / "tests" / "abi" / "host_c_counter.c"),
                 *self._engine_objs,
-                CRUX_PANIC_OBJ,
-                CRUX_BUILTINS_LIB,
+                self._panic_obj,
+                self._builtins,
                 *SYS_LIBS,
                 "-o",
                 str(exe),
@@ -319,8 +321,8 @@ class MultiHostGateTest(unittest.TestCase):
                 str(self._gen_dir),
                 str(REPO_ROOT / "tests" / "abi" / "host_cpp_counter.cpp"),
                 *self._engine_objs,
-                CRUX_PANIC_OBJ,
-                CRUX_BUILTINS_LIB,
+                self._panic_obj,
+                self._builtins,
                 *SYS_LIBS,
                 "-o",
                 str(exe),
@@ -348,8 +350,8 @@ class MultiHostGateTest(unittest.TestCase):
                 str(REPO_ROOT / "include"),
                 str(REPO_ROOT / "tests" / "abi" / "host_loop.c"),
                 *self._engine_objs,
-                CRUX_PANIC_OBJ,
-                CRUX_BUILTINS_LIB,
+                self._panic_obj,
+                self._builtins,
                 *SYS_LIBS,
                 "-o",
                 str(exe),
@@ -363,18 +365,18 @@ class MultiHostGateTest(unittest.TestCase):
         run = subprocess.run([str(exe)], capture_output=True, text=True, env=self._env, check=False)
         self.assertEqual(run.returncode, 0, f"host_loop failed:\n{run.stderr}")
 
-    def test_real_crux_external_host_counter(self) -> None:
-        host_mod_dir = self._work / "crux_host_mod"
-        host_obj_dir = self._work / "crux_host_obj"
+    def test_real_agni_external_host_counter(self) -> None:
+        host_mod_dir = self._work / "agni_host_mod"
+        host_obj_dir = self._work / "agni_host_obj"
         host_mod_dir.mkdir(exist_ok=True)
         host_obj_dir.mkdir(exist_ok=True)
-        shutil.copyfile(REPO_ROOT / "bindings" / "crux" / "veyl.agni", host_mod_dir / "veyl.agni")
+        shutil.copyfile(REPO_ROOT / "bindings" / "agni" / "veyl.agni", host_mod_dir / "veyl.agni")
         shutil.copyfile(self._gen_dir / "demo_counter.agni", host_mod_dir / "demo_counter.agni")
 
         uib_str = str(self._uib_path).replace("\\", "/")
-        host_cx = host_mod_dir / "crux_host_entry.agni"
+        host_cx = host_mod_dir / "agni_host_entry.agni"
         host_cx.write_text(
-            "module crux_host_entry;\n\n"
+            "module agni_host_entry;\n\n"
             "import demo_counter::Counter;\n"
             "import demo_counter::Slot;\n"
             "import veyl::Api;\n"
@@ -412,30 +414,30 @@ class MultiHostGateTest(unittest.TestCase):
             "    let counter = try Counter.mount_from(&win, &bun);\n"
             "    try counter.set_count(88);\n"
             "    let lbl = try counter.get_label();\n"
-            '    assert(lbl == "Count: 88", "crux external host derived label");\n'
+            '    assert(lbl == "Count: 88", "agni external host derived label");\n'
             "    assert(Slot.count.raw() == 0, \"Slot enum id == 0\");\n"
             "    try counter.set_theme(1, ModeFlags.dark);\n"
             "    return ok();\n"
             "}\n",
             encoding="utf-8",
         )
-        # Emit object for external Crux host (also needs a dummy main in source for cruxc build, stripped via cgu-only link, or omit main? cruxc build requires fn main; emit cgu objs!)
-        host_with_main = host_mod_dir / "crux_host_bin.agni"
+        # Emit object for external Agni host (also needs a dummy main in source for agni build, stripped via cgu-only link, or omit main? agni build requires fn main; emit cgu objs!)
+        host_with_main = host_mod_dir / "agni_host_bin.agni"
         host_with_main.write_text(
-            "module crux_host_bin;\n\n"
-            "import crux_host_entry::veyl_host_entry;\n\n"
+            "module agni_host_bin;\n\n"
+            "import agni_host_entry::veyl_host_entry;\n\n"
             "fn main(): i32 { return veyl_host_entry(); }\n",
             encoding="utf-8",
         )
         build_h = subprocess.run(
             [
-                CRUXC,
+                self._agni,
                 "build",
                 str(host_with_main),
                 "--module-root",
                 str(host_mod_dir),
                 "--cache-root",
-                str(self._work / ".cache_crux_host"),
+                str(self._work / ".cache_agni_host"),
                 "--emit-obj",
                 "-o",
                 str(host_obj_dir),
@@ -444,24 +446,24 @@ class MultiHostGateTest(unittest.TestCase):
             text=True,
             check=False,
         )
-        self.assertEqual(build_h.returncode, 0, f"crux host emit-obj failed:\n{build_h.stdout}\n{build_h.stderr}")
+        self.assertEqual(build_h.returncode, 0, f"agni host emit-obj failed:\n{build_h.stdout}\n{build_h.stderr}")
         host_objs = sorted(str(p) for p in host_obj_dir.glob("*.o"))
-        exe = self._work / "host_crux_counter.exe"
+        exe = self._work / "host_agni_counter.exe"
         link_cmd = [
             CLANG,
             *host_objs,
             *self._engine_objs,
-            CRUX_PANIC_OBJ,
-            CRUX_BUILTINS_LIB,
+            self._panic_obj,
+            self._builtins,
             *SYS_LIBS,
             "-Wl,/FORCE:MULTIPLE",
             "-o",
             str(exe),
         ]
         comp = subprocess.run(link_cmd, capture_output=True, text=True, env=self._env, check=False)
-        self.assertEqual(comp.returncode, 0, f"crux host link failed:\n{comp.stderr}")
+        self.assertEqual(comp.returncode, 0, f"agni host link failed:\n{comp.stderr}")
         run = subprocess.run([str(exe)], capture_output=True, text=True, env=self._env, check=False)
-        self.assertEqual(run.returncode, 0, f"host_crux_counter failed:\n{run.stderr}")
+        self.assertEqual(run.returncode, 0, f"host_agni_counter failed:\n{run.stderr}")
 
 
 if __name__ == "__main__":

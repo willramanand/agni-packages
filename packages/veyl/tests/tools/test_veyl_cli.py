@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for native Crux veyl CLI (`check`, `build`, `inspect`, `watch`, `bindgen`, `lsp`)."""
+"""End-to-end tests for native Agni veyl CLI (`check`, `build`, `inspect`, `watch`, `bindgen`, `lsp`)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_bindgen import CLANG, CLANGXX, CRUXC, REPO_ROOT, _vcvars64_env
+from test_bindgen import CLANG, CLANGXX, agni_executable, REPO_ROOT, _vcvars64_env
 
 
 COUNTER_V1 = """@ui 1
@@ -90,7 +90,7 @@ class VeylCliTest(unittest.TestCase):
         cls.veyl_exe = pathlib.Path(cls._tmp_dir_obj.name) / "veyl.exe"
         build = subprocess.run(
             [
-                CRUXC,
+                agni_executable(),
                 "build",
                 str(REPO_ROOT / "tools" / "veyl-cli" / "main.agni"),
                 "--module-root",
@@ -105,7 +105,7 @@ class VeylCliTest(unittest.TestCase):
             check=False,
         )
         if build.returncode != 0:
-            raise AssertionError(f"cruxc build veyl.exe failed:\n{build.stdout}\n{build.stderr}")
+            raise AssertionError(f"agni build veyl.exe failed:\n{build.stdout}\n{build.stderr}")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -174,7 +174,7 @@ class VeylCliTest(unittest.TestCase):
             c_hdr = tdir / "demo_counter.h"
             cpp_hdr = tdir / "demo_counter.hpp"
             cx_ven = tdir / "demo_counter.agni"
-            for lang, out_p in [("c", c_hdr), ("cpp", cpp_hdr), ("crux", cx_ven)]:
+            for lang, out_p in [("c", c_hdr), ("cpp", cpp_hdr), ("agni", cx_ven)]:
                 bg = subprocess.run(
                     [str(self.veyl_exe), "bindgen", "--meta", str(meta), "--lang", lang, "--out", str(out_p)],
                     capture_output=True,
@@ -184,13 +184,19 @@ class VeylCliTest(unittest.TestCase):
                 self.assertEqual(bg.returncode, 0, f"veyl bindgen {lang} failed:\n{bg.stderr}")
                 self.assertNotIn("set_label", out_p.read_text(encoding="utf-8"))
 
-            c3_rej = subprocess.run(
-                [str(self.veyl_exe), "bindgen", "--meta", str(meta), "--lang", "c3", "--out", str(tdir / "bad.c3")],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(c3_rej.returncode, 0)
+            # Invalid selectors must leave the last valid binding untouched.
+            generated = cx_ven.read_bytes()
+            for lang in ("crux", "c3"):
+                with self.subTest(lang=lang):
+                    rejected = subprocess.run(
+                        [str(self.veyl_exe), "bindgen", "--meta", str(meta), "--lang", lang, "--out", str(cx_ven)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(rejected.returncode, 2, rejected.stderr)
+                    self.assertIn(f"unsupported bindgen target '{lang}'", rejected.stderr)
+                    self.assertEqual(cx_ven.read_bytes(), generated)
 
             c_user = tdir / "u.c"
             c_user.write_text('#include "demo_counter.h"\nint ok(void) { return 0; }\n', encoding="utf-8")
@@ -214,9 +220,9 @@ class VeylCliTest(unittest.TestCase):
             )
             self.assertEqual(cxx.returncode, 0, cxx.stderr)
 
-            (tdir / "veyl.agni").write_text((REPO_ROOT / "bindings" / "crux" / "veyl.agni").read_text(encoding="utf-8"), encoding="utf-8")
+            (tdir / "veyl.agni").write_text((REPO_ROOT / "bindings" / "agni" / "veyl.agni").read_text(encoding="utf-8"), encoding="utf-8")
             cx_chk = subprocess.run(
-                [CRUXC, "check", str(cx_ven), "--module-root", str(tdir), "--cache-root", str(tdir / ".cache")],
+                [agni_executable(), "check", str(cx_ven), "--module-root", str(tdir), "--cache-root", str(tdir / ".cache")],
                 capture_output=True,
                 text=True,
                 check=False,

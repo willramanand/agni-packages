@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-process Windows UIA test: Crux UIA COM server + C++ IUIAutomation probe."""
+"""Cross-process Windows UIA test: Agni UIA COM server + C++ IUIAutomation probe."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_bindgen import CLANGXX, CRUXC, REPO_ROOT, _vcvars64_env
+from test_bindgen import CLANGXX, agni_executable, REPO_ROOT, _vcvars64_env
 
 
 class WindowsUiaProbeTest(unittest.TestCase):
@@ -22,7 +22,7 @@ class WindowsUiaProbeTest(unittest.TestCase):
 
             build_host = subprocess.run(
                 [
-                    CRUXC,
+                    agni_executable(),
                     "build",
                     str(REPO_ROOT / "tools" / "veyl-uia-probe" / "main.agni"),
                     "--module-root",
@@ -39,7 +39,7 @@ class WindowsUiaProbeTest(unittest.TestCase):
             self.assertEqual(
                 build_host.returncode,
                 0,
-                f"cruxc build veyl-uia-probe failed:\n{build_host.stdout}\n{build_host.stderr}",
+                f"agni build veyl-uia-probe failed:\n{build_host.stdout}\n{build_host.stderr}",
             )
 
             build_client = subprocess.run(

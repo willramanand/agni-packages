@@ -1,4 +1,4 @@
-# Veyl Roadmap (Crux)
+# Veyl Roadmap (Agni)
 
 Design: [docs/architecture/veyl-design.md](docs/architecture/veyl-design.md) (P0 G0 user review gate).
 Binding framework specs: [framework-direction.md](docs/architecture/framework-direction.md) (F1–F17),
@@ -8,7 +8,7 @@ Binding framework specs: [framework-direction.md](docs/architecture/framework-di
 [framework-abi.md](docs/architecture/framework-abi.md),
 [accessibility.md](docs/architecture/accessibility.md).
 Archived C3 history: git tag `c3-final` (idle baseline in `docs/prototype-idle-baseline.json`).
-Friction log: [docs/crux-friction.md](docs/crux-friction.md) (`P-001..`).
+Current host bindings and generation commands are in the [host integration guide](docs/guides/host-integration.md).
 
 ## P0 — G0 Design (User Review Gate)
 - [x] **P0.0 Backup & archive C3**: tag `c3-final`, push `master` + tag + `perf/15h3` + `a11y/n3`, preserve baselines in `docs/prototype-idle-baseline.json`.
@@ -51,4 +51,4 @@ Friction log: [docs/crux-friction.md](docs/crux-friction.md) (`P-001..`).
 - [ ] **P7.1 macOS platform**: AppKit windowing, CoreText rasterizer, Rhift Metal/MoltenVK rendering, NSAccessibility adapter, cross-OS goldens.
 
 ## P8 — Package Publish
-- [ ] **P8.1 Distribution & release** *(`THIRD_PARTY_NOTICES.md`, `--lang csharp` + `bindings/csharp/Veyl.cs`, and `tools/check_perf_gate.py` done; Crux package publish & prebuilt native binaries await P3 Rhift + P7 macOS)*: Crux package publish, prebuilt `veyl.dll`/`.so`/`.dylib` + `veyl.h` + C++/Crux/C# veneers, third-party notices, CI perf/size regression gates.
+- [ ] **P8.1 Distribution & release** *(`THIRD_PARTY_NOTICES.md`, `--lang csharp` + `bindings/csharp/Veyl.cs`, and `tools/check_perf_gate.py` done; Agni package publication and native binaries await P3 Rhift and P7 macOS)*. Publish the Agni package, prebuilt `veyl.dll`/`.so`/`.dylib` + `veyl.h` + C++/Agni/C# veneers, third-party notices, CI perf/size regression gates.

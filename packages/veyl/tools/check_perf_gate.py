@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import pathlib
 import subprocess
 import sys
@@ -11,8 +13,6 @@ import tempfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE_PATH = REPO_ROOT / "docs" / "perf-baselines-p4.json"
-CRUXC = "C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/cruxc.exe"
-CRUX = "C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/crux.exe"
 
 
 def evaluate_perf_gate(measured: dict, bin_sizes: dict, baseline: dict) -> list[str]:
@@ -90,10 +90,10 @@ def evaluate_gpu_perf_gate(gpu_measured: dict, baseline: dict) -> list[str]:
     return failures
 
 
-def _build_release(src: pathlib.Path, out_exe: pathlib.Path, cache_dir: pathlib.Path) -> None:
+def _build_release(agni: str, src: pathlib.Path, out_exe: pathlib.Path, cache_dir: pathlib.Path) -> None:
     res = subprocess.run(
         [
-            CRUXC,
+            agni,
             "build",
             str(src),
             "--module-root",
@@ -109,18 +109,22 @@ def _build_release(src: pathlib.Path, out_exe: pathlib.Path, cache_dir: pathlib.
         check=False,
     )
     if res.returncode != 0:
-        raise RuntimeError(f"cruxc build --release {src} failed:\n{res.stdout}\n{res.stderr}")
+        raise RuntimeError(f"agni build --release {src} failed:\n{res.stdout}\n{res.stderr}")
 
 
 def main() -> int:
+    agni = shutil.which(os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni")
+    if not agni:
+        raise SystemExit("Set AGNI_BIN or add agni to PATH")
+    agni = str(pathlib.Path(agni).absolute())
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
         cache_dir = tmp / ".cache"
         bench_exe = tmp / "veyl-bench.exe"
         cli_exe = tmp / "veyl-cli.exe"
-        _build_release(REPO_ROOT / "tools" / "veyl-bench" / "main.agni", bench_exe, cache_dir)
-        _build_release(REPO_ROOT / "tools" / "veyl-cli" / "main.agni", cli_exe, cache_dir)
+        _build_release(agni, REPO_ROOT / "tools" / "veyl-bench" / "main.agni", bench_exe, cache_dir)
+        _build_release(agni, REPO_ROOT / "tools" / "veyl-cli" / "main.agni", cli_exe, cache_dir)
 
         run = subprocess.run([str(bench_exe)], capture_output=True, text=True, timeout=30, check=False)
         if run.returncode != 0:
@@ -134,13 +138,13 @@ def main() -> int:
 
     gpu_manifest = REPO_ROOT / "tools" / "veyl-gpu-bench" / "agni.toml"
     gpu_build = subprocess.run(
-        [CRUX, "build", "--offline", "--release", "--manifest-path", str(gpu_manifest)],
+        [agni, "build", "--offline", "--release", "--manifest-path", str(gpu_manifest)],
         capture_output=True,
         text=True,
         check=False,
     )
     if gpu_build.returncode != 0:
-        raise RuntimeError(f"crux build --release {gpu_manifest} failed:\n{gpu_build.stdout}\n{gpu_build.stderr}")
+        raise RuntimeError(f"agni build --release {gpu_manifest} failed:\n{gpu_build.stdout}\n{gpu_build.stderr}")
     gpu_exe = REPO_ROOT / "tools" / "veyl-gpu-bench" / ".agni" / "build" / "release" / "veyl_gpu_bench.exe"
     gpu_run = subprocess.run([str(gpu_exe)], capture_output=True, text=True, timeout=60, check=False)
     if gpu_run.returncode != 0:

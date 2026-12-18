@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Measure Veyl-Crux headless/Win32 performance, memory, and binary size vs C3 baseline."""
+"""Measure Veyl Agni headless/Win32 performance, memory, and binary size vs C3 baseline."""
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import pathlib
 import subprocess
 import sys
@@ -11,15 +13,14 @@ import tempfile
 import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-CRUXC = "C:/repos/cairn/.claude/worktrees/rhift-cc/build-release/cruxc.exe"
 C3_BASELINE_PATH = REPO_ROOT / "docs" / "prototype-idle-baseline.json"
 OUT_PATH = REPO_ROOT / "docs" / "perf-baselines-p4.json"
 
 
-def _build_release(src: pathlib.Path, out_exe: pathlib.Path, cache_root: pathlib.Path) -> None:
+def _build_release(agni: str, src: pathlib.Path, out_exe: pathlib.Path, cache_root: pathlib.Path) -> None:
     res = subprocess.run(
         [
-            CRUXC,
+            agni,
             "build",
             str(src),
             "--module-root",
@@ -35,10 +36,14 @@ def _build_release(src: pathlib.Path, out_exe: pathlib.Path, cache_root: pathlib
         check=False,
     )
     if res.returncode != 0:
-        raise RuntimeError(f"cruxc build --release {src} failed:\n{res.stdout}\n{res.stderr}")
+        raise RuntimeError(f"agni build --release {src} failed:\n{res.stdout}\n{res.stderr}")
 
 
 def main() -> int:
+    agni = shutil.which(os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni")
+    if not agni:
+        raise SystemExit("Set AGNI_BIN or add agni to PATH")
+    agni = str(pathlib.Path(agni).absolute())
     c3_baseline = json.loads(C3_BASELINE_PATH.read_text(encoding="utf-8"))
 
     with tempfile.TemporaryDirectory() as td:
@@ -47,8 +52,8 @@ def main() -> int:
         bench_exe = tmp / "veyl-bench.exe"
         cli_exe = tmp / "veyl-cli.exe"
 
-        _build_release(REPO_ROOT / "tools" / "veyl-bench" / "main.agni", bench_exe, cache_dir)
-        _build_release(REPO_ROOT / "tools" / "veyl-cli" / "main.agni", cli_exe, cache_dir)
+        _build_release(agni, REPO_ROOT / "tools" / "veyl-bench" / "main.agni", bench_exe, cache_dir)
+        _build_release(agni, REPO_ROOT / "tools" / "veyl-cli" / "main.agni", cli_exe, cache_dir)
 
         t0 = time.perf_counter()
         run_bench = subprocess.run(

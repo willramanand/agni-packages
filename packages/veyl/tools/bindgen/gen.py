@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic metadata-driven veneer generator for Veyl (C11, C++17, Crux)."""
+"""Deterministic metadata-driven veneer generator for Veyl (C11, C++17, Agni)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ RESERVED_WORDS = frozenset(
         "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while",
         "xor", "xor_eq", "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex",
         "_Generic", "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local",
-        # Crux
+        # Agni
         "as", "assert", "c", "discard", "err", "fails", "fn", "from", "impl",
         "import", "in", "let", "linear", "match", "module", "move", "null", "ok",
         "own", "pub", "ref", "self", "Self", "test", "type", "unsafe", "var",
@@ -490,7 +490,7 @@ def emit_cpp(meta: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def emit_crux(meta: dict[str, Any]) -> str:
+def emit_agni(meta: dict[str, Any]) -> str:
     comp = meta["component"]
     mod_name = "_".join(_to_snake(seg) for seg in meta["segments"])
     cls_name = meta["segments"][-1]
@@ -558,7 +558,7 @@ def emit_crux(meta: dict[str, Any]) -> str:
         ]
     )
 
-    crux_types = {
+    agni_types = {
         "bool": ("bool", "get_bool", "set_bool"),
         "i64": ("i64", "get_i64", "set_i64"),
         "f64": ("f64", "get_f64", "set_f64"),
@@ -569,7 +569,7 @@ def emit_crux(meta: dict[str, Any]) -> str:
         if slot["kind"] == "list":
             continue
         sname = slot["name"]
-        ret_t, getter, setter = crux_types[slot["type"]]
+        ret_t, getter, setter = agni_types[slot["type"]]
         lines.append(f"pub fn {cls_name}.get_{sname}(self: &Self): {ret_t} fails VeylError {{")
         lines.append(f"    return self.inst.{getter}(Slot.{sname}.raw());")
         lines.append("}")
@@ -668,7 +668,7 @@ def emit_csharp(meta: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Veyl component veneer generator")
     parser.add_argument("--meta", required=True, help="Path to *.meta.json")
-    parser.add_argument("--lang", required=True, choices=["c", "cpp", "crux", "csharp"], help="Target language")
+    parser.add_argument("--lang", required=True, choices=["c", "cpp", "agni", "csharp"], help="Target language")
     parser.add_argument("--out", required=True, help="Output file path")
     args = parser.parse_args(argv)
 
@@ -684,8 +684,8 @@ def main(argv: list[str] | None = None) -> int:
         rendered = emit_c(meta)
     elif args.lang == "cpp":
         rendered = emit_cpp(meta)
-    elif args.lang == "crux":
-        rendered = emit_crux(meta)
+    elif args.lang == "agni":
+        rendered = emit_agni(meta)
     else:
         rendered = emit_csharp(meta)
 

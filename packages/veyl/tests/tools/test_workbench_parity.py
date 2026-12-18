@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_bindgen import CRUXC, REPO_ROOT
+from test_bindgen import agni_executable, REPO_ROOT
 
 
 SCREENS = [
@@ -31,7 +31,7 @@ class WorkbenchParityTest(unittest.TestCase):
         cls.veyl_exe = pathlib.Path(cls._tmp_dir_obj.name) / "veyl.exe"
         build = subprocess.run(
             [
-                CRUXC,
+                agni_executable(),
                 "build",
                 str(REPO_ROOT / "tools" / "veyl-cli" / "main.agni"),
                 "--module-root",
@@ -46,7 +46,7 @@ class WorkbenchParityTest(unittest.TestCase):
             check=False,
         )
         if build.returncode != 0:
-            raise AssertionError(f"cruxc build veyl.exe failed:\n{build.stdout}\n{build.stderr}")
+            raise AssertionError(f"agni build veyl.exe failed:\n{build.stdout}\n{build.stderr}")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -91,7 +91,7 @@ class WorkbenchParityTest(unittest.TestCase):
                 if fname == "workbench.uix":
                     cpp_out = out_dir / "workbench_veneer.hpp"
                     cx_out = out_dir / "workbench_veneer.agni"
-                    for lang, dst in [("cpp", cpp_out), ("crux", cx_out)]:
+                    for lang, dst in [("cpp", cpp_out), ("agni", cx_out)]:
                         bg = subprocess.run(
                             [str(self.veyl_exe), "bindgen", "--meta", str(meta_path), "--lang", lang, "--out", str(dst)],
                             capture_output=True,

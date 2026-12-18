@@ -1,6 +1,6 @@
-# Hello Veyl (Crux Desktop Starter)
+# Hello Veyl (Agni Desktop Starter)
 
-Minimal runnable Crux desktop application embedding a `.uix` interface and rendering through Veyl + Rhift (`D3d12` on Windows, `Vulkan` on Linux).
+Minimal runnable Agni desktop application embedding a `.uix` interface and rendering through Veyl + Rhift (`D3d12` on Windows, `Vulkan` on Linux).
 
 ## Files
 
@@ -13,11 +13,11 @@ Minimal runnable Crux desktop application embedding a `.uix` interface and rende
 
 ```powershell
 # Validate the UI markup
-veyl check examples/samples/hello_crux/ui/veyl.json
+veyl check examples/samples/hello_agni/ui/veyl.json
 
-# Type-check the Crux application
-agni check --offline --manifest-path examples/samples/hello_crux/agni.toml
+# Type-check the Agni application
+agni check --offline --manifest-path examples/samples/hello_agni/agni.toml
 
 # Build & run
-agni run --offline --release --manifest-path examples/samples/hello_crux/agni.toml
+agni run --offline --release --manifest-path examples/samples/hello_agni/agni.toml
 ```

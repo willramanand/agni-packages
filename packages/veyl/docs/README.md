@@ -16,7 +16,7 @@ Start here when building applications or reusable UI components with Veyl:
 ## Samples & Design Systems
 
 - [Reusable Design Systems (`design_systems/`)](../design_systems/README.md) — `lumen`, `material`, and `fluent` packages.
-- [Sample Apps (`examples/samples/`)](../examples/samples/README.md) — `settings_app`, `tasks_app`, `system_monitor`, and `hello_crux`.
+- [Sample Apps (`examples/samples/`)](../examples/samples/README.md) — `settings_app`, `tasks_app`, `system_monitor`, and `hello_agni`.
 - [Live GPU Showcase (`tools/veyl-showcase`)](../tools/veyl-showcase/src/main.agni) — Interactive Windows/Linux showcase covering Lumen, Ember & Ash, Material 3, and Fluent 2.
 
 ## Architecture & Engineering References

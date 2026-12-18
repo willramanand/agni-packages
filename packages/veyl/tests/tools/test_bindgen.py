@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for tools/bindgen/gen.py and generated C11 / C++17 / Crux veneers."""
+"""Tests for tools/bindgen/gen.py and generated C11 / C++17 / Agni veneers."""
 
 from __future__ import annotations
 
@@ -7,19 +7,28 @@ import functools
 import json
 import os
 import pathlib
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 GEN_PY = REPO_ROOT / "tools" / "bindgen" / "gen.py"
 META_SAMPLE = REPO_ROOT / "tests" / "data" / "bindgen" / "demo_counter.meta.json"
 CLANG = r"C:\Program Files\LLVM\bin\clang.exe"
 CLANGXX = r"C:\Program Files\LLVM\bin\clang++.exe"
-CRUXC = r"C:\repos\cairn\.claude\worktrees\rhift-cc\build-release\cruxc.exe"
-PYTHON = r"C:\Users\willr\AppData\Local\Programs\Python\Python313\python.exe"
+PYTHON = sys.executable
 VSWHERE = pathlib.Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
 VS_FALLBACK = pathlib.Path(r"C:\Program Files\Microsoft Visual Studio\18\Community")
+
+
+def agni_executable() -> str:
+    selected = shutil.which(os.environ.get("AGNI_BIN") or os.environ.get("AGNI") or "agni")
+    if not selected:
+        raise FileNotFoundError("Set AGNI_BIN or add agni to PATH")
+    return str(pathlib.Path(selected).absolute())
 
 
 @functools.lru_cache(maxsize=1)
@@ -75,6 +84,45 @@ class BindgenTest(unittest.TestCase):
             check=False,
         )
 
+    def test_selects_only_the_configured_agni(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="veyl tool ") as tmp:
+            root = pathlib.Path(tmp).resolve()
+            suffix = ".exe" if os.name == "nt" else ""
+            legacy = root / "legacy"
+            legacy.mkdir()
+            for name in ("crux", "cruxc", "agnic"):
+                (legacy / (name + suffix)).touch(mode=0o755)
+            paths = []
+            for name in ("default", "configured", "preferred"):
+                folder = root / name
+                folder.mkdir()
+                exe = folder / ("agni" + suffix)
+                exe.touch(mode=0o755)
+                paths.append(exe)
+            default, configured, preferred = paths
+            env = {"PATH": os.pathsep.join((str(legacy), str(default.parent))), "PATHEXT": ".EXE",
+                   "CRUX_BIN": str(configured), "AGNI_COMPILER": str(configured)}
+            for overrides, expected in (
+                ({}, default),
+                ({"AGNI": str(configured)}, configured),
+                ({"AGNI_BIN": str(preferred), "AGNI": str(configured)}, preferred),
+                ({"PATH": str(legacy)}, None),
+                ({"AGNI_BIN": str(root / "absent"), "AGNI": str(configured)}, None),
+            ):
+                with self.subTest(overrides=overrides), patch.dict(os.environ, env | overrides, clear=True):
+                    if expected is None:
+                        with self.assertRaises(FileNotFoundError):
+                            agni_executable()
+                    else:
+                        self.assertEqual(pathlib.Path(agni_executable()), expected)
+
+    def test_retired_language_selector_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "retired.agni"
+            result = self._run_gen(META_SAMPLE, "crux", out)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(out.exists())
+
     def test_validation_rejects_bad_metadata(self) -> None:
         base = json.loads(META_SAMPLE.read_text(encoding="utf-8"))
         bad_cases = [
@@ -122,7 +170,7 @@ class BindgenTest(unittest.TestCase):
     def test_determinism_lf_and_no_derived_setters(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = pathlib.Path(tmp)
-            for lang, ext in (("c", "veyl.h"), ("cpp", "veyl.hpp"), ("crux", "veyl.agni"), ("csharp", "cs")):
+            for lang, ext in (("c", "veyl.h"), ("cpp", "veyl.hpp"), ("agni", "veyl.agni"), ("csharp", "cs")):
                 out1 = tdir / f"first.{ext}"
                 out2 = tdir / f"second.{ext}"
                 r1 = self._run_gen(META_SAMPLE, lang, out1)
@@ -214,22 +262,22 @@ class BindgenTest(unittest.TestCase):
             run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
             self.assertEqual(run.returncode, 0, f"smoke binary failed: {run.stderr}")
 
-    def test_crux_veneer_isolated_and_typechecks_with_cruxc(self) -> None:
-        crux_veneer = REPO_ROOT / "bindings" / "crux" / "veyl.agni"
-        veneer_src = crux_veneer.read_text(encoding="utf-8")
+    def test_agni_veneer_isolated_and_typechecks_with_agni(self) -> None:
+        agni_veneer = REPO_ROOT / "bindings" / "agni" / "veyl.agni"
+        veneer_src = agni_veneer.read_text(encoding="utf-8")
         # External veneer MUST NEVER import engine internals
         for line in veneer_src.splitlines():
             stripped = line.strip()
             if stripped.startswith("import "):
                 self.assertTrue(
                     stripped.startswith("import std::"),
-                    f"external Crux veneer must only import std::, got: {stripped}",
+                    f"external Agni veneer must only import std::, got: {stripped}",
                 )
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = pathlib.Path(tmp)
             (tdir / "veyl.agni").write_text(veneer_src, encoding="utf-8")
-            r = self._run_gen(META_SAMPLE, "crux", tdir / "demo_counter.agni")
+            r = self._run_gen(META_SAMPLE, "agni", tdir / "demo_counter.agni")
             self.assertEqual(r.returncode, 0, r.stderr)
 
             host = tdir / "host_smoke.agni"
@@ -265,12 +313,12 @@ class BindgenTest(unittest.TestCase):
                 encoding="utf-8",
             )
             chk = subprocess.run(
-                [CRUXC, "check", str(host), "--module-root", str(tdir), "--cache-root", str(tdir / ".cache")],
+                [agni_executable(), "check", str(host), "--module-root", str(tdir), "--cache-root", str(tdir / ".cache")],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(chk.returncode, 0, f"cruxc check failed:\n{chk.stdout}\n{chk.stderr}")
+            self.assertEqual(chk.returncode, 0, f"agni check failed:\n{chk.stdout}\n{chk.stderr}")
 
     def test_csharp_veneer_compiles_with_dotnet_build(self) -> None:
         runtime_cs = REPO_ROOT / "bindings" / "csharp" / "Veyl.cs"

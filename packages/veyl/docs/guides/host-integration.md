@@ -1,19 +1,19 @@
 # Host & ABI Integration Guide
 
 Veyl supports two host integration models:
-1. **Crux-native hosts** (direct package dependency — ready today for desktop apps on Windows and Linux).
-2. **Versioned C ABI & generated veneers** (`veyl_get_api` for C11, C++17, Crux, and C#).
+1. **Agni-native hosts** (direct package dependency — ready today for desktop apps on Windows and Linux).
+2. **Versioned C ABI & generated veneers** (`veyl_get_api` for C11, C++17, Agni, and C#).
 
 ---
 
-## 1. Crux-Native Desktop Host (`SceneHost` + Platform Host)
+## 1. Agni-Native Desktop Host (`SceneHost` + Platform Host)
 
-Add `veyl` and `rhift` in `agni.toml` (see [examples/samples/hello_crux/](../../examples/samples/hello_crux/README.md)):
+Add `veyl` and `rhift` in `agni.toml` (see [examples/samples/hello_agni/](../../examples/samples/hello_agni/README.md)):
 
 ```toml
 [dependencies]
-veyl = { path = "../../..", version = "0.1.0" }
-rhift = { path = "../../../../rhift", version = "0.1.0" }
+veyl = { path = "../../..", version = "0.2.0" }
+rhift = { path = "../../../../rhift", version = "0.2.0" }
 ```
 
 ### Key Host Types (`import veyl::*;`)
@@ -57,8 +57,11 @@ rhift = { path = "../../../../rhift", version = "0.1.0" }
 2. Generate typed host bindings from `.meta.json`:
    ```powershell
    veyl bindgen --meta Counter.meta.json --lang cpp --out Counter.hpp
-   # Supported --lang values: c | cpp | crux | csharp
+   # Supported --lang values: c | cpp | agni | csharp
    ```
+
+   For Agni output, use `--lang agni`. The shared ABI module is in [`bindings/agni/veyl.agni`](../../bindings/agni/veyl.agni).
+
 3. Negotiate the versioned API tables without linking brittle flat symbols:
    ```c
    const VeylEngineApi* engine = NULL;

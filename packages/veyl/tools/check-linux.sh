@@ -2,43 +2,39 @@
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-crux_bin="${CRUX_LINUX_BIN:-/mnt/c/repos/cairn/.claude/worktrees/rhift-cc/build-linux-release/crux}"
-cruxc_bin="${CRUXC_LINUX_BIN:-/mnt/c/repos/cairn/.claude/worktrees/rhift-cc/build-linux-release/cruxc}"
+agni_bin="${AGNI_BIN:-${AGNI:-agni}}"
 
-if [[ ! -x "$crux_bin" ]]; then
-  printf '[check-linux] crux not found or not executable: %s\n' "$crux_bin" >&2
+if ! agni_bin="$(type -P -- "$agni_bin")" || [[ ! -x "$agni_bin" ]]; then
+  printf '[check-linux] agni not found. Set AGNI_BIN or add agni to PATH.\n' >&2
   exit 1
 fi
-if [[ ! -x "$cruxc_bin" ]]; then
-  printf '[check-linux] cruxc not found or not executable: %s\n' "$cruxc_bin" >&2
-  exit 1
-fi
+agni_bin="$(realpath -- "$agni_bin")"
 
-printf '[check-linux] crux: %s\n' "$("$crux_bin" --version 2>/dev/null || echo 0.4.1-prototype)"
-printf '[check-linux] cruxc: %s\n' "$("$cruxc_bin" --version 2>/dev/null || echo 0.4.1-prototype)"
+version="$("$agni_bin" --version)"
+printf '[check-linux] agni: %s\n' "$version"
 
-printf '[check-linux] crux check --offline --locked\n'
-"$crux_bin" check --offline --locked --manifest-path "$repo_root/agni.toml"
+printf '[check-linux] agni check --offline --locked\n'
+"$agni_bin" check --offline --locked --manifest-path "$repo_root/agni.toml"
 
-printf '[check-linux] crux test --offline --locked (includes rhift::Vulkan + xvfb XCB + Wayland DesktopHost)\n'
+printf '[check-linux] agni test --offline --locked (includes rhift::Vulkan + xvfb XCB + Wayland DesktopHost)\n'
 if [[ -n "${WAYLAND_DISPLAY:-}" && -S "/mnt/wslg/runtime-dir/${WAYLAND_DISPLAY}" ]]; then
-  XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/agni.toml"
+  XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir xvfb-run -a dbus-run-session -- "$agni_bin" test --offline --locked --manifest-path "$repo_root/agni.toml"
 else
-  xvfb-run -a dbus-run-session -- "$crux_bin" test --offline --locked --manifest-path "$repo_root/agni.toml"
+  xvfb-run -a dbus-run-session -- "$agni_bin" test --offline --locked --manifest-path "$repo_root/agni.toml"
 fi
 
 work_dir="$(mktemp -d /tmp/veyl_linux_check.XXXXXX)"
 trap 'rm -rf "$work_dir"' EXIT
 
 printf '[check-linux] building & running P6.1 + P6.2 suite (Debug)\n'
-"$cruxc_bin" build "$repo_root/tools/veyl-linux-tests/main.agni" \
+"$agni_bin" build "$repo_root/tools/veyl-linux-tests/main.agni" \
   --module-root "$repo_root/src" \
   --cache-root "$work_dir/cache-dbg" \
   -o "$work_dir/veyl_linux_dbg"
 xvfb-run -a dbus-run-session -- "$work_dir/veyl_linux_dbg"
 
 printf '[check-linux] building & running P6.1 + P6.2 suite (Release)\n'
-"$cruxc_bin" build "$repo_root/tools/veyl-linux-tests/main.agni" \
+"$agni_bin" build "$repo_root/tools/veyl-linux-tests/main.agni" \
   --module-root "$repo_root/src" \
   --cache-root "$work_dir/cache-rel" \
   --release \
@@ -53,7 +49,7 @@ if [[ -n "${WAYLAND_DISPLAY:-}" && -S "/mnt/wslg/runtime-dir/${WAYLAND_DISPLAY}"
 fi
 
 printf '[check-linux] building & running live cross-process D-Bus AT-SPI2 Lumen probe\n'
-"$cruxc_bin" build "$repo_root/tools/veyl-atspi-probe/main.agni" \
+"$agni_bin" build "$repo_root/tools/veyl-atspi-probe/main.agni" \
   --module-root "$repo_root/src" \
   --cache-root "$work_dir/cache-probe" \
   -o "$work_dir/veyl_atspi_probe"
