@@ -1,0 +1,139 @@
+module main;
+
+import smtp;
+import std::collection::ArrayList;
+import std::context::Context;
+import std::fmt;
+import std::io::error::IoError;
+import std::io::stream::write_all;
+import std::net::addr::SocketAddr;
+import std::net::tcp::TcpListener;
+import std::net::tcp::TcpStream;
+import std::option;
+import std::result;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::duration::Duration;
+
+fn reply_limits() fails smtp::SmtpError {
+    assert(smtp::MAX_REPLY_LINE_BYTES == 8192);
+    var line = String.from("250 ");
+    while (line.view().byte_len() < smtp::MAX_REPLY_LINE_BYTES) {
+        line.push_str("x");
+    }
+    let ok_line = try smtp::parse_reply_line(line.view());
+    assert(ok_line.is_last && ok_line.code == 250);
+    line.push_str("x");
+    match smtp::parse_reply_line(line.view()) {
+        ok(_) => { assert(false); },
+        err(e) => { assert(e.kind == .limit_exceeded); },
+    }
+
+    assert(smtp::MAX_REPLY_LINES == 128);
+    var lines: StringView[129] = ["250-more"; 129];
+    lines[127] = "250 done";
+    let reply = try smtp::parse_reply_lines(&lines[..128]);
+    assert(reply.lines.len() == 128);
+    let caps = smtp::parse_ehlo_capabilities(&reply);
+    assert(!caps.has_size && caps.max_size == 0);
+    lines[127] = "250-more";
+    lines[128] = "250 done";
+    match smtp::parse_reply_lines(&lines[..]) {
+        ok(_) => { assert(false); },
+        err(e) => { assert(e.kind == .limit_exceeded); },
+    }
+    return ok();
+}
+
+fn read_line(sock: &mut TcpStream): String fails IoError {
+    var data = ArrayList<u8>.new();
+    var byte: u8[1] = [0];
+    while (data.len() < smtp::MAX_REPLY_LINE_BYTES) {
+        let n = try sock.read(&mut byte[..]);
+        assert(n == 1, "unexpected end of local SMTP stream");
+        data.push(byte[0]);
+        if (byte[0] == b'\n') {
+            return ok(String.from_utf8_lossy(data.as_slice()));
+        }
+    }
+    assert(false, "unexpected long SMTP command");
+    return ok(String.new());
+}
+
+// A loopback-only relay with no credentials or forwarding. Observe each
+// line so a rejected message cannot silently reach the envelope stage.
+fn relay(listener: &TcpListener, advertised: usize, accepted: bool) fails IoError {
+    let (socket, _) = try listener.accept();
+    var sock = move socket;
+    try sock.set_read_timeout(Duration.from_secs(5));
+    try sock.set_write_timeout(Duration.from_secs(5));
+    try write_all(&mut sock, "220 local\r\n".bytes());
+    let ehlo = try read_line(&mut sock);
+    assert(ehlo.view().starts_with("EHLO "));
+    var storage: u8[96] = [0; 96];
+    var banner = fmt::Buffer.over(&mut storage);
+    discard banner.try_write($"250-local\r\n250 SIZE {advertised}\r\n");
+    try write_all(&mut sock, banner.as_bytes());
+    if (accepted) {
+        let mail = try read_line(&mut sock);
+        assert(mail.view().starts_with("MAIL FROM:") && mail.view().contains(" SIZE="));
+        try write_all(&mut sock, "250 ok\r\n".bytes());
+        let rcpt = try read_line(&mut sock);
+        assert(rcpt.view().starts_with("RCPT TO:"));
+        try write_all(&mut sock, "250 ok\r\n".bytes());
+        let command = try read_line(&mut sock);
+        assert(command == "DATA\r\n");
+        try write_all(&mut sock, "354 go\r\n".bytes());
+        var received: usize = 0;
+        while (received <= advertised) {
+            let line = try read_line(&mut sock);
+            received += line.view().byte_len();
+            if (line == ".\r\n") { break; }
+        }
+        assert(received == advertised);
+        try write_all(&mut sock, "250 ok\r\n".bytes());
+    }
+    let quit = try read_line(&mut sock);
+    assert(quit == "QUIT\r\n");
+    try write_all(&mut sock, "221 bye\r\n".bytes());
+    return ok();
+}
+
+fn send_with_limit(msg: &smtp::Message, advertised: usize, accepted: bool) fails smtp::SmtpError {
+    let listener = TcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0)).ok().expect("local bind");
+    let addr = listener.local_addr().ok().expect("local address");
+    let server = thread::start(fn [move listener, move advertised, move accepted](): bool {
+        return match relay(&listener, advertised, accepted) {
+            ok() => true,
+            err(_) => false,
+        };
+    });
+    let ctx = Context.none();
+    var cfg = smtp::SmtpConfig.new("127.0.0.1", addr.port);
+    cfg.tls_mode = smtp::TlsMode.plaintext;
+    let timeout = Duration.from_secs(5);
+    let local = try (move cfg).with_timeouts(timeout, timeout, timeout);
+    var client = try smtp::SmtpClient.connect(&ctx, "127.0.0.1", addr.port, &local);
+    assert((client.server_max_size() ?? 0) == advertised as u64);
+    match client.send(&ctx, msg) {
+        ok() => { assert(accepted); },
+        err(e) => { assert(!accepted && e.kind == .invalid_message); },
+    }
+    try client.quit(&ctx);
+    assert((move server).join());
+    return ok();
+}
+
+fn main() fails smtp::SmtpError {
+    try reply_limits();
+    let sender = try smtp::Address.new("from@example.invalid");
+    let recipient = try smtp::Address.new("to@example.invalid");
+    let msg = try smtp::Message.builder().from(move sender).to(move recipient)
+        .subject("Size").text(".line\r\n").build();
+    let bytes = smtp::dot_stuff(msg.raw_bytes());
+    assert(bytes.len() == smtp::dot_stuffed_wire_len(msg.raw_bytes()));
+    try send_with_limit(&msg, bytes.len(), true);
+    try send_with_limit(&msg, bytes.len() - 1, false);
+    return ok();
+}
