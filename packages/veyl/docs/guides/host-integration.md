@@ -22,7 +22,7 @@ A scalar-only interface can use metadata format 1. Format 2 records qualified na
 
 ## An Agni project with generated views
 
-Install the [native SDK](standalone-sdk.md). Set `AGNI_VEYL_SDK` to the absolute path of the extracted `veyl-sdk` directory, or place it in the Agni installation root. Use the version paired with the compiler and the native target. With no `[veyl]` table an Agni project never searches for the SDK.
+Install the [native SDK](standalone-sdk.md). Set `AGNI_VEYL_SDK` to the absolute path of the extracted `veyl-sdk` directory, or place it in the Agni installation root. Use a stable Veyl SDK version 0.3.0 or newer with the `UIX SDK 2` interface marker. The native platform and producer Agni version must match the consuming toolchain exactly. A package version bump alone does not require a new compiler. With no `[veyl]` table an Agni project never searches for the SDK.
 
 The [Settings manifest](../../examples/samples/settings_app/agni.toml) names a UIX project relative to the package root.
 

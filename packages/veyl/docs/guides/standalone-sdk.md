@@ -1,6 +1,6 @@
 # Use the standalone Veyl SDK
 
-Extract the archive for your native platform into an empty directory. The extracted `veyl-sdk` directory is movable. Its `VERSION` records the Veyl and producer compiler versions. `SHA256SUMS` lists the packaged files. Keep the license notices with redistributed binaries.
+Extract the archive for your native platform into an empty directory. The extracted `veyl-sdk` directory is movable. Its four-line `VERSION` records the stable Veyl package version, the `UIX SDK 2` interface marker, the native platform and the producer compiler identity. Agni projects require Veyl 0.3.0 or newer and an exact platform and compiler match. Replace any earlier three-line SDK with a matching distribution. `SHA256SUMS` lists the packaged files. Keep the license notices with redistributed binaries.
 
 ## Build the included C++17 application
 

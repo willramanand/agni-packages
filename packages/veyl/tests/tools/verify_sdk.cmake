@@ -72,6 +72,14 @@ list(SORT expected)
 if(NOT contents STREQUAL expected)
     message(FATAL_ERROR "Archive inventory differs from the manifest")
 endif()
+# Validate the complete four-line contract without invoking a producer tool.
+file(READ "${sdk}/VERSION" identity)
+if(NOT identity MATCHES "^Veyl ((0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*))\nUIX SDK 2\n${CMAKE_HOST_SYSTEM_NAME}\nagni [^\r\n]+\n$")
+    message(FATAL_ERROR "Expected the native UIX SDK 2 version record")
+endif()
+if(CMAKE_MATCH_1 VERSION_LESS "0.3.0")
+    message(FATAL_ERROR "UIX SDK 2 requires Veyl 0.3.0 or newer")
+endif()
 file(RENAME "${sdk}/examples/settings" "${src}")
 execute_process(COMMAND "${CMAKE_COMMAND}" -S "${src}" -B "${build}" -G Ninja
     "-DCMAKE_MAKE_PROGRAM=${ninja}" "-DCMAKE_CXX_COMPILER=${cxx}"

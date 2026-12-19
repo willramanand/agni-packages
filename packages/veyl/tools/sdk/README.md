@@ -2,7 +2,7 @@
 
 Run from the Veyl package root. The producer requires the installed Agni toolchain on PATH, CMake 3.21 or newer and GNU tar on Linux. The build is native and offline. Choose new directories outside the checkout for each attempt.
 
-For projects with `[veyl]` in `agni.toml`, the compiler checks all three lines in the SDK’s `VERSION` file. Build the SDK with the same Agni release and native platform as the consuming project. Set `AGNI_VEYL_SDK` to the absolute path of the extracted `veyl-sdk` directory.
+For projects with `[veyl]` in `agni.toml`, the compiler checks four newline-terminated lines in the SDK’s `VERSION` file. They contain `Veyl <version>` (stable version 0.3.0 or newer), the exact interface marker `UIX SDK 2`, the native platform (`Windows` or `Linux`) and the exact output of `agni --version`. Older three-line SDKs must be rebuilt. Build the SDK with the same Agni release and native platform as the consuming project. Set `AGNI_VEYL_SDK` to the absolute path of the extracted `veyl-sdk` directory.
 
 ```sh
 cmake -DOUTPUT=/absolute/path/to/release -P tools/sdk/build.cmake
