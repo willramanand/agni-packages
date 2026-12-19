@@ -77,7 +77,7 @@ typedef struct VeylListDesc {
    declaration-order field count. Revision zero selects the current committed
    revision. A stale nonzero revision returns VEYL_MODEL_INCONSISTENT.
    Descriptors and inputs are borrowed until return. The main thread and
-   framework batch rules apply. Scalar and record writes can be batched.
+   framework batch rules apply. Scalar, record, list and keyed writes can be batched.
    set_list accepts an empty key only for collections without a declared
    identity and also handles materialized models. Lazy handles are excluded. */
 typedef struct VeylValueDesc {
@@ -92,8 +92,11 @@ typedef struct VeylValueDesc {
 #define VEYL_PATCH_REMOVE 2u
 
 /* Supply the declared key field name and either one complete row (upsert)
-   or its one key value (remove). No-op edits preserve the revision. Patch
-   rejects an active batch with VEYL_EDIT_ACTIVE and poisons that batch. */
+   or its one key value (remove). A batch applies edits in submission order
+   after each slot's final full replacement. Reads and revision outputs retain
+   the committed value until commit. Invalid writes poison the batch. Removal
+   followed by reinsertion appends the key. A net no-op preserves revision,
+   otherwise each changed slot advances exactly once on complete success. */
 typedef struct VeylPatchDesc {
     uint32_t struct_size;
     uint32_t operation;

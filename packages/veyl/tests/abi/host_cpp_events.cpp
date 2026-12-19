@@ -76,6 +76,65 @@ static std::string_view as_text(const VeylValue& v) {
     return {v.as.s.ptr, v.as.s.len};
 }
 
+// Keep the model populated during each patch. The large cases measure the
+// store independently of node count. The visible case exercises mounted rows.
+static void exercise_model(const veyl::Api& api, veyl::App& app, veyl::Instance& obj, veyl::Instance& other, uint64_t hash) {
+    uint64_t revision = 1;
+    for (size_t count : {100, 10000, 100000, 100}) {
+        std::vector<VeylValue> cells;
+        cells.reserve(2 * count);
+        for (size_t i = 0; i < count; ++i) {
+            cells.push_back(integer(7 * i + 5));
+            cells.push_back(string_cell("Original"));
+        }
+        bool visible = count == 100 && revision > 1;
+        VeylListDesc list{sizeof(VeylListDesc), 2, hash, count, cells.data(), text("id")};
+        uint64_t rev = 0;
+        REQUIRE(obj.set_list(0, list, &rev) && rev == ++revision);
+        if (visible) { REQUIRE(obj.set_bool(1, true)); }
+        REQUIRE(app.pump());
+        VeylValue row[] = {cells[2 * (count - 1)], string_cell("Changed")};
+        VeylValueDesc data{sizeof(VeylValueDesc), 2, hash, revision, row};
+        VeylPatchDesc edit{sizeof(VeylPatchDesc), VEYL_PATCH_UPSERT, text("id"), data};
+        REQUIRE(api.fw->batch_begin(app.handle()) == VEYL_OK);
+        REQUIRE(obj.patch(0, edit, &rev) && rev == revision);
+        REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_OK);
+        auto page = obj.read_cells(0, hash, 2, count - 2, 2, ++revision);
+        REQUIRE(page && page.value().info.total_rows == count);
+        REQUIRE(as_text(page.value().values[1]) == "Original");
+        REQUIRE(as_text(page.value().values[3]) == "Changed");
+        if (visible) { REQUIRE(obj.activate("Changed")); }
+        std::cout << "model=" << count << " visible=" << visible << '\n';
+    }
+    // Failure in a later participant restores the displaced model row and
+    // the earlier participant's mounted text before publishing revisions.
+    VeylValue prior[] = {integer(11), string_cell("Before")};
+    VeylListDesc list{sizeof(VeylListDesc), 2, hash, 1, prior, text("id")};
+    uint64_t rev = 0;
+    REQUIRE(obj.set_list(0, list, &rev));
+    REQUIRE(obj.set_bool(1, true));
+    prior[1] = string_cell("After");
+    VeylValueDesc data{sizeof(VeylValueDesc), 2, hash, rev, prior};
+    VeylPatchDesc edit{sizeof(VeylPatchDesc), VEYL_PATCH_UPSERT, text("id"), data};
+    const std::string big((1024 * 1024) / 2 + 1, 'x');
+    REQUIRE(api.fw->batch_begin(app.handle()) == VEYL_OK);
+    REQUIRE(obj.patch(0, edit));
+    REQUIRE(other.set_string(2, big));
+    REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_VM_FAILED);
+    auto restored = obj.read_cells(0, hash, 2, 0, 1, rev);
+    REQUIRE(restored && as_text(restored.value().values[1]) == "Before");
+    REQUIRE(obj.activate("After").status() == VEYL_NOT_FOUND);
+    REQUIRE(obj.activate("Before"));
+    REQUIRE(api.fw->batch_begin(app.handle()) == VEYL_OK);
+    REQUIRE(obj.patch(0, edit));
+    REQUIRE(other.set_string(2, "short"));
+    REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_OK);
+    auto changed = obj.read_cells(0, hash, 2, 0, 1, rev + 1);
+    REQUIRE(changed && as_text(changed.value().values[1]) == "After");
+    REQUIRE(api.fw->unmount(other.handle()) == VEYL_OK);
+    REQUIRE(api.fw->unmount(obj.handle()) == VEYL_OK);
+}
+
 static void exercise_data(const veyl::Api& api, veyl::App& app, veyl::Instance& obj, uint64_t hash) {
     REQUIRE(obj.supports_data_1_1());
     const auto id = obj.handle();
@@ -168,11 +227,44 @@ static void exercise_data(const veyl::Api& api, veyl::App& app, veyl::Instance& 
     edit.data.expected_revision = 4;
     REQUIRE(api.fw->batch_begin(app.handle()) == VEYL_OK);
     REQUIRE(obj.set_i64(3, 8));
-    REQUIRE(obj.patch(2, edit).status() == VEYL_EDIT_ACTIVE);
-    REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_EDIT_ACTIVE);
+    REQUIRE(obj.patch(2, edit, &rev) && rev == 4);
+    edit.data.expected_revision = 3;
+    REQUIRE(obj.patch(2, edit).status() == VEYL_MODEL_INCONSISTENT);
+    REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_MODEL_INCONSISTENT);
+    edit.data.expected_revision = 4;
     REQUIRE(obj.get_i64(3).value() == 3);
     REQUIRE(obj.read_cells(2, hash, 4, 0, 0, 4).value().info.total_rows == 2);
-    REQUIRE(obj.patch(2, edit, &rev) && rev == 5);
+
+    // Removing and recreating the final row at the same position is a no-op.
+    auto upsert = edit;
+    upsert.operation = VEYL_PATCH_UPSERT;
+    upsert.data.field_count = 4;
+    REQUIRE(api.fw->batch_begin(app.handle()) == VEYL_OK);
+    REQUIRE(obj.patch(2, edit));
+    REQUIRE(obj.patch(2, upsert));
+    REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_OK);
+    REQUIRE(obj.read_cells(2, hash, 4, 1, 1, 4).value().values[0].as.i == 42);
+    REQUIRE(api.fw->batch_begin(app.handle()) == VEYL_OK);
+    REQUIRE(obj.patch(2, edit));
+    REQUIRE(api.fw->batch_abort(app.handle()) == VEYL_OK);
+    REQUIRE(obj.read_cells(2, hash, 4, 0, 0, 4).value().info.total_rows == 2);
+
+    // A full replacement supersedes earlier edits only. Reads return the
+    // committed revision until publication and borrowed inputs are copied.
+    VeylListDesc one{sizeof(VeylListDesc), 4, hash, 1, row, text("id")};
+    REQUIRE(api.fw->batch_begin(app.handle()) == VEYL_OK);
+    REQUIRE(obj.patch(2, edit));
+    REQUIRE(obj.set_list(2, one));
+    row[0] = integer(701);
+    REQUIRE(obj.patch(2, upsert));
+    row[0] = integer(42);
+    REQUIRE(obj.patch(2, edit));
+    REQUIRE(obj.read_cells(2, hash, 4, 0, 0, 4).value().info.total_rows == 2);
+    REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_OK);
+    auto committed = obj.read_cells(2, hash, 4, 0, 1, 5);
+    REQUIRE(committed && committed.value().info.total_rows == 1);
+    REQUIRE(committed.value().values[0].as.i == 701);
+    REQUIRE(as_text(committed.value().values[3]) == "Other");
     edit.data.expected_revision = 5;
     REQUIRE(obj.patch(2, edit, &rev) && rev == 5);
     REQUIRE(obj.read_cells(2, hash, 4, 0, 0).value().info.total_rows == 1);
@@ -183,6 +275,35 @@ static void exercise_data(const veyl::Api& api, veyl::App& app, veyl::Instance& 
     REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_OK);
     REQUIRE(obj.read_cells(4, hash, 1, 0, 1, 4).value().values[0].as.i == 20);
     REQUIRE(obj.read_cells(0, hash, 4, 0, 1, 3).value().values[0].as.i == 42);
+    // Deferred callback writes retain committed reads. One invalid edit
+    // poisons all earlier writes, and a valid retry publishes exactly once.
+    REQUIRE(app.pump());
+    int attempts = 0, notifications = 0;
+    upsert.data.expected_revision = 5;
+    auto rows_sub = obj.on_change(2, [&](const VeylEvent& e) {
+        REQUIRE(e.revision == 6);
+        ++notifications;
+    });
+    auto writer = obj.on_change(3, [&](const VeylEvent&) {
+        REQUIRE(obj.patch(2, upsert));
+        row[3] = string_cell("Edited");
+        REQUIRE(obj.patch(2, upsert));
+        REQUIRE(obj.read_cells(2, hash, 4, 0, 0, 5).value().info.total_rows == 1);
+        if (++attempts == 1) {
+            row[2] = integer(3);
+            REQUIRE(obj.patch(2, upsert).status() == VEYL_TYPE_MISMATCH);
+            row[2] = integer(-7);
+        }
+    });
+    REQUIRE(rows_sub && writer);
+    REQUIRE(obj.set_i64(3, 12) && app.pump());
+    REQUIRE(attempts == 1 && notifications == 0);
+    REQUIRE(obj.read_cells(2, hash, 4, 0, 0, 5).value().info.total_rows == 1);
+    REQUIRE(obj.set_i64(3, 13) && app.pump() && app.pump());
+    REQUIRE(attempts == 2 && notifications == 1);
+    REQUIRE(as_text(obj.read_cells(2, hash, 4, 1, 1, 6).value().values[3]) == "Edited");
+    writer.value().reset();
+    rows_sub.value().reset();
     REQUIRE(api.fw->unmount(id) == VEYL_OK);
     REQUIRE(obj.patch(2, edit).status() == VEYL_STALE_HANDLE);
     REQUIRE(obj.read_cells(2, hash, 4, 0, 1).status() == VEYL_STALE_HANDLE);
@@ -209,6 +330,12 @@ static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
     REQUIRE(mounted);
     auto parent = std::move(mounted).take();
     const auto instance = parent.handle();
+    if (fixture == "model") {
+        auto other = veyl::Instance::mount(window.value(), component.value());
+        REQUIRE(other);
+        exercise_model(api, app, parent, other.value(), hash);
+        return;
+    }
     if (fixture == "data") { exercise_data(api, app, parent, hash); return; }
     const bool keyed = fixture == "keyed";
     const bool roles = fixture == "roles";
@@ -217,6 +344,16 @@ static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
     if (keyed) {
         REQUIRE(debug.activate(instance, text("Display")) == VEYL_NOT_FOUND);
         populate(data, parent, hash);
+        // Update the forwarded child twice after reorder, preserving its identity.
+        VeylValue fields[] = {integer(701), string_cell("Changed")};
+        VeylValueDesc value{sizeof(VeylValueDesc), 2, hash, 3, fields};
+        VeylPatchDesc edit{sizeof(VeylPatchDesc), VEYL_PATCH_UPSERT, text("id"), value};
+        uint64_t rev = 0;
+        REQUIRE(parent.patch(1, edit, &rev) && rev == 4);
+        REQUIRE(debug.activate(instance, text("Display")) == VEYL_NOT_FOUND);
+        fields[1] = string_cell("Display");
+        edit.data.expected_revision = 4;
+        REQUIRE(parent.patch(1, edit, &rev) && rev == 5);
     }
     uint64_t revision = 0;
     auto initial = parent.get_i64(0, &revision);
@@ -295,6 +432,15 @@ static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
     REQUIRE(app.pump() && observed == 2);
     REQUIRE(api.fw->unmount(instance) == VEYL_OK);
     REQUIRE(debug.activate(instance, text(label)) == VEYL_STALE_HANDLE);
+    uint64_t stale_rev = 123456;
+    REQUIRE(parent.get_i64(0, &stale_rev).status() == VEYL_STALE_HANDLE);
+    REQUIRE(api.fw->get_bool(instance, 0, nullptr, &stale_rev) == VEYL_STALE_HANDLE);
+    REQUIRE(api.fw->get_f64(instance, 0, nullptr, &stale_rev) == VEYL_STALE_HANDLE);
+    REQUIRE(api.fw->get_string(instance, 0, nullptr, 0, nullptr, &stale_rev) == VEYL_STALE_HANDLE);
+    REQUIRE(api.fw->set_theme(instance, 0, 0) == VEYL_STALE_HANDLE);
+    REQUIRE(parent.on(0, [](const VeylEvent&) {}).status() == VEYL_STALE_HANDLE);
+    REQUIRE(parent.on_change(0, [](const VeylEvent&) {}).status() == VEYL_STALE_HANDLE);
+    REQUIRE(stale_rev == 123456);
     std::cout << "selected=" << expected << " navigated=" << calls << " revision=" << revision << '\n';
 }
 
@@ -321,7 +467,7 @@ int main(int argc, char** argv) try {
     REQUIRE(!uib.empty());
     const auto hash = std::stoull(argv[2], nullptr, 16);
     const std::string_view fixture = argv[3];
-    REQUIRE(fixture == "keyed" || fixture == "fixed" || fixture == "modern" || fixture == "roles" || fixture == "data");
+    REQUIRE(fixture == "keyed" || fixture == "fixed" || fixture == "modern" || fixture == "roles" || fixture == "data" || fixture == "model");
     exercise(debug, data, uib, hash, fixture);
     uint64_t live = 1;
     REQUIRE(debug.live_handle_count(&live) == VEYL_OK && live == 0);

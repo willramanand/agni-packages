@@ -105,6 +105,17 @@ class EventHostTest(unittest.TestCase):
         result = command([self.exe, "parent.uib", meta["interface_hash"], case], fixture, self.host_env)
         self.assertIn(f"selected={expected} navigated=1 revision=2", result)
 
+    def test_model_keyed_edits(self):
+        fixture = self.stage / "model"
+        shutil.copytree(REPO_ROOT / "tests/data/events/model", fixture)
+        command([self.cli, "build", "veyl.json", "-o", "parent.uib", "--meta-dir", "meta"], fixture)
+        meta = json.loads((fixture / "meta/demo_parent.meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["slots"][0]["key"], "id")
+        result = command([self.exe, "parent.uib", meta["interface_hash"], "model"], fixture, self.host_env)
+        for n in (100, 10000, 100000):
+            self.assertIn(f"model={n} visible=0", result)
+        self.assertIn("model=100 visible=1", result)
+
     def test_record_optional_keyed_patch_and_ranges(self):
         fixture = self.stage / "data"
         shutil.copytree(REPO_ROOT / "tests/data/events/data", fixture)

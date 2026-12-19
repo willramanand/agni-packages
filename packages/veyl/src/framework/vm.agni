@@ -1,5 +1,6 @@
 module framework::vm;
 
+import std::collection::Map;
 import bundle::format::BUILTIN_ABS_F;
 import bundle::format::BUILTIN_ABS_I;
 import bundle::format::BUILTIN_CEIL_F;
@@ -247,9 +248,126 @@ pub fn UiList.eq(self: &UiList, other: &UiList): bool {
 /// Undo record for one checked list edit during reactive propagation.
 pub(pkg) enum ListUndo {
     append,
-    replace { index: usize, previous: UiRecord },
-    remove { index: usize, previous: UiRecord },
-    reset { previous: UiList },
+    replace { pub index: usize, pub previous: UiRecord },
+    remove { pub index: usize, pub previous: UiRecord },
+    reset { pub previous: UiList },
+}
+
+// This index belongs to the mounted slot, not every VM Value. Public
+// standalone UiList edits continue to support arbitrary key comparisons.
+pub(pkg) struct KeyIndex {
+    name: String;
+    integers: Map<i64, usize>;
+    strings: Map<String, usize>;
+}
+
+fn KeyIndex.lookup(self: &KeyIndex, key: &Value): usize? fails StoreError {
+    match key {
+        .i64_val { v } => { if let i = self.integers.get(v) { return ok(*i); } },
+        .str_val { v } => { if let i = self.strings.get(v) { return ok(*i); } },
+        .none_val => { return err(.missing_key); },
+        _ => { return err(.type_mismatch); },
+    }
+    return ok(null);
+}
+
+fn KeyIndex.add(self: &mut KeyIndex, key: &Value, index: usize) fails StoreError {
+    match key {
+        .i64_val { v } => { if (self.integers.insert(*v, index) != null) { return err(.duplicate_key); } },
+        .str_val { v } => { if (self.strings.insert(v.clone(), index) != null) { return err(.duplicate_key); } },
+        .none_val => { return err(.missing_key); },
+        _ => { return err(.type_mismatch); },
+    }
+    return ok();
+}
+
+pub(pkg) fn KeyIndex.build(rows: &UiList, name: StringView): KeyIndex fails StoreError {
+    var keys = KeyIndex {
+        name: String.from(name), integers: Map<i64, usize>.new(), strings: Map<String, usize>.new(),
+    };
+    for (i in 0..rows.len()) {
+        if let key = rows.items[i].get_field(name) { try keys.add(key, i); }
+        else { return err(.missing_key); }
+    }
+    return ok(move keys);
+}
+
+fn KeyIndex.remove(self: &mut KeyIndex, rows: &UiList, key: &Value, index: usize) {
+    match key {
+        .i64_val { v } => { self.integers.remove(v); },
+        .str_val { v } => { self.strings.remove(v); },
+        _ => {},
+    }
+    // Dense range reads require stable order. Move the suffix's positions
+    // along with the rows without allocating or copying their contents.
+    for (i in index..rows.len()) {
+        if let current = rows.items[i].get_field(self.name.view()) {
+            match current {
+                .i64_val { v } => { if let dest = self.integers.get_mut(v) { *dest = i; } },
+                .str_val { v } => { if let dest = self.strings.get_mut(v) { *dest = i; } },
+                _ => {},
+            }
+        }
+    }
+}
+
+// Native lists can still use other scalar key types. Those keep the
+// original equality semantics and checked linear lookup.
+pub(pkg) fn UiList.supports_index(self: &UiList, name: StringView): bool {
+    if (self.items.is_empty()) { return true; }
+    if let key = self.items[0].get_field(name) {
+        return match key {
+            .i64_val { v: _ } => true,
+            .str_val { v: _ } => true,
+            _ => false,
+        };
+    }
+    return false;
+}
+
+pub(pkg) fn UiList.edit_indexed(
+    self: &mut UiList, indices: &mut Map<usize, KeyIndex>, slot: usize, patch: &UiListPatch,
+): ListUndo? fails StoreError {
+    let name = match patch {
+        .upsert_by_key { key_field, record: _ } => key_field.view(),
+        .remove_by_key { key_field, key_value: _ } => key_field.view(),
+        _ => {
+            indices.remove(&slot);
+            return self.edit(patch);
+        },
+    };
+    if (name.is_empty()) { return err(.missing_key); }
+    var rebuild = true;
+    if let old = indices.get(&slot) {
+        rebuild = old.name != name || old.integers.len() + old.strings.len() != self.len();
+    }
+    if (rebuild && (self.items.is_empty() || !self.supports_index(name))) {
+        indices.remove(&slot);
+        return self.edit(patch);
+    }
+    if (rebuild) { indices.insert(slot, try KeyIndex.build(&*self, name)); }
+    if let keys = indices.get_mut(&slot) {
+        match patch {
+            .upsert_by_key { key_field: _, record } => {
+                if let key = record.get_field(name) {
+                    let pos = try keys.lookup(key);
+                    if (pos == null) { try keys.add(key, self.len()); }
+                    return ok(self.put(pos ?? self.len(), record));
+                }
+                return err(.missing_key);
+            },
+            .remove_by_key { key_field: _, key_value } => {
+                if let index = try keys.lookup(key_value) {
+                    let old = self.items.remove(index);
+                    keys.remove(&*self, key_value, index);
+                    return ok(ListUndo.remove { index: index, previous: move old });
+                }
+                return ok(null);
+            },
+            _ => {},
+        }
+    }
+    return err(.invalid_slot);
 }
 
 fn UiList.key_index(self: &UiList, name: StringView, key: &Value): usize? fails StoreError {
@@ -1328,6 +1446,23 @@ fn run_vm_core(
     }
 
     return ok(.none_val);
+}
+
+// Recognize the exact two-instruction identity expression. Charging both
+// instructions preserves the owner evaluation budget on row forwarding.
+pub(pkg) fn direct_list_binding(
+    b: &Bundle, code_idx: u32, slot: usize, budget: &mut EvalBudget,
+): bool fails VmError {
+    if ((code_idx as usize) >= b.code_descs.len()) { return err(.bad_code_ref); }
+    let desc = &b.code_descs[code_idx as usize];
+    if (desc.kind != CODE_EXPR || desc.bytes != 4) { return ok(false); }
+    let i = desc.off as usize;
+    let code = b.code_bytes.as_slice();
+    if (code[i] != OP_SLOT || code[i + 3] != OP_RET || (read_u16_le(code, i + 1) as usize) != slot) {
+        return ok(false);
+    }
+    try charge_unit(budget, 2);
+    return ok(true);
 }
 
 pub fn eval_expr(

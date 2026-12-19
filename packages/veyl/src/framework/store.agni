@@ -226,6 +226,8 @@ import framework::vm::EvalBudget;
 import framework::vm::HandlerEffect;
 import framework::vm::RecordRow;
 import framework::error::StoreError;
+import framework::vm::KeyIndex;
+import framework::vm::direct_list_binding;
 import framework::vm::ListUndo;
 import framework::vm::UiList;
 import framework::vm::UiListPatch;
@@ -539,9 +541,14 @@ pub fn VirtualWindow.sync<M: VirtualModel>(
     return ok();
 }
 
+pub(pkg) enum BatchOp {
+    replace_value { pub value: Value },
+    keyed_edit { pub patch: UiListPatch },
+}
+
 struct PendingWrite {
     slot: u16;
-    value: Value;
+    op: BatchOp;
 }
 
 static NEXT_INSTANCE: Atomic<u64> = Atomic.new(1);
@@ -668,10 +675,36 @@ fn BatchTxn.push_checked(self: &mut BatchTxn, inst: &ComponentInstance, slot: u1
             self.failure = WriteFailure { index: self.writes.len(), slot: slot, cause: e };
         },
         ok() => {
-            self.writes.push(PendingWrite { slot: slot, value: move val });
+            self.writes.push(PendingWrite { slot: slot, op: .replace_value { value: move val } });
         },
     }
 }
+
+/// Queue a keyed operation. All operations use the committed schema. On
+/// success the slot is published once, after applying edits in input order.
+pub fn BatchTxn.patch_keyed(self: &mut BatchTxn, inst: &ComponentInstance, slot: u16, patch: UiListPatch) {
+    self.push_patch(inst, slot, move patch, false);
+}
+
+pub(pkg) fn BatchTxn.patch_root(self: &mut BatchTxn, inst: &ComponentInstance, slot: u16, patch: UiListPatch) {
+    self.push_patch(inst, slot, move patch, true);
+}
+
+fn BatchTxn.push_patch(self: &mut BatchTxn, inst: &ComponentInstance, slot: u16, patch: UiListPatch, allow_prop: bool) {
+    if (self.failure != null) { return; }
+    match self.validate_origin(inst) {
+        err(e) => {
+            self.failure = WriteFailure { index: self.writes.len(), slot: slot, cause: e };
+            return;
+        },
+        ok() => {},
+    }
+    match inst.check_patch(slot, &patch, allow_prop, true) {
+        err(e) => { self.failure = WriteFailure { index: self.writes.len(), slot: slot, cause: e }; },
+        ok() => { self.writes.push(PendingWrite { slot: slot, op: .keyed_edit { patch: move patch } }); },
+    }
+}
+
 
 fn slot_default_value(bundle: &Bundle, srec: &SlotRec): Value {
     let tb = type_base(srec.type_word);
@@ -1975,6 +2008,8 @@ pub fn ComponentInstance.empty(): ComponentInstance {
         pending_transitions: ArrayList<PendingTransition>.new(),
         transitions_armed: false,
         each_rows: ArrayList<EachRowInstance>.new(),
+        row_indices: Map<usize, KeyIndex>.new(),
+        row_positions: Map<u64, usize>.new(),
         next_each_row_id: 1,
     };
 }
@@ -2063,6 +2098,8 @@ pub struct ComponentInstance {
     pub transitions_armed: bool;
     pub each_rows: ArrayList<EachRowInstance>;
     pub next_each_row_id: u32;
+    row_indices: Map<usize, KeyIndex>;
+    row_positions: Map<u64, usize>;
 }
 
 fn copy_items<T: Copy>(items: &ArrayList<T>): ArrayList<T> {
@@ -2157,6 +2194,8 @@ pub(pkg) fn ComponentInstance.checkpoint(self: &ComponentInstance, store: &NodeS
         pending_transitions: copy_items(&self.pending_transitions),
         transitions_armed: self.transitions_armed,
         each_rows: self.each_rows.clone(),
+        row_indices: Map<usize, KeyIndex>.new(),
+        row_positions: Map<u64, usize>.new(),
         next_each_row_id: self.next_each_row_id,
     };
     return { state: move state, nodes: store.checkpoint(), accessibility: a11y.checkpoint() };
@@ -2863,6 +2902,8 @@ fn prepare_instance(bundle: Bundle, comp_idx: usize): ComponentInstance {
         pending_transitions: ArrayList<PendingTransition>.new(),
         transitions_armed: false,
         each_rows: ArrayList<EachRowInstance>.new(),
+        row_indices: Map<usize, KeyIndex>.new(),
+        row_positions: Map<u64, usize>.new(),
         next_each_row_id: 1,
     };
 
@@ -3452,7 +3493,9 @@ fn ComponentInstance.destroy_each_row_tree(
                 }
             }
         }
-        self.each_rows.remove(ridx);
+        let old = self.each_rows.remove(ridx);
+        self.row_positions.remove(&old.key_hash);
+        for (i in ridx..self.each_rows.len()) { self.row_positions.insert(self.each_rows[i].key_hash, i); }
     }
 }
 
@@ -4062,39 +4105,22 @@ fn ComponentInstance.sync_each_site(
     let rec_idx = type_ref(slot_rec.type_word);
     let key_field = String.from(self.bundle.str_at(sr.aux));
 
-    var items_copy = UiList.new();
-    if (owner < 0) {
-        if (coll_slot < self.slot_values.len()) {
-            if let ul = self.slot_values[coll_slot].as_list() {
-                items_copy = ul.clone();
-            }
-        }
-    } else {
-        let ci = owner as usize;
-        if (coll_slot < self.children[ci].slot_values.len()) {
-            if let ul = self.children[ci].slot_values[coll_slot].as_list() {
-                items_copy = ul.clone();
-            }
-        }
-    }
-
     let b_start = each_local_site + 1;
     let b_end = sr.end;
     let b_len = (b_end - b_start) as usize;
     let pnode = self.find_each_site_dom_parent(owner, each_local_site, parent_row_id, &*store);
 
-    var built = ArrayList<BuiltEachRow>.with_capacity(items_copy.items.len());
-    for (var i: usize = 0; i < items_copy.items.len(); i += 1) {
-        built.push(
-            build_each_row_data(
-                &self.bundle,
-                rec_idx,
-                key_field.view(),
-                sr.site_key,
-                &items_copy.items[i],
-                i
-            )
-        );
+    var built = ArrayList<BuiltEachRow>.new();
+    {
+        let slots = if (owner < 0) { &self.slot_values } else { &self.children[owner as usize].slot_values };
+        if (coll_slot < slots.len()) {
+            if let items = (*slots)[coll_slot].as_list() {
+                built = ArrayList<BuiltEachRow>.with_capacity(items.len());
+                for (i in 0..items.len()) {
+                    built.push(build_each_row_data(&self.bundle, rec_idx, key_field.view(), sr.site_key, &items.items[i], i));
+                }
+            }
+        }
     }
 
     // Collect existing row IDs belonging to (owner, each_local_site, parent_row_id)
@@ -4163,6 +4189,7 @@ fn ComponentInstance.sync_each_site(
                     if_shown: move ishown,
                 }
             );
+            self.row_positions.insert(built[i].key_hash, ridx);
             self.mount_each_row_range(ridx, b_start, b_end, pnode, false, store, a11y);
             ordered_row_ids.push(new_rid);
             is_new_row.push(true);
@@ -4304,6 +4331,87 @@ fn list_length(value: &Value): u64 {
     };
 }
 
+// A row edit moves only the displaced row into the journal. Length here
+// is the number of rows immediately before this edit.
+struct UndoRow {
+    slot: usize;
+    length: usize;
+    prior: ListUndo;
+}
+
+// Recover the original position of a displaced row without walking any
+// untouched records. A previously changed row is already represented by
+// its first journal entry. All inserts are at the tail.
+fn original_index(entries: &ArrayList<UndoRow>, slot: usize, end: usize, var index: usize): usize? {
+    var j = end;
+    while (j > 0) {
+        j -= 1;
+        let e = &(*entries)[j];
+        if (e.slot != slot) { continue; }
+        match &e.prior {
+            .append => { if (e.length == index) { return null; } },
+            .replace { index: pos, previous: _ } => { if (*pos == index) { return null; } },
+            .remove { index: pos, previous: _ } => { if (*pos <= index) { index += 1; } },
+            .reset { previous: _ } => { assert(false, "a keyed edit cannot reset a collection"); },
+        }
+    }
+    return index;
+}
+
+fn Propagation.rows_changed(self: &Propagation, slot: usize, value: &Value): bool {
+    for (i in 0..self.undo.len()) {
+        let e = &self.undo[i];
+        if (e.slot == slot) { return !value.eq(&e.previous); }
+    }
+    if let rows = value.as_list() {
+        var first = true;
+        for (i in 0..self.edits.len()) {
+            let e = &self.edits[i];
+            if (e.slot != slot) { continue; }
+            if (first && e.length != rows.len()) { return true; }
+            first = false;
+            match &e.prior {
+                .replace { index, previous } => {
+                    if let pos = original_index(&self.edits, slot, i, *index) {
+                        if (!previous.eq(&rows.items[pos])) { return true; }
+                    }
+                },
+                .remove { index, previous } => {
+                    if let pos = original_index(&self.edits, slot, i, *index) {
+                        if (!previous.eq(&rows.items[pos])) { return true; }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return false;
+}
+
+fn Propagation.patch(
+    self: &mut Propagation, slots: &mut ArrayList<Value>, lengths: &mut ArrayList<u64>,
+    indices: &mut Map<usize, KeyIndex>, dirty: &mut ArrayList<bool>, slot: usize, patch: &UiListPatch,
+) fails StoreError {
+    match &mut (*slots)[slot] {
+        .list_val { v } => {
+            let before = v.len();
+            if let prior = try v.edit_indexed(indices, slot, patch) {
+                self.edits.push(UndoRow { slot: slot, length: before, prior: move prior });
+                (*lengths)[slot] = v.len() as u64;
+                (*dirty)[slot] = true;
+            }
+        },
+        .handle_val { v: _ } => { return err(.type_mismatch); },
+        _ => {
+            var rows = UiList.new();
+            if (try rows.apply_patch(patch)) {
+                self.write(slots, lengths, dirty, slot, .list_val { v: move rows });
+            }
+        },
+    }
+    return ok();
+}
+
 struct UndoSlot {
     slot: usize;
     previous: Value;
@@ -4320,6 +4428,7 @@ struct PendingBinding {
 // every expression has succeeded.
 struct Propagation {
     undo: ArrayList<UndoSlot>;
+    edits: ArrayList<UndoRow>;
     derived: ArrayList<usize>;
     bindings: ArrayList<PendingBinding>;
     collections: ArrayList<u32>;
@@ -4329,6 +4438,7 @@ struct Propagation {
 fn Propagation.new(): Propagation {
     return {
         undo: ArrayList<UndoSlot>.new(),
+        edits: ArrayList<UndoRow>.new(),
         derived: ArrayList<usize>.new(),
         bindings: ArrayList<PendingBinding>.new(),
         collections: ArrayList<u32>.new(),
@@ -4353,6 +4463,13 @@ fn Propagation.write(
 }
 
 fn Propagation.undo_slots(self: &mut Propagation, slots: &mut ArrayList<Value>, lengths: &mut ArrayList<u64>) {
+    while let edit = self.edits.pop() {
+        match &mut (*slots)[edit.slot] {
+            .list_val { v } => { v.undo_edit(move edit.prior); },
+            _ => { assert(false, "the staged slot changed type during propagation"); },
+        }
+        (*lengths)[edit.slot] = edit.length as u64;
+    }
     while let entry = self.undo.pop() {
         (*lengths)[entry.slot] = entry.length;
         (*slots)[entry.slot] = move entry.previous;
@@ -4534,11 +4651,49 @@ pub fn ComponentInstance.commit_txn(
     return self.commit_tracking(move txn, store, a11y, now_ms, null);
 }
 
+// The store journal already owns every displaced root slot and row. The
+// view checkpoint must not clone the entire model as a second rollback copy.
+fn ComponentInstance.checkpoint_views(
+    self: &mut ComponentInstance, store: &NodeStore, a11y: &A11yRegistry,
+): CommitCheckpoint {
+    let slots = memory::replace(&mut self.slot_values, ArrayList<Value>.new());
+    let saved = self.checkpoint(store, a11y);
+    self.slot_values = move slots;
+    return move saved;
+}
+
+fn ComponentInstance.restore_views(
+    self: &mut ComponentInstance, var prior: CommitCheckpoint, store: &mut NodeStore, a11y: &mut A11yRegistry,
+) {
+    memory::swap(&mut prior.state.slot_values, &mut self.slot_values);
+    self.restore(move prior, store, a11y);
+}
+
+pub(pkg) struct BatchRecovery {
+    views: CommitCheckpoint;
+    pending: Propagation;
+}
+
+pub(pkg) fn ComponentInstance.rollback_batch(
+    self: &mut ComponentInstance, var saved: BatchRecovery, store: &mut NodeStore, a11y: &mut A11yRegistry,
+) {
+    self.restore_views(move saved.views, store, a11y);
+    saved.pending.undo_slots(&mut self.slot_values, &mut self.list_lens);
+}
+
 /// Publish the existing dirty mask only after successful propagation. The ABI
 /// consumes it for revisions without snapshotting strings, lists or records.
 pub(pkg) fn ComponentInstance.commit_tracking(
     self: &mut ComponentInstance, txn: BatchTxn, store: &mut NodeStore,
     a11y: &mut A11yRegistry, now_ms: u64, changed: (&mut ArrayList<bool>)?,
+) fails StoreError {
+    return self.commit_recoverable(move txn, store, a11y, now_ms, move changed, null);
+}
+
+pub(pkg) fn ComponentInstance.commit_recoverable(
+    self: &mut ComponentInstance, txn: BatchTxn, store: &mut NodeStore,
+    a11y: &mut A11yRegistry, now_ms: u64, changed: (&mut ArrayList<bool>)?,
+    earlier: (&mut ArrayList<BatchRecovery>)?,
 ) fails StoreError {
     if let first = txn.first_error() {
         (move txn).consume();
@@ -4554,21 +4709,244 @@ pub(pkg) fn ComponentInstance.commit_tracking(
     var writes = (move txn).into_writes();
     if (writes.is_empty()) { return ok(); }
 
-    // Every submitted value has been checked, including overwritten values.
-    // Apply just the final write to each slot, relative to its committed value.
+    // Validation covers superseded values too. Only a whole replacement
+    // supersedes earlier edits. Replay the surviving suffix in source order.
     var dirty = ArrayList<bool>.with_capacity(self.slot_values.len());
-    for (var i: usize = 0; i < self.slot_values.len(); i += 1) { dirty.push(false); }
+    for (i in 0..self.slot_values.len()) { dirty.push(false); }
     var pending = Propagation.new();
-    var seen = Map<u16, bool>.new();
-    while let write = writes.pop() {
-        if (seen.contains_key(&write.slot)) { continue; }
-        if (!writes.is_empty()) { seen.insert(write.slot, true); }
-        pending.write(&mut self.slot_values, &mut self.list_lens, &mut dirty, write.slot, move write.value);
+    var last = Map<u16, usize>.new();
+    for (i in 0..writes.len()) {
+        if let .replace_value { value: _ } = &writes[i].op { last.insert(writes[i].slot, i); }
     }
-    if (pending.undo.is_empty()) { return ok(); }
-    try self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms);
+    for (i in 0..writes.len()) {
+        let slot = writes[i].slot;
+        if let pos = last.get(&slot) { if (i < *pos) { continue; } }
+        let op = memory::replace(&mut writes[i].op, BatchOp.replace_value { value: .none_val });
+        match move op {
+            .replace_value { value } => {
+                let index = slot as usize;
+                self.row_indices.remove(&index);
+                if let rows = value.as_list() {
+                    let comp = self.bundle.comps[self.comp_idx];
+                    let rec = self.bundle.slots[(comp.slot_first as usize) + index];
+                    if (rec.key_field != 0 && rows.supports_index(self.bundle.str_at(rec.key_field))) {
+                        match KeyIndex.build(rows, self.bundle.str_at(rec.key_field)) {
+                            ok(keys) => { self.row_indices.insert(index, move keys); },
+                            err(e) => {
+                                self.row_indices.clear();
+                                pending.undo_slots(&mut self.slot_values, &mut self.list_lens);
+                                return err(e);
+                            },
+                        }
+                    }
+                }
+                pending.write(&mut self.slot_values, &mut self.list_lens, &mut dirty, slot, move value);
+            },
+            .keyed_edit { patch } => {
+                match pending.patch(&mut self.slot_values, &mut self.list_lens, &mut self.row_indices, &mut dirty, slot, &patch) {
+                    err(e) => {
+                        self.row_indices.clear();
+                        pending.undo_slots(&mut self.slot_values, &mut self.list_lens);
+                        return err(e);
+                    },
+                    ok() => {},
+                }
+            },
+        }
+    }
+    if (pending.edits.len() > 1 || (!pending.edits.is_empty() && !pending.undo.is_empty())) {
+        var checked = Map<usize, bool>.new();
+        for (i in 0..pending.edits.len()) {
+            let slot = pending.edits[i].slot;
+            if (checked.contains_key(&slot)) { continue; }
+            checked.insert(slot, true);
+            dirty[slot] = pending.rows_changed(slot, &self.slot_values[slot]);
+        }
+    }
+    var any = false;
+    for (i in 0..dirty.len()) { if (dirty[i]) { any = true; break; } }
+    if (!any) { return ok(); }
+    if let undo = move earlier {
+        let views = self.checkpoint_views(&*store, &*a11y);
+        try self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms);
+        undo.push(BatchRecovery { views: move views, pending: move pending });
+    } else {
+        try self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms);
+    }
     if let dest = move changed { *dest = move dirty; }
     return ok();
+}
+
+// A replacement under the same key keeps the row, its NodeIds and its
+// position. Stage the view expressions and any direct child forwarding
+// before publishing. Structural changes still use ordinary reconciliation.
+struct StagedRow {
+    index: usize;
+    data: RecordRow;
+}
+
+struct ForwardRow {
+    owner: i32;
+    binding: usize;
+    child: usize;
+    slot: usize;
+}
+
+struct RowViews {
+    rows: ArrayList<StagedRow>;
+    views: ArrayList<EventRowView>;
+    forward: ArrayList<ForwardRow>;
+}
+
+fn reads_slot(bundle: &Bundle, code: u32, slot: usize): bool {
+    if ((code as usize) >= bundle.code_read_slots.len()) { return false; }
+    let reads = &bundle.code_read_slots[code as usize];
+    for (i in 0..reads.len()) { if (((*reads)[i] as usize) == slot) { return true; } }
+    return false;
+}
+
+fn matches_prior_row(value: &Value, index: usize, prior: &UiRecord): bool {
+    if let list = value.as_list() { return index < list.len() && list.items[index].eq(prior); }
+    return false;
+}
+
+fn ComponentInstance.stage_replacement(
+    self: &ComponentInstance, owner: i32, slot: usize, index: usize, prior: &UiRecord, record: &UiRecord,
+    dest: &mut RowViews,
+): bool fails StoreError {
+    let ci = self.owner_comp_idx(owner);
+    let comp = self.bundle.comps[ci];
+    let first = comp.site_first;
+    let order = &self.bundle.comp_derived_order[ci];
+    for (i in 0..order.len()) {
+        let code = self.bundle.slots[(comp.slot_first as usize) + ((*order)[i] as usize)].derived_code;
+        if (reads_slot(&self.bundle, code, slot)) { return ok(false); }
+    }
+    var budget = EvalBudget.default();
+    for (bi in 0..self.bundle.binds.len()) {
+        let br = self.bundle.binds[bi];
+        if (br.site < first || br.site >= first + comp.site_count || !reads_slot(&self.bundle, br.code, slot)) { continue; }
+        if (br.target_kind != BIND_CHILD_PROP || br.scope > 0) { return ok(false); }
+        match direct_list_binding(&self.bundle, br.code, slot, &mut budget) {
+            err(_) => { return err(.vm_failed); },
+            ok(direct) => { if (!direct) { return ok(false); } },
+        }
+        if let child = self.find_child_at_site(owner, br.site - first) {
+            let prop = br.prop as usize;
+            if (prop >= self.children[child].slot_values.len()
+                || !matches_prior_row(&self.children[child].slot_values[prop], index, prior)) { return ok(false); }
+            let current = if (owner < 0) { &self.last_bind_values[bi] }
+                else { &self.children[owner as usize].last_bind_values[bi] };
+            if (!matches_prior_row(current, index, prior)) { return ok(false); }
+            if (!try self.stage_replacement(child as i32, prop, index, prior, record, dest)) { return ok(false); }
+            dest.forward.push(ForwardRow { owner: owner, binding: bi, child: child, slot: prop });
+        } else { return ok(false); }
+    }
+    for (s in 0..comp.site_count) {
+        let sr = self.bundle.sites[(first + s) as usize];
+        if (sr.kind != SITE_EACH || (sr.ref_idx as usize) != slot) { continue; }
+        var parent = sr.parent;
+        var mounted = true;
+        while (parent != NONE_U32) {
+            let site = self.bundle.sites[(first + parent) as usize];
+            if (site.kind == SITE_IF && self.owner_site_state(owner, parent) == 0) {
+                mounted = false;
+                break;
+            }
+            parent = site.parent;
+        }
+        if (!mounted) { continue; }
+        let key = self.bundle.str_at(sr.aux);
+        if (key.is_empty()) { return ok(false); }
+        let rec = self.bundle.slots[(comp.slot_first as usize) + slot];
+        let fresh = build_each_row_data(&self.bundle, type_ref(rec.type_word), key, sr.site_key, record, index);
+        if let old = prior.get_field(key) {
+            if (!old.eq(&fresh.key_val)) { return ok(false); }
+        } else { return ok(false); }
+        // Nested collections and conditionals can mount or remove nodes.
+        for (local in (s + 1)..sr.end) {
+            let kind = self.bundle.sites[(first + local) as usize].kind;
+            if (kind == SITE_EACH || kind == SITE_IF || kind == SITE_SLOT || kind == SITE_FILL || kind == SITE_CHILD) { return ok(false); }
+        }
+        // The hash is only a hint. Reorder preserves row identity, and
+        // another mount of the same component can have the same site key.
+        var found = false;
+        var pos = self.each_rows.len();
+        if let hint = self.row_positions.get(&fresh.key_hash) { pos = *hint; }
+        var attempt: usize = 0;
+        while (attempt <= self.each_rows.len()) {
+            let ri = pos;
+            pos = attempt;
+            attempt += 1;
+            if (ri >= self.each_rows.len()) { continue; }
+            let row = &self.each_rows[ri];
+            if (row.owner != owner || row.each_local_site != s || !row.key_val.eq(&fresh.key_val)) { continue; }
+            if (row.parent_row_id != NONE_U32) { return ok(false); }
+            var stack = ArrayList<RecordRow>.new();
+            stack.push(move fresh.row);
+            var row_budget = EvalBudget.default();
+            for (bi in 0..self.bundle.binds.len()) {
+                let br = self.bundle.binds[bi];
+                if (br.site < first + row.body_start || br.site >= first + row.body_end
+                    || br.scope > row.depth || br.target_kind == BIND_DERIVED) { continue; }
+                let result = if (owner < 0) {
+                    eval_expr(&self.bundle, br.code, &self.slot_values, &self.list_lens, &stack, &mut row_budget)
+                } else {
+                    let child = &self.children[owner as usize];
+                    eval_expr(&self.bundle, br.code, &child.slot_values, &child.list_lens, &stack, &mut row_budget)
+                };
+                match move result {
+                    ok(value) => { dest.views.push(EventRowView { row: ri, binding: bi, value: move value }); },
+                    err(_) => { return err(.vm_failed); },
+                }
+            }
+            if let data = stack.pop() { dest.rows.push(StagedRow { index: ri, data: move data }); }
+            found = true;
+            break;
+        }
+        if (!found) { return ok(false); }
+    }
+    return ok(true);
+}
+
+fn write_forwarded(value: &mut Value, index: usize, record: UiRecord) {
+    if let .list_val { v } = value { v.items[index] = move record; }
+}
+
+fn ComponentInstance.refresh_record(
+    self: &mut ComponentInstance, edit: &UndoRow, store: &mut NodeStore, a11y: &mut A11yRegistry,
+): bool fails StoreError {
+    var staged = RowViews {
+        rows: ArrayList<StagedRow>.new(), views: ArrayList<EventRowView>.new(),
+        forward: ArrayList<ForwardRow>.new(),
+    };
+    if let .replace { index, previous } = &edit.prior {
+        if let items = self.slot_values[edit.slot].as_list() {
+            let record = &items.items[*index];
+            if (!try self.stage_replacement(-1, edit.slot, *index, previous, record, &mut staged)) { return ok(false); }
+            for (i in 0..staged.forward.len()) {
+                let f = staged.forward[i];
+                write_forwarded(&mut self.children[f.child].slot_values[f.slot], *index, record.clone());
+                if (f.owner < 0) {
+                    self.bind_eval_counts[f.binding] += 1;
+                    write_forwarded(&mut self.last_bind_values[f.binding], *index, record.clone());
+                } else {
+                    let parent = &mut self.children[f.owner as usize];
+                    parent.bind_eval_counts[f.binding] += 1;
+                    write_forwarded(&mut parent.last_bind_values[f.binding], *index, record.clone());
+                }
+            }
+        } else { return ok(false); }
+    } else { return ok(false); }
+    while let row = staged.rows.pop() { self.each_rows[row.index].row_data = move row.data; }
+    var stack = ArrayList<RecordRow>.new();
+    for (i in 0..staged.views.len()) {
+        let view = &staged.views[i];
+        self.take_event_rows(view.row, &mut stack);
+        self.apply_row_view(view.row, view.binding, &view.value, &stack, store, a11y);
+        self.restore_event_rows(view.row, &mut stack);
+    }
+    return ok(true);
 }
 
 fn ComponentInstance.finish_updates(
@@ -4579,8 +4957,18 @@ fn ComponentInstance.finish_updates(
     a11y: &mut A11yRegistry,
     now_ms: u64,
 ) fails StoreError {
+    if (pending.undo.is_empty() && pending.edits.len() == 1 && self.bundle.content_args.is_empty()) {
+        match self.refresh_record(&pending.edits[0], store, a11y) {
+            ok(done) => { if (done) { return ok(); } },
+            err(e) => {
+                pending.undo_slots(&mut self.slot_values, &mut self.list_lens);
+                return err(e);
+            },
+        }
+    }
     match pending.evaluate(&self.bundle, self.comp_idx, &mut self.slot_values, &mut self.list_lens, &self.derived_eval_counts, &self.bind_eval_counts, dirty) {
         err(e) => {
+            self.row_indices.clear();
             pending.undo_slots(&mut self.slot_values, &mut self.list_lens);
             return err(e);
         },
@@ -4591,13 +4979,14 @@ fn ComponentInstance.finish_updates(
     // conditional mounting or keyed row reconciliation).
     var saved: CommitCheckpoint? = null;
     if (pending.structural || !self.bundle.content_args.is_empty()) {
-        saved = self.checkpoint(&*store, &*a11y);
+        saved = self.checkpoint_views(&*store, &*a11y);
     }
     match self.publish(-1, pending, store, a11y, now_ms) {
         err(e) => {
             if let state = move saved {
-                self.restore(move state, store, a11y);
+                self.restore_views(move state, store, a11y);
             }
+            self.row_indices.clear();
             pending.undo_slots(&mut self.slot_values, &mut self.list_lens);
             return err(e);
         },
@@ -4639,10 +5028,9 @@ pub(pkg) fn ComponentInstance.apply_root_list_patch(
     return self.patch_slot(slot, patch, true, store, a11y, now_ms, move changed);
 }
 
-fn ComponentInstance.patch_slot(
-    self: &mut ComponentInstance, slot: u16, patch: &UiListPatch, allow_prop: bool,
-    store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64, changed: (&mut ArrayList<bool>)?,
-): bool fails StoreError {
+fn ComponentInstance.check_patch(
+    self: &ComponentInstance, slot: u16, patch: &UiListPatch, allow_prop: bool, keyed_only: bool,
+) fails StoreError {
     if (self.generation == 0 || self.comp_idx >= self.bundle.comps.len()) { return err(.unmounted); }
     let comp = &self.bundle.comps[self.comp_idx];
     if ((slot as u32) >= comp.slot_count) { return err(.invalid_slot); }
@@ -4661,11 +5049,34 @@ fn ComponentInstance.patch_slot(
         _ => true,
     };
     if (!valid) { return err(.type_mismatch); }
+    let is_keyed = match patch {
+        .upsert_by_key { key_field: _, record: _ } => true,
+        .remove_by_key { key_field: _, key_value: _ } => true,
+        _ => false,
+    };
+    if (keyed_only || (srec.key_field != 0 && is_keyed)) {
+        let field = match patch {
+            .upsert_by_key { key_field, record: _ } => key_field.view(),
+            .remove_by_key { key_field, key_value: _ } => key_field.view(),
+            _ => { return err(.type_mismatch); },
+        };
+        if (field.is_empty() || (srec.key_field != 0 && field != self.bundle.str_at(srec.key_field))) {
+            return err(.missing_key);
+        }
+    }
+    return ok();
+}
+
+fn ComponentInstance.patch_slot(
+    self: &mut ComponentInstance, slot: u16, patch: &UiListPatch, allow_prop: bool,
+    store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64, changed: (&mut ArrayList<bool>)?,
+): bool fails StoreError {
+    try self.check_patch(slot, patch, allow_prop, false);
     let index = slot as usize;
     var previous: ListUndo? = null;
     match &mut self.slot_values[index] {
         .list_val { v } => {
-            previous = try v.edit(patch);
+            previous = try v.edit_indexed(&mut self.row_indices, index, patch);
             if (previous == null) { return ok(false); }
         },
         _ => {
@@ -4683,22 +5094,12 @@ fn ComponentInstance.patch_slot(
     var pending = Propagation.new();
     var dirty = ArrayList<bool>.with_capacity(self.slot_values.len());
     for (i in 0..self.slot_values.len()) { dirty.push(i == index); }
-    match self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms) {
-        ok() => {
-            if let dest = move changed { *dest = move dirty; }
-            return ok(true);
-        },
-        err(cause) => {
-            if let undo = move previous {
-                match &mut self.slot_values[index] {
-                    .list_val { v } => { v.undo_edit(move undo); },
-                    _ => { assert(false, "the staged slot changed type during propagation"); },
-                }
-            }
-            self.list_lens[index] = prior_length;
-            return err(cause);
-        },
+    if let prior = move previous {
+        pending.edits.push(UndoRow { slot: index, length: prior_length as usize, prior: move prior });
     }
+    try self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms);
+    if let dest = move changed { *dest = move dirty; }
+    return ok(true);
 }
 
 /// Borrow the committed records until the next mutation of this instance.
@@ -6783,6 +7184,8 @@ pub fn ComponentInstance.unmount(
         }
     }
     self.each_rows.clear();
+    self.row_positions.clear();
+    self.row_indices.clear();
     for (var ci: usize = 0; ci < self.children.len(); ci += 1) {
         for (var si: usize = 0; si < self.children[ci].site_nodes.len(); si += 1) {
             let nid = self.children[ci].site_nodes[si];

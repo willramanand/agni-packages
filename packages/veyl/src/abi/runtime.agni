@@ -127,7 +127,8 @@ import core::app::AppDesc;
 import core::app::WindowDesc;
 import core::app::WindowId;
 import core::timers::FiredTimer;
-import framework::store::CommitCheckpoint;
+import framework::store::BatchOp;
+import framework::store::BatchRecovery;
 import framework::store::ComponentInstance;
 import framework::vm::Value;
 import framework::vm::UiList;
@@ -238,7 +239,8 @@ struct BatchWriteItem {
     handle: VeylHandle;
     inst_obj: u32;
     slot: u32;
-    value: Value;
+    op: BatchOp;
+    revision: u64;
 }
 
 struct PluginHandleEntry {
@@ -803,15 +805,21 @@ fn scalar_arg(val: &Value): VeylValue? {
     };
 }
 
+// Releasing a handle and unmounting its component are separate operations.
+// A retained handle can resolve to an instance whose tree is already gone.
+fn AbiState.mounted(self: &AbiState, id: usize): bool {
+    if (id >= self.instances.len()) { return false; }
+    let ie = &self.instances[id];
+    let w = ie.win_obj as usize;
+    return ie.alive && !ie.pending_unmount && w < self.windows.len() && self.windows[w].alive;
+}
+
 fn AbiState.activate(self: &mut AbiState, handle: VeylHandle, label: StringView): VeylStatus {
     if (self.in_dispatch != 0 || self.batch_active) { return VEYL_REENTRANT; }
     let id = self.handles.resolve_kind(handle, VEYL_KIND_INSTANCE) ?? NONE_U32;
-    if ((id as usize) >= self.instances.len()) { return VEYL_STALE_HANDLE; }
+    if (!self.mounted(id as usize)) { return VEYL_STALE_HANDLE; }
     let ie = &mut self.instances[id as usize];
     let w = ie.win_obj as usize;
-    if (!ie.alive || ie.pending_unmount || w >= self.windows.len() || !self.windows[w].alive) {
-        return VEYL_STALE_HANDLE;
-    }
     let comp = ie.inst.bundle.comps[ie.inst.comp_idx];
     for (i in 0..comp.event_count) {
         let event = ie.inst.bundle.events[(comp.event_first + i) as usize];
@@ -1630,12 +1638,8 @@ fn AbiState.reject_write(self: &mut AbiState, status: VeylStatus, index: usize, 
 }
 
 fn AbiState.check_write(self: &AbiState, ioid: usize, slot: u32, val: &Value): VeylStatus {
-    if (ioid >= self.instances.len()) { return VEYL_STALE_HANDLE; }
+    if (!self.mounted(ioid)) { return VEYL_STALE_HANDLE; }
     let ie = &self.instances[ioid];
-    let woid = ie.win_obj as usize;
-    if (!ie.alive || ie.pending_unmount || woid >= self.windows.len() || !self.windows[woid].alive) {
-        return VEYL_STALE_HANDLE;
-    }
     if (slot > 65535) { return VEYL_INVALID_ARGUMENT; }
     match ie.inst.check_slot(slot as u16, val, true) { // bounded above, before conversion to a VM slot
         ok() => { return VEYL_OK; },
@@ -1787,12 +1791,8 @@ unsafe fn decode_list(
 fn AbiState.data_slot(
     self: &AbiState, id: usize, slot: u32, hash: u64, expected: u64,
 ): SlotRec fails VeylStatus {
-    if (id >= self.instances.len()) { return err(VEYL_STALE_HANDLE); }
+    if (!self.mounted(id)) { return err(VEYL_STALE_HANDLE); }
     let ie = &self.instances[id];
-    let w = ie.win_obj as usize;
-    if (!ie.alive || ie.pending_unmount || w >= self.windows.len() || !self.windows[w].alive) {
-        return err(VEYL_STALE_HANDLE);
-    }
     let comp = ie.inst.bundle.comps[ie.inst.comp_idx];
     if (hash != comp.interface_hash) { return err(VEYL_SCHEMA_MISMATCH); }
     if (slot >= comp.slot_count || slot > 65535) { return err(VEYL_INVALID_ARGUMENT); }
@@ -1972,13 +1972,23 @@ extern C fn c_patch(
         let check = check_main_thread(st);
         if (check != VEYL_OK) { return check; }
         let id = ((*st).handles.resolve_kind(handle, VEYL_KIND_INSTANCE) ?? NONE_U32) as usize;
-        if ((*st).batch_active) {
-            return (*st).reject_write(VEYL_EDIT_ACTIVE, (*st).batch_writes.len(), id, slot);
+        if ((*st).batch_active && (*st).batch_poisoned_status != VEYL_OK) {
+            return (*st).batch_poisoned_status;
         }
+        let index = (*st).batch_writes.len();
         let patch = match decode_patch(&*st, id, slot, desc) {
-            err(e) => { return (*st).reject_write(e, 0, id, slot); },
+            err(e) => { return (*st).reject_write(e, index, id, slot); },
             ok(p) => move p,
         };
+        if ((*st).batch_active) {
+            let current = (*st).instances[id].slot_revs[slot as usize];
+            (*st).batch_writes.push(BatchWriteItem {
+                handle: handle, inst_obj: id as u32, slot: slot, revision: current,
+                op: .keyed_edit { patch: move patch },
+            });
+            if let out = out_rev { *out = current; }
+            return VEYL_OK;
+        }
         let status = (*st).patch_row(id, handle, slot, &patch);
         if (status != VEYL_OK) { return (*st).reject_write(status, 0, id, slot); }
         if let out = out_rev { *out = (*st).instances[id].slot_revs[slot as usize]; }
@@ -2125,7 +2135,7 @@ extern C fn c_set_list(inst: VeylHandle, slot: u32, desc: (const VeylListDesc*)?
         let index = (*st).batch_writes.len();
         let id = (*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) ?? NONE_U32;
         let ioid = id as usize;
-        if (ioid >= (*st).instances.len() || !(*st).instances[ioid].alive) {
+        if (!(*st).mounted(ioid)) {
             return (*st).reject_write(VEYL_STALE_HANDLE, index, ioid, slot);
         }
         match decode_list(&(*st).instances[ioid].inst, slot, desc) {
@@ -2164,7 +2174,8 @@ unsafe fn submit_locked(st: AbiState*, inst_h: VeylHandle, slot: u32, val: Value
                 handle: inst_h,
                 inst_obj: ioid as u32, // fits the handle table's u32 object ID
                 slot: slot,
-                value: move val,
+                op: .replace_value { value: move val },
+                revision: ie.slot_revs[slot as usize],
             });
         } else if (!val.eq(&ie.inst.slot_values[slot as usize])) {
             var changes = ArrayList<bool>.new();
@@ -2195,11 +2206,6 @@ struct BatchParticipant {
     indices: ArrayList<usize>;
 }
 
-struct BatchUndo {
-    ioid: usize;
-    prior: CommitCheckpoint;
-}
-
 // ABI_LOCK covers validation through publication. Multiple instances may share
 // one window, so unwind their node and accessibility changes in reverse order.
 fn AbiState.commit_queued(self: &mut AbiState, notify: bool): VeylStatus {
@@ -2213,18 +2219,29 @@ fn AbiState.commit_queued(self: &mut AbiState, notify: bool): VeylStatus {
         if (!valid) {
             return self.reject_write(VEYL_STALE_HANDLE, i, ioid, slot);
         }
-        let status = self.check_write(ioid, slot, &bw.value);
-        if (status != VEYL_OK) { return self.reject_write(status, i, ioid, slot); }
-        last.insert(((bw.inst_obj as u64) << 32) | (slot as u64), i);
+        let ie = &self.instances[ioid];
+        if (!self.mounted(ioid) || (slot as usize) >= ie.slot_revs.len()) {
+            return self.reject_write(VEYL_STALE_HANDLE, i, ioid, slot);
+        }
+        if (bw.revision != ie.slot_revs[slot as usize]) {
+            return self.reject_write(VEYL_MODEL_INCONSISTENT, i, ioid, slot);
+        }
+        if let .replace_value { value } = &bw.op {
+            let status = self.check_write(ioid, slot, value);
+            if (status != VEYL_OK) { return self.reject_write(status, i, ioid, slot); }
+            last.insert(((bw.inst_obj as u64) << 32) | (slot as u64), i);
+        }
     }
     var participants = ArrayList<BatchParticipant>.new();
     var by_instance = Map<u32, usize>.new();
     for (var i: usize = 0; i < self.batch_writes.len(); i += 1) {
         let bw = &self.batch_writes[i];
         let key = ((bw.inst_obj as u64) << 32) | (bw.slot as u64);
-        if let pos = last.get(&key) { if (*pos != i) { continue; } }
+        if let pos = last.get(&key) { if (i < *pos) { continue; } }
         let ioid = bw.inst_obj as usize;
-        if (bw.value.eq(&self.instances[ioid].inst.slot_values[bw.slot as usize])) { continue; }
+        if let .replace_value { value } = &bw.op {
+            if (value.eq(&self.instances[ioid].inst.slot_values[bw.slot as usize])) { continue; }
+        }
         if let p = by_instance.get(&bw.inst_obj) {
             participants[*p].indices.push(i);
         } else {
@@ -2235,7 +2252,8 @@ fn AbiState.commit_queued(self: &mut AbiState, notify: bool): VeylStatus {
         }
     }
 
-    var undo = ArrayList<BatchUndo>.new();
+    var undo = ArrayList<BatchRecovery>.new();
+    var committed = ArrayList<usize>.new();
     let now_ms = self.app.now().as_ns() / 1_000_000;
     let count = participants.len();
     for (p in 0..count) {
@@ -2247,18 +2265,22 @@ fn AbiState.commit_queued(self: &mut AbiState, notify: bool): VeylStatus {
         var status = VEYL_OK;
         match self.app.window_mut(wid) {
             ok(win) => {
-                // The last (or only) instance already rolls itself back on error.
-                if (p + 1 < count) {
-                    let prior = ie.inst.checkpoint(&win.nodes, &self.windows[woid].a11y);
-                    undo.push(BatchUndo { ioid: ioid, prior: move prior });
-                }
                 var txn = ie.inst.begin_txn();
                 for (j in 0..part.indices.len()) {
                     let bw = &mut self.batch_writes[part.indices[j]];
-                    txn.set_root_value(&ie.inst, bw.slot as u16, memory::replace(&mut bw.value, .none_val)); // check_write bounded the VM slot
+                    let op = memory::replace(&mut bw.op, BatchOp.replace_value { value: .none_val });
+                    // check_write and data_slot bounded the VM slot.
+                    match move op {
+                        .replace_value { value } => { txn.set_root_value(&ie.inst, bw.slot as u16, move value); },
+                        .keyed_edit { patch } => { txn.patch_root(&ie.inst, bw.slot as u16, move patch); },
+                    }
                 }
-                match ie.inst.commit_tracking(move txn, &mut win.nodes, &mut self.windows[woid].a11y, now_ms, &mut part.changes) {
-                    ok() => {},
+                let before = undo.len();
+                // The final participant already rolls itself back on error.
+                let earlier: (&mut ArrayList<BatchRecovery>)? = if (p + 1 < count) { &mut undo } else { null };
+                match ie.inst.commit_recoverable(move txn, &mut win.nodes, &mut self.windows[woid].a11y,
+                    now_ms, &mut part.changes, move earlier) {
+                    ok() => { if (undo.len() > before) { committed.push(ioid); } },
                     err(_) => { status = VEYL_VM_FAILED; }, // discard private store detail after mapping propagation failure to the public status
                 }
             },
@@ -2266,10 +2288,11 @@ fn AbiState.commit_queued(self: &mut AbiState, notify: bool): VeylStatus {
         }
         if (status != VEYL_OK) {
             while let entry = undo.pop() {
-                let prev = &mut self.instances[entry.ioid];
+                let io = committed.pop() ?? self.instances.len();
+                let prev = &mut self.instances[io];
                 let w = prev.win_obj as usize;
                 match self.app.window_mut(self.windows[w].wid) {
-                    ok(win) => { prev.inst.restore(move entry.prior, &mut win.nodes, &mut self.windows[w].a11y); },
+                    ok(win) => { prev.inst.rollback_batch(move entry, &mut win.nodes, &mut self.windows[w].a11y); },
                     err(_) => { assert(false, "locked batch lost a previously resolved window"); }, // discard detail because any lookup error violates the lock invariant
                 }
             }
@@ -2367,9 +2390,8 @@ extern C fn c_get_bool(inst: VeylHandle, slot: u32, out_val: (u8*)?, out_rev: (u
         let st = get_abi_state();
         let tchk = check_main_thread(st);
         if (tchk != VEYL_OK) { return tchk; }
-        var ioid: usize = 0;
-        if let x = (*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) { ioid = x as usize; }
-        else { return VEYL_STALE_HANDLE; }
+        let ioid = ((*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) ?? NONE_U32) as usize;
+        if (!(*st).mounted(ioid)) { return VEYL_STALE_HANDLE; }
         let ie = &(*st).instances[ioid];
         let comp = &ie.inst.bundle.comps[ie.inst.comp_idx];
         if (slot >= comp.slot_count) { return VEYL_INVALID_ARGUMENT; }
@@ -2393,9 +2415,8 @@ extern C fn c_get_i64(inst: VeylHandle, slot: u32, out_val: (i64*)?, out_rev: (u
         let st = get_abi_state();
         let tchk = check_main_thread(st);
         if (tchk != VEYL_OK) { return tchk; }
-        var ioid: usize = 0;
-        if let x = (*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) { ioid = x as usize; }
-        else { return VEYL_STALE_HANDLE; }
+        let ioid = ((*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) ?? NONE_U32) as usize;
+        if (!(*st).mounted(ioid)) { return VEYL_STALE_HANDLE; }
         let ie = &(*st).instances[ioid];
         let comp = &ie.inst.bundle.comps[ie.inst.comp_idx];
         if (slot >= comp.slot_count) { return VEYL_INVALID_ARGUMENT; }
@@ -2418,9 +2439,8 @@ extern C fn c_get_f64(inst: VeylHandle, slot: u32, out_val: (f64*)?, out_rev: (u
         let st = get_abi_state();
         let tchk = check_main_thread(st);
         if (tchk != VEYL_OK) { return tchk; }
-        var ioid: usize = 0;
-        if let x = (*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) { ioid = x as usize; }
-        else { return VEYL_STALE_HANDLE; }
+        let ioid = ((*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) ?? NONE_U32) as usize;
+        if (!(*st).mounted(ioid)) { return VEYL_STALE_HANDLE; }
         let ie = &(*st).instances[ioid];
         let comp = &ie.inst.bundle.comps[ie.inst.comp_idx];
         if (slot >= comp.slot_count) { return VEYL_INVALID_ARGUMENT; }
@@ -2460,9 +2480,8 @@ extern C fn c_get_string(
         let st = get_abi_state();
         let tchk = check_main_thread(st);
         if (tchk != VEYL_OK) { return tchk; }
-        var ioid: usize = 0;
-        if let x = (*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) { ioid = x as usize; }
-        else { return VEYL_STALE_HANDLE; }
+        let ioid = ((*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) ?? NONE_U32) as usize;
+        if (!(*st).mounted(ioid)) { return VEYL_STALE_HANDLE; }
         let ie = &(*st).instances[ioid];
         let comp = &ie.inst.bundle.comps[ie.inst.comp_idx];
         if (slot >= comp.slot_count) { return VEYL_INVALID_ARGUMENT; }
@@ -2500,10 +2519,8 @@ unsafe fn register_sub_common(
         let st = get_abi_state();
         let tchk = check_main_thread(st);
         if (tchk != VEYL_OK) { return tchk; }
-        var ioid: usize = 0;
-        if let x = (*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) { ioid = x as usize; }
-        else { return VEYL_STALE_HANDLE; }
-        if (ioid >= (*st).instances.len() || !(*st).instances[ioid].alive) { return VEYL_STALE_HANDLE; }
+        let ioid = ((*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) ?? NONE_U32) as usize;
+        if (!(*st).mounted(ioid)) { return VEYL_STALE_HANDLE; }
         let sid = (*st).subs.len() as u32;
         var sh: VeylHandle = 0;
         if let h = (*st).handles.alloc(VEYL_KIND_SUB, sid) {
@@ -2562,7 +2579,7 @@ extern C fn c_set_theme(inst_h: VeylHandle, theme_index: u32, mode_bits: u8): Ve
         } else {
             return VEYL_STALE_HANDLE;
         }
-        if (ioid >= (*st).instances.len() || !(*st).instances[ioid].alive) { return VEYL_STALE_HANDLE; }
+        if (!(*st).mounted(ioid)) { return VEYL_STALE_HANDLE; }
         let woid = (*st).instances[ioid].win_obj as usize;
         let wid = (*st).windows[woid].wid;
         match (*st).app.window_mut(wid) {
