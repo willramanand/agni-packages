@@ -5,6 +5,8 @@ module core::scheduler;
 import std::collection::ArrayList;
 import std::collection::Map;
 import std::memory;
+import core::clock::{Instant, DurationNs, NS_PER_MS};
+import core::timers::{TimerHeap, TimerId, FiredTimer};
 import std::string::String;
 import std::string::StringView;
 import uix::diag::sv_eq;
@@ -52,6 +54,18 @@ struct TaskEntry {
     status: TaskStatus;
 }
 
+struct Listener {
+    scope: TaskScopeId;
+    topic: String;
+}
+
+struct TimerBinding {
+    scope: TaskScopeId;
+    id: TimerId;
+    tag: String;
+    interval_ms: u64;
+}
+
 struct ThrottleStamp {
     scope: TaskScopeId;
     tag: String;
@@ -63,6 +77,9 @@ pub struct TaskScheduler {
     entries: ArrayList<TaskEntry>;
     completed: ArrayList<CompletedTask>;
     throttles: ArrayList<ThrottleStamp>;
+    listeners: ArrayList<Listener>;
+    timers: TimerHeap;
+    bindings: ArrayList<TimerBinding?>;
     active_scopes: Map<u64, bool>;
     next_scope_raw: u64 = 1;
 }
@@ -72,6 +89,9 @@ pub fn TaskScheduler.new(): TaskScheduler {
         entries: ArrayList<TaskEntry>.new(),
         completed: ArrayList<CompletedTask>.new(),
         throttles: ArrayList<ThrottleStamp>.new(),
+        listeners: ArrayList<Listener>.new(),
+        timers: TimerHeap.new(0xFFFF_FFFE),
+        bindings: ArrayList<TimerBinding?>.new(),
         active_scopes: Map<u64, bool>.new(),
     };
 }
@@ -95,6 +115,7 @@ pub fn TaskScheduler.status(self: &TaskScheduler, id: TaskId): TaskStatus {
 /// Returns the earliest `due_ms` across all pending scheduled tasks, or `null` if none are pending.
 pub fn TaskScheduler.next_due_ms(self: &TaskScheduler): u64? {
     var best: u64? = null;
+    if let deadline = self.timers.next_deadline() { best = deadline.as_ns() / NS_PER_MS; }
     for (var i: usize = 0; i < self.entries.len(); i += 1) {
         if (match self.entries[i].status { .pending => true, _ => false, }) {
             let d = self.entries[i].due_ms;
@@ -106,6 +127,97 @@ pub fn TaskScheduler.next_due_ms(self: &TaskScheduler): u64? {
         }
     }
     return best;
+}
+
+/// Subscribe once per (scope, topic). Delivery goes through the regular
+/// completion queue and is cancelled on disposal just like scheduled work.
+pub fn TaskScheduler.subscribe(self: &mut Self, scope: TaskScopeId, topic: StringView): bool {
+    let key = scope.repr();
+    if (topic.is_empty() || !self.active_scopes.contains_key(&key)) { return false; }
+    for (i in 0..self.listeners.len()) {
+        if (self.listeners[i].scope.eq(scope) && self.listeners[i].topic == topic) { return false; }
+    }
+    self.listeners.push(Listener { scope: scope, topic: String.from(topic) });
+    return true;
+}
+
+pub fn TaskScheduler.unsubscribe(self: &mut Self, scope: TaskScopeId, topic: StringView): bool {
+    for (i in 0..self.listeners.len()) {
+        if (self.listeners[i].scope.eq(scope) && self.listeners[i].topic == topic) {
+            self.listeners.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn TaskScheduler.notify(self: &mut Self, topic: StringView, payload: StringView, now_ms: u64): usize {
+    var count: usize = 0;
+    for (i in 0..self.listeners.len()) {
+        if (self.listeners[i].topic == topic) {
+            let scope = self.listeners[i].scope;
+            if (self.spawn_scoped(scope, topic, now_ms, payload).is_valid()) { count += 1; }
+        }
+    }
+    return count;
+}
+
+/// Set an absolute deadline in the same clock as tick(). A zero interval
+/// fires once. Each expiration queues one completion with the given tag.
+pub fn TaskScheduler.schedule_timer(
+    self: &mut Self, scope: TaskScopeId, tag: StringView, due_ms: u64, interval_ms: u64,
+): TimerId {
+    let key = scope.repr();
+    if (!self.active_scopes.contains_key(&key) || due_ms > 0xFFFF_FFFF_FFFF_FFFF / NS_PER_MS ||
+        interval_ms > 0xFFFF_FFFF_FFFF_FFFF / NS_PER_MS) { return TimerId.invalid(); }
+    let deadline = Instant.from_ns(due_ms * NS_PER_MS);
+    let result = if (interval_ms == 0) { self.timers.schedule_once(deadline, key) }
+        else { self.timers.schedule_repeating(deadline, DurationNs.from_ms(interval_ms), key) };
+    let id = match move result { ok(v) => v, err(_) => { return TimerId.invalid(); }, };
+    // TimerHeap owns the generational slot allocation. Mirror its index to
+    // avoid searching or shifting all bindings when several timers fire.
+    let at = id.index() as usize;
+    if (at == self.bindings.len()) { self.bindings.push(null); }
+    self.bindings[at] = TimerBinding { scope: scope, id: id, tag: String.from(tag), interval_ms: interval_ms };
+    return id;
+}
+
+pub fn TaskScheduler.cancel_timer(self: &mut Self, id: TimerId): bool {
+    if (!self.timers.cancel(id)) { return false; }
+    self.bindings[id.index() as usize] = null;
+    return true;
+}
+
+fn TaskScheduler.cancel_timers(self: &mut Self, scope: TaskScopeId): usize {
+    if (self.timers.is_empty()) { return 0; }
+    var count: usize = 0;
+    for (i in 0..self.bindings.len()) {
+        if let binding = &self.bindings[i] {
+            if (!binding.scope.eq(scope)) { continue; }
+            if (self.timers.cancel(binding.id)) { count += 1; }
+            self.bindings[i] = null;
+        }
+    }
+    return count;
+}
+
+fn TaskScheduler.poll_timers(self: &mut Self, now_ms: u64) {
+    if (self.timers.is_empty()) { return; }
+    var due = ArrayList<FiredTimer>.new();
+    let limit: u64 = 0xFFFF_FFFF_FFFF_FFFF / NS_PER_MS;
+    let now = Instant.from_ns((if (now_ms > limit) { limit } else { now_ms }) * NS_PER_MS);
+    self.timers.poll_expired(now, &mut due);
+    for (i in 0..due.len()) {
+        let at = due[i].id.index() as usize;
+        if let binding = &self.bindings[at] {
+            let tag = binding.tag.clone();
+            let scope = binding.scope;
+            let interval = binding.interval_ms;
+            if (interval == 0) { self.bindings[at] = null; }
+            else if (now_ms > limit - interval) { discard self.cancel_timer(due[i].id); }
+            discard self.spawn_scoped(scope, tag.view(), now_ms, "");
+        }
+    }
 }
 
 pub fn TaskScheduler.spawn_scoped(
@@ -212,7 +324,7 @@ pub fn TaskScheduler.cancel_task(self: &mut TaskScheduler, id: TaskId): bool {
 /// Cancel pending work while retaining throttle windows and undrained completions.
 pub fn TaskScheduler.cancel_scope(self: &mut TaskScheduler, scope: TaskScopeId): usize {
     if (!scope.is_valid()) { return 0; }
-    var cnt: usize = 0;
+    var cnt = self.cancel_timers(scope);
     for (var i: usize = 0; i < self.entries.len(); i += 1) {
         if (self.entries[i].scope.eq(scope)
             && match self.entries[i].status { .pending => true, .running => true, _ => false, })
@@ -237,12 +349,15 @@ pub fn TaskScheduler.dispose_scope(self: &mut TaskScheduler, scope: TaskScopeId)
             self.entries[i].payload = String.new();
         }
     }
+    discard self.cancel_timers(scope);
+    self.listeners.retain(fn(item: &Listener): bool { return !item.scope.eq(scope); });
     self.throttles.retain(fn(stamp: &ThrottleStamp): bool { return !stamp.scope.eq(scope); });
     self.completed.retain(fn(item: &CompletedTask): bool { return !item.scope.eq(scope); });
     return true;
 }
 
 pub fn TaskScheduler.tick(self: &mut TaskScheduler, now_ms: u64): usize {
+    self.poll_timers(now_ms);
     var ran: usize = 0;
     for (var i: usize = 0; i < self.entries.len(); i += 1) {
         if (match self.entries[i].status { .pending => true, _ => false, } && self.entries[i].due_ms <= now_ms) {

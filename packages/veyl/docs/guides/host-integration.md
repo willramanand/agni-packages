@@ -192,3 +192,25 @@ rhift = { path = "../../../../rhift", version = "0.2.0" }
 Use an element id in the owning component to obtain a local `ComponentRef` through `scene.reference("field")`. Missing, hidden, disabled and ambiguous targets fail lookup. A component can also issue a reference for a live node using `scene.comp.reference(node, &scene.store)`. References belong to one instance and mount generation. Resolve again after a successful reload, removal or unmount.
 
 `scene.focus_ref(target)` requires a focusable control in the active scope. `scene.select_ref(target)` selects text in a text input or textarea. `scene.scroll_ref(target)` scrolls the live target into view. Each returns false for a stale or unsupported operation. A visible top-layer element with its own dismiss handler opens a trapped scope. Tab cycles through the scope, Escape runs the dismiss handler, and closing restores the previous live trigger. The [Settings program](../../tests/uix_settings.agni) exercises the Fluent dialog without a window.
+
+See [component lifetimes](lifecycle.md) for opt-in mount, ready and disposal events, including when the scheduler cancels queued work.
+
+## Context and localization
+
+A native host can use `Context<T>` with a copyable value, a qualified key and a reference to the mounted provider. The closest ancestor wins. Pass a fallback or handle a missing provider. Keep the dependency returned on lookup so the host can refresh only consumers whose provider changed. See the [live inbox example](../../examples/context/README.md) for English, German and Arabic counts and a scoped direction change. The host selects mirrored containers and schedules refreshes. This catalog covers integer counts. Applications can supply their own formatter for additional locales and value types.
+
+## Component tests without a window
+
+[The form and tab tests](../../tests/uix_headless.agni) exercise the same scene, focus, transactions, events and accessibility snapshots as a window. From this package run `agni test uix_headless --offline --locked -j 1 --test-jobs 1`. For a packaged screen use `ComponentTest.from_bundle` in place of `mount`.
+
+```agni
+var form = try ComponentTest.mount("tests/data/forms/veyl.json", "app.Account");
+try form.focus(ROLE_TEXT_INPUT, "Name");
+try form.type_text("Ada");
+try form.activate(ROLE_BUTTON, "Submit");
+let emitted = form.events();
+assert(emitted.len() == 1 && emitted[0].name == "invalid");
+assert(form.scene.focus_first_invalid());
+```
+
+`events()` drains pending events. `advance` moves the test clock and drives timers deterministically. Semantic lookups use a role and accessible name. Disabled controls reject activation. Run separate platform checks for native window events, text composition, assistive technology and rendering.

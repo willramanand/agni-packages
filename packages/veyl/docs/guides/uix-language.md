@@ -267,10 +267,10 @@ The [Search example](../../examples/resources/README.md) models idle, pending, s
 
 | Code | Meaning |
 | --- | --- |
-| `UI1001` / `UI1002` | Missing `@ui 1` or `@component` header |
+| `UI1001` / `UI1002` | Invalid or misplaced edition header, component declaration or type module |
 | `UI1020` / `UI2020` | Unresolved or cyclic `@import` |
 | `UI2101` / `UI2102` / `UI2104` | Type mismatch, unknown identifier/slot, or illegal optional operand |
-| `UI2201` / `UI2301` | Assignment to non-`@state` slot or invalid `@bind` target |
+| `UI2201` / `UI2301` | Assignment to a read-only slot or invalid two-way binding target |
 | `UI3101` | `@foreach` missing scalar `key = ...` |
 | `UI3201` / `UI3202` | Unknown or missing required `@prop` / `@event` on child component |
 | `UI3301` / `UI3303` | Interactive element or image/SVG missing accessible name / `aria-hidden` |
