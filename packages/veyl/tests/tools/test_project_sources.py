@@ -66,6 +66,121 @@ class ProjectSourcesTest(unittest.TestCase):
         self.invoke("build", path, "-o", self.bundle, *args)
         return json.loads(self.invoke("inspect", self.bundle, "--json"))["components"]
 
+    def exported_types(self):
+        """Matches the opted-in app::types::User projection from models.toml."""
+        return self.put("build/generated/types.uix", """@ui 2
+@module app.types
+@enum UserRole { viewer = 0, editor = 1, administrator = 2 }
+@record User { id: i64; name: string; email: string?; role: UserRole }
+""")
+
+    def test_exported_types_and_inputs(self):
+        generated = self.exported_types()
+        page = self.put("app/src/views/Profile.uix", """@component app.Profile
+@import app::types::{User, UserRole}
+@state users: list<User>
+@state role: UserRole = UserRole.viewer
+<text>Profile</text>
+""")
+        manifest = self.manifest(components=["src/**/*.uix"])
+        report = self.root / "build/inputs.json"
+        meta = self.root / "build/meta"
+        options = ["--types", generated, "--inputs", report, "--meta-dir", meta]
+        self.assertEqual([c["name"] for c in self.build("app/veyl.json", *options)], ["app.Profile"])
+        info = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(set(info), {"format", "inputs"})
+        self.assertEqual(info["format"], 1)
+        self.assertEqual(info["inputs"], sorted(set(info["inputs"])))
+        self.assertTrue(all(Path(p).is_absolute() for p in info["inputs"]))
+        self.assertEqual(len(info["inputs"]), len(set(map(Path, info["inputs"]))))
+        marker = self.root / "out.uib.veyl/current.json"
+        self.assertNotIn("inputs.json", {f["name"] for f in json.loads(marker.read_bytes())["files"]})
+        paths = {Path(p).resolve() for p in info["inputs"]}
+        self.assertTrue({manifest, generated, page, page.parent, page.parent.parent,
+                         page.parent / "veyl.json", self.root / "app/src/veyl.json",
+                         self.root / "app/src/types.uix"}.issubset(paths), paths)
+        self.assertNotIn(report, paths)
+        self.assertFalse((self.root / "app/src/types.uix").exists())
+        schema = json.loads(next(meta.glob("*.meta.json")).read_text(encoding="utf-8"))
+        self.assertEqual({t["name"] for t in schema["types"]}, {"app.types.User", "app.types.UserRole"})
+        self.assertTrue(any(d["unit"] == "app.types" for d in schema["source"]["declarations"]))
+        saved = report.read_bytes(), self.bundle.read_bytes()
+        self.build(manifest, *options)
+        self.assertEqual(saved, (report.read_bytes(), self.bundle.read_bytes()))
+        self.put("app/src/types.uix", generated.read_text(encoding="utf-8"))
+        self.invoke("build", manifest, "-o", self.bundle, *options, expected=1)
+        self.assertEqual(saved, (report.read_bytes(), self.bundle.read_bytes()))
+
+    def test_inputs_without_exports(self):
+        page = self.put("app/src/Main.uix", '@import "./parts/Léaf.uix" as Child\n<column><Child /></column>\n')
+        other = self.put("app/src/parts/Léaf.uix", "@component app.Leaf\n<text>Leaf</text>\n")
+        manifest = self.manifest(components=["src/Main.uix"])
+        report = self.root / "dep.json"
+        self.build(manifest)
+        prior = self.bundle.read_bytes()
+        self.build("app/veyl.json", "--inputs", report)
+        self.assertEqual(self.bundle.read_bytes(), prior)
+        info = json.loads(report.read_text(encoding="utf-8"))
+        paths = {Path(p).resolve() for p in info["inputs"]}
+        self.assertTrue({manifest, page, other, other.parent / "veyl.json"}.issubset(paths))
+
+    def test_types_direct_file_generated_origin_and_ambiguity(self):
+        types = self.exported_types()
+        entry = self.put("app/src/Main.uix", """@ui 2
+@component app.Main
+@import app::types::{User, UserRole}
+@prop user: User
+<text>{user.name}</text>
+""")
+        # A generated directory's manifest must not change this explicit module.
+        self.put("build/veyl.json", "bad manifest")
+        self.build(entry, "--types", types, "--meta", self.root / "entry.json")
+        self.assertEqual(json.loads((self.root / "entry.json").read_text(encoding="utf-8"))["component"],
+                         "app.Main")
+        self.check(entry, "UI1020")
+        args = ["build", entry, "-o", self.bundle]
+        for bad in ["build/generated/types.uix", self.root / "missing.uix", entry]:
+            self.invoke(*args, "--types", bad, expected=1)
+        for extra in [["--types"], ["--inputs"], ["--types", types, "--types", types],
+                      ["--inputs", "a.json", "--inputs", "b.json"]]:
+            self.invoke(*args, *extra, expected=2)
+        old = types.read_text(encoding="utf-8")
+        for bad in ["@ui 1\n@module app.types", "@module types", "@component app.Bad\n<text>Bad</text>",
+                    old.replace("app.types", "app.wrong"), old.replace("email: string?", "email:")]:
+            types.write_text(bad, encoding="utf-8")
+            self.invoke(*args, "--types", types, expected=1)
+        types.write_text(old, encoding="utf-8")
+        self.put("app/src/Declared.uix", old)
+        manifest = self.manifest(components=["src/*.uix"])
+        for source in entry, manifest:
+            self.invoke("build", source, "-o", self.bundle, "--types", types, expected=1)
+        self.manifest(components=["src/Main.uix"], exports={"types": "src/Declared.uix"})
+        self.invoke(*args, "--types", types, expected=1)
+        self.put("other/veyl.json", '{"uiVersion":2,"namespace":"other"}')
+        self.put("app/veyl.json", json.dumps(dict(uiVersion=2, namespace="host", sourceRoot="src",
+                                                components=["src/Main.uix"], packages={"app": "../other"})))
+        self.invoke(*args, "--types", types, expected=1)
+
+    def test_inputs_cover_dependencies_and_do_not_replace_sources(self):
+        manifest = self.manifest(components=["src/Main.uix"], packages={"lib": "../lib"})
+        source = self.put("app/src/Main.uix", "@import lib::{Widget}\n<column><Widget/></column>\n")
+        library = self.put("lib/veyl.json",
+                           '{"uiVersion":2,"namespace":"lib","exports":{"Widget":"ui/Widget.uix"}}')
+        widget = self.put("lib/ui/Widget.uix", "@component lib.Widget\n<text>Test</text>\n")
+        report = self.root / "out/inputs.json"
+        self.build(manifest, "--inputs", report)
+        paths = {Path(p).resolve() for p in json.loads(report.read_bytes())["inputs"]}
+        self.assertTrue({manifest, source, library, widget, widget.parent / "veyl.json"}.issubset(paths))
+        saved = {path: path.read_bytes() for path in [manifest, source, library, widget, report, self.bundle]}
+        for target in [manifest, widget, source.parent / "veyl.json", self.bundle]:
+            self.invoke("build", manifest, "-o", self.bundle, "--inputs", target, expected=1)
+        self.assertFalse((source.parent / "veyl.json").exists())
+        self.assertEqual(saved, {path: path.read_bytes() for path in saved})
+        generated = self.exported_types()
+        before = generated.read_bytes()
+        self.invoke("build", manifest, "-o", generated, "--types", generated, expected=1)
+        self.assertEqual(generated.read_bytes(), before)
+
     def test_file_root_edition_and_inference(self):
         page = self.put("app/src/settings/Profile.uix", "\ufeff  // lead\n<text>Hello</text>\n")
         self.manifest(components=["src/**/*.uix"])

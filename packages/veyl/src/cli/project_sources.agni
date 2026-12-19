@@ -6,6 +6,7 @@ import cli::source_manifest as manifests;
 import cli::source_manifest::{Manifest, Mapping};
 import cli::source_paths as paths;
 import std::collection::ArrayList;
+import std::fs;
 import std::ops::Ordering;
 import std::path::PathView;
 import std::slice;
@@ -60,6 +61,8 @@ struct Graph {
     span: Span;
     parse_errors: DiagBag;
     modules: ArrayList<bool>;
+    model: Mapping;
+    model_owner: usize;
 }
 
 pub fn physical(file: StringView, buffers: Slice<UixSource>): String fails String {
@@ -289,6 +292,9 @@ fn Graph.path_import(
     let path = try paths::join(paths::parent(file), rel);
     paths::unique(watched, path.view());
     let target = try physical(path.view(), buffers);
+    if (target == self.model.path.view()) {
+        return err(String.format($"import the exported types by @module {self.model.name}, not by file path"));
+    }
     // Legacy lists may explicitly reach sibling packages. New packages must
     // declare dependencies and may only reach their public files.
     if (owner != NONE && (edition == 2 || self.packages[owner].manifest.edition == 2)) {
@@ -338,6 +344,13 @@ fn Graph.resolve(
     if (path.ends_with(".uix")) {
         cfg.resolved_imports.push(try self.path_import(owner, edition, file, path, buffers, watched));
         return ok();
+    }
+    if (!self.model.path.is_empty() && owner == self.model_owner && edition == 2) {
+        let qualified = path.replace("::", ".");
+        if (qualified == self.model.name.view()) {
+            cfg.resolved_imports.push(self.model.path.clone());
+            return ok();
+        }
     }
     let (prefix, tail) = self.module_parts(owner, path);
     let alias = prefix.view();
@@ -416,6 +429,12 @@ fn Graph.check_modules(
         let target = cfg.resolved_imports[next].view();
         next += 1;
         if (imp.path.view().ends_with(".uix")) { continue; }
+        if (!target.is_empty() && target == self.model.path.view()) {
+            if (owner != self.model_owner || imp.path.view().replace("::", ".") != self.model.name.view()) {
+                return err(String.format($"UI2002 conflicting import of --types module '{self.model.name}'"));
+            }
+            continue;
+        }
         let (prefix_name, part_name) = self.module_parts(owner, imp.path.view());
         if (!part_name.is_empty()) {
             let alias = prefix_name.view();
@@ -470,8 +489,12 @@ fn Graph.visit(
     self.stack.push(String.from(file));
     self.span = empty_span();
     paths::unique(watched, file);
-    let owner = try self.owner(file, watched);
+    // An explicit producer module has its own origin and edition. Never
+    // inherit a manifest or namespace from its build directory.
+    let is_model = self.model.path == file;
+    let owner = if (is_model) { NONE } else { try self.owner(file, watched) };
     var cfg = self.config(owner, file);
+    if (is_model) { cfg.edition = 2; }
     let src = try source(file, buffers);
     let parsed = parse_uix_edition(src.view(), cfg.edition);
     if (parsed.diags.has_errors) {
@@ -479,6 +502,18 @@ fn Graph.visit(
         return err(String.from("invalid UIX source"));
     }
     let f = &parsed.file;
+    if (is_model) {
+        self.span = f.component_span;
+        if (f.version != 2 || !f.is_module || !paths::qualified(f.component.view()) ||
+            !f.component.view().contains(".")) {
+            return err(String.from("UI1002 --types requires an edition 2 qualified @module"));
+        }
+        if (!f.imports.is_empty()) {
+            self.span = f.imports[0].span;
+            return err(String.from("UI1020 --types must be a self-contained model export"));
+        }
+        self.model.name = f.component.clone();
+    }
     let infer = f.version == 2 && !f.is_module && f.component.is_empty() && !cfg.inferred_name.is_empty();
     let name = if (infer) { cfg.inferred_name.clone() } else { f.component.clone() };
     if (owner != NONE || f.version != 1 || !f.imports.is_empty()) { self.project.single = false; }
@@ -539,10 +574,74 @@ fn Graph.visit(
     return ok();
 }
 
-fn Graph.collect(self: &mut Graph, input: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>) fails String {
+// Reject shadowing, including the conventional path when the manifest only
+// lists entry points. The absent path is an input too: adding it invalidates
+// an otherwise valid producer registration.
+fn Graph.register_types(
+    self: &mut Graph, owner: usize, types: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
+) fails String {
+    if (types.is_empty()) { return ok(); }
+    if (!PathView.from_bytes(types.bytes()).is_absolute() || !types.ends_with(".uix")) {
+        return err(String.from("--types requires an absolute .uix path"));
+    }
+    paths::unique(watched, types);
+    let file = try paths::canonical(types);
+    self.model.path = file.clone();
+    self.model_owner = owner;
+    try self.visit(file.view(), buffers, watched);
+    if (owner == NONE) { return ok(); }
+    let name = self.model.name.view();
+    let mf = &self.packages[owner].manifest;
+    let (prefix, _) = name.split_once(".") ?? (name, "");
+    for (i in 0..mf.packages.len()) {
+        if (prefix.eq_ignore_ascii_case(mf.packages[i].name.view())) {
+            return err(String.format($"UI2002 --types module '{name}' conflicts with package '{prefix}'"));
+        }
+    }
+    let local = String.format($"{mf.ns}.");
+    if let tail = name.strip_prefix(local.view()) {
+        for (i in 0..mf.exports.len()) {
+            if (tail.eq_ignore_ascii_case(mf.exports[i].name.view())) {
+                return err(String.format($"UI2002 --types module '{name}' conflicts with export '{tail}'"));
+            }
+        }
+        if (!mf.root.is_empty()) {
+            let relative = tail.replace(".", "/");
+            let leaf = String.format($"{relative}.uix");
+            let candidate = try paths::join(mf.root.view(), leaf.view());
+            paths::unique(watched, candidate.view());
+            match fs::exists(candidate.view()) {
+                ok(exists) => {
+                    if (exists) {
+                        let found = try paths::canonical(candidate.view());
+                        if (found != file.view()) {
+                            return err(String.format($"UI2002 --types module '{name}' conflicts with '{found}'"));
+                        }
+                    }
+                },
+                err(e) => { return err(String.format($"cannot inspect '{candidate}' ({e.description()})")); },
+            }
+        }
+    }
+    // Manifest builds visit every declared root and check identities there.
+    // A direct source entry still needs to check its package's other roots.
+    if (self.entry_manifest.is_empty() && !mf.entries.is_empty()) {
+        let conflict = try self.packages[owner].local_module(name, buffers, watched);
+        if (!conflict.is_empty() && conflict != file.view()) {
+            return err(String.format($"UI2002 --types module '{name}' conflicts with '{conflict}'"));
+        }
+    }
+    return ok();
+}
+
+fn Graph.collect(self: &mut Graph, input: StringView, types: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>) fails String {
     paths::unique(watched, input);
     let path = try physical(input, buffers);
     if (!input.ends_with(".json")) {
+        if (!types.is_empty()) {
+            let owner = try self.owner(path.view(), watched);
+            try self.register_types(owner, types, buffers, watched);
+        }
         return self.visit(path.view(), buffers, watched);
     }
     self.project.single = false;
@@ -552,8 +651,10 @@ fn Graph.collect(self: &mut Graph, input: StringView, buffers: Slice<UixSource>,
     let body = try source(path.view(), buffers);
     let id = try self.add_package(path.view(), body.view(), watched);
     try self.packages[id].discover(watched);
+    try self.register_types(id, types, buffers, watched);
     for (i in 0..self.packages[id].roots.len()) {
         let root = self.packages[id].roots[i].clone();
+        if (self.model.path == root.view()) { continue; } // same physical file reached by a glob
         if (self.packages[id].manifest.edition == 2) {
             discard try self.path_import(id, 2, path.view(), root.view(), buffers, watched);
         }
@@ -569,7 +670,18 @@ pub fn load(input: StringView, watched: &mut ArrayList<String>): Project fails P
 pub fn load_overlays(
     input: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
 ): Project fails Problem {
+    return load_graph(input, "", buffers, watched);
+}
+
+pub fn load_with_types(input: StringView, types: StringView, watched: &mut ArrayList<String>): Project fails Problem {
+    return load_graph(input, types, slice::empty<UixSource>(), watched);
+}
+
+fn load_graph(
+    input: StringView, types: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
+): Project fails Problem {
     var graph = Graph {
+        model: Mapping { name: String.new(), path: String.new() }, model_owner: NONE,
         project: Project {
             sources: ArrayList<UixSource>.new(), configs: ArrayList<SourceConfig>.new(),
             names: ArrayList<String>.new(), owned: ArrayList<bool>.new(), single: true, warnings: DiagBag.new(),
@@ -577,7 +689,7 @@ pub fn load_overlays(
         entry_manifest: String.new(), anchors: ArrayList<String>.new(), packages: ArrayList<Package>.new(),
         stack: ArrayList<String>.new(), span: empty_span(), parse_errors: DiagBag.new(), modules: ArrayList<bool>.new(),
     };
-    match graph.collect(input, buffers, watched) {
+    match graph.collect(input, types, buffers, watched) {
         ok() => { return ok(move graph.project); },
         err(e) => {
             var code: StringView = "UI1020";
