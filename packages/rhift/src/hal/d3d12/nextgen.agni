@@ -6,6 +6,7 @@ import error::FeatureId;
 import error::GpuError;
 import error::InvalidKind;
 import error::NativeBackend;
+import hal::backend::native_count;
 import hal::backend::reserve_slot;
 import hal::backend::RawSlot;
 import rhift_d3d12::d3d12 as d3d;
@@ -219,9 +220,69 @@ pub unsafe fn d3d12_unregister_bindless_texture(
     }
 }
 
+// Convert byte ranges before claiming a descriptor slot. A raw SRV uses
+// four-byte elements. Structured ranges use their own stride throughout.
+fn bindless_buffer_view(
+    available: u64,
+    offset: u64,
+    size: u64,
+    stride: u32
+): d3d::D3D12_BUFFER_SRV fails GpuError {
+    if (offset > available || size > available - offset || size == 0) {
+        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    }
+    let element_size = if (stride > 0) { stride as u64 } else { 4 };
+    if (offset % element_size != 0 || size % element_size != 0) {
+        return err(GpuError.invalid { what: InvalidKind.alignment });
+    }
+    let elements = size / element_size;
+    if (elements > 0xFFFFFFFF) {
+        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    }
+    return ok(
+        d3d::D3D12_BUFFER_SRV {
+            FirstElement: offset / element_size,
+            NumElements: elements as u32,
+            StructureByteStride: stride,
+            Flags: if (stride > 0) {
+                d3d::D3D12_BUFFER_SRV_FLAGS.D3D12_BUFFER_SRV_FLAG_NONE
+            } else {
+                d3d::D3D12_BUFFER_SRV_FLAGS.D3D12_BUFFER_SRV_FLAG_RAW
+            },
+        }
+    );
+}
+
+@build::test
+test "bindless view encodes the actual stride before allocating the slot" {
+    match bindless_buffer_view(0x400000000, 4, 0x3FFFFFFFC, 0) {
+        ok(view) => {
+            assert(view.FirstElement == 1 && view.NumElements == 0xFFFFFFFF);
+            assert(view.StructureByteStride == 0);
+        },
+        err(_) => {
+            assert(false);
+        },
+    }
+    match bindless_buffer_view(0x1000000010, 32, 0xFFFFFFFF0, 16) {
+        ok(view) => {
+            assert(view.FirstElement == 2 && view.NumElements == 0xFFFFFFFF);
+            assert(view.StructureByteStride == 16);
+        },
+        err(_) => {
+            assert(false);
+        },
+    }
+    assert(bindless_buffer_view(0x400000000, 0, 0x400000000, 0).err() != null);
+    assert(bindless_buffer_view(0x1000000000, 0, 0x1000000000, 16).err() != null);
+    assert(bindless_buffer_view(5, 1, 4, 0).err() != null);
+    assert(bindless_buffer_view(24, 16, 16, 16).err() != null);
+    assert(bindless_buffer_view(33, 16, 17, 16).err() != null);
+}
+
 /// D3D12 implementation of Backend.register_bindless_buffer.
 /// Register a live buffer range with byte bounds and stride appropriate to its shader access.
-/// @fails invalid Could not register the specified byte range in the indexed buffer table. Check the reported reason (invalid_state, out_of_bounds).
+/// @fails invalid Could not register the specified byte range in the indexed buffer table. The range must contain whole elements and fit a u32 element count.
 /// @fails device_lost The device reports a loss. Consult the retained reason before teardown.
 /// @fails out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates a lower-level error if D3D12 cannot register the specified byte range in the indexed buffer table.
 pub unsafe fn d3d12_register_bindless_buffer(
@@ -247,44 +308,24 @@ pub unsafe fn d3d12_register_bindless_buffer(
             return err(GpuError.invalid { what: InvalidKind.invalid_state });
         }
         let bsz = st.buffers[buf_slot as usize].size;
-        if (offset > bsz || size > bsz - offset || size == 0) {
-            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-        }
+        let view = try bindless_buffer_view(bsz, offset, size, stride);
         let rs = try d3d12_alloc_bindless_slot(
             &mut st.bindless_buf_slots,
             &mut st.free_bindless_buf,
             BINDLESS_MAX_BUFFERS
         );
         if let r = &st.buffers[buf_slot as usize].res {
-            var srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: d3d::DXGI_FORMAT.DXGI_FORMAT_R32_TYPELESS,
+            let structured = stride > 0;
+            let srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: if (structured) {
+                    d3d::DXGI_FORMAT.DXGI_FORMAT_UNKNOWN
+                } else {
+                    d3d::DXGI_FORMAT.DXGI_FORMAT_R32_TYPELESS
+                },
                 ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_BUFFER,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Buffer: d3d::D3D12_BUFFER_SRV {
-                        FirstElement: offset / 4,
-                        NumElements: (size / 4) as u32,
-                        StructureByteStride: 0,
-                        Flags: d3d::D3D12_BUFFER_SRV_FLAGS.D3D12_BUFFER_SRV_FLAG_RAW,
-                    },
-                },
+                anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: view, },
             };
-            if (stride > 0) {
-                let stride64 = stride as u64;
-                srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: d3d::DXGI_FORMAT.DXGI_FORMAT_UNKNOWN,
-                    ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: d3d::D3D12_BUFFER_SRV {
-                            FirstElement: offset / stride64,
-                            NumElements: (size / stride64) as u32,
-                            StructureByteStride: stride,
-                            Flags: d3d::D3D12_BUFFER_SRV_FLAGS.D3D12_BUFFER_SRV_FLAG_NONE,
-                        },
-                    },
-                };
-            }
             let cpu_h = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: dev.bindless_buf_base + (rs.slot as u64) * (st.cbv_srv_uav_stride as u64),
             };
@@ -1119,11 +1160,12 @@ pub unsafe fn d3d12_get_blas_prebuild_info(
         if (!dev.ray_query_supported) {
             return err(GpuError.unsupported { feature: FeatureId.ray_query });
         }
+        let geometry_count = try native_count(geoms.len());
         let descs = try d3d12_build_geom_descs(dev, geoms, false);
         let inputs = d3d::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: d3d::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
             Flags: d3d12_rt_build_flags(flags),
-            NumDescs: descs.len() as u32,
+            NumDescs: geometry_count,
             DescsLayout: d3d::D3D12_ELEMENTS_LAYOUT.D3D12_ELEMENTS_LAYOUT_ARRAY,
             anonymous: d3d::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
                 pGeometryDescs: descs.as_slice().as_ptr(),
@@ -1420,6 +1462,13 @@ pub unsafe fn d3d12_cmd_build_blas(
             (*cl).fault = GpuError.invalid { what: InvalidKind.invalid_state };
             return;
         }
+        let geometry_count = match native_count(geoms.len()) {
+            ok(n) => n,
+            err(e) => {
+                (*cl).fault = e;
+                return;
+            },
+        };
         match d3d12_build_geom_descs(dev, geoms, true) {
             ok(descs) => {
                 if let l4 = &(*cl).list4 {
@@ -1428,7 +1477,7 @@ pub unsafe fn d3d12_cmd_build_blas(
                         Inputs: d3d::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                             Type: d3d::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE.D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
                             Flags: d3d12_rt_build_flags(flags),
-                            NumDescs: descs.len() as u32,
+                            NumDescs: geometry_count,
                             DescsLayout: d3d::D3D12_ELEMENTS_LAYOUT.D3D12_ELEMENTS_LAYOUT_ARRAY,
                             anonymous: d3d::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
                                 pGeometryDescs: descs.as_slice().as_ptr(),

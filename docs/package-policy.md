@@ -76,7 +76,7 @@ CI saves the complete inventory, including inactive platform code. Any undocumen
 
 The [review limits](../scripts/first_party_limits.json) cap each structural finding count and, for size measures, the sum and largest observation. Unlisted metrics start at zero. Review the full report for movement within those totals. Lower the limits as issues are resolved. Explain any proposed increase alongside the affected code.
 
-The resolver checks every project and test compiler report. It deduplicates the same source location across reports for that project and checks each file and diagnostic code separately. Only reviewed numeric conversions (W0925) and independent collection allocations (W0967) have nonzero limits. All diagnostics remain visible to the compiler. New files begin with no allowance. The Linux job also runs the headless AT-SPI and Wayland ABI tests against the matching SDK.
+The resolver requires an empty compiler diagnostic list for every project and test program. Warnings and informational notes both fail the check, including lossy conversions (W0925) and repeated collection allocations (W0967). A missing, malformed or truncated report also fails. The Linux job runs headless checks for AT-SPI, Wayland, XCB, text offsets, glyph packing and path coordinates against the matching SDK.
 
 The resolver renders all public documentation and checks relative links, anchors and page identity. Pass `--warnings PATH` to `scripts/check_package_docs.py` to save the package compiler warnings. The `package-doc-warnings` artifact counts each source location and message once, including field documentation and `@fails` coverage. Any package documentation warning fails the resolver after the report is written. The source audit runs independently.
 
