@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+- fix(packages): validate native conversions and require clean compiler reports ([b68568b43](https://github.com/willramanand/agni-packages/commit/b68568b43e801cde652be31db4d06ff7ff72062e))
+
 ## 0.5.0
 
 - fix(veyl): type showcase modes and surface loading, presentation and snapshot failures ([287d2db15](https://github.com/willramanand/agni-packages/commit/287d2db153b8946e4e47eaeac7371758450bbe0c))
