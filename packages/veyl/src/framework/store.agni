@@ -2770,13 +2770,7 @@ pub fn ComponentInstance.find_child_at_site(
     return null;
 }
 
-/// Mounts component `comp_idx` of a validated `Bundle`, evaluating initial derived DAG and bindings.
-pub fn ComponentInstance.mount(
-    bundle: Bundle,
-    comp_idx: usize,
-    store: &mut NodeStore,
-    a11y: &mut A11yRegistry,
-): ComponentInstance fails StoreError {
+fn prepare_instance(bundle: Bundle, comp_idx: usize): ComponentInstance {
     let comp = bundle.comps[comp_idx];
     var slot_values = ArrayList<Value>.new();
     var list_lens = ArrayList<u64>.new();
@@ -2838,7 +2832,7 @@ pub fn ComponentInstance.mount(
     var edit_ctrl = EditController.new();
     edit_ctrl.bind_policy = policy;
 
-    var inst = ComponentInstance {
+    return ComponentInstance {
         origin: NEXT_INSTANCE.fetch_add_wrapping(1),
         generation: 1,
         bundle: move bundle,
@@ -2868,6 +2862,16 @@ pub fn ComponentInstance.mount(
         next_each_row_id: 1,
     };
 
+}
+
+/// Mounts component `comp_idx` of a validated `Bundle`, evaluating initial derived DAG and bindings.
+pub fn ComponentInstance.mount(
+    bundle: Bundle,
+    comp_idx: usize,
+    store: &mut NodeStore,
+    a11y: &mut A11yRegistry,
+): ComponentInstance fails StoreError {
+    var inst = prepare_instance(move bundle, comp_idx);
     match inst.mount_and_evaluate(store, a11y) {
         ok() => {},
         err(cause) => {
@@ -5944,14 +5948,48 @@ pub fn ComponentInstance.dispatch_child_event(
     return self.dispatch_interaction(child_idx as i32, local_site, event_id, &rows, args, store, a11y, now_ms);
 }
 
-/// Hot reloads from untrusted `.uib` bytes off to the side: preserves matching `@state` slots & `NodeId`s;
-/// leaves committed state & nodes untouched if candidate bundle fails validation!
+pub enum StateMigration: u8 impl ops::Eq, Copy {
+    preserve = 0,
+    reset_incompatible = 1,
+}
+
+pub struct ReloadSummary impl Copy {
+    pub preserved: u32;
+    pub initialized: u32;
+    pub dropped: u32;
+}
+
+fn reload_error(code: u32, message: StringView): LoadDiag {
+    return LoadDiag { status: .bundle_invalid, code: code, section: 4, sub: 1, record: 0,
+                      field: 0, message: String.from(message) };
+}
+
+fn ComponentInstance.can_reuse_sites(self: &Self, next: &ComponentInstance): bool {
+    let old = self.bundle.comps[self.comp_idx];
+    let new_comp = next.bundle.comps[next.comp_idx];
+    if (old.site_count != new_comp.site_count || !self.children.is_empty() || !self.each_rows.is_empty()) { return false; }
+    for (var i: u32 = 0; i < old.site_count; i += 1) {
+        let a = self.bundle.sites[(old.site_first + i) as usize];
+        let b = next.bundle.sites[(new_comp.site_first + i) as usize];
+        if (a.kind == SITE_IF || a.kind == SITE_BRANCH || a.kind == SITE_EACH ||
+            a.kind != b.kind || a.elem != b.elem || a.parent != b.parent || a.site_key != b.site_key) { return false; }
+    }
+    return true;
+}
+
+/// The default rejects lost or retyped state. Call reload_with_policy when
+/// deliberately resetting incompatible slots, and inspect the returned counts.
 pub fn ComponentInstance.reload_bundle(
-    self: &mut ComponentInstance,
-    new_bytes: Slice<u8>,
-    store: &mut NodeStore,
-    a11y: &mut A11yRegistry,
+    self: &mut ComponentInstance, new_bytes: Slice<u8>, store: &mut NodeStore, a11y: &mut A11yRegistry,
 ) fails LoadDiag {
+    discard try self.reload_with_policy(new_bytes, .preserve, store, a11y);
+    return ok();
+}
+
+pub fn ComponentInstance.reload_with_policy(
+    self: &mut ComponentInstance, new_bytes: Slice<u8>, policy: StateMigration,
+    store: &mut NodeStore, a11y: &mut A11yRegistry,
+): ReloadSummary fails LoadDiag {
     if (self.generation == 0 || self.comp_idx >= self.bundle.comps.len()) {
         return err(LoadDiag {
             status: .bundle_invalid,
@@ -5982,92 +6020,72 @@ pub fn ComponentInstance.reload_bundle(
         );
     }
 
-    let saved = self.checkpoint(&*store, &*a11y);
-    while (!self.each_rows.is_empty()) {
-        let rid = self.each_rows[self.each_rows.len() - 1].row_id;
-        self.destroy_each_row_tree(rid, store, a11y);
+    if (!self.plugin_bindings.is_empty()) {
+        return err(reload_error(5104, "detach behavior plugins before reloading their component"));
     }
-
-    for (var ci: usize = 0; ci < self.children.len(); ci += 1) {
-        for (var si: usize = 0; si < self.children[ci].site_nodes.len(); si += 1) {
-            let nid = self.children[ci].site_nodes[si];
-            if (nid.is_valid()) {
-                a11y.remove_node(nid);
+    var candidate = prepare_instance(move next_bundle, next_comp_idx);
+    candidate.origin = self.origin;
+    candidate.generation = self.generation + 1;
+    candidate.mode_bits = self.mode_bits;
+    let old = self.bundle.comps[self.comp_idx];
+    let next = candidate.bundle.comps[next_comp_idx];
+    var report = ReloadSummary { preserved: 0, initialized: 0, dropped: 0 };
+    for (var i: u32 = 0; i < next.slot_count; i += 1) {
+        if (candidate.bundle.slots[(next.slot_first + i) as usize].kind == SLOT_STATE) { report.initialized += 1; }
+    }
+    for (var i: u32 = 0; i < old.slot_count; i += 1) {
+        let before = self.bundle.slots[(old.slot_first + i) as usize];
+        if (before.kind != SLOT_STATE && before.kind != SLOT_PROP) { continue; }
+        let name = self.bundle.str_at(before.name);
+        var found = false;
+        for (var j: u32 = 0; j < next.slot_count; j += 1) {
+            let after = candidate.bundle.slots[(next.slot_first + j) as usize];
+            if (after.kind != before.kind || candidate.bundle.str_at(after.name) != name) { continue; }
+            if (self.bundle.state_contract(&before) != candidate.bundle.state_contract(&after)) { break; }
+            candidate.slot_values[j as usize] = self.slot_values[i as usize].clone();
+            candidate.list_lens[j as usize] = self.list_lens[i as usize];
+            if (before.kind == SLOT_STATE) {
+                report.preserved += 1;
+                report.initialized -= 1;
             }
+            found = true;
+            break;
+        }
+        if (!found) {
+            if (policy == .preserve || before.kind == SLOT_PROP) {
+                let msg = String.format($"reload would discard '{name}' or change its type");
+                return err(reload_error(5104, msg.view()));
+            }
+            report.dropped += 1;
         }
     }
-    self.children.clear();
-
-    // Preserve values only across compatible declared types and keys.
-    let old_c = &self.bundle.comps[self.comp_idx];
-    let new_c = &next_bundle.comps[next_comp_idx];
-    var preserved_slots = ArrayList<Value>.new();
-    var preserved_lens = ArrayList<u64>.new();
-    var derived_eval = ArrayList<u64>.new();
-    for (var nsi: u32 = 0; nsi < new_c.slot_count; nsi += 1) {
-        let nsr = &next_bundle.slots[(new_c.slot_first + nsi) as usize];
-        let nname = next_bundle.str_at(nsr.name);
-        var val = slot_default_value(&next_bundle, nsr);
-        if (nsr.kind == SLOT_STATE) {
-            for (var osi: u32 = 0; osi < old_c.slot_count; osi += 1) {
-                let osr = &self.bundle.slots[(old_c.slot_first + osi) as usize];
-                if (osr.kind == SLOT_STATE && self.bundle.strings[osr.name as usize] == nname &&
-                    self.bundle.state_contract(osr) == next_bundle.state_contract(nsr)) {
-                    val = self.slot_values[osi as usize].clone();
-                    break;
-                }
-            }
+    // Keep the old instance intact until the replacement has run its entire
+    // mount and derived graph. Neither generation publishes a partial tree.
+    var nodes = store.checkpoint();
+    let accessibility = a11y.checkpoint();
+    if (self.can_reuse_sites(&candidate)) {
+        candidate.site_key_to_node = copy_node_keys(&self.site_key_to_node);
+    } else {
+        for (i in 0..self.each_rows.len()) {
+            for (j in 0..self.each_rows[i].site_nodes.len()) { a11y.remove_node(self.each_rows[i].site_nodes[j]); }
         }
-        let ll = list_length(&val);
-        preserved_slots.push(move val);
-        preserved_lens.push(ll);
-        derived_eval.push(0);
+        for (i in 0..self.children.len()) {
+            for (j in 0..self.children[i].site_nodes.len()) { a11y.remove_node(self.children[i].site_nodes[j]); }
+        }
+        for (i in 0..self.site_nodes.len()) { a11y.remove_node(self.site_nodes[i]); }
+        if (nodes.is_alive(self.root_node)) { discard nodes.destroy_subtree(self.root_node); }
     }
-
-    var new_site_nodes = ArrayList<NodeId>.new();
-    var new_site_texts = ArrayList<String>.new();
-    var new_site_states = ArrayList<u16>.new();
-    for (var i: u32 = 0; i < new_c.site_count; i += 1) {
-        new_site_nodes.push(NodeId.invalid());
-        new_site_texts.push(String.new());
-        new_site_states.push(0);
-    }
-
-    var new_bind_counts = ArrayList<u64>.new();
-    var new_bind_vals = ArrayList<Value>.new();
-    for (var bi: usize = 0; bi < next_bundle.binds.len(); bi += 1) {
-        new_bind_counts.push(0);
-        new_bind_vals.push(.none_val);
-    }
-
-    let previous_bundle = memory::replace(&mut self.bundle, move next_bundle);
-    self.comp_idx = next_comp_idx;
-    self.slot_values = move preserved_slots;
-    self.list_lens = move preserved_lens;
-    self.derived_eval_counts = move derived_eval;
-    self.site_nodes = move new_site_nodes;
-    self.site_texts = move new_site_texts;
-    self.site_states = move new_site_states;
-    self.bind_eval_counts = move new_bind_counts;
-    self.last_bind_values = move new_bind_vals;
-
-    match self.mount_and_evaluate(store, a11y) {
-        ok() => { self.generation += 1; },
+    match candidate.mount_and_evaluate(&mut nodes, a11y) {
+        ok() => {},
         err(_) => {
-            self.bundle = move previous_bundle;
-            self.restore(move saved, store, a11y);
-            return err(LoadDiag {
-                status: .bundle_invalid,
-                code: 5105,
-                section: 4,
-                sub: 1,
-                record: next_comp_idx as u32, // bounded by the bundle component cap
-                field: 0,
-                message: String.from("reloaded component failed reactive propagation"),
-            });
+            a11y.restore(move accessibility);
+            return err(reload_error(5105, "reloaded component failed reactive propagation"));
         },
     }
-    return ok();
+    candidate.transitions_armed = true;
+    *self = move candidate;
+    *store = move nodes;
+    return ok(report);
 }
 
 fn ComponentInstance.attach_plugins_for(
