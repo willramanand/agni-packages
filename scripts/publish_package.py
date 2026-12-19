@@ -41,6 +41,7 @@ MAX_FILE = 16 << 20
 MAX_TAR = 64 << 20
 MAX_GZIP = 10 << 20
 MAX_MANIFEST = 256 << 10
+MAX_DESCRIPTION = 1024
 # Neither the workspace's resolution nor its engineering policy travels with
 # a dependency. This applies to nested examples and bindings in the tar too.
 LOCAL_FILES = ("/agni.lock", "/agni-lint.toml")
@@ -139,6 +140,17 @@ def strings(value):
     return isinstance(value, list) and all(isinstance(s, str) for s in value)
 
 
+def validate_description(name: str, value: object, source: str = "manifest") -> str:
+    hint = f"set a non-empty [package].description (<= {MAX_DESCRIPTION} UTF-8 bytes) in agni.toml"
+    if not isinstance(value, str):
+        raise Invalid(f"{name}: missing or non-string description in {source}; {hint}")
+    if not value.strip():
+        raise Invalid(f"{name}: empty or whitespace-only description in {source}; {hint}")
+    if len(value.encode("utf-8")) > MAX_DESCRIPTION:
+        raise Invalid(f"{name}: description exceeds {MAX_DESCRIPTION} UTF-8 bytes in {source}; {hint}")
+    return value
+
+
 def discover(files: dict[str, bytes]) -> dict[str, Package]:
     found = {}
     canonical = set()
@@ -158,6 +170,7 @@ def discover(files: dict[str, bytes]) -> dict[str, Package]:
         if not isinstance(entry, str) or not entry or f"{root}/{entry}" not in files:
             raise Invalid(f"{name}: missing tracked package entry {entry!r}")
         check_path(entry)
+        validate_description(name, pkg.get("description"), "source manifest")
         if {"dev-dependencies", "build-dependencies", "workspace"} & doc.keys():
             raise Invalid(f"{name}: unsupported first-party manifest sections")
         for feature, members in table(doc, "features").items():
@@ -246,7 +259,8 @@ def manifest(pkg: Package) -> bytes:
     meta = pkg.doc["package"]
     meta.setdefault("repository", REPOSITORY)
     meta.setdefault("license", "MIT")
-    for key, cap in (("license", 128), ("description", 1024), ("repository", 512), ("homepage", 512)):
+    validate_description(pkg.name, meta.get("description"), "staged manifest")
+    for key, cap in (("license", 128), ("description", MAX_DESCRIPTION), ("repository", 512), ("homepage", 512)):
         value = meta.get(key, "")
         if not isinstance(value, str) or len(value.encode()) > cap:
             raise Invalid(f"{pkg.name}: invalid {key}")
@@ -257,8 +271,12 @@ def manifest(pkg: Package) -> bytes:
             lines.append(f"{toml_key(name)} = {toml_value(value)}")
         lines.append("")
     raw = "\n".join(lines)
-    if len(raw.encode()) > MAX_MANIFEST or tomllib.loads(raw) != pkg.doc:
+    if len(raw.encode()) > MAX_MANIFEST:
         raise Invalid(f"{pkg.name}: manifest too large or failed round trip")
+    parsed = tomllib.loads(raw)
+    if parsed != pkg.doc:
+        raise Invalid(f"{pkg.name}: manifest too large or failed round trip")
+    validate_description(pkg.name, table(parsed, "package").get("description"), "staged manifest")
     return raw.encode()
 
 def readme(pkg: Package, files: dict[str, bytes]) -> bytes:

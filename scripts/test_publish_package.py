@@ -16,9 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import publish_package as pub
 
 
-def package(files, path, name, extra=""):
+def package(files, path, name, extra="", description="Example package for testing."):
     prefix = f"packages/{path}/"
-    text = f'[package]\nname = "{name}"\nversion = "0.3.0"\nentry = "src/lib.agni"\n{extra}'
+    desc_line = f'description = {json.dumps(description)}\n' if description is not None else ""
+    text = f'[package]\nname = "{name}"\nversion = "0.3.0"\nentry = "src/lib.agni"\n{desc_line}{extra}'
     files[prefix + "agni.toml"] = text.encode()
     files[prefix + "src/lib.agni"] = b"module lib;\n"
     if "/" not in path:
@@ -212,6 +213,42 @@ class PublisherTest(unittest.TestCase):
             with self.assertRaises(pub.Invalid):
                 pub.upload(pub.DEFAULT_REGISTRY, a)
             pub.upload(pub.DEFAULT_REGISTRY, a)
+
+    def test_description_validation_source_and_staged(self):
+        cases = [
+            ("missing", None),
+            ("empty", ""),
+            ("whitespace", "   \t\n  "),
+            ("ascii-1025", "a" * 1025),
+            ("utf8-1026", "é" * 513),
+        ]
+        for label, bad in cases:
+            with self.subTest(source=label):
+                files = dict(self.files)
+                package(files, "bad-desc", "bad-desc", description=bad)
+                with self.assertRaises(pub.Invalid) as ctx:
+                    pub.plan(files, "bad-desc")
+                msg = str(ctx.exception)
+                self.assertIn("description", msg)
+                self.assertIn("agni.toml", msg)
+                self.assertIn("source manifest", msg)
+        for label, bad in (*cases, ("non-string", 42)):
+            with self.subTest(staged=label):
+                doc = {"package": {"name": "weft", "version": "0.3.0", "entry": "src/lib.agni"}}
+                if bad is not None:
+                    doc["package"]["description"] = bad
+                pkg = pub.Package("packages/weft", "weft", "0.3.0", doc)
+                with self.assertRaises(pub.Invalid) as ctx:
+                    pub.pack(pkg, self.files)
+                msg = str(ctx.exception)
+                self.assertIn("description", msg)
+                self.assertIn("agni.toml", msg)
+                self.assertIn("staged manifest", msg)
+        exact_files = dict(self.files)
+        package(exact_files, "exact-desc", "exact-desc", description="é" * 512)
+        archive = pub.plan(exact_files, "exact-desc")[-1]
+        staged = tomllib.loads(unpack(archive)["agni.toml"].decode())
+        self.assertEqual(len(staged["package"]["description"].encode("utf-8")), 1024)
 
     def test_cli_no_writes_before_full_validation(self):
         with patch.object(pub, "tracked_files", return_value=self.files), patch.object(pub, "upload") as send, \
