@@ -8,7 +8,7 @@ Friction log: `docs/crux-friction.md`.
 
 ## First window
 
-The [first-window lesson](samples/first_window/README.md) now opens a dedicated GPU and display, creates one pipeline from an application shader module, and presents in a fallible loop. The [twelve API decisions](docs/window-api-review.md) include the explicit alternatives, ownership checks and cost boundaries. [Agni shader generation](tools/shaders/README.md) is opt-in. The separate bundled shader catalog still uses Python for regeneration.
+The [first-window lesson](samples/first_window/README.md) now opens a dedicated GPU and display, creates one pipeline from an application shader module, and presents in a fallible loop. The [twelve API decisions](docs/window-api-review.md) include the explicit alternatives, ownership checks and cost boundaries. [Agni shader generation](tools/shaders/README.md) is opt-in. The same native tool regenerates the bundled shader catalog.
 
 ## G1: Direct D3D12 + Vulkan from Crux (window + triangle, Windows + Linux)
 
@@ -31,7 +31,7 @@ The [first-window lesson](samples/first_window/README.md) now opens a dedicated 
 
 ## G3: C3 Parity, Shader Reflection & Vortex Sample
 
-- [x] **G3.1 Shader pipeline, reflection codegen & HAL trust boundary**: Slang â†’ DXIL sm_6_0 + SPIR-V 1.6 + Crux reflection structs (`shaders/src/gen_*.agni`, `verify_layout()` byte-exact checks), pre-driver DXBC/SPIR-V validation aligned across `d3d12.agni`, `vulkan.agni`, `shaders/src/lib.agni`, and `tools/compile-shaders.py` (`tests/test_compile_shaders.py`).
+- [x] **G3.1 Shader pipeline and reflection**. The [native generator](tools/shaders/README.md#bundled-shader-catalog) checks pinned Slang, DXIL and SPIR-V outputs, emits Agni layouts and verifies the catalog lock. [Native tests](tools/shaders/tests/catalog_tests.agni) exercise both targets and invalid layouts.
 - [x] **G3.2 C3 behavior & visual parity (`tests/parity_suite.agni`)**: 6 scenarios (clear golden, u16+u32 vertex/index + `d32_float` depth occlusion, CW/CCW culling, 5 blend ops + write mask, scissor + `LoadOp.load` + `vertex_offset`/`first_index` + multi-list `CommandBatch`, sub-range buffer copy + negative validation), tolerance 0, 0 debug messages across Null, D3D12 (WARP + HW), Vulkan 1.3 (Win32 + Linux llvmpipe).
 - [x] **G3.3 T1 Vortex-shaped 3D sample (`samples/vortex_demo`) & Benchmarks (`tools/bench.py`)**: 3-pass `FrameGraph`, `std::math::linalg`, `std::jobs::scope`, cross-backend D3D12 WARP vs Vulkan parity + hidden-window swapchain smoke; CPU recording overhead â‰¤ 5% vs raw HAL twin on all backends; S3 monomorphization verified (1.61Ã— compile / 1.50Ã— size for 3 backends on Windows, 0.96Ã— / 1.31Ã— for 2 backends on Linux; see `docs/architecture/rhift-design.md` Â§12).
 

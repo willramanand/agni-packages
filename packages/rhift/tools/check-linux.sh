@@ -111,12 +111,16 @@ printf '[check-linux] parallel worker budget: jobs=%d\n' "$jobs"
 
 # Stage 1: Parallel pre-flight checks
 printf '[check-linux] Stage 1: pre-flight checks\n'
+# Catalog verification runs even with --skip-samples and needs no Slang installation.
+shader_manifest="$repo_root/tools/shaders/agni.toml"
+shader_tool="$repo_root/tools/shaders/.agni/build/$profile_dir/rhift_shader"
+"$agni_bin" build --offline --locked -j "$jobs" --manifest-path "$shader_manifest" "${extra[@]}"
+"$agni_bin" test --offline --locked -j "$jobs" --manifest-path "$shader_manifest" "${extra[@]}"
+(cd "$repo_root" && "$shader_tool" --catalog --verify-lock)
 run_parallel_stage "Stage 1: Pre-flight (parallel)" "$jobs" \
   "test_gen_bindings.py" "python3 -I \"$repo_root/tests/test_gen_bindings.py\"" \
-  "test_compile_shaders.py" "python3 -I \"$repo_root/tests/test_compile_shaders.py\"" \
-  "compile-shaders.py --verify-lock" "python3 -I \"$repo_root/tools/compile-shaders.py\" --verify-lock" \
   "gen-bindings.py --verify-layout" "python3 -I \"$repo_root/tools/gen-bindings.py\" --verify-layout --agni \"$agni_bin\"" \
-  "window-reject.py" "python3 -I \"$repo_root/window/tests/check-reject.py\" --agni \"$agni_bin\""
+  "window-reject.py" "python3 -I \"$repo_root/window/tests/check-reject.py\" --agni \"$agni_bin\"" \
   "check-reject.py" "python3 -I \"$repo_root/tools/check-reject.py\" --agni \"$agni_bin\""
 
 # Stage 2: Root rhift build + integration tests
@@ -153,7 +157,6 @@ if [[ "$skip_samples" -eq 0 ]]; then
     "sample_common build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/common/agni.toml\" $extra_str"
     "rhift_triangle build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/triangle/agni.toml\" $extra_str"
     "vortex_demo build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/vortex_demo/agni.toml\" $extra_str"
-    "rhift_shader build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/tools/shaders/agni.toml\" $extra_str"
     "first_window build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/first_window/agni.toml\" $extra_str"
     "lit_shadow_3d build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/lit_shadow_3d/agni.toml\" $extra_str"
     "consumer_smoke build" "\"$agni_bin\" build --offline --locked -j $build_jobs --manifest-path \"$repo_root/samples/consumer_smoke/agni.toml\" $extra_str"
@@ -186,8 +189,7 @@ if [[ "$skip_samples" -eq 0 ]]; then
   run_sample_test "sample_common test" "$repo_root/samples/common/agni.toml"
   run_sample_test "rhift_triangle test" "$repo_root/samples/triangle/agni.toml"
   run_sample_test "vortex_demo test" "$repo_root/samples/vortex_demo/agni.toml"
-  run_sample_test "rhift_shader test" "$repo_root/tools/shaders/agni.toml"
-  "$repo_root/tools/shaders/.agni/build/$profile_dir/rhift_shader" --verify-lock \
+  "$shader_tool" --verify-lock \
     --source "$repo_root/samples/first_window/shaders/triangle.slang" \
     --out "$repo_root/samples/first_window/src/shaders" --program triangle --vertex vs_main --fragment ps_main
   run_sample_test "rhift_window test" "$repo_root/window/agni.toml"

@@ -10,8 +10,9 @@ For [First window](../../samples/first_window/README.md), declare the entries in
 
 ### Bundled shader catalog
 
-Rhift compiles `.slang` sources in `shaders/` into:
-- **DXIL** (`sm_6_0`, `.dxil`) for D3D12
+Rhift generates the following files from the `.slang` sources in `shaders/`.
+
+- **DXIL** (`.dxil`) for D3D12. The default is `sm_6_0`. Mesh-triangle and ray-query stages use `sm_6_5`.
 - **SPIR-V** (`spirv_1_6 / vulkan1.3`, `.spv`) for Vulkan
 - **Agni reflection modules** (`shaders/src/gen_<name>.agni`) containing binding slot constants and C-layout structs with runtime `verify_layout()` checks
 - **A locked SHA-256 manifest** (`shaders/shaders.lock.json`)
@@ -24,21 +25,20 @@ A generated `Plain` block has checked field offsets, size and initialization. Va
 
 `rhift_programs::triangle_for(surface.format())` is an ordinary Agni function in [the generated module](../../shaders/programs/src/lib.agni). It constructs a `GraphicsPipelineDesc` with references to the existing shader binaries, reflected entry points, the 40-byte push range, empty vertex input slices and the color format supplied by the caller. The application edits raster policy and calls `create_graphics_pipeline` once. The descriptor does no shader compilation, reflection lookup or GPU allocation. `triangle()` keeps the default color format.
 
-`slangc` emits per-target reflection JSON during regeneration. [The generator](../../tools/compile-shaders.py) checks layouts and stage combinations and emits the typed data and descriptor functions. Changing a shader can require regeneration. Building or running the committed application needs neither Python nor Slang. The repository verification scripts still use Python.
+`slangc` emits per-target reflection JSON during regeneration. [The generator](../../tools/shaders/src/catalog.agni) checks layouts and stage combinations and emits the typed data and descriptor functions. Changing a shader can require regeneration. Building or running the committed application needs neither Python nor Slang. The repository verification scripts still use Python.
 
 ### Commands
 
-Use the pinned Windows shader toolchain for regeneration. Set `RHIFT_TOOLCHAIN_DIR` to the toolchain root if it is outside the checkout. Run the commands below from the Rhift package. The current lock covers 85 files. The portable lock check verifies committed artifacts. A full regeneration comparison also requires the shader tools.
+Use the [Agni shader tool](../../tools/shaders/README.md#bundled-shader-catalog) from the Rhift package directory. Set `RHIFT_TOOLCHAIN_DIR` to an absolute path if the pinned Windows tools are outside `.local/toolchain`. The portable lock check verifies 85 files without invoking Slang. On Linux omit `.exe` and use only `--verify-lock`.
 
 ```powershell
-# Recompile all shaders/*.slang and update shaders/shaders.lock.json (Windows)
-python tools/compile-shaders.py --build
+agni build --manifest-path tools/shaders/agni.toml --offline --locked --release -j 1
+$shader = './tools/shaders/.agni/build/release/rhift_shader.exe'
+& $shader --catalog --verify-lock
 
-# Verify lockfile hashes and ensure recompiling produces byte-identical blobs
-python tools/compile-shaders.py --check
-
-# Fast cross-platform lock + header check (Windows & Linux)
-python tools/compile-shaders.py --verify-lock
+# After editing the catalog on Windows, regenerate and compare the outputs.
+& $shader --catalog --build
+& $shader --catalog --check
 ```
 
 ### Embedding Your Own Shader Blobs

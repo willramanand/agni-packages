@@ -31,7 +31,7 @@ Start in `packages/rhift` with the unified Agni 0.5.0 driver on PATH and AGNI_BI
 | V | `pwsh -NoProfile -File ../veyl/tools/check.ps1 -Release -AgniBin "$env:AGNI_BIN"` and `(cd ../veyl && bash tools/check-linux.sh)` in the respective environments. Linux includes Xvfb, live WSLg Wayland and the cross-process AT-SPI probe. |
 | T | `python -IB tests/tutorial_parity.py --out tutorial-results` on Windows, private instrumented Null release builds |
 | U | `python -IB tests/veyl_upload_parity.py --base OLD_REPO --candidate NEW_REPO --out upload-results` and `python -IB tests/veyl_upload_failures.py` on Windows, private Null development builds |
-| S | `python -IB tests/test_compile_shaders.py`, `python -IB tools/compile-shaders.py --verify-lock` and `python -IB tools/compile-shaders.py --check` on Windows. Linux verified the lock. |
+| S | The original snapshot ran the Python shader tests, lock verification and Windows regeneration comparison. For the current [Agni commands](../tools/shaders/README.md#bundled-shader-catalog), use `--catalog --check` on Windows and `--catalog --verify-lock` on Linux. |
 | B | `python -IB tests/test_bench_api.py` and `python -IB tools/bench_api.py --smoke --out prepared` on Windows, Null release |
 
 W and L each passed 13 units, 29 standalone programs and 20 expected compiler rejections. V passed 171 Windows and 158 Linux tests. The Windows tutorials reported zero debug messages on the native paths. Linux tutorials 01–03 reported zero on Vulkan. Tutorial 04 ran on Null in Linux. No physical Linux GPU result is claimed. The release checks also exercised validation and failure decorators.
