@@ -92,7 +92,10 @@ class EventHostTest(unittest.TestCase):
         self.assertEqual((meta["slots"][0]["id"], meta["slots"][0]["name"]), (0, "selected"))
         self.assertEqual(meta["events"][0]["name"], "navigated")
         self.assertEqual(meta["events"][0]["id"], 0)
-        self.assertEqual(meta["events"][0]["args"], [{"name": "id", "type": "i64"}])
+        if case == "roles":
+            self.assertEqual(meta["events"][0]["args"], [{"name": "role", "type": "types.Role"}])
+        else:
+            self.assertEqual(meta["events"][0]["args"], [{"name": "id", "type": "i64"}])
         if case == "keyed":
             self.assertEqual((meta["slots"][1]["id"], meta["slots"][1]["name"]), (1, "tabs"))
         result = command([self.exe, "parent.uib", meta["interface_hash"], case], fixture, self.host_env)
@@ -103,6 +106,9 @@ class EventHostTest(unittest.TestCase):
 
     def test_modern_child_selection_after_commit(self):
         self.exercise("modern", 42)
+
+    def test_imported_enum_selection_and_invalid_host_tag(self):
+        self.exercise("roles", 2)
 
     def test_seventh_selection_after_reorder(self):
         self.exercise("keyed", 701)

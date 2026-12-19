@@ -58,7 +58,7 @@ static void populate(const VeylDataApi& data, const veyl::Instance& parent, uint
 }
 
 static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
-                     const std::vector<uint8_t>& uib, uint64_t hash, bool keyed) {
+                     const std::vector<uint8_t>& uib, uint64_t hash, std::string_view fixture) {
     auto discovery = veyl::Api::discover();
     REQUIRE(discovery);
     const auto api = discovery.value();
@@ -76,14 +76,17 @@ static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
     REQUIRE(mounted);
     auto parent = std::move(mounted).take();
     const auto instance = parent.handle();
-    const int64_t expected = keyed ? 701 : 42;
+    const bool keyed = fixture == "keyed";
+    const bool roles = fixture == "roles";
+    const char* label = roles ? "Editor" : "Display";
+    const int64_t expected = roles ? 2 : (keyed ? 701 : 42);
     if (keyed) {
         REQUIRE(debug.activate(instance, text("Display")) == VEYL_NOT_FOUND);
         populate(data, parent, hash);
     }
     uint64_t revision = 0;
     auto initial = parent.get_i64(0, &revision);
-    REQUIRE(initial && initial.value() == 0 && revision == 1);
+    REQUIRE(initial && initial.value() == (roles ? -7 : 0) && revision == 1);
     int changes = 0, calls = 0;
     bool delivered = false;
     auto change = parent.on_change(0, [&](const VeylEvent& e) {
@@ -100,19 +103,28 @@ static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
         REQUIRE(e.args[0].as.i == expected);
         auto selected = parent.get_i64(0, &revision);
         REQUIRE(selected && selected.value() == expected && revision == 2 && changes == 1);
-        REQUIRE(debug.activate(instance, text("Display")) == VEYL_REENTRANT);
+        REQUIRE(debug.activate(instance, text(label)) == VEYL_REENTRANT);
         delivered = true;
     });
     REQUIRE(sub);
+    if (roles) {
+        // Invalid tags must not mutate the slot, advance its revision or queue
+        // a callback. A valid low word cannot authorize narrowing from i64.
+        REQUIRE(parent.set_i64(0, 0).status() == VEYL_TYPE_MISMATCH);
+        REQUIRE(parent.set_i64(0, (INT64_C(1) << 32) + 2).status() == VEYL_TYPE_MISMATCH);
+        auto unchanged = parent.get_i64(0, &revision);
+        REQUIRE(unchanged && unchanged.value() == -7 && revision == 1);
+        REQUIRE(app.pump() && changes == 0 && calls == 0);
+    }
     REQUIRE(debug.activate(instance, text("missing")) == VEYL_NOT_FOUND);
-    REQUIRE(parent.activate("Display"));
+    REQUIRE(parent.activate(label));
     auto committed = parent.get_i64(0, &revision);
     REQUIRE(committed && committed.value() == expected && revision == 2 && calls == 0);
     REQUIRE(app.pump() && app.pump());
     REQUIRE(delivered && changes == 1 && calls == 1);
     if (keyed) {
         // A queued activation whose source is removed must not be delivered.
-        REQUIRE(parent.activate("Display"));
+        REQUIRE(parent.activate(label));
         VeylListDesc empty{sizeof(VeylListDesc), 2, hash, 0, nullptr, text("id")};
         REQUIRE(data.set_list(instance, 1, &empty, nullptr) == VEYL_OK);
         REQUIRE(debug.activate(instance, text("Display")) == VEYL_NOT_FOUND);
@@ -122,30 +134,33 @@ static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
     change.value().reset();
     // Every subscriber observes the same committed state. A failed write
     // rolls back the complete deferred batch, including earlier valid writes.
+    const int64_t first = roles ? 20 : 75;
+    const int64_t second = roles ? -7 : 76;
+    const int64_t last = roles ? 2 : 111;
     int observed = 0;
     bool rejected = false;
     auto writer = parent.on_change(0, [&](const VeylEvent&) {
-        REQUIRE(parent.set_i64(0, 111));
+        REQUIRE(parent.set_i64(0, last));
         if (observed == 0) {
             rejected = parent.set_bool(0, true).status() == VEYL_TYPE_MISMATCH;
         }
     });
     auto reader = parent.on_change(0, [&](const VeylEvent&) {
         auto n = parent.get_i64(0);
-        REQUIRE(n && n.value() == 75 + observed);
+        REQUIRE(n && n.value() == (observed == 0 ? first : second));
         ++observed;
     });
-    REQUIRE(writer && reader && parent.set_i64(0, 75) && app.pump());
+    REQUIRE(writer && reader && parent.set_i64(0, first) && app.pump());
     auto after_rollback = parent.get_i64(0);
-    REQUIRE(rejected && observed == 1 && after_rollback && after_rollback.value() == 75);
-    REQUIRE(parent.set_i64(0, 76) && app.pump());
+    REQUIRE(rejected && observed == 1 && after_rollback && after_rollback.value() == first);
+    REQUIRE(parent.set_i64(0, second) && app.pump());
     auto after_commit = parent.get_i64(0);
-    REQUIRE(observed == 2 && after_commit && after_commit.value() == 111);
+    REQUIRE(observed == 2 && after_commit && after_commit.value() == last);
     writer.value().reset();
     reader.value().reset();
     REQUIRE(app.pump() && observed == 2);
     REQUIRE(api.fw->unmount(instance) == VEYL_OK);
-    REQUIRE(debug.activate(instance, text("Display")) == VEYL_STALE_HANDLE);
+    REQUIRE(debug.activate(instance, text(label)) == VEYL_STALE_HANDLE);
     std::cout << "selected=" << expected << " navigated=" << calls << " revision=" << revision << '\n';
 }
 
@@ -167,8 +182,9 @@ int main(int argc, char** argv) try {
     std::vector<uint8_t> uib(std::istreambuf_iterator<char>(file), {});
     REQUIRE(!uib.empty());
     const auto hash = std::stoull(argv[2], nullptr, 16);
-    REQUIRE(std::string(argv[3]) == "keyed" || std::string(argv[3]) == "fixed" || std::string(argv[3]) == "modern");
-    exercise(debug, data, uib, hash, std::string(argv[3]) == "keyed");
+    const std::string_view fixture = argv[3];
+    REQUIRE(fixture == "keyed" || fixture == "fixed" || fixture == "modern" || fixture == "roles");
+    exercise(debug, data, uib, hash, fixture);
     uint64_t live = 1;
     REQUIRE(debug.live_handle_count(&live) == VEYL_OK && live == 0);
     return 0;
