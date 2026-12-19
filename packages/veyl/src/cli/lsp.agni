@@ -3,6 +3,8 @@ module cli::lsp;
 import bundle::format::SLOT_STATE;
 import cli::project_sources;
 import cli::source_paths;
+import cli::symbol_index as symbols_db;
+import cli::symbol_index::Hit;
 import std::collection::ArrayList;
 import std::io;
 import std::json;
@@ -506,6 +508,9 @@ fn Session.diagnostics(self: &Session, report: &mut Report, bag: &DiagBag, activ
 fn Session.analyze(self: &Session, active: usize): Report {
     var report = Report.new(self.reports[active].uri.view());
     let path = self.buffers[active].path.view();
+    // Retain Agni overlays to block edits on dirty host sources. Their own
+    // language server provides diagnostics.
+    if (path.ends_with(".agni")) { return report; }
     let one = self.buffers.as_slice()[active..active + 1];
     let empty = slice::empty<SourceConfig>();
     if (path == report.uri.view()) {
@@ -513,7 +518,8 @@ fn Session.analyze(self: &Session, active: usize): Report {
         self.diagnostics(&mut report, &output.diags, 0, one, empty, "");
         return report;
     }
-    match project_sources::load_overlays(path, self.buffers.as_slice(), &mut report.watched) {
+    let models = symbols_db::models(path);
+    match project_sources::load_graph(path, models.view(), self.buffers.as_slice(), &mut report.watched) {
         ok(project) => {
             let sources = project.sources.as_slice();
             let configs = project.configs.as_slice();
@@ -636,6 +642,163 @@ fn result(id: json::Value, value: StringView): LspAction {
     return reply(move rep);
 }
 
+// Reject a cursor in the middle of a surrogate pair or outside a line.
+fn source_offset(text: StringView, cursor: Position): usize? {
+    var line: usize = 0;
+    var column: usize = 0;
+    var i: usize = 0;
+    while (i < text.byte_len()) {
+        if (line == cursor.line && column == cursor.character) { return i; }
+        let b = text.byte(i);
+        i += 1;
+        if (b == 13 || b == 10) {
+            if (b == 13 && i < text.byte_len() && text.byte(i) == 10) { i += 1; }
+            line += 1;
+            column = 0;
+        } else {
+            column += if (b >= 240) { 2 } else { 1 };
+            while (i < text.byte_len() && !text.is_char_boundary(i)) { i += 1; }
+        }
+        if (line > cursor.line) { return null; }
+    }
+    if (line == cursor.line && column == cursor.character) { return i; }
+    return null;
+}
+
+fn completion_list(symbols: json::Value, visible: Slice<usize>): String {
+    var out = String.from("[");
+    for (i in 0..visible.len()) {
+        let sym = symbols.at(visible[i]);
+        if (out.len() > 1) { out.push(','); }
+        out.push_str("{\"label\":");
+        push_json_str(&mut out, sym.get("name").as_str() ?? "");
+        out.push_str(",\"detail\":");
+        push_json_str(&mut out, sym.get("detail").as_str() ?? "");
+        out.push_str(",\"documentation\":");
+        push_json_str(&mut out, sym.get("qualified").as_str() ?? "");
+        out.push('}');
+    }
+    out.push(']');
+    return move out;
+}
+
+fn sibling_conflict(symbols: json::Value, index: usize, replacement: StringView): bool {
+    if (!source_paths::identifier(replacement)) { return true; }
+    let full = symbols.at(index).get("qualified").as_str() ?? "";
+    let dot = full.rfind(".") ?? full.byte_len();
+    let prefix = if (dot < full.byte_len()) { full.slice(0, dot + 1) } else { "" };
+    let renamed = String.format($"{prefix}{replacement}");
+    for (i in 0..symbols.len()) {
+        if (i == index) { continue; }
+        let candidate = symbols.at(i).get("qualified").as_str() ?? "";
+        if (renamed.view().eq_ignore_ascii_case(candidate)) { return true; }
+    }
+    return false;
+}
+
+fn Session.rename_edits(self: &Self, files: Slice<UixSource>, locations: Slice<Hit>, name: StringView): String {
+    var out = String.from("{\"changes\":{");
+    var any = false;
+    for (i in 0..files.len()) {
+        let path = files[i].path.view();
+        var count: usize = 0;
+        for (j in 0..locations.len()) {
+            let h = &locations[j];
+            if (h.file != i) { continue; }
+            if (count == 0) {
+                if (any) { out.push(','); }
+                any = true;
+                let uri = self.uri_for(path);
+                push_json_str(&mut out, uri.view());
+                out.push_str(":[");
+            } else { out.push(','); }
+            out.push_str("{\"range\":");
+            push_range(&mut out, bytes_range(files[i].src.view(), h.start, h.end));
+            out.push_str(",\"newText\":");
+            push_json_str(&mut out, name);
+            out.push('}');
+            count += 1;
+        }
+        if (count != 0) { out.push(']'); }
+    }
+    if (!any) { return String.from("null"); }
+    out.push_str("}}");
+    return move out;
+}
+
+fn Session.cross_language(self: &Self, uri: StringView, method: StringView, params: json::Value): String {
+    let list = method == "textDocument/references" || method == "textDocument/completion";
+    let fallback: StringView = if (list) { "[]" } else { "null" };
+    let path = document_path(uri);
+    if let loaded = symbols_db::load(path.view()) {
+        var index = move loaded;
+        let buffers = self.buffers.as_slice();
+        if (index.ensure_file(path.view(), buffers) == null) { return String.from(fallback); }
+        let pos = params.get("position");
+        if (pos.get("line").as_u64() == null || pos.get("character").as_u64() == null) {
+            return String.from(fallback);
+        }
+        let cursor = source_offset(index.files[0].src.view(), read_position(pos));
+        if (cursor == null) { return String.from(fallback); }
+        if (method == "textDocument/completion") {
+            let items = index.visible(buffers);
+            return completion_list(index.doc.root().get("symbols"), items.as_slice());
+        }
+        let symbols = index.doc.root().get("symbols");
+        var which = symbols.len();
+        var here: Hit? = null;
+        for (i in 0..symbols.len()) {
+            if let found = symbols_db::in_document(symbols.at(i), &index.files[0], cursor) {
+                if (which != symbols.len()) { return String.from(fallback); }
+                which = i;
+                here = move found;
+            }
+        }
+        if (which == symbols.len()) { return String.from(fallback); }
+        let hits = index.locations(which, buffers);
+        if (hits.is_empty()) { return String.from(fallback); }
+        let all = index.doc.root().get("symbols");
+        if (method == "textDocument/rename") {
+            let name = params.get("newName").as_str() ?? "";
+            if (sibling_conflict(all, which, name)) { return String.from("null"); }
+            return self.rename_edits(index.files.as_slice(), hits.as_slice(), name);
+        }
+        if (method == "textDocument/hover") {
+            let sym = all.at(which);
+            let detail = sym.get("detail").as_str() ?? "";
+            let qualified = sym.get("qualified").as_str() ?? "";
+            let body = String.format($"{qualified}\n{detail}");
+            var out = String.from("{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+            push_json_str(&mut out, body.view());
+            out.push('}');
+            if let h = move here {
+                out.push_str(",\"range\":");
+                push_range(&mut out, bytes_range(index.files[0].src.view(), h.start, h.end));
+            }
+            out.push('}');
+            return move out;
+        }
+        let include = params.get("context").get("includeDeclaration").as_bool() ?? false;
+        var out = String.from(if (list) { "[" } else { "" });
+        for (i in 0..hits.len()) {
+            if (list && i == 0 && !include) { continue; }
+            let h = &hits[i];
+            let source = &index.files[h.file];
+            let target = self.uri_for(source.path.view());
+            if (list && out.len() > 1) { out.push(','); }
+            out.push_str("{\"uri\":");
+            push_json_str(&mut out, target.view());
+            out.push_str(",\"range\":");
+            push_range(&mut out, bytes_range(source.src.view(), h.start, h.end));
+            out.push('}');
+            if (!list) { break; }
+        }
+        if (list) { out.push(']'); }
+        return move out;
+    }
+    return String.from(fallback);
+}
+
 fn Session.handle(self: &mut Session, payload: StringView): LspAction {
     let none = LspAction { has_reply: false, reply_json: String.new(), exit_requested: false };
     let doc = match json::parse(payload) {
@@ -646,13 +809,18 @@ fn Session.handle(self: &mut Session, payload: StringView): LspAction {
     let m = msg.get("method").as_str() ?? "";
     let id = msg.get("id");
     if (m == "initialize") {
-        return result(id, "{\"capabilities\":{\"textDocumentSync\":1,\"codeActionProvider\":true},\"serverInfo\":{\"name\":\"veyl-lsp\",\"version\":\"0.1.0\"}}");
+        return result(id, "{\"capabilities\":{\"textDocumentSync\":1,\"codeActionProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"veyl-lsp\",\"version\":\"0.1.0\"}}");
     }
     if (m == "shutdown") { return result(id, "null"); }
     if (m == "exit") { return { has_reply: false, reply_json: String.new(), exit_requested: true }; }
     let params = msg.get("params");
     let td = params.get("textDocument");
     let uri = td.get("uri").as_str() ?? "";
+    if (m == "textDocument/definition" || m == "textDocument/references" || m == "textDocument/rename" ||
+        m == "textDocument/hover" || m == "textDocument/completion") {
+        let answer = self.cross_language(uri, m, params);
+        return result(id, answer.view());
+    }
     if (m == "textDocument/codeAction") {
         let actions = self.actions(uri, params);
         return result(id, actions.view());

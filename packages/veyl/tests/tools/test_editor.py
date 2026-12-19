@@ -124,9 +124,177 @@ class Editor(unittest.TestCase):
                            timeout=15, check=True)
         result = _parse_lsp_stream(p.stdout)
         self.assertEqual(result[0]["id"], 42)
-        self.assertTrue(result[0]["result"]["capabilities"]["codeActionProvider"])
+        caps = result[0]["result"]["capabilities"]
+        for feature in ("codeAction", "definition", "hover", "references", "rename"):
+            self.assertTrue(caps[feature + "Provider"])
+        self.assertIn("completionProvider", caps)
         self.assertEqual(result[-1]["id"], 73)
         return [r["result"] if "id" in r else r["params"]["diagnostics"] for r in result[1:-1]]
+
+    def indexed(self, profile="dev", revision=3, stale=False):
+        import hashlib
+        ui = '@ui 2\r\n@component sample.Settings\r\n@state selected: i64 = 0\r\n<text>🌿 {selected}</text>\r\n'
+        host = 'fn render() {\n    // 🌿\n    let id = item.get_selected();\n}\n'
+        self.main.write_bytes(ui.encode())
+        other = self.root / "host app.agni"
+        other.write_bytes(host.encode())
+        target = self.root / ".agni/veyl" / profile / str(revision)
+        target.mkdir(parents=True)
+        generated = target / "settings.agni"
+        generated.write_bytes(host.encode())
+        def hit(path, text, start):
+            offset = len(text[:start].encode())
+            return dict(file=str(path), start=offset, end=offset + len("selected"))
+        declaration = hit(self.main, ui, ui.index("selected"))
+        use = hit(self.main, ui, ui.rindex("selected"))
+        if stale:
+            use["start"] -= 1
+        symbol = dict(name="selected", qualified="sample.Settings.selected", kind="slot",
+                      detail=f"state selected: i64 [{profile}]", **declaration,
+                      uses=[use, hit(other, host, host.index("selected")), hit(generated, host, host.index("selected"))])
+        doc = dict(format=1, symbols=[symbol],
+                   sha256={str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                           for path in (self.main, other, generated)})
+        (target / "symbols.json").write_text(json.dumps(doc), encoding="utf-8")
+        (target.parent / "current.json").write_text(json.dumps({"revision": revision}), encoding="utf-8")
+        return ui, host, other
+
+    def query(self, method, text, token="selected", **extra):
+        self.send(method, textDocument={"uri": self.uri},
+                  position=position(text, text.rindex(token) + 2), **extra)
+        self.frames[-1]["id"] = method
+
+    def test_indexed_navigation_and_rename(self):
+        self.indexed("release")
+        ui, host, other = self.indexed()
+        self.open(ui)
+        self.query("definition", ui)
+        self.query("hover", ui)
+        self.query("references", ui, context={"includeDeclaration": False})
+        self.query("references", ui, context={"includeDeclaration": True})
+        self.query("completion", ui)
+        self.query("rename", ui, newName="current")
+        self.query("rename", ui, newName="not a member")
+        replies = self.run_server()
+        self.assertEqual(len(replies), 8, replies)
+        _, decl, hover, uses, refs, choices, rename, invalid = replies
+        self.assertEqual(decl, {"uri": self.uri, "range": token_range(ui, "selected")})
+        self.assertIn("state selected: i64 [dev]", hover["contents"]["value"])
+        self.assertEqual(hover["range"]["start"], position(ui, ui.rindex("selected")))
+        self.assertEqual(len(uses), 2)
+        self.assertIn({"uri": other.as_uri(), "range": token_range(host, "selected")}, uses)
+        self.assertEqual(refs, [decl, *uses])
+        self.assertEqual([item["label"] for item in choices], ["selected"])
+        self.assertEqual(set(rename["changes"]), {self.uri, other.as_uri()})
+        self.assertEqual(len(rename["changes"][self.uri]), 2)
+        self.assertEqual(rename["changes"][other.as_uri()],
+                         [{"range": token_range(host, "selected"), "newText": "current"}])
+        self.assertIsNone(invalid)
+
+    def test_index_editor_normalized_eol(self):
+        ui, host, other = self.indexed()
+        normalized = ui.replace("\r\n", "\n")
+        self.open(normalized)
+        self.open(host.replace("\n", "\r\n"), other.as_uri())
+        self.query("definition", normalized)
+        self.query("rename", normalized, newName="current")
+        self.change(normalized + " ")
+        self.query("rename", normalized, newName="other")
+        _, _, decl, edits, _, stale = self.run_server()
+        self.assertEqual(decl, {"uri": self.uri, "range": token_range(normalized, "selected")})
+        self.assertEqual(edits["changes"][other.as_uri()],
+                         [{"range": token_range(host, "selected"), "newText": "current"}])
+        self.assertIsNone(stale)
+
+    def test_index_stale_and_dirty(self):
+        ui, host, other = self.indexed("release")
+        self.query("definition", ui)
+        self.assertEqual(self.run_server()[0]["uri"], self.uri)
+        self.open(ui)
+        self.change(ui + " ")
+        self.query("definition", ui)
+        self.query("completion", ui)
+        self.assertEqual(self.run_server()[-2:], [None, []])
+        other.write_bytes((host + " ").encode())
+        self.query("rename", ui, newName="current")
+        self.assertEqual(self.run_server(), [None])
+        self.indexed(stale=True)
+        self.query("references", ui)
+        self.assertEqual(self.run_server(), [[]])
+
+    def test_index_enum_member_completion_and_dirty_decl(self):
+        import hashlib
+        ui = '@ui 2\n@component app.Profile\n@import app::types::{UserRole}\n@state role: UserRole = UserRole.viewer\n<text>profile</text>'
+        host = 'pub enum UserRole { viewer, editor, owner }\npub enum Other { unrelated }\n'
+        self.main.write_bytes(ui.encode())
+        source = self.root / "types.agni"
+        source.write_bytes(host.encode())
+        revision = self.root / ".agni/veyl/dev/9"
+        revision.mkdir(parents=True)
+        (revision.parent / "current.json").write_text('{"revision":9}', encoding="utf-8")
+
+        def entry(name, kind="member", owner="UserRole"):
+            start = host.index(name)
+            uses = [dict(file=str(self.main), start=m.start(), end=m.end()) for m in re.finditer(name, ui)]
+            prefix = "app.types." if kind == "enum" else f"app.types.{owner}."
+            return dict(name=name, kind=kind, qualified=prefix + name, file=str(source),
+                        start=start, end=start + len(name), detail=kind + " " + name, uses=uses)
+
+        symbols = [entry("UserRole", "enum"), entry("viewer"), entry("editor"), entry("owner"),
+                   entry("Other", "enum"), entry("unrelated", owner="Other")]
+        doc = dict(format=1, symbols=symbols, sha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                                                     for p in (self.main, source)})
+        (revision / "symbols.json").write_text(json.dumps(doc), encoding="utf-8")
+        self.query("definition", ui, "viewer")
+        self.query("completion", ui, "viewer")
+        self.query("rename", ui, "viewer", newName="editor")
+        self.query("rename", ui, "viewer", newName="subscriber")
+        decl, items, collision, edit = self.run_server()
+        self.assertEqual(decl, {"uri": source.as_uri(), "range": token_range(host, "viewer")})
+        self.assertEqual([x["label"] for x in items], ["UserRole", "viewer", "editor", "owner"])
+        self.assertIsNone(collision)
+        for path, text in [(source, host), (self.main, ui)]:
+            self.assertEqual(edit["changes"][path.as_uri()],
+                             [{"range": token_range(text, "viewer"), "newText": "subscriber"}])
+        self.open(host + " ", source.as_uri())
+        self.query("rename", ui, "viewer", newName="subscriber")
+        self.query("completion", ui, "viewer")
+        self.assertEqual(self.run_server(), [[], None, []])
+
+    def test_index_unavailable(self):
+        text = "@ui 2\n@component app.Main\n@state selected: i64 = 1\n<text>{selected}</text>"
+        self.main.write_bytes(text.encode())
+        self.query("definition", text)
+        self.query("completion", text)
+        self.assertEqual(self.run_server(), [None, []])
+        ui, _, _ = self.indexed("release")
+        index = self.root / ".agni/veyl/release/3/symbols.json"
+        original = index.read_bytes()
+        data = json.loads(original)
+        del data["sha256"]
+        index.write_text(json.dumps(data), encoding="utf-8")
+        self.query("rename", ui, newName="other")
+        self.assertEqual(self.run_server(), [None])
+        index.write_bytes(original)
+        broken = self.root / ".agni/veyl/dev"
+        broken.mkdir()
+        (broken / "current.json").write_text('{"revision":"old"}', encoding="utf-8")
+        self.query("definition", ui)
+        self.query("completion", ui)
+        self.assertEqual(self.run_server(), [None, []])
+
+    def test_index_models_in_diagnostics(self):
+        revision = self.root / ".agni/veyl/dev/2"
+        (revision / "models").mkdir(parents=True)
+        (revision.parent / "current.json").write_text('{"revision":2}', encoding="utf-8")
+        types = revision / "models/types.uix"
+        types.write_text("@ui 2\n@module app.types\n@record User { id: i64 }\n", encoding="utf-8")
+        (revision / "inputs.json").write_text(json.dumps(
+            {"format": 1, "inputs": [str(self.main), str(types)]}), encoding="utf-8")
+        src = "@ui 2\n@component app.Main\n@import app::types::{User}\n@prop user: User\n<text>{user.id}</text>\n"
+        self.main.write_text(src, encoding="utf-8")
+        self.open(src)
+        self.assertEqual(self.run_server(), [[]])
 
     def test_manifest_explicit_override_and_full_sync(self):
         (self.root / "veyl.json").write_text('{"uiVersion":2,"components":["Main.uix"]}', encoding="utf-8")
