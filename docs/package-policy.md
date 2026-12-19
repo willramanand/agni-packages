@@ -69,10 +69,14 @@ Read the [first-party migration guide](first-party-migrations.md) before updatin
 Run the pinned compiler checkout’s audit from this repository. Stage new sources first so the Git inventory includes them.
 
 ```sh
-python -IB ../agni/scripts/audit_first_party.py --scope packages --enforce --json "quality-packages.json"
+python -IB ../agni/scripts/audit_first_party.py --scope packages --enforce --limits scripts/first_party_limits.json --json "quality-packages.json"
 ```
 
 CI saves the complete inventory, including inactive platform code. Any undocumented public declaration, missing safety justification or unexplained empty error arm detected by the source scanner blocks the resolver. Review apparent enums, duplicates and expensive loops at their call sites before refactoring. Keep the effective rule list synchronized with the pinned compiler.
+
+The [review limits](../scripts/first_party_limits.json) cap each structural finding count and, for size measures, the sum and largest observation. Unlisted metrics start at zero. Review the full report for movement within those totals. Lower the limits as issues are resolved. Explain any proposed increase alongside the affected code.
+
+The resolver checks every project and test compiler report. It deduplicates the same source location across reports for that project and checks each file and diagnostic code separately. Only reviewed numeric conversions (W0925) and independent collection allocations (W0967) have nonzero limits. All diagnostics remain visible to the compiler. New files begin with no allowance. The Linux job also runs the headless AT-SPI and Wayland ABI tests against the matching SDK.
 
 The resolver renders all public documentation and checks relative links, anchors and page identity. Pass `--warnings PATH` to `scripts/check_package_docs.py` to save the package compiler warnings. The `package-doc-warnings` artifact counts each source location and message once, including field documentation and `@fails` coverage. Any package documentation warning fails the resolver after the report is written. The source audit runs independently.
 

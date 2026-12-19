@@ -140,7 +140,7 @@ class PolicyTests(unittest.TestCase):
         if cwd.name == "gfx":
             self.assertEqual(args[-2:], ("--target", "windows-x64"))
             target = "windows-x64"
-        nested = json.dumps(dict(command="check", status="success", target=target))
+        nested = json.dumps(dict(command="check", status="success", target=target, diagnostics=[]))
         test = dict(path="tests/one.agni", exit_code=0, compiler_report_json=nested, output_truncated=False)
         return dict(**base, target_model=dict(name=target), offline=True, locked=True,
                     compiler_report_json=nested, compiler_output_truncated=False,
@@ -175,6 +175,45 @@ class PolicyTests(unittest.TestCase):
             gate.check_lockless("agni", self.root, project, set(self.files))
             self.assertEqual(invoked.call_count, 2)
         self.assertFalse((self.root / project.directory / "agni.lock").exists())
+
+    def test_warning_growth_and_duplicate_imports(self):
+        folder = self.root / "packages/app"
+        limits = {"packages/app/src/main.agni W0925": 1}
+        seen = {}
+        def check(code="W0925", line=5, file="src/main.agni", severity="warning"):
+            diagnostic = dict(code=code, severity=severity, message="sample",
+                              primary_span=dict(file=file, start_line=line, start_column=12))
+            gate.review_diagnostics({"diagnostics": [diagnostic]}, self.root, folder, seen, limits)
+        check()
+        check(file=str(folder / "src/main.agni"))
+        limits["packages/app/src/main.agni W0967"] = 1
+        check(code="W0967", severity="note")
+        with self.assertRaises(ValueError):
+            check(code="W0967", severity="error")
+        with self.assertRaises(ValueError):
+            check(code="W0967", severity="note", line=7)
+        with self.assertRaises(ValueError):
+            check(line=6)
+        with self.assertRaises(ValueError):
+            check(file="src/other.agni")
+        with self.assertRaises(ValueError):
+            check(code="W0928")
+        with self.assertRaises(ValueError):
+            check(code="W0921", file="gfx/src/lib.agni")
+
+    def test_nonempty_test_diagnostics_are_checked(self):
+        def with_warning(*args):
+            data = self.successful_command(*args)
+            if data.get("tests"):
+                row = data["tests"][0]
+                report = json.loads(row["compiler_report_json"])
+                report["diagnostics"] = [dict(
+                    code="W0923", severity="warning", message="unused",
+                    primary_span=dict(file="tests/one.agni", start_line=1, start_column=9))]
+                row["compiler_report_json"] = json.dumps(report)
+            return data
+        self.assertEqual(self.run_gate(with_warning), 1)
+        self.assertNotIn("COMPLETE", self.output.getvalue())
 
     def test_partial_or_aborted_execution(self):
         for stage, changes in (("fmt", dict(files=[])), ("fmt", dict(check=False)),

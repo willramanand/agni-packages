@@ -8,6 +8,8 @@ import rhift_vulkan::linux as vk;
 import error::GpuError;
 import error::InvalidKind;
 import error::LostReason;
+import hal::backend::append_slot;
+import hal::backend::next_slot_index;
 import hal::backend::RawSlot;
 import std::collection::ArrayList;
 import std::flags::Flags;
@@ -20,6 +22,8 @@ import types::BindingKind;
 import types::MAX_DYNAMIC_OFFSETS;
 import types::MemoryUsage;
 import hal::vulkan::convert::vk_descriptor_type;
+import hal::vulkan::state::VkDeviceShared;
+import hal::vulkan::state::VkResourceStore;
 import hal::vulkan::state::VkGroupFast;
 import hal::vulkan::state::VkGroupSlot;
 import hal::vulkan::state::VkLayoutSlot;
@@ -56,19 +60,29 @@ pub unsafe fn vk_create_bind_group_layout(
             let e = desc.entries[i];
             var st_flags: u32 = 0;
             if (e.stages.contains(.vertex)) {
-                st_flags = st_flags | (vk::VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT.raw() as u32);
+                st_flags = st_flags | (memory::bitcast<u32>(
+                    vk::VkShaderStageFlagBits.VK_SHADER_STAGE_VERTEX_BIT.raw()
+                ));
             }
             if (e.stages.contains(.fragment)) {
-                st_flags = st_flags | (vk::VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT.raw() as u32);
+                st_flags = st_flags | (memory::bitcast<u32>(
+                    vk::VkShaderStageFlagBits.VK_SHADER_STAGE_FRAGMENT_BIT.raw()
+                ));
             }
             if (e.stages.contains(.compute)) {
-                st_flags = st_flags | (vk::VkShaderStageFlagBits.VK_SHADER_STAGE_COMPUTE_BIT.raw() as u32);
+                st_flags = st_flags | (memory::bitcast<u32>(
+                    vk::VkShaderStageFlagBits.VK_SHADER_STAGE_COMPUTE_BIT.raw()
+                ));
             }
             if (e.stages.contains(.task)) {
-                st_flags = st_flags | (vk::VkShaderStageFlagBits.VK_SHADER_STAGE_TASK_BIT_EXT.raw() as u32);
+                st_flags = st_flags | (memory::bitcast<u32>(
+                    vk::VkShaderStageFlagBits.VK_SHADER_STAGE_TASK_BIT_EXT.raw()
+                ));
             }
             if (e.stages.contains(.mesh)) {
-                st_flags = st_flags | (vk::VkShaderStageFlagBits.VK_SHADER_STAGE_MESH_BIT_EXT.raw() as u32);
+                st_flags = st_flags | (memory::bitcast<u32>(
+                    vk::VkShaderStageFlagBits.VK_SHADER_STAGE_MESH_BIT_EXT.raw()
+                ));
             }
             if (st_flags == 0) {
                 return err(GpuError.invalid { what: InvalidKind.invalid_state });
@@ -147,12 +161,12 @@ pub unsafe fn vk_create_bind_group_layout(
                         generation: gen,
                         alive: true,
                     };
-                    return ok(RawSlot { slot: idx as u32, generation: gen });
+                    return ok(RawSlot { slot: fi, generation: gen });
                 }
             }
         }
-        let slot = st.layouts.len() as u32;
-        match st.layouts.try_push(
+        match append_slot(
+            &mut st.layouts,
             VkLayoutSlot {
                 layout: dsl,
                 entries: move saved,
@@ -163,7 +177,7 @@ pub unsafe fn vk_create_bind_group_layout(
                 alive: true,
             }
         ) {
-            ok() => {
+            ok(slot) => {
                 return ok(RawSlot { slot: slot, generation: 1 });
             },
             err(e) => {
@@ -206,6 +220,148 @@ pub unsafe fn vk_destroy_bind_group_layout(
     }
 }
 
+struct SetAllocation {
+    set: vk::VkDescriptorSet;
+    pool: u32;
+}
+
+unsafe fn grow_descriptor_pools(
+    dev: &VkDeviceShared,
+    st: &mut VkResourceStore
+): u32 fails GpuError {
+    /// SAFETY(owner): This caller holds the resource store lock and uses the
+    /// device owning this pool. On failed publication no descriptor set exists yet.
+    unsafe {
+        let slab = try create_vk_desc_pool_slab(&dev.vkd, dev.device, dev.has_ray_query);
+        match append_slot(&mut st.desc_pools, slab) {
+            ok(index) => {
+                return ok(index);
+            },
+            err(e) => {
+                (dev.vkd.destroy_descriptor_pool)(dev.device, slab, null);
+                return err(GpuError.alloc { cause: e });
+            },
+        }
+    }
+}
+
+fn pool_full(status: vk::VkResult): bool {
+    return status == vk::VkResult.VK_ERROR_OUT_OF_POOL_MEMORY ||
+        status == vk::VkResult.VK_ERROR_FRAGMENTED_POOL;
+}
+
+// Prefer the newest pool. Only pool pressure permits falling back to another
+// pool. Driver errors retain their operation ID and device-loss semantics.
+unsafe fn allocate_group_set(
+    dev: &VkDeviceShared,
+    st: &mut VkResourceStore,
+    dsl: vk::VkDescriptorSetLayout
+): SetAllocation fails GpuError {
+    /// SAFETY(ffi): The store lock protects all pools and the validated layout.
+    /// dsl and ds stay in this frame while Vulkan reads and writes their addresses.
+    unsafe {
+        var ds = vk::VkDescriptorSet.from_repr(0);
+        if (st.desc_pools.len() == 0) {
+            try grow_descriptor_pools(dev, st);
+        }
+        let last_pi = try next_slot_index(st.desc_pools.len() - 1);
+        var alloc_info = vk::VkDescriptorSetAllocateInfo {
+            sType: vk::VkStructureType.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            pNext: null,
+            descriptorPool: st.desc_pools[last_pi as usize],
+            descriptorSetCount: 1,
+            pSetLayouts: &raw dsl,
+        };
+        var ar = (dev.vkd.allocate_descriptor_sets)(
+            dev.device,
+            &raw alloc_info,
+            &raw mut ds
+        );
+        if (ar == vk::VkResult.VK_SUCCESS) {
+
+            return ok(SetAllocation { set: ds, pool: last_pi });
+        }
+        if (!pool_full(ar)) {
+            try check_vk_dev(dev, ar, 231);
+        }
+        for (pi in 0..last_pi) {
+            alloc_info.descriptorPool = st.desc_pools[pi as usize];
+            ar = (dev.vkd.allocate_descriptor_sets)(
+                dev.device,
+                &raw alloc_info,
+                &raw mut ds
+            );
+            if (ar == vk::VkResult.VK_SUCCESS) {
+
+                return ok(SetAllocation { set: ds, pool: pi });
+            }
+            if (!pool_full(ar)) {
+                try check_vk_dev(dev, ar, 231);
+            }
+        }
+        let new_idx = try grow_descriptor_pools(dev, st);
+        alloc_info.descriptorPool = st.desc_pools[new_idx as usize];
+        try check_vk_dev(
+            dev,
+            (dev.vkd.allocate_descriptor_sets)(dev.device, &raw alloc_info, &raw mut ds),
+            231
+        );
+
+        return ok(SetAllocation { set: ds, pool: new_idx });
+    }
+}
+
+fn publish_group(
+    dev: &VkDeviceShared,
+    st: &mut VkResourceStore,
+    fast: VkGroupFast,
+    pool: u32
+): RawSlot fails GpuError {
+    let ds = fast.set;
+    while let fi = st.free_groups.pop() {
+        let idx = fi as usize;
+        if (idx >= st.groups.len() || st.groups[idx].alive) {
+            continue;
+        }
+        var generation = st.groups[idx].generation +% 1;
+        if (generation == 0) {
+            generation = 1;
+        }
+        try dev.fast_groups.publish(fi, generation, fast);
+        st.groups[idx] = VkGroupSlot {
+            set: ds,
+            pool_idx: pool,
+            layout_slot: fast.layout_slot,
+            layout_gen: fast.layout_gen,
+            generation: generation,
+            alive: true,
+        };
+        return ok(RawSlot { slot: fi, generation: generation });
+    }
+    let slot = try append_slot(
+        &mut st.groups,
+        VkGroupSlot {
+            set: ds,
+            pool_idx: pool,
+            layout_slot: fast.layout_slot,
+            layout_gen: fast.layout_gen,
+            generation: 1,
+            alive: true,
+        }
+    );
+    match dev.fast_groups.publish(slot, 1, fast) {
+        ok() => {
+            return ok(RawSlot { slot: slot, generation: 1 });
+        },
+        err(e) => {
+            st.groups[slot as usize].alive = false;
+            st.groups[slot as usize].set = vk::VkDescriptorSet.from_repr(0);
+            discard st.free_groups.try_push(slot);
+            return err(e);
+        },
+    }
+}
+
 /// Vulkan implementation of Backend.create_bind_group.
 /// Create a matching group from live device resources. Retain its dependencies until destruction.
 /// @fails invalid Could not resolve binding resources or allocate the descriptors. Check the reported reason (out_of_bounds, invalid_state, alignment).
@@ -216,11 +372,12 @@ pub unsafe fn vk_create_bind_group(
     dev_raw: VulkanDeviceRef,
     desc: &BindGroupDesc,
 ): RawSlot fails GpuError {
-    if (desc.entries.len() > 16) {
+    let n = desc.entries.len();
+    if (n > 16) {
         return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
     }
     // Reject duplicate binding numbers at HAL boundary (Step 2 review #3).
-    for (var i: usize = 0; i < desc.entries.len(); i += 1) {
+    for (i in 0..desc.entries.len()) {
         for (var j: usize = i + 1; j < desc.entries.len(); j += 1) {
             if (desc.entries[i].binding == desc.entries[j].binding) {
                 return err(GpuError.invalid { what: InvalidKind.invalid_state });
@@ -254,7 +411,7 @@ pub unsafe fn vk_create_bind_group(
         var write_bindings: u32[16] = [0; 16];
         var write_is_buf: bool[16] = [false; 16];
         var write_is_as: bool[16] = [false; 16];
-        let n = desc.entries.len();
+
         var ds = vk::VkDescriptorSet.from_repr(0);
         var used_pool_idx: u32 = 0;
         var dyn_count: u32 = 0;
@@ -281,7 +438,7 @@ pub unsafe fn vk_create_bind_group(
             let dyn_bindings = st.layouts[ls].dynamic_bindings;
             dyn_kinds = st.layouts[ls].dynamic_kinds;
 
-            for (var i: usize = 0; i < n; i += 1) {
+            for (i in 0..n) {
                 let ent = desc.entries[i];
                 var found_kind: BindingKind? = null;
                 for (var k: usize = 0; k < st.layouts[ls].entries.len(); k += 1) {
@@ -532,95 +689,16 @@ pub unsafe fn vk_create_bind_group(
             }
 
             let dsl = st.layouts[ls].layout;
-            if (st.desc_pools.len() == 0) {
-                let slab0 = try create_vk_desc_pool_slab(
-                    &dev.vkd,
-                    dev.device,
-                    dev.has_ray_query
-                );
-                match st.desc_pools.try_push(slab0) {
-                    ok() => {},
-                    err(e) => {
-                        (dev.vkd.destroy_descriptor_pool)(dev.device, slab0, null);
-                        return err(GpuError.alloc { cause: e });
-                    },
-                }
-            }
-            let last_pi = st.desc_pools.len() - 1;
-            var alloc_info = vk::VkDescriptorSetAllocateInfo {
-                sType: vk::VkStructureType.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                pNext: null,
-                descriptorPool: st.desc_pools[last_pi],
-                descriptorSetCount: 1,
-                pSetLayouts: &raw dsl,
-            };
-            var ar = (dev.vkd.allocate_descriptor_sets)(
-                dev.device,
-                &raw alloc_info,
-                &raw mut ds
-            );
-            if (ar == vk::VkResult.VK_SUCCESS) {
-                used_pool_idx = last_pi as u32;
-            } else if (
-                ar == vk::VkResult.VK_ERROR_OUT_OF_POOL_MEMORY ||
-                    ar == vk::VkResult.VK_ERROR_FRAGMENTED_POOL
-            ) {
-                var allocated = false;
-                for (var pi: usize = 0; pi < last_pi; pi += 1) {
-                    alloc_info.descriptorPool = st.desc_pools[pi];
-                    ar = (dev.vkd.allocate_descriptor_sets)(
-                        dev.device,
-                        &raw alloc_info,
-                        &raw mut ds
-                    );
-                    if (ar == vk::VkResult.VK_SUCCESS) {
-                        used_pool_idx = pi as u32;
-                        allocated = true;
-                        break;
-                    }
-                    if (
-                        ar != vk::VkResult.VK_ERROR_OUT_OF_POOL_MEMORY &&
-                            ar != vk::VkResult.VK_ERROR_FRAGMENTED_POOL
-                    ) {
-                        try check_vk_dev(dev, ar, 231);
-                    }
-                }
-                if (!allocated) {
-                    let new_slab = try create_vk_desc_pool_slab(
-                        &dev.vkd,
-                        dev.device,
-                        dev.has_ray_query
-                    );
-                    match st.desc_pools.try_push(new_slab) {
-                        ok() => {},
-                        err(e) => {
-                            (dev.vkd.destroy_descriptor_pool)(dev.device, new_slab, null);
-                            return err(GpuError.alloc { cause: e });
-                        },
-                    }
-                    let new_idx = st.desc_pools.len() - 1;
-                    alloc_info.descriptorPool = st.desc_pools[new_idx];
-                    try check_vk_dev(
-                        dev,
-                        (dev.vkd.allocate_descriptor_sets)(
-                            dev.device,
-                            &raw alloc_info,
-                            &raw mut ds
-                        ),
-                        231
-                    );
-                    used_pool_idx = new_idx as u32;
-                }
-            } else {
-                try check_vk_dev(dev, ar, 231);
-            }
+            let allocation = try allocate_group_set(dev, st, dsl);
+            ds = allocation.set;
+            used_pool_idx = allocation.pool;
         }
 
         // Update descriptors outside `dev.store` lock; all referenced resources are pinned in `retire_q`.
         var writes: vk::VkWriteDescriptorSet[16] = [
             memory::c_zeroed<vk::VkWriteDescriptorSet>(); 16
         ];
-        for (var i: usize = 0; i < n; i += 1) {
+        for (i in 0..n) {
             var p_next: (const void*)? = null;
             var p_bi: (const vk::VkDescriptorBufferInfo*)? = null;
             var p_ii: (const vk::VkDescriptorImageInfo*)? = null;
@@ -671,71 +749,12 @@ pub unsafe fn vk_create_bind_group(
         };
         var g = dev.store.lock();
         let st = g.get_mut();
-        while (st.free_groups.len() > 0) {
-            if let fi = st.free_groups.pop() {
-                let idx = fi as usize;
-                if (idx < st.groups.len() && !st.groups[idx].alive) {
-                    var gen = st.groups[idx].generation +% 1;
-                    if (gen == 0) {
-                        gen = 1;
-                    }
-                    match dev.fast_groups.publish(idx as u32, gen, fast_val) {
-                        ok() => {},
-                        err(e) => {
-                            if ((used_pool_idx as usize) < st.desc_pools.len()) {
-                                (dev.vkd.free_descriptor_sets)(
-                                    dev.device,
-                                    st.desc_pools[used_pool_idx as usize],
-                                    1,
-                                    &raw ds
-                                );
-                            }
-                            return err(e);
-                        },
-                    }
-                    st.groups[idx] = VkGroupSlot {
-                        set: ds,
-                        pool_idx: used_pool_idx,
-                        layout_slot: desc.layout.slot,
-                        layout_gen: desc.layout.generation,
-                        generation: gen,
-                        alive: true,
-                    };
-                    return ok(RawSlot { slot: idx as u32, generation: gen });
-                }
-            }
-        }
-        let slot = st.groups.len() as u32;
-        match st.groups.try_push(
-            VkGroupSlot {
-                set: ds,
-                pool_idx: used_pool_idx,
-                layout_slot: desc.layout.slot,
-                layout_gen: desc.layout.generation,
-                generation: 1,
-                alive: true,
-            }
-        ) {
-            ok() => {
-                match dev.fast_groups.publish(slot, 1, fast_val) {
-                    ok() => {
-                        return ok(RawSlot { slot: slot, generation: 1 });
-                    },
-                    err(e) => {
-                        st.groups[slot as usize].alive = false;
-                        st.groups[slot as usize].set = vk::VkDescriptorSet.from_repr(0);
-                        discard st.free_groups.try_push(slot);
-                        if ((used_pool_idx as usize) < st.desc_pools.len()) {
-                            (dev.vkd.free_descriptor_sets)(
-                                dev.device,
-                                st.desc_pools[used_pool_idx as usize],
-                                1,
-                                &raw ds
-                            );
-                        }
-                        return err(e);
-                    },
-                }
+
+        // Publishing under the lock transfers ownership to the store. Until it
+        // succeeds, this call still owes the allocated set to its original pool.
+        match publish_group(dev, st, fast_val, used_pool_idx) {
+            ok(slot) => {
+                return ok(slot);
             },
             err(e) => {
                 if ((used_pool_idx as usize) < st.desc_pools.len()) {
@@ -746,7 +765,7 @@ pub unsafe fn vk_create_bind_group(
                         &raw ds
                     );
                 }
-                return err(GpuError.alloc { cause: e });
+                return err(e);
             },
         }
     }
@@ -770,11 +789,12 @@ pub unsafe fn vk_destroy_bind_group(dev_raw: VulkanDeviceRef, slot: u32, generat
             st.groups[slot as usize].alive = false;
             st.groups[slot as usize].set = vk::VkDescriptorSet.from_repr(0);
             if (
-                ds.repr() != 0 && pi < st.desc_pools.len() && st.desc_pools[pi].repr() != 0
+                ds.repr() != 0 && pi < st.desc_pools.len() &&
+                    st.desc_pools[pi as usize].repr() != 0
             ) {
                 (dev.vkd.free_descriptor_sets)(
                     dev.device,
-                    st.desc_pools[pi],
+                    st.desc_pools[pi as usize],
                     1,
                     &raw ds
                 );
@@ -782,4 +802,12 @@ pub unsafe fn vk_destroy_bind_group(dev_raw: VulkanDeviceRef, slot: u32, generat
             discard st.free_groups.try_push(slot);
         }
     }
+}
+
+@build::test
+test "Vulkan descriptor pool fallback excludes non-pool failures" {
+    assert(pool_full(vk::VkResult.VK_ERROR_OUT_OF_POOL_MEMORY));
+    assert(pool_full(vk::VkResult.VK_ERROR_FRAGMENTED_POOL));
+    assert(!pool_full(vk::VkResult.VK_ERROR_DEVICE_LOST));
+    assert(!pool_full(vk::VkResult.VK_SUCCESS));
 }
