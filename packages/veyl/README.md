@@ -11,6 +11,8 @@ Use `veyl` to build hardware-accelerated desktop applications, embedded engine U
 
 ## Installation
 
+For a standalone C++17 application, follow the [SDK guide](docs/guides/standalone-sdk.md) and [Settings example](examples/sdk/main.cpp). The prebuilt CLI compiles UIX and generates typed bindings. Maintainers can [assemble and test a native SDK](tools/sdk/README.md).
+
 Add `veyl` (and `rhift` when opening a GPU host directly) to your `agni.toml`:
 
 ```toml
