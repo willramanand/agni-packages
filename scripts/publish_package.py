@@ -41,6 +41,9 @@ MAX_FILE = 16 << 20
 MAX_TAR = 64 << 20
 MAX_GZIP = 10 << 20
 MAX_MANIFEST = 256 << 10
+# Neither the workspace's resolution nor its engineering policy travels with
+# a dependency. This applies to nested examples and bindings in the tar too.
+LOCAL_FILES = ("/agni.lock", "/agni-lint.toml")
 
 
 def _roots(files) -> list[str]:
@@ -108,7 +111,7 @@ def tracked_files(root: Path) -> dict[str, bytes]:
                 continue
             if not item.isfile() or item.name in files:
                 raise Invalid(f"expected distinct regular files at {item.name}")
-            if item.name.endswith("/agni.lock"):
+            if item.name.endswith(LOCAL_FILES):
                 continue
             check_path(item.name)
             if item.size > MAX_FILE:
@@ -323,7 +326,7 @@ class Archive:
 def pack(pkg: Package, files: dict[str, bytes]) -> Archive:
     prefix = pkg.root + "/"
     contents = {key[len(prefix):]: value for key, value in files.items()
-                if key.startswith(prefix) and not key.endswith("/agni.lock")}
+                if key.startswith(prefix) and not key.endswith(LOCAL_FILES)}
     contents["agni.toml"] = manifest(pkg)
     contents["README.md"] = readme(pkg, files)
     if len(contents) > MAX_FILES:

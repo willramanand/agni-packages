@@ -6,6 +6,7 @@ import core::CommandList;
 import core::CommandPool;
 import core::DeviceCore;
 import core::FrameImage;
+import core::INFINITE_TIMEOUT_NS;
 import core::Queue;
 import core::RenderPass;
 import core::Swapchain;
@@ -66,6 +67,7 @@ fn align_up_u64(val: u64, align: u64): u64? {
 /// Uses byte-wise non-overlapping copies so writes never trigger misaligned typed pointer UB.
 /// Implements `unsafe Transfer` (disjoint sub-ranges via `split_at` can be filled from scoped jobs),
 /// never `Share`.
+/// SAFETY(parts): Transfer moves exclusive write access. Split reservations cover disjoint bytes of the mapping.
 pub ref struct WriteSlice<T: Plain> impl unsafe Transfer {
     ptr: u8*;
     count: usize;
@@ -76,27 +78,35 @@ pub ref struct WriteSlice<T: Plain> impl unsafe Transfer {
 // Empty drop fn makes WriteSlice<T> strictly affine/noncopyable (exclusive write-only view, no aliasing).
 drop fn WriteSlice(self: &mut WriteSlice<T>) {}
 
+/// Two disjoint write regions split from one reservation. Both borrows remain limited to the original mapping lifetime.
 pub ref struct WriteSplit<T: Plain> {
+    /// Prefix ending at the requested split index.
     pub left: WriteSlice<T>;
+    /// Disjoint suffix beginning at the split index.
     pub right: WriteSlice<T>;
 }
 
+/// Number of writable elements, independent of their byte width.
 pub fn WriteSlice.len(self: &WriteSlice<T>): usize {
     return self.count;
 }
 
+/// Byte length of the reservation, excluding any leading alignment gap.
 pub fn WriteSlice.byte_len(self: &WriteSlice<T>): usize {
     return self.count * self.elem_size;
 }
 
+/// Byte offset from the beginning of the upload buffer.
 pub fn WriteSlice.gpu_offset(self: &WriteSlice<T>): u64 {
     return self.offset;
 }
 
+/// Write one element. Out-of-range indices leave the reservation unchanged and return false.
 pub fn WriteSlice.write(self: &mut WriteSlice<T>, idx: usize, val: T): bool {
     if (idx >= self.count) {
         return false;
     }
+    /// SAFETY(raw-rw): The checked index selects one whole element and the local Plain value is disjoint.
     unsafe {
         let dst = self.ptr.add(idx * self.elem_size);
         let src: const u8* = (&raw val).cast<u8>();
@@ -105,6 +115,7 @@ pub fn WriteSlice.write(self: &mut WriteSlice<T>, idx: usize, val: T): bool {
     return true;
 }
 
+/// Copy into the prefix. An oversized source returns false without a partial write.
 pub fn WriteSlice.copy_from(self: &mut WriteSlice<T>, src: Slice<T>): bool {
     if (src.len() > self.count) {
         return false;
@@ -112,6 +123,7 @@ pub fn WriteSlice.copy_from(self: &mut WriteSlice<T>, src: Slice<T>): bool {
     if (src.len() == 0) {
         return true;
     }
+    /// SAFETY(raw-rw): The source fits the exclusive destination and Plain elements have initialized representations.
     unsafe {
         let src_bytes: const u8* = src.as_ptr().cast<u8>();
         memory::copy_nonoverlapping<u8>(src_bytes, self.ptr, src.len() * self.elem_size);
@@ -119,7 +131,12 @@ pub fn WriteSlice.copy_from(self: &mut WriteSlice<T>, src: Slice<T>): bool {
     return true;
 }
 
-pub fn WriteSlice.write_bytes(self: &mut WriteSlice<T>, byte_off: usize, src: Slice<u8>): bool {
+/// Write at a byte offset. The entire range must fit, even for a partial element.
+pub fn WriteSlice.write_bytes(
+    self: &mut WriteSlice<T>,
+    byte_off: usize,
+    src: Slice<u8>
+): bool {
     let total = self.count * self.elem_size;
     if (byte_off > total || src.len() > total - byte_off) {
         return false;
@@ -127,18 +144,25 @@ pub fn WriteSlice.write_bytes(self: &mut WriteSlice<T>, byte_off: usize, src: Sl
     if (src.len() == 0) {
         return true;
     }
+    /// SAFETY(raw-rw): The checked byte range lies in the exclusive mapping and cannot overlap the source borrow.
     unsafe {
-        memory::copy_nonoverlapping<u8>(src.as_ptr(), self.ptr.add(byte_off), src.len());
+        memory::copy_nonoverlapping<u8>(
+            src.as_ptr(),
+            self.ptr.add(byte_off),
+            src.len()
+        );
     }
     return true;
 }
 
 // Splits this WriteSlice into two disjoint halves `[0..mid)` and `[mid..len)` for parallel job fill.
+/// Borrow disjoint prefixes and suffixes for parallel writes, or null if mid exceeds len.
 pub fn WriteSlice.split_at(self: &mut WriteSlice<T>, mid: usize): WriteSplit<T>? {
     if (mid > self.count) {
         return null;
     }
     let left_bytes = mid * self.elem_size;
+    /// SAFETY(parts): The checked midpoint partitions the exclusive borrow into adjacent nonoverlapping ranges.
     unsafe {
         return WriteSplit<T> {
             left: WriteSlice<T> {
@@ -161,11 +185,15 @@ pub fn WriteSlice.split_at(self: &mut WriteSlice<T>, mid: usize): WriteSplit<T>?
 // UploadRing: per-frame linear bump allocator over a persistently mapped upload Buffer
 // =========================================================================
 
+/// A byte range in its issuing upload ring. Reuse after reset can overwrite its contents.
 pub struct UploadSlice {
+    /// Byte offset in the ring's backing buffer.
     pub offset: u64;
+    /// Reserved payload length in bytes.
     pub size: u64;
 }
 
+/// Owns a persistently mapped upload buffer. Rewind only after earlier GPU reads complete and flush dirty bytes before submission.
 pub linear struct UploadRing {
     buf: Buffer;
     base_ptr: u8*;
@@ -174,6 +202,9 @@ pub linear struct UploadRing {
     dirty_end: u64;
 }
 
+/// Create and persistently map a nonempty buffer. A mapping failure retires the new buffer.
+/// @fails invalid Requires a nonempty ring and usable mapping.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards buffer creation and mapping failures.
 pub fn UploadRing.new<B: Backend>(
     core: &DeviceCore<B>,
     capacity: u64,
@@ -186,29 +217,35 @@ pub fn UploadRing.new<B: Backend>(
     usage.insert(.vertex);
     usage.insert(.index);
     usage.insert(.uniform);
-    var buf = try core.create_buffer(BufferDesc {
-        size: capacity,
-        usage: usage,
-        memory: MemoryUsage.upload,
-    });
+    var buf = try core.create_buffer(
+        BufferDesc { size: capacity, usage: usage, memory: MemoryUsage.upload, }
+    );
     match core.map_buffer_raw(&mut buf) {
         ok(ptr_opt) => {
             if let base = ptr_opt {
-                return ok(UploadRing {
-                    buf: move buf,
-                    base_ptr: base,
-                    head: 0,
-                    cap_bytes: capacity,
-                    dirty_end: 0,
-                });
+                return ok(
+                    UploadRing {
+                        buf: move buf,
+                        base_ptr: base,
+                        head: 0,
+                        cap_bytes: capacity,
+                        dirty_end: 0,
+                    }
+                );
             }
-            let zero_sub = Submission { queue: QueueId.from_repr(0), serial: Serial.from_repr(0) };
+            let zero_sub = Submission {
+                queue: QueueId.from_repr(0),
+                serial: Serial.from_repr(0)
+            };
             discard core.retire_buffer(move buf, zero_sub);
             discard core.collect_retired(QueueId.from_repr(0));
             return err(GpuError.invalid { what: InvalidKind.invalid_state });
         },
         err(e) => {
-            let zero_sub = Submission { queue: QueueId.from_repr(0), serial: Serial.from_repr(0) };
+            let zero_sub = Submission {
+                queue: QueueId.from_repr(0),
+                serial: Serial.from_repr(0)
+            };
             discard core.retire_buffer(move buf, zero_sub);
             discard core.collect_retired(QueueId.from_repr(0));
             return err(e);
@@ -216,24 +253,34 @@ pub fn UploadRing.new<B: Backend>(
     }
 }
 
+/// Borrow the backing copy source without transferring retirement responsibility.
 pub fn UploadRing.buffer(self: &UploadRing): &Buffer {
     return &self.buf;
 }
 
+/// Total usable storage in bytes before alignment losses.
 pub fn UploadRing.capacity(self: &UploadRing): u64 {
     return self.cap_bytes;
 }
 
+/// Bytes reserved since reset, including alignment gaps.
 pub fn UploadRing.used_bytes(self: &UploadRing): u64 {
     return self.head;
 }
 
+/// Rewind without waiting. Finish all CPU writes and GPU reads before reusing storage.
 pub fn UploadRing.reset(self: &mut UploadRing) {
     self.head = 0;
     self.dirty_end = 0;
 }
 
-pub fn UploadRing.alloc_raw(self: &mut UploadRing, size: u64, align: u64): UploadSlice fails GpuError {
+/// Reserve a nonempty byte range at power-of-two alignment. Exhaustion does not wrap.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid for zero size, non-power-of-two alignment or arithmetic overflow and out_of_memory if the remaining range is too small.
+pub fn UploadRing.alloc_raw(
+    self: &mut UploadRing,
+    size: u64,
+    align: u64
+): UploadSlice fails GpuError {
     if (size == 0) {
         return err(GpuError.invalid { what: InvalidKind.zero_size });
     }
@@ -272,6 +319,8 @@ fn write_alignment<T: Plain>(align: u64, count: usize): u64 fails GpuError {
     return ok(eff_align);
 }
 
+/// Reserve count Plain values at least naturally aligned. Finish writing before flushing.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid for an unusable element count, alignment or byte size and out_of_memory if the aligned slice cannot fit.
 pub fn UploadRing.alloc<T: Plain>(
     self: &mut UploadRing,
     count: usize,
@@ -284,18 +333,22 @@ pub fn UploadRing.alloc<T: Plain>(
     }
     let byte_sz = (count as u64) * (elem_sz as u64);
     let sl = try self.alloc_raw(byte_sz, eff_align);
+    /// SAFETY(raw-rw): The checked product and reservation place every element within the live mapping.
     unsafe {
-        return ok(WriteSlice<T> {
-            ptr: self.base_ptr.add(sl.offset as usize),
-            count: count,
-            elem_size: elem_sz,
-            offset: sl.offset,
-        });
+        return ok(
+            WriteSlice<T> {
+                ptr: self.base_ptr.add(sl.offset as usize),
+                count: count,
+                elem_size: elem_sz,
+                offset: sl.offset,
+            }
+        );
     }
 }
 
 /// Reserve and initialize one value. Alignment is in bytes, at least the natural
 /// alignment of T. As with write_bytes, the caller owns flushing and synchronization.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid for incompatible size or alignment and out_of_memory when the aligned value cannot fit.
 pub fn UploadRing.write_value<T: Plain>(
     self: &mut UploadRing,
     value: &T,
@@ -307,6 +360,7 @@ pub fn UploadRing.write_value<T: Plain>(
 
 /// Reserve and initialize a contiguous slice with one copy. Empty slices fail with
 /// zero_size, like write_bytes. A failed write leaves the cursor and dirty range alone.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid for an empty, oversized or misaligned slice request and out_of_memory when ring space runs out.
 pub fn UploadRing.write_slice<T: Plain>(
     self: &mut UploadRing,
     values: Slice<T>,
@@ -316,19 +370,31 @@ pub fn UploadRing.write_slice<T: Plain>(
     return self.write_bytes(try slice_bytes(&values), eff_align);
 }
 
+/// Copy a nonempty byte slice into a new reservation. Flush before GPU consumption.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid for empty input or invalid alignment arithmetic and out_of_memory if the copy cannot fit.
 pub fn UploadRing.write_bytes(
     self: &mut UploadRing,
     src: Slice<u8>,
     align: u64,
 ): UploadSlice fails GpuError {
     let sl = try self.alloc_raw(src.len() as u64, align);
+    /// SAFETY(raw-rw): The fresh reservation fits the borrowed source and the mapping is write-only here.
     unsafe {
-        memory::copy_nonoverlapping<u8>(src.as_ptr(), self.base_ptr.add(sl.offset as usize), src.len());
+        memory::copy_nonoverlapping<u8>(
+            src.as_ptr(),
+            self.base_ptr.add(sl.offset as usize),
+            src.len()
+        );
     }
     return ok(sl);
 }
 
-pub fn UploadRing.flush<B: Backend>(self: &mut UploadRing, core: &DeviceCore<B>) fails GpuError {
+/// Flush the dirty prefix. A failed flush retains the dirty extent for retry.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates the device flush error for the dirty prefix. A clean ring needs no backend operation.
+pub fn UploadRing.flush<B: Backend>(
+    self: &mut UploadRing,
+    core: &DeviceCore<B>
+) fails GpuError {
     if (self.dirty_end == 0) {
         return ok();
     }
@@ -337,6 +403,8 @@ pub fn UploadRing.flush<B: Backend>(self: &mut UploadRing, core: &DeviceCore<B>)
     return ok();
 }
 
+/// Consume the mapped buffer with a receipt covering its last GPU use.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards retirement errors for the backing upload buffer. The ring is consumed.
 pub fn UploadRing.retire<B: Backend>(
     self: UploadRing,
     core: &DeviceCore<B>,
@@ -346,6 +414,7 @@ pub fn UploadRing.retire<B: Backend>(
     return core.retire_buffer(move buf, after);
 }
 
+/// Give up the upload owner without scheduling retirement. Use for device teardown.
 pub fn UploadRing.abandon(self: UploadRing) {
     let UploadRing { buf, .. } = move self;
     (move buf).abandon();
@@ -362,7 +431,9 @@ linear struct FrameSlot<B: Backend> {
 }
 
 fn FrameSlot.flush(self: &mut FrameSlot<B>, core: &DeviceCore<B>) fails GpuError {
-    if let upload = &mut self.upload { return upload.flush<B>(core); }
+    if let upload = &mut self.upload {
+        return upload.flush<B>(core);
+    }
     return ok();
 }
 
@@ -381,14 +452,18 @@ pub linear ref struct FrameContext<B: Backend> {
     receipt: &mut (Submission?);
     pacing: &mut FramePacing;
     list: CommandList<B>;
+    /// Logical frame position used for pacing.
     pub frame_index: u64;
+    /// Physical slot selected for this recording.
     pub slot_index: u32;
 }
 
 /// Borrow the command list and mapped upload storage together for recording.
 /// Keep referenced storage in the slot. Do not replace or reset it while
 /// commands use its bytes or before their submission has completed.
-pub fn FrameContext.recording(self: &mut FrameContext<B>): (&mut CommandList<B>, &mut UploadRing) {
+pub fn FrameContext.recording(
+    self: &mut FrameContext<B>
+): (&mut CommandList<B>, &mut UploadRing) {
     return (&mut self.list, &mut *self.upload);
 }
 
@@ -396,7 +471,13 @@ pub fn FrameContext.recording(self: &mut FrameContext<B>): (&mut CommandList<B>,
 // disjoint from data. The footprint validates every source and destination row.
 // Initialize row padding without reading it. The leading alignment gap is
 // outside the copy and is never exposed to the GPU by this operation.
-unsafe fn write_texture_rows(dst: u8*, region: TextureUpload, data: Slice<u8>, plan: TextureFootprint) {
+unsafe fn write_texture_rows(
+    dst: u8*,
+    region: TextureUpload,
+    data: Slice<u8>,
+    plan: TextureFootprint
+) {
+    /// SAFETY(raw-rw): The validated footprint bounds each row and its padding in a disjoint destination.
     unsafe {
         let src = data.as_ptr().add(region.offset as usize);
         let base = dst.add(plan.offset as usize);
@@ -407,7 +488,9 @@ unsafe fn write_texture_rows(dst: u8*, region: TextureUpload, data: Slice<u8>, p
         for (var r: u64 = 0; r < plan.rows; r += 1) {
             let out_row = base.add((r * (plan.pitch as u64)) as usize);
             memory::copy_nonoverlapping<u8>(
-                src.add((r * region.stride) as usize), out_row, plan.row_bytes as usize
+                src.add((r * region.stride) as usize),
+                out_row,
+                plan.row_bytes as usize
             );
             for (var i = plan.row_bytes as usize; i < (plan.pitch as usize); i += 1) {
                 *out_row.add(i) = 0;
@@ -417,7 +500,11 @@ unsafe fn write_texture_rows(dst: u8*, region: TextureUpload, data: Slice<u8>, p
 }
 
 fn stage_frame_texture(
-    ring: &mut UploadRing, dst: &Texture, region: TextureUpload, data: Slice<u8>, exact: bool,
+    ring: &mut UploadRing,
+    dst: &Texture,
+    region: TextureUpload,
+    data: Slice<u8>,
+    exact: bool,
 ): TextureFootprint fails GpuError {
     if (dst.format().is_depth()) {
         return err(GpuError.invalid { what: InvalidKind.invalid_state });
@@ -426,8 +513,11 @@ fn stage_frame_texture(
     // Reserve once, including the gap. RGB32 requires a true 1536-byte
     // multiple, which cannot be expressed as alloc_raw's power-of-two align.
     let span = plan.end - ring.head;
-    discard try ring.alloc_raw(span, 1);
-    unsafe { write_texture_rows(ring.base_ptr, region, data, plan); }
+    try ring.alloc_raw(span, 1);
+    /// SAFETY(raw-rw): The footprint checks the source and the successful reservation covers through plan.end.
+    unsafe {
+        write_texture_rows(ring.base_ptr, region, data, plan);
+    }
     return ok(plan);
 }
 
@@ -437,31 +527,57 @@ struct UploadStates {
 }
 
 fn FrameContext.record_texture(
-    self: &mut FrameContext<B>, dst: &Texture, region: TextureUpload,
-    pixels: Slice<u8>, exact: bool, states: UploadStates?,
+    self: &mut FrameContext<B>,
+    dst: &Texture,
+    region: TextureUpload,
+    pixels: Slice<u8>,
+    exact: bool,
+    states: UploadStates?,
 ) fails GpuError {
     let device = self.core.id().repr();
-    if (self.upload.buffer().key().device_id.repr() != device || dst.key().device_id.repr() != device) {
+    if (
+        self.upload.buffer().key().device_id.repr() != device ||
+            dst.key().device_id.repr() != device
+    ) {
         return err(GpuError.invalid { what: InvalidKind.device_mismatch });
     }
     let plan = try stage_frame_texture(&mut *self.upload, dst, region, pixels, exact);
-    if let s = states { self.list.texture_barrier(dst, s.before, .copy_dst); }
+    if let s = states {
+        self.list.texture_barrier(dst, s.before, .copy_dst);
+    }
     self.list.copy_buffer_to_texture_region(
-        self.upload.buffer(), dst, region.x, region.y, region.width, region.height, plan.pitch, plan.offset
+        self.upload.buffer(),
+        dst,
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+        plan.pitch,
+        plan.offset
     );
-    if let s = states { self.list.texture_barrier(dst, .copy_dst, s.after); }
+    if let s = states {
+        self.list.texture_barrier(dst, .copy_dst, s.after);
+    }
     return ok();
 }
 
 /// Record one exact, tightly packed 2D color or BC image into this frame.
 /// The caller owns the texture through completion. This copies the source
 /// now. Only frame submission flushes and hands off the commands.
+/// @fails invalid Check device ownership, destination properties and the complete image byte count.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates footprint and ring reservation failures.
 pub fn FrameContext.upload_texture(
-    self: &mut FrameContext<B>, dst: &Texture, pixels: Slice<u8>,
-    before: ResourceState, after: ResourceState,
+    self: &mut FrameContext<B>,
+    dst: &Texture,
+    pixels: Slice<u8>,
+    before: ResourceState,
+    after: ResourceState,
 ) fails GpuError {
     let region = TextureUpload {
-        width: dst.width(), height: dst.height(), stride: dst.format().row_bytes(dst.width()), ..
+        width: dst.width(),
+        height: dst.height(),
+        stride: dst.format().row_bytes(dst.width()),
+        ..
     };
     let states = UploadStates { before: before, after: after };
     return self.record_texture(dst, region, pixels, true, states);
@@ -470,9 +586,15 @@ pub fn FrameContext.upload_texture(
 /// Commit a strided view to the frame ring and record the whole-resource
 /// transitions, even for equal states. Use the actual prior state when
 /// preserving other texels. A failed series requires abandoning the frame.
+/// @fails invalid Check device ownership, region bounds, format and source layout.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates footprint and ring reservation failures.
 pub fn FrameContext.upload_texture_region(
-    self: &mut FrameContext<B>, dst: &Texture, region: TextureUpload, pixels: Slice<u8>,
-    before: ResourceState, after: ResourceState,
+    self: &mut FrameContext<B>,
+    dst: &Texture,
+    region: TextureUpload,
+    pixels: Slice<u8>,
+    before: ResourceState,
+    after: ResourceState,
 ) fails GpuError {
     let states = UploadStates { before: before, after: after };
     return self.record_texture(dst, region, pixels, false, states);
@@ -480,18 +602,29 @@ pub fn FrameContext.upload_texture_region(
 
 /// Copy only. The caller manages all barriers, including write-after-write
 /// ordering. The destination must be in copy_dst outside any active pass.
+/// @fails invalid Check device ownership and the texture region and source layout.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates staging failures before recording the region copy.
 pub fn FrameContext.copy_texture_region(
-    self: &mut FrameContext<B>, dst: &Texture, region: TextureUpload, pixels: Slice<u8>,
+    self: &mut FrameContext<B>,
+    dst: &Texture,
+    region: TextureUpload,
+    pixels: Slice<u8>,
 ) fails GpuError {
     return self.record_texture(dst, region, pixels, false, null);
 }
 
 fn FrameContext.record_buffer<T: Plain>(
-    self: &mut FrameContext<B>, dst: &Buffer, dst_byte_offset: u64,
-    values: Slice<T>, states: UploadStates?,
+    self: &mut FrameContext<B>,
+    dst: &Buffer,
+    dst_byte_offset: u64,
+    values: Slice<T>,
+    states: UploadStates?,
 ) fails GpuError {
     let device = self.core.id().repr();
-    if (self.upload.buffer().key().device_id.repr() != device || dst.key().device_id.repr() != device) {
+    if (
+        self.upload.buffer().key().device_id.repr() != device ||
+            dst.key().device_id.repr() != device
+    ) {
         return err(GpuError.invalid { what: InvalidKind.device_mismatch });
     }
     if (!dst.usage().contains(.copy_dst) || dst.memory() != MemoryUsage.device) {
@@ -505,20 +638,38 @@ fn FrameContext.record_buffer<T: Plain>(
     if (dst_byte_offset > dst.size() || count > dst.size() - dst_byte_offset) {
         return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
     }
-    if (count == 0) { return ok(); }
+    if (count == 0) {
+        return ok();
+    }
     let align = try write_alignment<T>(4, values.len());
     let sl = try self.upload.write_bytes(bytes, align);
-    if let s = states { self.list.buffer_barrier(dst, s.before, .copy_dst); }
-    self.list.copy_buffer(self.upload.buffer(), sl.offset, dst, dst_byte_offset, sl.size);
-    if let s = states { self.list.buffer_barrier(dst, .copy_dst, s.after); }
+    if let s = states {
+        self.list.buffer_barrier(dst, s.before, .copy_dst);
+    }
+    self.list.copy_buffer(
+        self.upload.buffer(),
+        sl.offset,
+        dst,
+        dst_byte_offset,
+        sl.size
+    );
+    if let s = states {
+        self.list.buffer_barrier(dst, .copy_dst, s.after);
+    }
     return ok();
 }
 
 /// Record a typed transfer to a device buffer with copy_dst usage. Offsets
 /// are bytes, naturally aligned for T. Empty slices validate but do no work.
+/// @fails invalid Check source size, destination device, usage, offset alignment and range.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates upload reservation failures.
 pub fn FrameContext.upload_buffer<T: Plain>(
-    self: &mut FrameContext<B>, dst: &Buffer, dst_byte_offset: u64, values: Slice<T>,
-    before: ResourceState, after: ResourceState,
+    self: &mut FrameContext<B>,
+    dst: &Buffer,
+    dst_byte_offset: u64,
+    values: Slice<T>,
+    before: ResourceState,
+    after: ResourceState,
 ) fails GpuError {
     let states = UploadStates { before: before, after: after };
     return self.record_buffer<T>(dst, dst_byte_offset, values, states);
@@ -526,8 +677,13 @@ pub fn FrameContext.upload_buffer<T: Plain>(
 
 /// Like upload_buffer with the destination already in copy_dst. The caller
 /// owns the barriers. No submission, synchronization or state changes.
+/// @fails invalid Check buffer device, usage, alignment and range.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates upload reservation failures before recording the copy.
 pub fn FrameContext.copy_buffer<T: Plain>(
-    self: &mut FrameContext<B>, dst: &Buffer, dst_byte_offset: u64, values: Slice<T>,
+    self: &mut FrameContext<B>,
+    dst: &Buffer,
+    dst_byte_offset: u64,
+    values: Slice<T>,
 ) fails GpuError {
     return self.record_buffer<T>(dst, dst_byte_offset, values, null);
 }
@@ -562,32 +718,47 @@ fn finish_frame<B: Backend>(
 }
 
 /// Flush mapped writes before submission and publish the actual receipt before returning.
-pub fn FrameContext.submit(self: FrameContext<B>, queue: &mut Queue<B>): Submission fails GpuError {
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates dirty range flush, recording and queue submission failures.
+pub fn FrameContext.submit(
+    self: FrameContext<B>,
+    queue: &mut Queue<B>
+): Submission fails GpuError {
     let FrameContext { core, upload, receipt, pacing, list, .. } = move self;
     try upload.flush<B>(core);
     return finish_frame<B>(core, receipt, pacing, queue.submit(core, move list));
 }
 
 /// Present a full frame using the same flush and receipt handling as dirty presentation.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards flush and presentation errors. Check ring state before reusing the slot.
 pub fn FrameContext.submit_present(
-    self: FrameContext<B>, queue: &mut Queue<B>, image: FrameImage<B>,
+    self: FrameContext<B>,
+    queue: &mut Queue<B>,
+    image: FrameImage<B>,
 ): Submission fails GpuError {
     return (move self).submit_present_dirty(queue, move image, slice::empty<DirtyRect>());
 }
 
 fn cancel_recording<B: Backend>(
-    core: &DeviceCore<B>, pacing: &mut FramePacing, list: CommandList<B>,
-    queue: &mut Queue<B>, image: FrameImage<B>,
+    core: &DeviceCore<B>,
+    pacing: &mut FramePacing,
+    list: CommandList<B>,
+    queue: &mut Queue<B>,
+    image: FrameImage<B>,
 ) fails GpuError {
     (move list).abandon();
     return skip_image<B>(core, pacing, queue, move image);
 }
 
 fn skip_image<B: Backend>(
-    core: &DeviceCore<B>, pacing: &mut FramePacing, queue: &mut Queue<B>, image: FrameImage<B>,
+    core: &DeviceCore<B>,
+    pacing: &mut FramePacing,
+    queue: &mut Queue<B>,
+    image: FrameImage<B>,
 ) fails GpuError {
     match queue.skip(core, move image) {
-        ok() => { return ok(); },
+        ok() => {
+            return ok();
+        },
         err(e) => {
             pacing.close_only = true;
             core.hold_until_close();
@@ -597,6 +768,7 @@ fn skip_image<B: Backend>(
 }
 
 /// Flush, submit and present a frame. Release the acquired image if flushing fails.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards flush, damage validation, submission and presentation errors. Check whether device close is required.
 pub fn FrameContext.submit_present_dirty(
     self: FrameContext<B>,
     queue: &mut Queue<B>,
@@ -604,12 +776,26 @@ pub fn FrameContext.submit_present_dirty(
     dirty_rects: Slice<DirtyRect>,
 ): Submission fails GpuError {
     let FrameContext { core, upload, receipt, pacing, list, .. } = move self;
-    return submit_flushed<B>(core, receipt, pacing, move list, queue, move image, dirty_rects, upload.flush<B>(core));
+    return submit_flushed<B>(
+        core,
+        receipt,
+        pacing,
+        move list,
+        queue,
+        move image,
+        dirty_rects,
+        upload.flush<B>(core)
+    );
 }
 
 fn submit_flushed<B: Backend>(
-    core: &DeviceCore<B>, receipt: &mut (Submission?), pacing: &mut FramePacing,
-    list: CommandList<B>, queue: &mut Queue<B>, image: FrameImage<B>, dirty_rects: Slice<DirtyRect>,
+    core: &DeviceCore<B>,
+    receipt: &mut (Submission?),
+    pacing: &mut FramePacing,
+    list: CommandList<B>,
+    queue: &mut Queue<B>,
+    image: FrameImage<B>,
+    dirty_rects: Slice<DirtyRect>,
     flushed: Result<void, GpuError>,
 ): Submission fails GpuError {
     match flushed {
@@ -620,9 +806,15 @@ fn submit_flushed<B: Backend>(
             return err(e);
         },
     }
-    return finish_frame<B>(core, receipt, pacing, queue.submit_present_dirty(core, move list, move image, dirty_rects));
+    return finish_frame<B>(
+        core,
+        receipt,
+        pacing,
+        queue.submit_present_dirty(core, move list, move image, dirty_rects)
+    );
 }
 
+/// Paces reuse of up to four recording slots by their last submissions. Presentation-only slots omit mapped upload storage.
 pub linear struct FrameRing<B: Backend> {
     pacing: FramePacing;
     slot0: FrameSlot<B>?;
@@ -637,12 +829,10 @@ fn make_frame_slot<B: Backend>(
 ): FrameSlot<B> fails GpuError {
     let pool = try core.create_command_pool(QueueKind.graphics);
     var upload: UploadRing? = null;
-    if let bytes = upload_bytes { upload = try UploadRing.new<B>(core, bytes); }
-    return ok(FrameSlot<B> {
-        pool: move pool,
-        upload: move upload,
-        last_sub: null,
-    });
+    if let bytes = upload_bytes {
+        upload = try UploadRing.new<B>(core, bytes);
+    }
+    return ok(FrameSlot<B> { pool: move pool, upload: move upload, last_sub: null, });
 }
 
 fn abandon_slot_opt<B: Backend>(s: FrameSlot<B>?) {
@@ -650,7 +840,9 @@ fn abandon_slot_opt<B: Backend>(s: FrameSlot<B>?) {
         let FrameSlot { pool, upload, last_sub } = move slot;
         discard move pool;
         last_sub;
-        if let u = move upload { (move u).abandon(); }
+        if let u = move upload {
+            (move u).abandon();
+        }
     }
 }
 
@@ -660,13 +852,19 @@ fn rollback_slot_opt<B: Backend>(core: &DeviceCore<B>, s: FrameSlot<B>?) {
         discard move pool;
         last_sub;
         if let u = move upload {
-            let zero_sub = Submission { queue: QueueId.from_repr(0), serial: Serial.from_repr(0) };
+            let zero_sub = Submission {
+                queue: QueueId.from_repr(0),
+                serial: Serial.from_repr(0)
+            };
             discard (move u).retire<B>(core, zero_sub);
             discard core.collect_retired(QueueId.from_repr(0));
         }
     }
 }
 
+/// Create graphics slots with a private mapped upload buffer in each slot.
+/// @fails invalid Use one to four slots and a nonzero upload capacity.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates per-slot command pool and mapped upload allocation failures.
 pub fn FrameRing.new(
     core: &DeviceCore<B>,
     frames_in_flight: u32,
@@ -677,12 +875,19 @@ pub fn FrameRing.new(
 
 /// Create one graphics command pool per slot without allocating or mapping
 /// upload buffers. Use begin_window and WindowFrame.commands or clear.
-pub fn FrameRing.presentation(core: &DeviceCore<B>, frames_in_flight: u32): FrameRing<B> fails GpuError {
+/// @fails invalid Use one to four presentation slots.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards graphics command pool creation failures.
+pub fn FrameRing.presentation(
+    core: &DeviceCore<B>,
+    frames_in_flight: u32
+): FrameRing<B> fails GpuError {
     return make_ring<B>(core, frames_in_flight, null);
 }
 
 fn make_ring<B: Backend>(
-    core: &DeviceCore<B>, frames_in_flight: u32, upload_bytes_per_frame: u64?,
+    core: &DeviceCore<B>,
+    frames_in_flight: u32,
+    upload_bytes_per_frame: u64?,
 ): FrameRing<B> fails GpuError {
     if (frames_in_flight == 0 || frames_in_flight > 4) {
         return err(GpuError.invalid { what: InvalidKind.frames_in_flight });
@@ -693,18 +898,29 @@ fn make_ring<B: Backend>(
     var s3: FrameSlot<B>? = null;
 
     match make_frame_slot<B>(core, upload_bytes_per_frame) {
-        ok(sl) => { s0 = move sl; },
-        err(e) => { return err(e); },
+        ok(sl) => {
+            s0 = move sl;
+        },
+        err(e) => {
+            return err(e);
+        },
     }
     if (frames_in_flight >= 2) {
         match make_frame_slot<B>(core, upload_bytes_per_frame) {
-            ok(sl) => { s1 = move sl; },
-            err(e) => { rollback_slot_opt<B>(core, move s0); return err(e); },
+            ok(sl) => {
+                s1 = move sl;
+            },
+            err(e) => {
+                rollback_slot_opt<B>(core, move s0);
+                return err(e);
+            },
         }
     }
     if (frames_in_flight >= 3) {
         match make_frame_slot<B>(core, upload_bytes_per_frame) {
-            ok(sl) => { s2 = move sl; },
+            ok(sl) => {
+                s2 = move sl;
+            },
             err(e) => {
                 rollback_slot_opt<B>(core, move s1);
                 rollback_slot_opt<B>(core, move s0);
@@ -714,7 +930,9 @@ fn make_ring<B: Backend>(
     }
     if (frames_in_flight >= 4) {
         match make_frame_slot<B>(core, upload_bytes_per_frame) {
-            ok(sl) => { s3 = move sl; },
+            ok(sl) => {
+                s3 = move sl;
+            },
             err(e) => {
                 rollback_slot_opt<B>(core, move s2);
                 rollback_slot_opt<B>(core, move s1);
@@ -724,28 +942,39 @@ fn make_ring<B: Backend>(
         }
     }
 
-    return ok(FrameRing<B> {
-        pacing: FramePacing { count: frames_in_flight, cursor: 0, frame_num: 0, close_only: false },
-        slot0: move s0,
-        slot1: move s1,
-        slot2: move s2,
-        slot3: move s3,
-    });
+    return ok(
+        FrameRing<B> {
+            pacing: FramePacing {
+                count: frames_in_flight,
+                cursor: 0,
+                frame_num: 0,
+                close_only: false
+            },
+            slot0: move s0,
+            slot1: move s1,
+            slot2: move s2,
+            slot3: move s3,
+        }
+    );
 }
 
 /// Byte capacity of one fresh recording. Zero for presentation-only rings.
 /// Caller-owned fallback policy can inspect this before acquiring a frame.
 pub fn FrameRing.upload_capacity(self: &FrameRing<B>): u64 {
     if let slot = &self.slot0 {
-        if let upload = &slot.upload { return upload.capacity(); }
+        if let upload = &slot.upload {
+            return upload.capacity();
+        }
     }
     return 0;
 }
 
+/// Number of reusable command slots allocated by this ring.
 pub fn FrameRing.frame_count(self: &FrameRing<B>): u32 {
     return self.pacing.count;
 }
 
+/// Current pacing counter. Cancelling a window frame does not advance it.
 pub fn FrameRing.frame_number(self: &FrameRing<B>): u64 {
     return self.pacing.frame_num;
 }
@@ -753,14 +982,25 @@ pub fn FrameRing.frame_number(self: &FrameRing<B>): u64 {
 /// Release an image acquired separately from begin(), without advancing a
 /// slot. A failed skip has no reliable receipt. Preserve the caller's primary
 /// error if needed, but check requires_device_close before another acquire.
+/// @fails invalid Check ring state and device ownership.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates image skip or synchronization errors.
 pub fn FrameRing.skip_acquired(
-    self: &mut FrameRing<B>, core: &DeviceCore<B>, queue: &mut Queue<B>, image: FrameImage<B>,
+    self: &mut FrameRing<B>,
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    image: FrameImage<B>,
 ) fails GpuError {
     let (slot, pacing) = match self.current() {
         ok(pair) => move pair,
-        err(e) => { (move image).abandon(); return err(e); },
+        err(e) => {
+            (move image).abandon();
+            return err(e);
+        },
     };
-    if (slot.pool.device_id().repr() != core.id().repr() || image.device_id().repr() != core.id().repr()) {
+    if (
+        slot.pool.device_id().repr() != core.id().repr() ||
+            image.device_id().repr() != core.id().repr()
+    ) {
         (move image).abandon();
         return err(GpuError.invalid { what: InvalidKind.device_mismatch });
     }
@@ -787,34 +1027,54 @@ fn FrameSlot.check_device(self: &FrameSlot<B>, core: &DeviceCore<B>) fails GpuEr
 }
 
 fn begin_slot<B: Backend>(
-    core: &DeviceCore<B>, pool: &mut CommandPool<B>, previous: &mut (Submission?), timeout_ns: u64,
+    core: &DeviceCore<B>,
+    pool: &mut CommandPool<B>,
+    previous: &mut (Submission?),
+    timeout_ns: u64,
 ): CommandList<B> fails GpuError {
     if let prev = *previous {
-        if (!try core.wait(prev, timeout_ns)) { return err(GpuError.timeout); }
+        if (!try core.wait(prev, timeout_ns)) {
+            return err(GpuError.timeout);
+        }
         try core.collect_retired(prev.queue);
     }
     let list = try pool.begin(core);
     *previous = null;
-    return ok(move list);
+    return ok(list);
 }
 
-fn FrameRing.current(self: &mut FrameRing<B>): (&mut FrameSlot<B>, &mut FramePacing) fails GpuError {
-    if (self.pacing.close_only) { return err(GpuError.invalid { what: InvalidKind.invalid_state }); }
+fn FrameRing.current(
+    self: &mut FrameRing<B>
+): (&mut FrameSlot<B>, &mut FramePacing) fails GpuError {
+    if (self.pacing.close_only) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
     let idx = self.pacing.cursor;
     if (idx == 0) {
-        if let s = &mut self.slot0 { return ok((move s, &mut self.pacing)); }
+        if let s = &mut self.slot0 {
+            return ok((move s, &mut self.pacing));
+        }
     } else if (idx == 1) {
-        if let s = &mut self.slot1 { return ok((move s, &mut self.pacing)); }
+        if let s = &mut self.slot1 {
+            return ok((move s, &mut self.pacing));
+        }
     } else if (idx == 2) {
-        if let s = &mut self.slot2 { return ok((move s, &mut self.pacing)); }
+        if let s = &mut self.slot2 {
+            return ok((move s, &mut self.pacing));
+        }
     } else if (idx == 3) {
-        if let s = &mut self.slot3 { return ok((move s, &mut self.pacing)); }
+        if let s = &mut self.slot3 {
+            return ok((move s, &mut self.pacing));
+        }
     }
     return err(GpuError.invalid { what: InvalidKind.invalid_state });
 }
 
 /// Wait for the previous receipt and borrow the list and upload storage.
 /// A presentation-only ring returns invalid_state before waiting or recording.
+/// @fails timeout Prior use of the slot did not complete in time.
+/// @fails invalid Requires an upload-capable ring on the same device outside close-only state.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates slot collection and command initialization failures.
 pub fn FrameRing.begin(
     self: &mut FrameRing<B>,
     core: &DeviceCore<B>,
@@ -823,19 +1083,35 @@ pub fn FrameRing.begin(
     let (slot, pacing) = try self.current();
     try slot.check_device(core);
     if let upload = &mut slot.upload {
-        let list = try begin_slot<B>(core, &mut slot.pool, &mut slot.last_sub, timeout_ns);
+        let list = try begin_slot<B>(
+            core,
+            &mut slot.pool,
+            &mut slot.last_sub,
+            timeout_ns
+        );
         upload.reset();
         let idx = pacing.cursor;
         let number = pacing.frame_num;
-        return ok(FrameContext<B> {
-            core: core, upload: move upload, receipt: &mut slot.last_sub, pacing: move pacing, list: move list,
-            frame_index: number, slot_index: idx,
-        });
+        return ok(
+            FrameContext<B> {
+                core: core,
+                upload: move upload,
+                receipt: &mut slot.last_sub,
+                pacing: move pacing,
+                list: move list,
+                frame_index: number,
+                slot_index: idx,
+            }
+        );
     }
     return err(GpuError.invalid { what: InvalidKind.invalid_state });
 }
 
-enum RecordingMode { fresh, manual, clear }
+enum RecordingMode {
+    fresh,
+    manual,
+    clear
+}
 
 // One acquired image and one frame slot. Only the selected graphics queue is
 // borrowed, so handling cancellation never needs a raw handle or a second acquire.
@@ -849,11 +1125,13 @@ linear ref struct Drawable<B: Backend> {
     queue: &mut Queue<B>;
 }
 
+/// Holds an open recording and an acquired image together. End all pass borrows before consuming the frame with present or cancel.
 pub linear ref struct WindowFrame<B: Backend> {
     // Always present until a consuming operation or rollback takes the owner.
     pending: Drawable<B>?;
 }
 
+/// A drawable transfers the frame even if suboptimal. Handle out-of-date or occluded results without submitting or presenting.
 pub linear ref enum WindowStart<B: Backend> {
     drawable { pub frame: WindowFrame<B>, pub suboptimal: bool },
     out_of_date,
@@ -869,18 +1147,25 @@ fn Drawable.cancel(self: Drawable<B>) fails GpuError {
 // made the ring close-only. Normal presentation and cancellation disarm this.
 drop fn WindowFrame(self: &mut WindowFrame<B>) {
     let pending = memory::replace(&mut self.pending, null);
-    if let draw = move pending { discard (move draw).cancel(); }
+    if let draw = move pending {
+        discard (move draw).cancel();
+    }
 }
 
 /// Borrow the list and image on either ring. The caller owns both image
 /// transitions. An explicit recording cannot be combined with clear().
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid if no image is pending or clear has taken over the recording.
 pub fn WindowFrame.commands(
     self: &mut WindowFrame<B>,
 ): (&mut CommandList<B>, &FrameImage<B>) fails GpuError {
     if let draw = &mut self.pending {
         match draw.mode {
-            .clear => { return err(GpuError.invalid { what: InvalidKind.invalid_state }); },
-            _ => { draw.mode = .manual; },
+            .clear => {
+                return err(GpuError.invalid { what: InvalidKind.invalid_state });
+            },
+            _ => {
+                draw.mode = .manual;
+            },
         }
         return ok((&mut draw.list, &draw.image));
     }
@@ -890,14 +1175,19 @@ pub fn WindowFrame.commands(
 /// Borrow the list, upload storage and image. Requires an upload-backed ring.
 /// As with commands(), the caller chooses all image transitions. Preserve
 /// referenced upload storage in the slot until submission completes.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid without a pending upload-backed recording or after clear.
 pub fn WindowFrame.recording(
     self: &mut WindowFrame<B>,
 ): (&mut CommandList<B>, &mut UploadRing, &FrameImage<B>) fails GpuError {
     if let draw = &mut self.pending {
         if let upload = &mut draw.slot.upload {
             match draw.mode {
-                .clear => { return err(GpuError.invalid { what: InvalidKind.invalid_state }); },
-                _ => { draw.mode = .manual; },
+                .clear => {
+                    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+                },
+                _ => {
+                    draw.mode = .manual;
+                },
             }
             return ok((&mut draw.list, move upload, &draw.image));
         }
@@ -908,38 +1198,59 @@ pub fn WindowFrame.recording(
 /// Begin a single full-window pass, discarding the previous image. Drop the
 /// pass before present or cancel. Present records the final transition.
 /// For multiple passes or custom image states, use commands or recording instead.
-pub fn WindowFrame.clear(self: &mut WindowFrame<B>, color: f32[4]): RenderPass<B> fails GpuError {
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid unless this frame still holds a fresh acquisition. Recording errors may surface at submission.
+pub fn WindowFrame.clear(
+    self: &mut WindowFrame<B>,
+    color: f32[4]
+): RenderPass<B> fails GpuError {
     if let draw = &mut self.pending {
         match draw.mode {
-            .fresh => { draw.mode = .clear; },
-            _ => { return err(GpuError.invalid { what: InvalidKind.invalid_state }); },
+            .fresh => {
+                draw.mode = .clear;
+            },
+            _ => {
+                return err(GpuError.invalid { what: InvalidKind.invalid_state });
+            },
         }
         let extent = draw.image.extent();
-        let attachment = ColorAttachment { view: draw.image.view_key(), clear_color: color, .. };
+        let attachment = ColorAttachment {
+            view: draw.image.view_key(),
+            clear_color: color,
+            ..
+        };
         let desc = RenderPassDesc.color_only(extent, attachment);
         draw.list.frame_image_barrier(&draw.image, .undefined, .render_target);
         var pass = draw.list.render(&desc);
         pass.set_full_extent(extent);
-        return ok(move pass);
+        return ok(pass);
     }
     return err(GpuError.invalid { what: InvalidKind.invalid_state });
 }
 
 /// Discard commands and skip the image exactly once without advancing the ring.
+/// @fails invalid No live acquisition is available for cancellation.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards skip errors after abandoning the recording.
 pub fn WindowFrame.cancel(self: WindowFrame<B>) fails GpuError {
     let WindowFrame { pending } = move self;
-    if let draw = move pending { return (move draw).cancel(); }
+    if let draw = move pending {
+        return (move draw).cancel();
+    }
     return err(GpuError.invalid { what: InvalidKind.invalid_state });
 }
 
+/// Consume this frame and present the full image. Check requires_device_close after failure.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards the final transition, flush, submission and presentation errors. Check requires_device_close before retrying.
 pub fn WindowFrame.present(self: WindowFrame<B>): Submission fails GpuError {
     return (move self).present_dirty(slice::empty<DirtyRect>());
 }
 
 /// Flush, submit and present once. The returned submission is the actual slot
 /// receipt. After an error check requires_device_close before reusing the ring.
+/// @fails invalid Check the pending acquisition, queue and damage rectangle bounds.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards flush, submission and presentation failures.
 pub fn WindowFrame.present_dirty(
-    self: WindowFrame<B>, rects: Slice<DirtyRect>,
+    self: WindowFrame<B>,
+    rects: Slice<DirtyRect>,
 ): Submission fails GpuError {
     let WindowFrame { pending } = move self;
     if let draw = move pending {
@@ -953,48 +1264,106 @@ pub fn WindowFrame.present_dirty(
         let Drawable { core, slot, pacing, list, mode, queue, image } = move draw;
         var cmd = move list;
         match mode {
-            .clear => { cmd.frame_image_barrier(&image, .render_target, .present); },
+            .clear => {
+                cmd.frame_image_barrier(&image, .render_target, .present);
+            },
             _ => {},
         }
         let flushed = slot.flush(core);
-        return submit_flushed<B>(core, &mut slot.last_sub, pacing, move cmd, queue, move image, rects, flushed);
+        return submit_flushed<B>(
+            core,
+            &mut slot.last_sub,
+            pacing,
+            move cmd,
+            queue,
+            move image,
+            rects,
+            flushed
+        );
     }
     return err(GpuError.invalid { what: InvalidKind.invalid_state });
 }
 
 fn start_drawable<B: Backend>(
-    core: &DeviceCore<B>, slot: &mut FrameSlot<B>, pacing: &mut FramePacing,
-    list: CommandList<B>, image: FrameImage<B>, queue: &mut Queue<B>, suboptimal: bool,
+    core: &DeviceCore<B>,
+    slot: &mut FrameSlot<B>,
+    pacing: &mut FramePacing,
+    list: CommandList<B>,
+    image: FrameImage<B>,
+    queue: &mut Queue<B>,
+    suboptimal: bool,
 ): WindowStart<B> from core, slot, pacing, image, queue {
     let draw = Drawable<B> {
-        core: core, slot: move slot, pacing: move pacing, list: move list, mode: .fresh, image: move image, queue: move queue,
+        core: core,
+        slot: move slot,
+        pacing: move pacing,
+        list: move list,
+        mode: .fresh,
+        image: move image,
+        queue: move queue,
     };
-    return WindowStart<B>.drawable { frame: WindowFrame<B> { pending: move draw }, suboptimal: suboptimal };
+    return WindowStart<B>.drawable {
+        frame: WindowFrame<B> { pending: move draw },
+        suboptimal: suboptimal
+    };
+}
+
+fn remaining_timeout_ns(timeout_ns: u64, elapsed_ns: u64): u64 {
+    if (elapsed_ns >= timeout_ns) {
+        return 0;
+    }
+    return timeout_ns - elapsed_ns;
+}
+
+test "window_frame_budget_saturates_at_poll" {
+    assert(remaining_timeout_ns(0, 0) == 0);
+    assert(remaining_timeout_ns(10, 4) == 6);
+    assert(remaining_timeout_ns(10, 10) == 0);
+    assert(remaining_timeout_ns(10, 11) == 0);
 }
 
 /// Pace one frame slot, then spend only the remaining timeout acquiring an image.
 /// A zero timeout polls both operations. No implicit resize, retry or queue switch.
 /// An out-of-date or occluded swapchain releases the slot without submitting it.
+/// @fails timeout Prior slot use or image acquisition exceeded the wait budget.
+/// @fails invalid Check ring state, device and queue ownership.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards collection, command initialization and acquisition failures.
 pub fn FrameRing.begin_window(
-    self: &mut FrameRing<B>, core: &DeviceCore<B>, queue: &mut Queue<B>,
-    swap: &mut Swapchain<B>, timeout_ns: u64,
+    self: &mut FrameRing<B>,
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    swap: &mut Swapchain<B>,
+    timeout_ns: u64,
 ): WindowStart<B> fails GpuError from self, core, queue, swap {
     // Polling and an infinite wait need no clock reads. Finite waits share
     // a single budget. Saturate at zero so the second operation can still poll.
-    var started: Instant? = null;
-    if (timeout_ns != 0 && timeout_ns != 0xFFFFFFFFFFFFFFFF) { started = Instant.now(); }
+    let started: Instant? = if (timeout_ns != 0 && timeout_ns != INFINITE_TIMEOUT_NS) {
+        Instant.now()
+    } else {
+        null
+    };
     let (slot, pacing) = try self.current();
     try slot.check_device(core);
     let list = try begin_slot<B>(core, &mut slot.pool, &mut slot.last_sub, timeout_ns);
-    if let upload = &mut slot.upload { upload.reset(); }
-    var remaining = timeout_ns;
-    if let start = started {
-        let elapsed = start.elapsed().as_nanos() ?? timeout_ns;
-        if (elapsed >= timeout_ns) { remaining = 0; } else { remaining = timeout_ns - elapsed; }
+    if let upload = &mut slot.upload {
+        upload.reset();
     }
+    let remaining = if let start = started {
+        remaining_timeout_ns(timeout_ns, start.elapsed().as_nanos() ?? timeout_ns)
+    } else {
+        timeout_ns
+    };
     match try swap.acquire(core, queue, remaining) {
-        .ready { image } => { return ok(start_drawable<B>(core, slot, pacing, move list, move image, queue, false)); },
-        .suboptimal { image } => { return ok(start_drawable<B>(core, slot, pacing, move list, move image, queue, true)); },
+        .ready { image } => {
+            return ok(
+                start_drawable<B>(core, slot, pacing, move list, move image, queue, false)
+            );
+        },
+        .suboptimal { image } => {
+            return ok(
+                start_drawable<B>(core, slot, pacing, move list, move image, queue, true)
+            );
+        },
         .out_of_date => {
             (move list).abandon();
             return ok(WindowStart<B>.out_of_date);
@@ -1008,7 +1377,11 @@ pub fn FrameRing.begin_window(
 
 // A caller cleaning up after a post-submit error may only have the preceding
 // receipt. Never retire a slot earlier than the submission recorded for it.
-fn retire_slot<B: Backend>(slot: FrameSlot<B>, core: &DeviceCore<B>, after: Submission) fails GpuError {
+fn retire_slot<B: Backend>(
+    slot: FrameSlot<B>,
+    core: &DeviceCore<B>,
+    after: Submission
+) fails GpuError {
     match slot.check_device(core) {
         ok() => {},
         err(e) => {
@@ -1021,7 +1394,10 @@ fn retire_slot<B: Backend>(slot: FrameSlot<B>, core: &DeviceCore<B>, after: Subm
     discard move pool;
     if let u = move upload {
         if let actual = last_sub {
-            if (after.queue.repr() != actual.queue.repr() || after.serial.repr() < actual.serial.repr()) {
+            if (
+                after.queue.repr() != actual.queue.repr() ||
+                    after.serial.repr() < actual.serial.repr()
+            ) {
                 return (move u).retire<B>(core, actual);
             }
         }
@@ -1030,6 +1406,9 @@ fn retire_slot<B: Backend>(slot: FrameSlot<B>, core: &DeviceCore<B>, after: Subm
     return ok();
 }
 
+/// Consume every slot. Supply a receipt ordered after all uses across the ring.
+/// @fails invalid A close-only ring or mismatched device prevents ordinary retirement.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Reports the first slot retirement failure after consuming the ring.
 pub fn FrameRing.retire(
     self: FrameRing<B>,
     core: &DeviceCore<B>,
@@ -1044,25 +1423,41 @@ pub fn FrameRing.retire(
     if let s = move slot0 {
         match retire_slot<B>(move s, core, after) {
             ok() => {},
-            err(e) => { if (first_err == null) { first_err = e; } },
+            err(e) => {
+                if (first_err == null) {
+                    first_err = e;
+                }
+            },
         }
     }
     if let s = move slot1 {
         match retire_slot<B>(move s, core, after) {
             ok() => {},
-            err(e) => { if (first_err == null) { first_err = e; } },
+            err(e) => {
+                if (first_err == null) {
+                    first_err = e;
+                }
+            },
         }
     }
     if let s = move slot2 {
         match retire_slot<B>(move s, core, after) {
             ok() => {},
-            err(e) => { if (first_err == null) { first_err = e; } },
+            err(e) => {
+                if (first_err == null) {
+                    first_err = e;
+                }
+            },
         }
     }
     if let s = move slot3 {
         match retire_slot<B>(move s, core, after) {
             ok() => {},
-            err(e) => { if (first_err == null) { first_err = e; } },
+            err(e) => {
+                if (first_err == null) {
+                    first_err = e;
+                }
+            },
         }
     }
     if let e = first_err {
@@ -1071,6 +1466,7 @@ pub fn FrameRing.retire(
     return ok();
 }
 
+/// Consume the slots without normal retirement when the device must close.
 pub fn FrameRing.abandon(self: FrameRing<B>) {
     let FrameRing { slot0, slot1, slot2, slot3, .. } = move self;
     abandon_slot_opt<B>(move slot0);
@@ -1079,16 +1475,22 @@ pub fn FrameRing.abandon(self: FrameRing<B>) {
     abandon_slot_opt<B>(move slot3);
 }
 
-// A newly tracked texture is still unused if creating its view fails.
-// Queue it for immediate collection, preserving the original creation error.
+/// Create a texture and view together. Retire the still-unused texture if view creation fails, preserving the view error.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards texture creation, view creation or rollback retirement failures.
 pub(pkg) fn create_target_pair<B: Backend>(
-    core: &DeviceCore<B>, desc: TextureExDesc,
+    core: &DeviceCore<B>,
+    desc: TextureExDesc,
 ): (Texture, TextureView) fails GpuError {
     let tex = try core.create_texture_ex(desc);
     match core.create_view(&tex) {
-        ok(view) => { return ok((move tex, move view)); },
+        ok(view) => {
+            return ok((move tex, move view));
+        },
         err(e) => {
-            let unused = Submission { queue: QueueId.from_repr(0), serial: Serial.from_repr(0) };
+            let unused = Submission {
+                queue: QueueId.from_repr(0),
+                serial: Serial.from_repr(0)
+            };
             try core.retire_texture(move tex, unused);
             discard core.collect_retired(unused.queue);
             return err(e);
@@ -1104,22 +1506,39 @@ pub linear struct ColorTarget {
     desc: TextureExDesc;
 }
 
+/// Create a color texture and its default view together, rolling back on view failure.
+/// @fails invalid Requires a single-layer, single-mip 2D color attachment with a valid format.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards texture and view allocation or rollback failures.
 pub fn ColorTarget.create<B: Backend>(
-    core: &DeviceCore<B>, desc: TextureExDesc,
+    core: &DeviceCore<B>,
+    desc: TextureExDesc,
 ): ColorTarget fails GpuError {
-    if (desc.dim != TextureDim.d2 || desc.depth_or_layers != 1 || desc.mip_levels != 1
-        || !desc.usage.contains(.color_attachment))
-    {
+    if (
+        desc.dim != TextureDim.d2 || desc.depth_or_layers != 1 || desc.mip_levels != 1 ||
+            !desc.usage.contains(.color_attachment)
+    ) {
         return err(GpuError.invalid { what: InvalidKind.invalid_state });
     }
     let (tex, view) = try create_target_pair<B>(core, desc);
     return ok(ColorTarget { tex: move tex, color_view: move view, desc: desc });
 }
 
-pub fn ColorTarget.texture(self: &ColorTarget): &Texture { return &self.tex; }
-pub fn ColorTarget.view(self: &ColorTarget): &TextureView { return &self.color_view; }
-pub fn ColorTarget.extent(self: &ColorTarget): Extent2D { return self.tex.extent(); }
-pub fn ColorTarget.format(self: &ColorTarget): Format { return self.tex.format(); }
+/// Borrow the backing color image for barriers and copies.
+pub fn ColorTarget.texture(self: &ColorTarget): &Texture {
+    return &self.tex;
+}
+/// Borrow the default color view until the next resize or retirement.
+pub fn ColorTarget.view(self: &ColorTarget): &TextureView {
+    return &self.color_view;
+}
+/// Current renderable width and height in pixels.
+pub fn ColorTarget.extent(self: &ColorTarget): Extent2D {
+    return self.tex.extent();
+}
+/// Color format to match in the graphics pipeline.
+pub fn ColorTarget.format(self: &ColorTarget): Format {
+    return self.tex.format();
+}
 
 /// Clear and store. Edit the returned attachment to load, discard or resolve.
 pub fn ColorTarget.attachment(self: &ColorTarget, clear_color: f32[4]): ColorAttachment {
@@ -1129,25 +1548,44 @@ pub fn ColorTarget.attachment(self: &ColorTarget, clear_color: f32[4]): ColorAtt
 /// Replace the pair only after both new resources exist. Pass a last-use
 /// submission from this queue, ordered after all work referencing the old pair.
 /// Queue and serial alone cannot establish the receipt's device provenance.
+/// @fails invalid Check target ownership, queue, extent and view association.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards replacement allocation or retirement failures. A failed replacement preserves the old pair.
 pub fn ColorTarget.resize<B: Backend>(
-    self: &mut ColorTarget, core: &DeviceCore<B>, queue: &Queue<B>,
-    width: u32, height: u32, after: Submission,
+    self: &mut ColorTarget,
+    core: &DeviceCore<B>,
+    queue: &Queue<B>,
+    width: u32,
+    height: u32,
+    after: Submission,
 ) fails GpuError {
-    if (self.tex.key().device_id.repr() != core.id().repr() || queue.owner_device().repr() != core.id().repr()) {
+    if (
+        self.tex.key().device_id.repr() != core.id().repr() ||
+            queue.owner_device().repr() != core.id().repr()
+    ) {
         return err(GpuError.invalid { what: InvalidKind.device_mismatch });
     }
     if (queue.id().repr() != after.queue.repr()) {
         return err(GpuError.invalid { what: InvalidKind.queue_mismatch });
     }
-    if (after.serial.repr() == 0 || after.serial.repr() > queue.last_submitted().repr()) {
+    if (
+        after.serial.repr() == 0 || after.serial.repr() > queue.last_submitted().repr()
+    ) {
         return err(GpuError.invalid { what: InvalidKind.invalid_state });
     }
-    if (width == self.desc.width && height == self.desc.height) { return ok(); }
+    if (width == self.desc.width && height == self.desc.height) {
+        return ok();
+    }
     var next = self.desc;
     next.width = width;
     next.height = height;
     let (tex, view) = try create_target_pair<B>(core, next);
-    try core.replace_target_pair(&mut self.tex, &mut self.color_view, move tex, move view, after);
+    try core.replace_target_pair(
+        &mut self.tex,
+        &mut self.color_view,
+        move tex,
+        move view,
+        after
+    );
     self.desc = next;
     return ok();
 }
@@ -1156,8 +1594,11 @@ pub fn ColorTarget.resize<B: Backend>(
 /// covering every use of both resources, including explicitly joined queues.
 /// A bare receipt cannot prove that ordering. Failure consumes the tokens and
 /// the owning device retains unqueued resources for teardown. Never retry them.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid if the device, texture and view no longer form a live dedicated target pair.
 pub fn ColorTarget.retire<B: Backend>(
-    self: ColorTarget, core: &DeviceCore<B>, after: Submission,
+    self: ColorTarget,
+    core: &DeviceCore<B>,
+    after: Submission,
 ) fails GpuError {
     let ColorTarget { tex, color_view, .. } = move self;
     return core.retire_target_pair(move tex, move color_view, after);
@@ -1174,6 +1615,7 @@ pub fn ColorTarget.abandon(self: ColorTarget) {
 // DepthTarget: managed depth-stencil texture + view with safe swapchain resize
 // =========================================================================
 
+/// Owns a depth texture and its view, tracking extent, clear value and initial-use state across passes.
 pub linear struct DepthTarget {
     dt_tex: Texture;
     dt_view: TextureView;
@@ -1184,6 +1626,9 @@ pub linear struct DepthTarget {
     dt_initialized: bool;
 }
 
+/// Allocate the depth texture and view together and remember the requested clear value.
+/// @fails invalid Check depth attachment properties and format.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards depth texture and view creation failures.
 pub fn DepthTarget.create<B: Backend>(
     core: &DeviceCore<B>,
     width: u32,
@@ -1199,17 +1644,21 @@ pub fn DepthTarget.create<B: Backend>(
     var desc = TextureExDesc.d2(width, height, format, usage);
     desc.clear_depth = clear_depth;
     let (tex, view) = try create_target_pair<B>(core, desc);
-    return ok(DepthTarget {
-        dt_tex: move tex,
-        dt_view: move view,
-        dt_width: width,
-        dt_height: height,
-        dt_format: format,
-        dt_clear_depth: clear_depth,
-        dt_initialized: false,
-    });
+    return ok(
+        DepthTarget {
+            dt_tex: move tex,
+            dt_view: move view,
+            dt_width: width,
+            dt_height: height,
+            dt_format: format,
+            dt_clear_depth: clear_depth,
+            dt_initialized: false,
+        }
+    );
 }
 
+/// Create a d32_float attachment with clear depth 1.0.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards validation, allocation and default view creation errors for the D32 image.
 pub fn DepthTarget.create_d32<B: Backend>(
     core: &DeviceCore<B>,
     width: u32,
@@ -1218,26 +1667,32 @@ pub fn DepthTarget.create_d32<B: Backend>(
     return DepthTarget.create<B>(core, width, height, Format.d32_float, 1.0);
 }
 
+/// Current depth image width and height in pixels.
 pub fn DepthTarget.extent(self: &DepthTarget): Extent2D {
     return Extent2D { width: self.dt_width, height: self.dt_height };
 }
 
+/// Depth format to match in the graphics pipeline.
 pub fn DepthTarget.format(self: &DepthTarget): Format {
     return self.dt_format;
 }
 
+/// Copy the current view identity. Reacquire it after resizing.
 pub fn DepthTarget.view_key(self: &DepthTarget): ResourceKey {
     return self.dt_view.key();
 }
 
+/// Borrow the depth image without separating it from its view.
 pub fn DepthTarget.texture(self: &DepthTarget): &Texture {
     return &self.dt_tex;
 }
 
+/// Borrow the current depth view without taking its retirement obligation.
 pub fn DepthTarget.view(self: &DepthTarget): &TextureView {
     return &self.dt_view;
 }
 
+/// Describe a writable clear-and-store attachment using the configured clear depth.
 pub fn DepthTarget.attachment(self: &DepthTarget): DepthAttachment {
     return DepthAttachment {
         view: self.dt_view.key(),
@@ -1248,13 +1703,24 @@ pub fn DepthTarget.attachment(self: &DepthTarget): DepthAttachment {
     };
 }
 
-pub fn DepthTarget.ensure_ready<B: Backend>(self: &mut DepthTarget, cl: &mut CommandList<B>) {
+/// Record the initial depth-write transition once. Submit that recording before relying on it.
+pub fn DepthTarget.ensure_ready<B: Backend>(
+    self: &mut DepthTarget,
+    cl: &mut CommandList<B>
+) {
     if (!self.dt_initialized) {
-        cl.texture_barrier(&self.dt_tex, ResourceState.undefined, ResourceState.depth_write);
+        cl.texture_barrier(
+            &self.dt_tex,
+            ResourceState.undefined,
+            ResourceState.depth_write
+        );
         self.dt_initialized = true;
     }
 }
 
+/// Replace the pair for a new nonzero extent and retire the previous pair after the receipt.
+/// @fails invalid Check device ownership, extent and active target state.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards replacement depth allocation and target retirement errors.
 pub fn DepthTarget.resize<B: Backend>(
     self: &mut DepthTarget,
     core: &DeviceCore<B>,
@@ -1271,9 +1737,21 @@ pub fn DepthTarget.resize<B: Backend>(
     if (width == self.dt_width && height == self.dt_height) {
         return ok();
     }
-    let next = try DepthTarget.create<B>(core, width, height, self.dt_format, self.dt_clear_depth);
+    let next = try DepthTarget.create<B>(
+        core,
+        width,
+        height,
+        self.dt_format,
+        self.dt_clear_depth
+    );
     let DepthTarget { dt_tex: new_tex, dt_view: new_view, .. } = move next;
-    try core.replace_target_pair(&mut self.dt_tex, &mut self.dt_view, move new_tex, move new_view, after);
+    try core.replace_target_pair(
+        &mut self.dt_tex,
+        &mut self.dt_view,
+        move new_tex,
+        move new_view,
+        after
+    );
     self.dt_width = width;
     self.dt_height = height;
     self.dt_initialized = false;
@@ -1282,6 +1760,7 @@ pub fn DepthTarget.resize<B: Backend>(
 
 /// Supply the owning device and a last-use receipt covering both resources
 /// across all queues. Both tokens are consumed even when retirement fails.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Reports retirement errors for the depth view or its backing texture. Both owners are consumed.
 pub fn DepthTarget.retire<B: Backend>(
     self: DepthTarget,
     core: &DeviceCore<B>,
@@ -1291,11 +1770,17 @@ pub fn DepthTarget.retire<B: Backend>(
     var first_err: GpuError? = null;
     match core.retire_texture_view(move dt_view, after) {
         ok() => {},
-        err(e) => { first_err = e; },
+        err(e) => {
+            first_err = e;
+        },
     }
     match core.retire_texture(move dt_tex, after) {
         ok() => {},
-        err(e) => { if (first_err == null) { first_err = e; } },
+        err(e) => {
+            if (first_err == null) {
+                first_err = e;
+            }
+        },
     }
     if let e = first_err {
         return err(e);
@@ -1303,6 +1788,7 @@ pub fn DepthTarget.retire<B: Backend>(
     return ok();
 }
 
+/// Consume both owners without queueing retirement during device teardown.
 pub fn DepthTarget.abandon(self: DepthTarget) {
     let DepthTarget { dt_tex, dt_view, .. } = move self;
     (move dt_view).abandon();

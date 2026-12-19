@@ -102,6 +102,14 @@ class PublisherTest(unittest.TestCase):
             if a.name == "rhift":
                 self.assertEqual(doc["dependencies"]["rhift_vulkan"], {"version": "^0.3.0"})
 
+    def test_local_policy_is_not_published(self):
+        expected = pub.plan(self.files, "all")
+        configured = {**self.files, **{
+            name.removesuffix("agni.toml") + "agni-lint.toml": b'profile = "strict"\n'
+            for name in self.files if name.endswith("/agni.toml")
+        }}
+        self.assertEqual(pub.plan(configured, "all"), expected)
+
     def test_doc_links_and_reproducibility(self):
         a = pub.plan(self.files, "weft", "weft-v0.3.0")[-1]
         b = pub.plan(dict(reversed(self.files.items())), "weft")[-1]
@@ -153,6 +161,7 @@ class PublisherTest(unittest.TestCase):
                 pub.plan(self.files, "weft")
 
     def test_git_snapshot_only(self):
+        self.files["packages/weft/agni-lint.toml"] = b'profile = "strict"\n'
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w") as tree:
             for path, payload in self.files.items():
@@ -166,6 +175,7 @@ class PublisherTest(unittest.TestCase):
             tracked = pub.tracked_files(Path(tmp))
             self.assertNotIn("packages/untracked", tracked)
             self.assertNotIn("packages/weft/agni.lock", tracked)
+            self.assertNotIn("packages/weft/agni-lint.toml", tracked)
             self.assertEqual(git.call_args.args[0][-3:], ["abc", "--", "packages"])
         with patch.object(pub.subprocess, "call", return_value=1), \
                 patch.object(pub.subprocess, "check_output", return_value=b"abc\n"), \

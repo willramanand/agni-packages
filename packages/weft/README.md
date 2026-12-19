@@ -272,6 +272,30 @@ The explicit `controller::mount_json` entry requires `validate::Validate`
 and calls its method through the interface, including private implementations
 on module-local records.
 
+### Building a field error
+
+Pass one `FieldFailure` to `BindingError.from_fields` in place of the old
+`(parse_or_missing, validation)` flags. The constructor takes ownership of
+the field list and preserves the order, messages and application-defined codes.
+
+| Previous flags | Category | HTTP status |
+| --- | --- | --- |
+| true, false | .parse_or_missing | 400 |
+| false, true | .validation | 422 |
+| true, true or false, false | .combined | 422 |
+
+```agni
+let failure = BindingError.from_fields(move issues, .parse_or_missing);
+```
+
+The reflected binder checks every initialized field before rejecting a partial
+record. For example, an invalid integer and a required empty string can both
+appear in the same 422 response. Fatal request errors still take precedence.
+Repeated query or header fields always use `parse_many`, even with one value.
+A single match borrows request storage. Additional matches require a contiguous
+scratch list in wire order. Parse borrowed text into an owned value if the
+result needs to survive the request.
+
 ## Media negotiation and test requests
 
 Register a bare codec media type or add a single `charset=utf-8` parameter.
@@ -325,7 +349,7 @@ decisions independently of any capability metadata.
 | Ops & OpenAPI | `OpsConfig`, `HealthRegistry`, `HealthCheckResult`, `PrometheusMetricStore`, `OpenApiConfig`, `@Summary`, `@Description`, `@ResponseDoc`, `@Extension`, `@HideFromDocs`, `set_route_extension`, `set_route_extension_str` |
 | WebSockets (`weft::ws`) | `WsRouteConfig`, `WsSession` (`recv`, `recv_idle`, `recv_json<T>`, `send_text`, `send_binary`, `send_json<T>`, `ping`, `pong`, `close`, `principal`, `path_param`, `query_param`, `shared<T>`) |
 | Testing (`weft::testkit`) | `TestServer.configure(fn)`, `with_mode(.in_memory \| .live_http)`, `override_toml`, `override_env`, `replace_singleton_instance<T>`, `start()`, `client()`, `TestClient` (`get`/`post`/`put`/`delete`, `send`, `cookie`), `TestResponse` (`assert_ok`, `assert_status`, `assert_json<T>`, `text`) |
-| Error types | `ConfigError` (`ConfigErrorKind`), `BindingError` (`BindingErrorKind`), `AuthError` (`AuthErrorKind`), `WsSessionError`, `ProblemDetails` (`HttpProblem`, `ErrorAdviceRegistry`) |
+| Error types | `ConfigError` (`ConfigErrorKind`), `BindingError` (`BindingErrorKind`, `FieldFailure`), `AuthError` (`AuthErrorKind`), `WsSessionError`, `ProblemDetails` (`HttpProblem`, `ErrorAdviceRegistry`) |
 
 ## Check & Test
 

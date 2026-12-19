@@ -54,8 +54,14 @@ c struct CredentialW {
 
 // Both Windows targets are 64-bit: x64 / ARM64 `sizeof(CREDENTIALW)` = 80, blob at 40.
 static_assert(memory::size_of<CredentialW>() == 80, "CREDENTIALW layout");
-static_assert(memory::offset_of<CredentialW>(.blob) == 40, "CREDENTIALW.CredentialBlob offset");
-static_assert(memory::offset_of<CredentialW>(.user_name) == 72, "CREDENTIALW.UserName offset");
+static_assert(
+    memory::offset_of<CredentialW>(.blob) == 40,
+    "CREDENTIALW.CredentialBlob offset"
+);
+static_assert(
+    memory::offset_of<CredentialW>(.user_name) == 72,
+    "CREDENTIALW.UserName offset"
+);
 
 extern C fn CredWriteW(credential: const CredentialW*, flags: u32): c_int;
 extern C fn CredReadW(
@@ -130,12 +136,14 @@ unsafe fn take_blob(blob: u8*?, size: u32): SecretBytes? {
     }
     if let p = blob {
         if (n > CRED_MAX_CREDENTIAL_BLOB_SIZE) {
+            /// SAFETY(parts): The caller supplies exclusive access to all n bytes, even on the oversize path.
             unsafe {
                 memory::secure_zero(SliceMut.from_raw_parts_mut(p, n));
             }
             return null;
         }
         var out = ArrayList<u8>.with_capacity(n);
+        /// SAFETY(parts): The non-null source stays live for the copy and is wiped only after the borrow ends.
         unsafe {
             out.extend_from_slice(Slice.from_raw_parts(p.cast_const(), n));
             memory::secure_zero(SliceMut.from_raw_parts_mut(p, n));
@@ -168,6 +176,7 @@ const VERIFY_TRIES: u32 = 3;
 /// Probes whether Windows Credential Manager is reachable in the current logon session
 /// without mutating or prompting. `ERROR_NOT_FOUND` -> `ok()`; `ERROR_NO_SUCH_LOGON_SESSION`
 /// -> `unavailable`; `ERROR_ACCESS_DENIED` -> `access_denied`.
+/// @fails Propagates native capability probe failures other than a missing entry.
 pub(pkg) fn probe() fails Error {
     let lock = CRED_LOCK.get_or_init(fn(): Mutex<u8> => Mutex<u8>.new(0));
     var _guard = lock.lock();
@@ -176,7 +185,12 @@ pub(pkg) fn probe() fails Error {
     var code: u32 = 0;
     /// SAFETY(ffi): `target` is NUL-terminated UTF-16; any returned credential blob is zeroed before `CredFree`.
     unsafe {
-        if (CredReadW(target.as_slice().as_ptr(), CRED_TYPE_GENERIC, 0, &raw mut cred) == 0) {
+        if (CredReadW(
+            target.as_slice().as_ptr(),
+            CRED_TYPE_GENERIC,
+            0,
+            &raw mut cred
+        ) == 0) {
             code = GetLastError();
         }
         if let c = cred {
@@ -201,6 +215,7 @@ pub(pkg) fn probe() fails Error {
 ///
 /// Concurrent writes from *other processes* in the same logon session can still make an existing
 /// entry read as missing (lost update, design §6.2); Syn cannot fix cross-process races.
+/// @fails Propagates lookup errors and rejects malformed or oversized native results.
 pub(pkg) fn get(namespace: StringView, key: StringView): SecretBytes? fails Error {
     let lock = CRED_LOCK.get_or_init(fn(): Mutex<u8> => Mutex<u8>.new(0));
     var _guard = lock.lock();
@@ -208,12 +223,20 @@ pub(pkg) fn get(namespace: StringView, key: StringView): SecretBytes? fails Erro
 }
 
 /// `get` without the lock (callers hold it).
+/// @fails Reports an invalid native result, a value outside the supported size or a failed lookup
+/// other than not found.
 fn read_unlocked(namespace: StringView, key: StringView): SecretBytes? fails Error {
     let target = target_name(namespace, key);
     var cred: CredentialW*? = null;
     var code: u32 = 0;
+    /// SAFETY(ffi): The terminated target and writable result slot outlive the synchronous read.
     unsafe {
-        if (CredReadW(target.as_slice().as_ptr(), CRED_TYPE_GENERIC, 0, &raw mut cred) == 0) {
+        if (CredReadW(
+            target.as_slice().as_ptr(),
+            CRED_TYPE_GENERIC,
+            0,
+            &raw mut cred
+        ) == 0) {
             code = GetLastError();
         }
     }
@@ -222,6 +245,7 @@ fn read_unlocked(namespace: StringView, key: StringView): SecretBytes? fails Err
         var value: SecretBytes? = null;
         // SAFETY: CredReadW succeeded; `c` is a live CREDENTIALW block until CredFree, which runs
         // right after the copy + wipe on every path (take_blob neither fails nor panics on input).
+        /// SAFETY(ffi): The successful read owns the record and its blob until the matching release.
         unsafe {
             size = (*c).blob_size;
             value = take_blob((*c).blob, size);
@@ -247,6 +271,8 @@ fn read_unlocked(namespace: StringView, key: StringView): SecretBytes? fails Err
 /// names and the size; checked again here (defence in depth: `CredentialBlobSize` is a `u32`, and
 /// a value over the cap must never be truncated into it). The blob points straight at the
 /// caller's slice: no staging copy.
+/// @fails Reports an oversized value, a failed native operation or failure to confirm the stored
+/// value.
 pub(pkg) fn put(namespace: StringView, key: StringView, value: Slice<u8>) fails Error {
     if (value.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE) {
         return err(Error { kind: ErrorKind.too_large, code: 0 });
@@ -269,6 +295,8 @@ pub(pkg) fn put(namespace: StringView, key: StringView, value: Slice<u8>) fails 
 
 /// `CredWriteW` outcome. The `BOOL` alone decides: FALSE with `last_error` 0 (Windows set no
 /// code) is still a failure -> `native`, code 0; on TRUE `last_error` is ignored (may be stale).
+/// @fails Maps an unsuccessful native write to an error even when the OS supplies no diagnostic
+/// code.
 fn write_outcome(result: c_int, last_error: u32) fails Error {
     if (result == 0) {
         return err(map_win32(last_error));
@@ -278,6 +306,7 @@ fn write_outcome(result: c_int, last_error: u32) fails Error {
 
 /// `CredDeleteW` outcome: `true` = deleted, `false` = `ERROR_NOT_FOUND`. Same `BOOL` rule as
 /// `write_outcome`.
+/// @fails Maps native deletion failures except a missing entry, which returns false.
 fn delete_outcome(result: c_int, last_error: u32): bool fails Error {
     if (result != 0) {
         return ok(true);
@@ -290,6 +319,7 @@ fn delete_outcome(result: c_int, last_error: u32): bool fails Error {
 
 /// One `CredWriteW` with a raw flags word and `Persist` value (tests force a failing write with a
 /// bad one). No lock, no read-back. Caller checked `value.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE`.
+/// @fails Propagates the OS error reported by the native write operation.
 fn write_raw(
     namespace: StringView,
     key: StringView,
@@ -321,6 +351,7 @@ fn write_raw(
     };
     var result: c_int = 0;
     var code: u32 = 0;
+    /// SAFETY(ffi): The record borrows live target and blob storage through the synchronous write.
     unsafe {
         result = CredWriteW(&raw cred, flags);
         if (result == 0) {
@@ -331,10 +362,12 @@ fn write_raw(
 }
 
 /// One `CredDeleteW`, no lock, no read-back.
+/// @fails Reports an OS deletion error unless the selected entry was already absent.
 fn delete_raw(namespace: StringView, key: StringView): bool fails Error {
     let target = target_name(namespace, key);
     var result: c_int = 0;
     var code: u32 = 0;
+    /// SAFETY(ffi): The target slice owns a terminated wide string for the duration of the call.
     unsafe {
         result = CredDeleteW(target.as_slice().as_ptr(), CRED_TYPE_GENERIC, 0);
         if (result == 0) {
@@ -347,6 +380,7 @@ fn delete_raw(namespace: StringView, key: StringView): bool fails Error {
 /// `true` = deleted, `false` = `ERROR_NOT_FOUND`. A delete that reports TRUE is read back; an entry
 /// that came back is deleted again, at most `VERIFY_TRIES` deletes, then `native` code 0 (never a
 /// silent success). Caller validated names.
+/// @fails Propagates native errors and reports failure to confirm deletion after the retry limit.
 pub(pkg) fn remove(namespace: StringView, key: StringView): bool fails Error {
     let lock = CRED_LOCK.get_or_init(fn(): Mutex<u8> => Mutex<u8>.new(0));
     var _guard = lock.lock();
@@ -454,6 +488,7 @@ test "take_blob copies the bytes and wipes the source (what CredFree then releas
     src.resize(2560, 0x5A);
     let p = src.as_mut_slice().as_mut_ptr();
     var r: SecretBytes? = null;
+    /// SAFETY(parts): The test buffer provides exactly 2560 writable bytes and stays live through the wipe.
     unsafe {
         r = take_blob(p, 2560);
     }
@@ -471,6 +506,7 @@ test "take_blob: blob over the cap -> refused (too_large), no copy, source wiped
     src.resize(2561, 0x5A);
     let p = src.as_mut_slice().as_mut_ptr();
     var r: SecretBytes? = SecretBytes.from_slice("x".bytes());
+    /// SAFETY(parts): The oversize fixture still owns all 2561 writable bytes through rejection.
     unsafe {
         r = take_blob(p, 2561);
     }
@@ -482,6 +518,7 @@ test "take_blob: blob over the cap -> refused (too_large), no copy, source wiped
 @build::test
 test "take_blob: empty and NULL-with-size" {
     var r: SecretBytes? = null;
+    /// SAFETY(parts): The empty case has no bytes to read or wipe.
     unsafe {
         r = take_blob(null, 0);
     }
@@ -490,6 +527,7 @@ test "take_blob: empty and NULL-with-size" {
     } else {
         assert(false, "empty blob ok");
     }
+    /// SAFETY(parts): A null source is rejected before constructing a nonempty slice.
     unsafe {
         r = take_blob(null, 4);
     }
@@ -506,7 +544,24 @@ fn test_namespace(): String {
 /// `org.agni.syn-test.inline-r<16 hex of seed>`.
 @build::test
 fn namespace_for(seed: u64): String {
-    let digits: char[16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
+    let digits: char[16] = [
+        '0',
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+        '7',
+        '8',
+        '9',
+        'a',
+        'b',
+        'c',
+        'd',
+        'e',
+        'f'
+    ];
     var ns = String.from("org.agni.syn-test.inline-r");
     var v = seed;
     var i: usize = 0;
@@ -586,6 +641,7 @@ fn wide_eq(p: u16*?, text: StringView): bool {
     if let q = p {
         let b = text.bytes();
         var i: usize = 0;
+        /// SAFETY(raw-rw): The backing wide buffer remains live for each indexed code unit and terminator.
         unsafe {
             while (i < b.len()) {
                 if (q.add(i).read() != (b[i] as u16)) {
@@ -618,12 +674,19 @@ test "entry identity per design §5.2 (raw CREDENTIALW read back)" {
     var cred: CredentialW*? = null;
     var read_ok: c_int = 0;
     var fields_ok = false;
+    /// SAFETY(ffi): The terminated input and result slot stay live and the record is inspected before release.
     unsafe {
-        read_ok = CredReadW(wide.as_slice().as_ptr(), CRED_TYPE_GENERIC, 0, &raw mut cred);
+        read_ok = CredReadW(
+            wide.as_slice().as_ptr(),
+            CRED_TYPE_GENERIC,
+            0,
+            &raw mut cred
+        );
         if let c = cred {
-            fields_ok = (*c).kind == CRED_TYPE_GENERIC && (*c).persist == CRED_PERSIST_LOCAL_MACHINE
-                && (*c).blob_size == 1 && wide_eq((*c).target_name, target.view())
-                && wide_eq((*c).user_name, "a/b") && wide_eq((*c).comment, "agni-syn/1");
+            fields_ok = (*c).kind == CRED_TYPE_GENERIC &&
+                (*c).persist == CRED_PERSIST_LOCAL_MACHINE && (*c).blob_size == 1 &&
+                wide_eq((*c).target_name, target.view()) && wide_eq((*c).user_name, "a/b") &&
+                wide_eq((*c).comment, "agni-syn/1");
             if let p = (*c).blob {
                 memory::secure_zero(SliceMut.from_raw_parts_mut(p, 1));
             }
@@ -634,7 +697,10 @@ test "entry identity per design §5.2 (raw CREDENTIALW read back)" {
         ok(b) => b,
         err(e) => false,
     };
-    assert(read_ok != 0 && fields_ok, "GENERIC, LOCAL_MACHINE, TargetName ns/key, UserName key, Comment");
+    assert(
+        read_ok != 0 && fields_ok,
+        "GENERIC, LOCAL_MACHINE, TargetName ns/key, UserName key, Comment"
+    );
     assert(gone, "cleanup");
     assert(absent(ns.view(), "a/b"), "entry stays gone after remove");
 }
@@ -787,17 +853,23 @@ test "replace is atomic: a concurrent reader sees whole old or new bytes (design
         },
     }
     let done = Atomic<bool>.new(false);
-    let stats = thread::scope(fn(s: &thread::Scope): ReplaceStats {
-        let wh = s.start(fn(): u64 {
-            return run_atomic_writer(seed, &done);
-        });
-        let rh = s.start(fn(): ReaderCounts {
-            return run_atomic_reader(seed, &done);
-        });
-        let failed = (move wh).join();
-        let rc = (move rh).join();
-        return ReplaceStats { failed_writes: failed, reader: rc };
-    });
+    let stats = thread::scope(
+        fn(s: &thread::Scope): ReplaceStats {
+            let wh = s.start(
+                fn(): u64 {
+                    return run_atomic_writer(seed, &done);
+                }
+            );
+            let rh = s.start(
+                fn(): ReaderCounts {
+                    return run_atomic_reader(seed, &done);
+                }
+            );
+            let failed = (move wh).join();
+            let rc = (move rh).join();
+            return ReplaceStats { failed_writes: failed, reader: rc };
+        }
+    );
     let gone = match remove(ns.view(), "atomic") {
         ok(b) => b,
         err(_e) => false,
@@ -813,7 +885,10 @@ test "replace is atomic: a concurrent reader sees whole old or new bytes (design
     if (strict_replace()) {
         assert(stats.reader.absent == 0, "never absent (SYN_TEST_STRICT_REPLACE=1)");
     }
-    assert(stats.reader.big > 0 && stats.reader.small > 0, "the reader overlapped writes of both values");
+    assert(
+        stats.reader.big > 0 && stats.reader.small > 0,
+        "the reader overlapped writes of both values"
+    );
     assert(gone, "cleanup");
     assert(absent(ns.view(), "atomic"), "entry stays gone after remove");
 }

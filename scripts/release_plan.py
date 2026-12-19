@@ -58,7 +58,8 @@ def changes(base: str) -> list[tuple[str, str]]:
 
 
 def releasable(paths: list[str]) -> bool:
-    return any(p.startswith("packages/") for p in paths)
+    # The publisher removes the first-party policy at every nesting depth.
+    return any(p.startswith("packages/") and not p.endswith("/agni-lint.toml") for p in paths)
 
 
 def entry(version: str, commits: list[tuple[str, str]]) -> str:

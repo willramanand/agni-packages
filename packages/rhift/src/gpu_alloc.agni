@@ -26,12 +26,17 @@ import types::TextureDim;
 import types::TextureExDesc;
 import types::TextureUsage;
 
+/// Limits for heap growth and the number of simultaneous placements per slab.
 pub struct GpuAllocatorConfig impl Copy {
+    /// Default capacity in bytes for a newly allocated slab.
     pub default_slab_bytes: u64 = 16 * 1024 * 1024;
+    /// Maximum number of allocations tracked in one slab.
     pub max_allocs_per_slab: u32 = 1024;
+    /// Upper bound on the number of slabs the allocator can hold.
     pub max_slabs: u32 = 32;
 }
 
+/// Use 16 MiB slabs with up to 1024 allocations per slab and 32 slabs.
 pub fn GpuAllocatorConfig.defaults(): GpuAllocatorConfig {
     return GpuAllocatorConfig {
         default_slab_bytes: 16 * 1024 * 1024,
@@ -40,11 +45,17 @@ pub fn GpuAllocatorConfig.defaults(): GpuAllocatorConfig {
     };
 }
 
+/// Snapshot live slab storage, allocations and bytes still awaiting reuse.
 pub struct GpuAllocatorStats impl Copy {
+    /// Slabs retained by this allocator.
     pub slab_count: u32;
+    /// Combined byte capacity of backing heaps.
     pub total_heap_bytes: u64;
+    /// Capacity in bytes reserved from the slabs.
     pub used_bytes: u64;
+    /// Suballocations still counted as live.
     pub live_allocations: u32;
+    /// Deferred releases waiting for GPU progress.
     pub pending_frees: u32;
 }
 
@@ -69,43 +80,56 @@ struct AcquiredSlot {
     handle: AllocHandle;
 }
 
+/// Pairs a placed buffer with its slab allocation. Return the owner through the allocating GpuAllocator after the final use.
 pub linear struct SubAllocatedBuffer {
+    /// Placed buffer whose range must be returned through this allocator.
     pub buffer: Buffer;
     slab_index: u32;
     handle: AllocHandle;
 }
 
+/// Borrow the placed buffer without separating it from its suballocation receipt.
 pub fn SubAllocatedBuffer.as_buffer(self: &SubAllocatedBuffer): &Buffer {
     return &self.buffer;
 }
 
+/// Pairs a placed texture with its slab allocation. Retire dependent views before returning the texture to its allocator.
 pub linear struct SubAllocatedTexture {
+    /// Placed texture whose range must be returned through this allocator.
     pub texture: Texture;
     slab_index: u32;
     handle: AllocHandle;
 }
 
+/// Borrow the placed texture without taking ownership of its slab range.
 pub fn SubAllocatedTexture.as_texture(self: &SubAllocatedTexture): &Texture {
     return &self.texture;
 }
 
 // `GpuAllocator` owns pooled `GpuHeap` slabs across `(MemoryUsage, HeapKind)` buckets.
 // Call `retire_all` before closing the device, or `abandon` if teardown already ran.
+/// Tracks placement slabs and deferred range reuse. Preserve each allocation's originating device and collect completed frees before reuse.
 pub linear struct GpuAllocator {
     config: GpuAllocatorConfig;
     metas: ArrayList<SlabMeta>;
     pending_frees: ArrayList<PendingSlabFree>;
 }
 
+/// Start an allocator with no live slabs. Allocation requests supply their device.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Returns invalid for zero slab size, allocation count or slab count.
 pub fn GpuAllocator.new(config: GpuAllocatorConfig): GpuAllocator fails GpuError {
-    if (config.default_slab_bytes == 0 || config.max_allocs_per_slab == 0 || config.max_slabs == 0) {
+    if (
+        config.default_slab_bytes == 0 || config.max_allocs_per_slab == 0 || config.max_slabs == 0
+    ) {
         return err(GpuError.invalid { what: InvalidKind.zero_size });
     }
-    return ok(GpuAllocator {
-        config: config,
-        metas: ArrayList<SlabMeta>.new(),
-        pending_frees: ArrayList<PendingSlabFree>.new(),
-    });
+    return ok(
+        GpuAllocator {
+            config: config,
+            metas: ArrayList<SlabMeta>.new(),
+            pending_frees: ArrayList<PendingSlabFree>.new(),
+        }
+    );
 }
 
 fn GpuAllocator.reclaim_inner<B: Backend>(self: &mut GpuAllocator, core: &DeviceCore<B>) {
@@ -149,11 +173,14 @@ fn GpuAllocator.acquire_slot<B: Backend>(
     // Search existing matching slabs first.
     let n = self.metas.len();
     for (var i: usize = 0; i < n; i += 1) {
-        if (self.metas[i].alive && self.metas[i].memory == memory && self.metas[i].kind == kind) {
+        if (
+            self.metas[i].alive && self.metas[i].memory == memory && self.metas[i].kind == kind
+        ) {
             match self.metas[i].alloc.allocate(req_size, align) {
                 ok(h) => {
                     return ok(AcquiredSlot { slab_index: i as u32, handle: h });
                 },
+                // Try the next slab when this one cannot supply the requested aligned range.
                 err(_) => {},
             }
         }
@@ -177,24 +204,27 @@ fn GpuAllocator.acquire_slot<B: Backend>(
     let h = try oa.allocate(req_size, align);
     try self.metas.try_reserve(1);
 
-    let heap = try core.create_heap(GpuHeapDesc {
-        size: aligned_slab,
-        memory: memory,
-        kind: kind,
-    });
+    let heap = try core.create_heap(
+        GpuHeapDesc { size: aligned_slab, memory: memory, kind: kind, }
+    );
     let heap_key = (move heap).into_key_for_graph();
     let idx = self.metas.len();
-    discard self.metas.try_push(SlabMeta {
-        alive: true,
-        heap_key: heap_key,
-        memory: memory,
-        kind: kind,
-        size: aligned_slab,
-        alloc: move oa,
-    });
+    discard self.metas.try_push(
+        SlabMeta {
+            alive: true,
+            heap_key: heap_key,
+            memory: memory,
+            kind: kind,
+            size: aligned_slab,
+            alloc: move oa,
+        }
+    );
     return ok(AcquiredSlot { slab_index: idx as u32, handle: h });
 }
 
+/// Find compatible slab space and place a buffer. A failed placement returns the range.
+/// @fails invalid Empty or incompatible buffer request.
+/// @fails device_lost,out_of_memory,unsupported,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards requirement, slab allocation and placement errors. Failed placement returns the range to the slab.
 pub fn GpuAllocator.allocate_buffer<B: Backend>(
     self: &mut GpuAllocator,
     core: &DeviceCore<B>,
@@ -204,7 +234,13 @@ pub fn GpuAllocator.allocate_buffer<B: Backend>(
         return err(GpuError.invalid { what: InvalidKind.zero_size });
     }
     let req = try core.buffer_alloc_requirements(desc);
-    let acq = try self.acquire_slot(core, desc.memory, HeapKind.buffers, req.size, req.alignment);
+    let acq = try self.acquire_slot(
+        core,
+        desc.memory,
+        HeapKind.buffers,
+        req.size,
+        req.alignment
+    );
     let slab_idx = acq.slab_index;
     let handle = acq.handle;
     let si = slab_idx as usize;
@@ -214,11 +250,9 @@ pub fn GpuAllocator.allocate_buffer<B: Backend>(
     let hkind = self.metas[si].kind;
     match core.create_buffer_at_heap_key(hk, hs, hm, hkind, handle.offset, desc) {
         ok(buf) => {
-            return ok(SubAllocatedBuffer {
-                buffer: move buf,
-                slab_index: slab_idx,
-                handle: handle,
-            });
+            return ok(
+                SubAllocatedBuffer { buffer: move buf, slab_index: slab_idx, handle: handle, }
+            );
         },
         err(e) => {
             self.metas[si].alloc.free(handle);
@@ -227,6 +261,8 @@ pub fn GpuAllocator.allocate_buffer<B: Backend>(
     }
 }
 
+/// Place a two-dimensional texture using the basic image description.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards texture requirement, slab selection and image placement errors from the extended form.
 pub fn GpuAllocator.allocate_texture<B: Backend>(
     self: &mut GpuAllocator,
     core: &DeviceCore<B>,
@@ -246,20 +282,27 @@ pub fn GpuAllocator.allocate_texture<B: Backend>(
     return self.allocate_texture_ex(core, ex);
 }
 
+/// Reserve according to the device's image requirements and place the supplied texture.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards image requirement and slab acquisition errors. Failed placement releases its reservation.
 pub fn GpuAllocator.allocate_texture_ex<B: Backend>(
     self: &mut GpuAllocator,
     core: &DeviceCore<B>,
     desc: TextureExDesc,
 ): SubAllocatedTexture fails GpuError {
     let req = try core.texture_alloc_requirements_ex(desc);
-    let is_rt_ds = desc.format.is_depth()
-        || desc.usage.contains(TextureUsage.depth_stencil)
-        || desc.usage.contains(TextureUsage.color_attachment);
+    let is_rt_ds = desc.format.is_depth() || desc.usage.contains(TextureUsage.depth_stencil) ||
+        desc.usage.contains(TextureUsage.color_attachment);
     var kind = HeapKind.textures;
     if (is_rt_ds) {
         kind = HeapKind.render_targets;
     }
-    let acq = try self.acquire_slot(core, MemoryUsage.device, kind, req.size, req.alignment);
+    let acq = try self.acquire_slot(
+        core,
+        MemoryUsage.device,
+        kind,
+        req.size,
+        req.alignment
+    );
     let slab_idx = acq.slab_index;
     let handle = acq.handle;
     let si = slab_idx as usize;
@@ -269,11 +312,13 @@ pub fn GpuAllocator.allocate_texture_ex<B: Backend>(
     let hkind = self.metas[si].kind;
     match core.create_texture_ex_at_heap_key(hk, hs, hm, hkind, handle.offset, desc) {
         ok(tex) => {
-            return ok(SubAllocatedTexture {
-                texture: move tex,
-                slab_index: slab_idx,
-                handle: handle,
-            });
+            return ok(
+                SubAllocatedTexture {
+                    texture: move tex,
+                    slab_index: slab_idx,
+                    handle: handle,
+                }
+            );
         },
         err(e) => {
             self.metas[si].alloc.free(handle);
@@ -282,6 +327,8 @@ pub fn GpuAllocator.allocate_texture_ex<B: Backend>(
     }
 }
 
+/// Retire the buffer and defer reuse of its range until the receipt completes.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards retirement errors. A failed pending-free append after retirement keeps the range reserved.
 pub fn GpuAllocator.free_buffer<B: Backend>(
     self: &mut GpuAllocator,
     core: &DeviceCore<B>,
@@ -290,19 +337,24 @@ pub fn GpuAllocator.free_buffer<B: Backend>(
 ) fails GpuError {
     let SubAllocatedBuffer { buffer, slab_index, handle } = move sb;
     try core.retire_buffer(move buffer, after);
-    match self.pending_frees.try_push(PendingSlabFree {
-        slab_index: slab_index,
-        handle: handle,
-        queue: after.queue,
-        serial: after.serial,
-    }) {
+    match self.pending_frees.try_push(
+        PendingSlabFree {
+            slab_index: slab_index,
+            handle: handle,
+            queue: after.queue,
+            serial: after.serial,
+        }
+    ) {
         ok() => {},
+        // Retirement is committed. On bookkeeping failure leave the range reserved to prevent early reuse.
         err(_) => {},
     }
     self.reclaim_inner(core);
     return ok();
 }
 
+/// Retire the texture and defer reuse of its range until the receipt completes.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Forwards texture retirement errors. A failed pending-free append keeps the range reserved.
 pub fn GpuAllocator.free_texture<B: Backend>(
     self: &mut GpuAllocator,
     core: &DeviceCore<B>,
@@ -311,19 +363,23 @@ pub fn GpuAllocator.free_texture<B: Backend>(
 ) fails GpuError {
     let SubAllocatedTexture { texture, slab_index, handle } = move st;
     try core.retire_texture(move texture, after);
-    match self.pending_frees.try_push(PendingSlabFree {
-        slab_index: slab_index,
-        handle: handle,
-        queue: after.queue,
-        serial: after.serial,
-    }) {
+    match self.pending_frees.try_push(
+        PendingSlabFree {
+            slab_index: slab_index,
+            handle: handle,
+            queue: after.queue,
+            serial: after.serial,
+        }
+    ) {
         ok() => {},
+        // Retirement is committed. If the receipt cannot be stored the texture range stays reserved.
         err(_) => {},
     }
     self.reclaim_inner(core);
     return ok();
 }
 
+/// Release the range without a GPU wait. Use only when no outstanding work can access the buffer.
 pub fn GpuAllocator.abandon_buffer(self: &mut GpuAllocator, sb: SubAllocatedBuffer) {
     let SubAllocatedBuffer { buffer, slab_index, handle } = move sb;
     (move buffer).abandon();
@@ -333,6 +389,7 @@ pub fn GpuAllocator.abandon_buffer(self: &mut GpuAllocator, sb: SubAllocatedBuff
     }
 }
 
+/// Release the texture range immediately. Do not reuse it while GPU work can still reference the image.
 pub fn GpuAllocator.abandon_texture(self: &mut GpuAllocator, st: SubAllocatedTexture) {
     let SubAllocatedTexture { texture, slab_index, handle } = move st;
     (move texture).abandon();
@@ -342,6 +399,7 @@ pub fn GpuAllocator.abandon_texture(self: &mut GpuAllocator, st: SubAllocatedTex
     }
 }
 
+/// Count active slab reservations including those still held for deferred release.
 pub fn GpuAllocator.stats(self: &GpuAllocator): GpuAllocatorStats {
     var slab_cnt: u32 = 0;
     var total_heap: u64 = 0;
@@ -366,6 +424,7 @@ pub fn GpuAllocator.stats(self: &GpuAllocator): GpuAllocatorStats {
 }
 
 /// Retires all owned `GpuHeap` slabs after `after`; caller must retire sub-allocated resources first or with `after`.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates slab retirement failure. Check outstanding resources before consuming the allocator.
 pub fn GpuAllocator.retire_all<B: Backend>(
     self: GpuAllocator,
     core: &DeviceCore<B>,
@@ -393,6 +452,7 @@ pub fn GpuAllocator.retire_all<B: Backend>(
     return ok();
 }
 
+/// Drop allocation bookkeeping without waiting for submitted work during device teardown.
 pub fn GpuAllocator.abandon(self: GpuAllocator) {
     let GpuAllocator { config, metas, pending_frees } = move self;
     config;

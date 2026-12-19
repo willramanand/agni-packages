@@ -4,6 +4,8 @@
 /// Layer: os.
 module lib;
 
+import session_sql::is_cacheable_sql;
+import session_sql::needs_direct_execution;
 import std::collection::array_list::ArrayList;
 import std::context::Context;
 import std::dylib::Library;
@@ -40,7 +42,6 @@ import std::sql::wire::driver::WireConnect;
 import std::sql::wire::driver::WireConnector;
 import std::sql::wire::driver::WireDriver;
 import std::string;
-import std::string::ascii;
 import std::string::String;
 import std::string::StringView;
 import std::string::utf16;
@@ -175,7 +176,14 @@ type SqlDescribeColWFn = extern C fn(
 ): c_short;
 type SqlFetchFn = extern C fn(void*?): c_short;
 type SqlSetStmtAttrFn = extern C fn(void*?, c_int, void*?, c_int): c_short;
-type SqlGetDataFn = extern C fn(void*?, c_ushort, c_short, void*?, isize, isize*?): c_short;
+type SqlGetDataFn = extern C fn(
+    void*?,
+    c_ushort,
+    c_short,
+    void*?,
+    isize,
+    isize*?
+): c_short;
 type SqlRowCountFn = extern C fn(void*?, isize*?): c_short;
 type SqlEndTranFn = extern C fn(c_short, void*?, c_short): c_short;
 type SqlFreeStmtFn = extern C fn(void*?, c_ushort): c_short;
@@ -228,12 +236,12 @@ fn open_odbc_library(): Library fails SqlError {
     unsafe {
         match Library.open("libodbc.so.2") {
             ok(lib) => {
-                return ok(move lib);
+                return ok(lib);
             },
             err(_) => { // non-fatal: fall back to unversioned libodbc.so
                 match Library.open("libodbc.so") {
                     ok(lib) => {
-                        return ok(move lib);
+                        return ok(lib);
                     },
                     err(e) => {
                         return err(
@@ -256,7 +264,7 @@ fn open_odbc_library(): Library fails SqlError {
     unsafe {
         match Library.open("libodbc.2.dylib") {
             ok(lib) => {
-                return ok(move lib);
+                return ok(lib);
             },
             err(e) => {
                 return err(
@@ -270,14 +278,10 @@ fn open_odbc_library(): Library fails SqlError {
 /// Returns `true` when an OS ODBC driver manager (`odbc32.dll` / `libodbc.so.2`) can be loaded
 /// and exports the ODBC 3.8 wide-character API. The result is computed once per process.
 pub fn is_odbc_available(): bool {
-    match odbc_api() {
-        ok(_) => {
-            return true;
-        },
-        err(_) => { // fallback: error translated to domain error type
-            return false;
-        },
-    }
+    return match odbc_api() {
+        ok(_) => true,
+        err(_) => false, // Fallback to false. odbc_api retains the lookup error.
+    };
 }
 
 fn load_sym<F>(lib: &Library, name: StringView): F fails SqlError {
@@ -287,7 +291,7 @@ fn load_sym<F>(lib: &Library, name: StringView): F fails SqlError {
             ok(s) => {
                 return ok(s.get());
             },
-            err(_) => { // non-fatal: fall back to unversioned libodbc.so // fallback: error translated to domain error type
+            err(_) => {
                 return err(SqlError.with_detail(.driver_unavailable, 0, name));
             },
         }
@@ -369,24 +373,37 @@ struct OdbcRuntime {
 static ODBC_RUNTIME: Once<OdbcRuntime> = Once.new();
 
 fn load_runtime(): OdbcRuntime {
-    match open_odbc_library() {
-        ok(lib) => {
-            match load_api(&lib) {
-                ok(api) => {
-                    return OdbcRuntime { lib: move lib, api: api, error: null };
-                },
-                err(e) => {
-                    return OdbcRuntime { lib: move lib, api: null, error: move e };
-                },
-            }
-        },
+    let lib = match open_odbc_library() {
+        ok(opened) => move opened,
         err(e) => {
             return OdbcRuntime { lib: null, api: null, error: move e };
         },
+    };
+    // An opened manager remains owned even if a required entry point is missing.
+    return match load_api(&lib) {
+        ok(api) => OdbcRuntime { lib: move lib, api: api, error: null },
+        err(e) => OdbcRuntime { lib: move lib, api: null, error: move e },
+    };
+}
+
+@build::test
+test "ODBC manager retains any loaded library even on incomplete symbol lookup" {
+    let rt = load_runtime();
+    if (rt.api != null) {
+        assert(rt.lib != null && rt.error == null);
+    } else if let e = &rt.error {
+        assert(e.kind == .driver_unavailable);
+        if (rt.lib != null) {
+            assert(e.detail.view().starts_with("SQL"));
+        }
+    } else {
+        assert(false, "failed load must preserve the driver error");
     }
 }
 
 /// The process-wide ODBC entry points (m12: `dlopen` + symbol lookup run once, not per connection).
+/// @fails Returns the cached driver loader error or driver_unavailable if the runtime cannot be
+/// initialized.
 fn odbc_api(): OdbcApi fails SqlError {
     let rt = ODBC_RUNTIME.get_or_init(
         fn(): OdbcRuntime {
@@ -412,8 +429,8 @@ pub fn encode_wide(text: StringView): ArrayList<u16> fails SqlError {
 
 fn append_wide(text: StringView, out: &mut ArrayList<u16>) fails SqlError {
     let bytes = text.bytes();
-    for (var i: usize = 0; i < bytes.len(); i += 1) {
-        if (bytes[i] == 0) {
+    for (byte in bytes) {
+        if (*byte == 0) {
             return err(
                 SqlError.with_detail(.invalid_argument, 0, "ODBC text contains NUL")
             );
@@ -549,6 +566,36 @@ struct ActiveOdbcWireStmt {
     failed: bool;
 }
 
+/// Lifespan of a prepared statement as reported by the ODBC driver.
+pub enum StatementLifetime: u8 impl Copy {
+    /// The driver may delete the statement at commit or rollback. This includes unknown drivers.
+    transaction,
+    /// The driver preserves the statement across both commit and rollback.
+    connection,
+}
+
+/// Transaction boundary used to decide whether a prepared statement can be reused.
+pub enum TransactionMode: u8 impl Copy {
+    /// Each statement ends its own transaction.
+    autocommit,
+    /// The caller opened a transaction with an explicit commit or rollback.
+    explicit_tx,
+}
+
+fn StatementLifetime.ends_with_transaction(self: &Self): bool {
+    return match *self {
+        .transaction => true,
+        .connection => false,
+    };
+}
+
+fn TransactionMode.is_explicit(self: &Self): bool {
+    return match *self {
+        .autocommit => false,
+        .explicit_tx => true,
+    };
+}
+
 /// Dynamic ODBC 3.8 connection for SQL Server, PostgreSQL, MySQL, and compatible drivers.
 ///
 /// SAFETY(handle): `OdbcConn` holds exclusive ownership of its `SQLHENV`/`SQLHDBC` and cached `SQLHSTMT` handles (`&mut self` on queries/tx).
@@ -558,16 +605,14 @@ pub struct OdbcConn impl WireDriver, ColReader, unsafe Transfer {
     dbc: void*?;
     dialect_val: Dialect;
     connected: bool;
-    /// Autocommit is off: an explicit transaction is open (set by `begin_tx`, cleared after a
-    /// successful `SQLEndTran` + autocommit restore).
-    in_tx: bool;
+    /// Switch back only after successful SQLEndTran and autocommit restoration.
+    transaction_mode: TransactionMode;
     /// Transaction state is unknown or unsafe (failed rollback, failed autocommit restore); pools
     /// must discard the connection instead of reusing it.
     broken: bool;
     /// Prepared handles reused by `exec` / `query_rows` (most recently used last).
     stmt_cache: ArrayList<CachedOdbcStmt>;
-    /// The driver deletes prepared statements at commit / rollback (`SQL_CB_DELETE`).
-    cache_dies_at_tx_end: bool;
+    statement_lifetime: StatementLifetime;
     /// `SQL_ATTR_QUERY_TIMEOUT` set on every statement handle (0 = none).
     query_timeout_secs: usize;
     /// SQL Server: `SQL_ATTR_TXN_ISOLATION` to restore when the transaction ends (0 = none).
@@ -647,9 +692,9 @@ drop fn OdbcConn(self: &mut OdbcConn) {
         if (self.connected && self.dbc != null) {
             // SQLDisconnect refuses (25000) while a transaction is open and the server session
             // would leak with its locks: one rollback attempt first, even on a broken connection.
-            if (self.in_tx) {
+            if (self.transaction_mode.is_explicit()) {
                 (self.api.end_tran)(SQL_HANDLE_DBC, self.dbc, SQL_ROLLBACK);
-                self.in_tx = false;
+                self.transaction_mode = .autocommit;
             }
             (self.api.disconnect)(self.dbc);
             self.connected = false;
@@ -743,10 +788,10 @@ pub fn OdbcConn.connect(conn_str: StringView, dialect: Dialect): OdbcConn fails 
         dbc: dbc,
         dialect_val: dialect,
         connected: true,
-        in_tx: false,
+        transaction_mode: .autocommit,
         broken: false,
         stmt_cache: ArrayList<CachedOdbcStmt>.new(),
-        cache_dies_at_tx_end: true,
+        statement_lifetime: .transaction,
         query_timeout_secs: 0,
         ctl: null,
         restore_isolation: 0,
@@ -761,9 +806,12 @@ pub fn OdbcConn.connect(conn_str: StringView, dialect: Dialect): OdbcConn fails 
         cur_open: false,
     };
     // Keep the statement cache across transactions only when the driver promises to.
-    conn.cache_dies_at_tx_end = conn.info_u16(SQL_CURSOR_COMMIT_BEHAVIOR) == SQL_CB_DELETE || conn.info_u16(
-        SQL_CURSOR_ROLLBACK_BEHAVIOR
-    ) == SQL_CB_DELETE;
+    if (
+        conn.info_u16(SQL_CURSOR_COMMIT_BEHAVIOR) != SQL_CB_DELETE &&
+            conn.info_u16(SQL_CURSOR_ROLLBACK_BEHAVIOR) != SQL_CB_DELETE
+    ) {
+        conn.statement_lifetime = .connection;
+    }
     return ok(conn);
 }
 
@@ -867,6 +915,7 @@ struct OdbcBindSlot {
 const SQL_ATTR_QUERY_TIMEOUT: c_int = 0;
 
 /// Sets the connection's `SQL_ATTR_QUERY_TIMEOUT` on a fresh statement handle.
+/// @fails Propagates a statement diagnostic when the driver rejects the query timeout.
 fn apply_query_timeout(conn: &OdbcConn, handle: void*?) fails SqlError {
     if (conn.query_timeout_secs == 0) {
         return ok();
@@ -992,7 +1041,11 @@ fn prepare_stmt_handle(conn: &OdbcConn, sql: StringView): void*? fails SqlError 
     return ok(out);
 }
 
-fn execute_prepared_handle(api: &OdbcApi, handle: void*?, params: Slice<SqlParam>) fails SqlError {
+fn execute_prepared_handle(
+    api: &OdbcApi,
+    handle: void*?,
+    params: Slice<SqlParam>
+) fails SqlError {
     /// SAFETY(ffi): `handle` is a valid `SQLHSTMT`; `SQLFreeStmt` resets state and `SQLNumParams` writes `markers`.
     unsafe {
         (api.free_stmt)(handle, SQL_CLOSE);
@@ -1001,7 +1054,10 @@ fn execute_prepared_handle(api: &OdbcApi, handle: void*?, params: Slice<SqlParam
         // 07002 / 07001 (or a silently ignored extra argument on some drivers). A driver that
         // cannot count its markers (SQLNumParams fails) is left to report it at execute.
         var markers: c_short = 0;
-        if (odbc_ok((api.num_params)(handle, &raw mut markers)) && markers >= 0 && (markers as usize) != params.len()) { // ffi: range checked for C ABI / wire boundary
+        if (
+            odbc_ok((api.num_params)(handle, &raw mut markers)) && markers >= 0 &&
+                (markers as usize) != params.len()
+        ) { // ffi: range checked for C ABI / wire boundary
             return err(
                 SqlError.with_detail(
                     .invalid_argument,
@@ -1139,7 +1195,7 @@ fn execute_prepared_handle(api: &OdbcApi, handle: void*?, params: Slice<SqlParam
                     } else {
                         SQL_VARBINARY
                     };
-                    col_size = if (bs.len() == 0) { 1 } else { bs.len() };
+                    col_size = if (bs.is_empty()) { 1 } else { bs.len() };
                     buf_len = slots[i].bytes_buf.len() as isize; // ffi: range checked for C ABI / wire boundary
                     val_ptr = memory::transmute<void*?>(
                         slots[i].bytes_buf.as_mut_slice().as_mut_ptr()
@@ -1254,14 +1310,22 @@ fn execute_prepared_handle(api: &OdbcApi, handle: void*?, params: Slice<SqlParam
     return ok();
 }
 
-fn prepare_and_execute(conn: &mut OdbcConn, sql: StringView, params: Slice<SqlParam>): OdbcStmtGuard fails SqlError {
+fn prepare_and_execute(
+    conn: &mut OdbcConn,
+    sql: StringView,
+    params: Slice<SqlParam>
+): OdbcStmtGuard fails SqlError {
     let raw_stmt = try prepare_stmt_handle(&*conn, sql);
     var guard = OdbcStmtGuard { free_handle: conn.api.free_handle, handle: raw_stmt };
     try execute_prepared_handle(&conn.api, guard.handle, params);
     return ok(guard);
 }
 
-fn exec_prepared_odbc_raw(api: &OdbcApi, handle: void*?, params: Slice<SqlParam>): u64 fails SqlError {
+fn exec_prepared_odbc_raw(
+    api: &OdbcApi,
+    handle: void*?,
+    params: Slice<SqlParam>
+): u64 fails SqlError {
     try execute_prepared_handle(api, handle, params);
     var count: isize = 0;
     /// SAFETY(ffi): `handle` is an executed `SQLHSTMT` and `&raw mut count` is a valid `SQLLEN*` for `SQLRowCount`.
@@ -1280,6 +1344,8 @@ fn exec_prepared_odbc_raw(api: &OdbcApi, handle: void*?, params: Slice<SqlParam>
 /// Runs a parameterless statement with `SQLExecDirectW` on a fresh handle. Session settings
 /// (`SET LOCK_TIMEOUT`, `SET search_path`, ...) must not go through `SQLPrepare`: SQL Server runs a
 /// prepared batch inside `sp_prepexec`, and a `SET` there reverts when that call returns.
+/// @fails Reports empty SQL, conversion failures or driver errors allocating, configuring or
+/// executing the statement.
 fn exec_direct_odbc(conn: &OdbcConn, sql: StringView): u64 fails SqlError {
     if (sql.byte_len() == 0) {
         return err(SqlError.with_detail(.invalid_argument, 0, "empty SQL string"));
@@ -1321,39 +1387,8 @@ fn exec_direct_odbc(conn: &OdbcConn, sql: StringView): u64 fails SqlError {
     return ok(count as u64); // ffi: range checked for C ABI / wire boundary
 }
 
-/// True for statements worth caching: DML and queries. DDL and anything else runs on a fresh
-/// handle and empties the cache, so no cached plan outlives the objects it was prepared against.
-fn is_cacheable_sql(sql: StringView): bool {
-    let b = sql.bytes();
-    var i: usize = 0;
-    while (i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13)) {
-        i += 1;
-    }
-    let rest = b[i..b.len()];
-    return starts_with_keyword_ci(rest, "select") || starts_with_keyword_ci(rest, "insert") || starts_with_keyword_ci(
-        rest,
-        "update"
-    ) || starts_with_keyword_ci(rest, "delete") || starts_with_keyword_ci(rest, "with");
-}
-
-fn starts_with_keyword_ci(b: Slice<u8>, kw_lower: StringView): bool {
-    let k = kw_lower.bytes();
-    if (b.len() < k.len()) {
-        return false;
-    }
-    for (var i: usize = 0; i < k.len(); i += 1) {
-        if (b[i].to_ascii_lowercase() != k[i]) {
-            return false;
-        }
-    }
-    if (b.len() == k.len()) {
-        return true;
-    }
-    let next = b[k.len()];
-    return !((next >= 97 && next <= 122) || (next >= 65 && next <= 90) || (next >= 48 && next <= 57) || next == 95);
-}
-
 /// A prepared handle for `sql`: reused from the cache (removed from it while in use) or new.
+/// @fails A cache miss propagates any failure to prepare a statement for this SQL.
 fn OdbcConn.take_stmt_for(self: &mut Self, sql: StringView): OdbcStmtGuard fails SqlError {
     var i = self.stmt_cache.len();
     while (i > 0) {
@@ -1369,19 +1404,21 @@ fn OdbcConn.take_stmt_for(self: &mut Self, sql: StringView): OdbcStmtGuard fails
     return ok(OdbcStmtGuard { free_handle: self.api.free_handle, handle: raw });
 }
 
-/// Whether a prepared handle may be kept for reuse. A driver that deletes prepared statements at
-/// transaction end (`SQL_CB_DELETE`, also assumed when `SQLGetInfo` fails) ends a transaction
-/// after every statement in autocommit mode, so a cached handle would be dead on its next use;
-/// only inside an explicit transaction does it live until `commit_tx` / `rollback_tx` clear it.
-pub fn stmt_cache_allowed(cache_dies_at_tx_end: bool, in_tx: bool): bool {
-    return !cache_dies_at_tx_end || in_tx;
+/// Reports whether a clean statement may be cached until its next use.
+/// A transaction-scoped statement cannot survive even one autocommit operation.
+/// Inside an explicit transaction it is evicted at commit or rollback.
+/// This pure check does not acquire a handle or query the driver.
+pub fn stmt_cache_allowed(lifetime: StatementLifetime, mode: TransactionMode): bool {
+    return !lifetime.ends_with_transaction() || mode.is_explicit();
 }
 
 /// Returns a handle that finished cleanly to the cache (least recently used evicted first), or
 /// leaves it to the guard to free when caching is not allowed right now.
 fn OdbcConn.store_stmt_for(self: &mut Self, sql: StringView, guard: &mut OdbcStmtGuard) {
     let raw = (*guard).handle;
-    if (raw == null || !stmt_cache_allowed(self.cache_dies_at_tx_end, self.in_tx)) {
+    if (
+        raw == null || !stmt_cache_allowed(self.statement_lifetime, self.transaction_mode)
+    ) {
         return;
     }
     /// SAFETY(ffi): `raw` is a valid `SQLHSTMT` transferred from `guard`, closed and unbound via `SQLFreeStmt` before caching.
@@ -1410,7 +1447,11 @@ pub fn OdbcConn.cached_stmt_count(self: &Self): usize {
 /// Executes a parameterized ODBC statement and returns affected row count (`SQLRowCount`).
 /// DML reuses a cached prepared handle per SQL text; a handle whose execution failed is freed.
 /// @fails SqlError on invalid SQL/parameters or ODBC execution failure.
-pub fn OdbcConn.exec(self: &mut Self, sql: StringView, params: Slice<SqlParam>): u64 fails SqlError {
+pub fn OdbcConn.exec(
+    self: &mut Self,
+    sql: StringView,
+    params: Slice<SqlParam>
+): u64 fails SqlError {
     let r = self.exec_impl(sql, params);
     match move r {
         ok(n) => {
@@ -1422,7 +1463,11 @@ pub fn OdbcConn.exec(self: &mut Self, sql: StringView, params: Slice<SqlParam>):
     }
 }
 
-fn OdbcConn.exec_impl(self: &mut Self, sql: StringView, params: Slice<SqlParam>): u64 fails SqlError {
+fn OdbcConn.exec_impl(
+    self: &mut Self,
+    sql: StringView,
+    params: Slice<SqlParam>
+): u64 fails SqlError {
     if (self.broken) {
         return err(broken_error());
     }
@@ -1463,7 +1508,12 @@ fn no_progress_error(): SqlError {
     );
 }
 
-fn read_var_data(api: &OdbcApi, stmt: void*?, col: c_ushort, ctype: c_short): ArrayList<u8>? fails SqlError {
+fn read_var_data(
+    api: &OdbcApi,
+    stmt: void*?,
+    col: c_ushort,
+    ctype: c_short
+): ArrayList<u8>? fails SqlError {
     var out = ArrayList<u8>.new();
     var chunk: u8[8192] = [0; 8192];
     var first_chunk = true;
@@ -1491,7 +1541,9 @@ fn read_var_data(api: &OdbcApi, stmt: void*?, col: c_ushort, ctype: c_short): Ar
             var got: usize = 8192;
             if (ind >= 0 && (ind as usize) < got) { // ffi: range checked for C ABI / wire boundary
                 got = ind as usize; // ffi: range checked for C ABI / wire boundary
-            } else if (first_chunk && rc == SQL_SUCCESS_WITH_INFO && ind > 0 && ind != SQL_NO_TOTAL) {
+            } else if (
+                first_chunk && rc == SQL_SUCCESS_WITH_INFO && ind > 0 && ind != SQL_NO_TOTAL
+            ) {
                 // The server-claimed total is only a capacity hint: capped, so a lying length
                 // cannot force a huge allocation up front (the data itself still streams in).
                 let total_rem = ind as usize; // ffi: range checked for C ABI / wire boundary
@@ -1518,7 +1570,13 @@ fn read_var_data(api: &OdbcApi, stmt: void*?, col: c_ushort, ctype: c_short): Ar
 /// length up to `MAX_RESERVE_HINT` bytes in one call: MySQL Connector/ODBC duplicates a non-BMP
 /// character whose surrogate pair straddles two `SQLGetData` chunks, so no chunk boundary must
 /// fall inside the value. Longer, unknown-length or bounded values stream in 4 KiB-unit chunks.
-fn read_wide_text(api: &OdbcApi, stmt: void*?, col: c_ushort, long_col: bool): String? fails SqlError {
+/// @fails Reports a driver read error, a chunk that makes no progress or invalid wide text.
+fn read_wide_text(
+    api: &OdbcApi,
+    stmt: void*?,
+    col: c_ushort,
+    long_col: bool
+): String? fails SqlError {
     var out = ArrayList<u16>.new();
     var chunk: u16[4096] = [0; 4096];
     /// SAFETY(ffi): `SQLGetData(SQL_C_WCHAR)` writes bounded UTF-16 units into `chunk` (`u16[4096]`) or capped `out` allocation.
@@ -1698,9 +1756,8 @@ fn describe_result_cols(
         col_names.push(decode_wide_lossy((&name_buf)[0..nlen]));
         // Text that may not fit one 4095-unit chunk (unbounded: size 0) is marked long, which is
         // all `fetch_row_into` needs from a text column's type.
-        let texty = sql_type != SQL_BIT && !is_integer_sql_type(sql_type) && !is_float_sql_type(
-            sql_type
-        ) && !is_binary_sql_type(sql_type);
+        let texty = sql_type != SQL_BIT && !is_integer_sql_type(sql_type) &&
+            !is_float_sql_type(sql_type) && !is_binary_sql_type(sql_type);
         col_types.push(
             if (texty && (col_size == 0 || col_size > 4095)) { SQL_WLONGVARCHAR } else { sql_type }
         );
@@ -1710,6 +1767,7 @@ fn describe_result_cols(
 }
 
 /// Fetches the next result row as a new `Row` sharing `header` (`null` once exhausted).
+/// @fails Propagates fetch and column conversion failures. End of data completes successfully.
 fn fetch_next_row(
     api: &OdbcApi,
     handle: void*?,
@@ -1725,6 +1783,8 @@ fn fetch_next_row(
 
 /// Fetches the next result row into `row` (built by `Row.with_header` for this result set):
 /// its values are replaced, names and value buffer reused. `false` once exhausted.
+/// @fails Reports driver fetch diagnostics or a failure reading a variable-length or wide-text
+/// cell.
 fn fetch_row_into(
     api: &OdbcApi,
     handle: void*?,
@@ -1837,7 +1897,11 @@ fn fetch_row_into(
     return ok(true);
 }
 
-fn query_rows_prepared_odbc_raw(api: &OdbcApi, handle: void*?, params: Slice<SqlParam>): ArrayList<Row> fails SqlError {
+fn query_rows_prepared_odbc_raw(
+    api: &OdbcApi,
+    handle: void*?,
+    params: Slice<SqlParam>
+): ArrayList<Row> fails SqlError {
     try execute_prepared_handle(api, handle, params);
     var col_names = ArrayList<String>.new();
     var col_types = ArrayList<c_short>.new();
@@ -1861,7 +1925,11 @@ fn query_rows_prepared_odbc_raw(api: &OdbcApi, handle: void*?, params: Slice<Sql
 /// Executes a parameterized ODBC query and materializes all returned rows.
 /// Queries reuse a cached prepared handle per SQL text; a handle whose execution failed is freed.
 /// @fails SqlError on invalid SQL/parameters, ODBC failure, or invalid UTF-16 text column.
-pub fn OdbcConn.query_rows(self: &mut Self, sql: StringView, params: Slice<SqlParam>): ArrayList<Row> fails SqlError {
+pub fn OdbcConn.query_rows(
+    self: &mut Self,
+    sql: StringView,
+    params: Slice<SqlParam>
+): ArrayList<Row> fails SqlError {
     let r = self.query_rows_impl(sql, params);
     match move r {
         ok(rows) => {
@@ -1873,7 +1941,11 @@ pub fn OdbcConn.query_rows(self: &mut Self, sql: StringView, params: Slice<SqlPa
     }
 }
 
-fn OdbcConn.query_rows_impl(self: &mut Self, sql: StringView, params: Slice<SqlParam>): ArrayList<Row> fails SqlError {
+fn OdbcConn.query_rows_impl(
+    self: &mut Self,
+    sql: StringView,
+    params: Slice<SqlParam>
+): ArrayList<Row> fails SqlError {
     if (self.broken) {
         return err(broken_error());
     }
@@ -1882,11 +1954,21 @@ fn OdbcConn.query_rows_impl(self: &mut Self, sql: StringView, params: Slice<SqlP
         var guard = try prepare_and_execute(self, sql, params);
         var col_names = ArrayList<String>.new();
         var col_types = ArrayList<c_short>.new();
-        try describe_result_cols(&self.api, guard.handle, &mut col_names, &mut col_types);
+        try describe_result_cols(
+            &self.api,
+            guard.handle,
+            &mut col_names,
+            &mut col_types
+        );
         let header = RowHeader.new(move col_names);
         var rows = ArrayList<Row>.new();
         while (true) {
-            if let row = try fetch_next_row(&self.api, guard.handle, &header, &col_types) {
+            if let row = try fetch_next_row(
+                &self.api,
+                guard.handle,
+                &header,
+                &col_types
+            ) {
                 rows.push(move row);
             } else {
                 break;
@@ -1920,7 +2002,7 @@ drop fn OdbcStmt(self: &mut OdbcStmt) {
         handle: self.handle
     };
     self.handle = null;
-    if (!self.failed && !(*self.conn).broken && self.cache_sql.len() > 0) {
+    if (!self.failed && !(*self.conn).broken && !self.cache_sql.is_empty()) {
         (*self.conn).store_stmt_for(self.cache_sql.view(), &mut guard);
     }
 }
@@ -2009,7 +2091,10 @@ pub fn OdbcStmt.exec(self: &mut Self, params: Slice<SqlParam>): u64 fails SqlErr
 
 /// Executes this prepared ODBC statement and materializes all returned rows.
 /// @fails SqlError on binding, execution, or row fetch failure.
-pub fn OdbcStmt.query_rows(self: &mut Self, params: Slice<SqlParam>): ArrayList<Row> fails SqlError {
+pub fn OdbcStmt.query_rows(
+    self: &mut Self,
+    params: Slice<SqlParam>
+): ArrayList<Row> fails SqlError {
     if ((*self.conn).broken) {
         return err(broken_error());
     }
@@ -2069,7 +2154,10 @@ pub fn OdbcStmt.cursor(self: &mut Self, params: Slice<SqlParam>): OdbcRows fails
 /// Executes this prepared ODBC statement and decodes every row into `T` using the reused
 /// per-cursor row buffer (no `ArrayList<Row>` allocated).
 /// @fails SqlError on binding, execution, fetch, or decode failure.
-pub fn OdbcStmt.query_as<T: meta::Record>(self: &mut Self, params: Slice<SqlParam>): ArrayList<T> fails SqlError {
+pub fn OdbcStmt.query_as<T: meta::Record>(
+    self: &mut Self,
+    params: Slice<SqlParam>
+): ArrayList<T> fails SqlError {
     if ((*self.conn).broken) {
         return err(broken_error());
     }
@@ -2137,11 +2225,10 @@ pub fn OdbcRows.next_as<T: meta::Record>(self: &mut Self): T? fails SqlError {
     if (self.done) {
         return ok(null);
     }
-    var row = if let prev = memory::replace(&mut self.buf, null) {
-        move prev
-    } else {
-        self.new_row()
-    };
+    var row = if let prev = memory::replace(
+        &mut self.buf,
+        null
+    ) { move prev } else { self.new_row() };
     if (!(try self.fetch_into(&mut row))) {
         self.buf = move row;
         return ok(null);
@@ -2188,7 +2275,7 @@ fn OdbcRows.fetch_into(self: &mut Self, row: &mut Row): bool fails SqlError {
 
 /// Returns `true` while an explicit transaction is open (autocommit off).
 pub fn OdbcConn.in_transaction(self: &Self): bool {
-    return self.in_tx;
+    return self.transaction_mode.is_explicit();
 }
 
 /// Returns `true` once the connection's transaction state is unknown (a `ROLLBACK` or autocommit
@@ -2293,7 +2380,7 @@ pub fn OdbcConn.begin_tx(self: &mut Self) fails SqlError {
         let e = diag_error(&self.api, SQL_HANDLE_DBC, self.dbc);
         return err(self.note_error(move e));
     }
-    self.in_tx = true;
+    self.transaction_mode = .explicit_tx;
     return ok();
 }
 
@@ -2465,7 +2552,7 @@ pub fn OdbcConn.commit_tx(self: &mut Self) fails SqlError {
             return err(self.note_error(move e));
         }
     }
-    if (self.cache_dies_at_tx_end) {
+    if (self.statement_lifetime.ends_with_transaction()) {
         self.clear_stmt_cache();
     }
     if (!self.set_autocommit(true)) {
@@ -2473,7 +2560,7 @@ pub fn OdbcConn.commit_tx(self: &mut Self) fails SqlError {
         self.mark_broken();
         return err(e);
     }
-    self.in_tx = false;
+    self.transaction_mode = .autocommit;
     self.restore_tx_attrs();
     return ok();
 }
@@ -2496,7 +2583,7 @@ pub fn OdbcConn.rollback_tx(self: &mut Self) fails SqlError {
             return err(e);
         }
     }
-    if (self.cache_dies_at_tx_end) {
+    if (self.statement_lifetime.ends_with_transaction()) {
         self.clear_stmt_cache();
     }
     if (!self.set_autocommit(true)) {
@@ -2504,7 +2591,7 @@ pub fn OdbcConn.rollback_tx(self: &mut Self) fails SqlError {
         self.mark_broken();
         return err(e);
     }
-    self.in_tx = false;
+    self.transaction_mode = .autocommit;
     self.restore_tx_attrs();
     return ok();
 }
@@ -2514,22 +2601,18 @@ pub fn OdbcConn.rollback_tx(self: &mut Self) fails SqlError {
 // ---------------------------------------------------------------------------------------------
 
 fn OdbcConn.find_wire_stmt_idx(self: &Self, id: u32): usize? {
-    var i: usize = 0;
-    while (i < self.wire_stmts.len()) {
+    for (i in 0..self.wire_stmts.len()) {
         if (self.wire_stmts[i].id == id) {
             return i;
         }
-        i += 1;
     }
     return null;
 }
 
 fn odbc_args_to_params(a: Slice<&SqlEncode>): ArrayList<SqlParam> fails SqlError {
     var out = ArrayList<SqlParam>.with_capacity(a.len());
-    var i: usize = 0;
-    while (i < a.len()) {
-        out.push(try a[i].to_sql_param());
-        i += 1;
+    for (arg in a) {
+        out.push(try (*arg).to_sql_param());
     }
     return ok(out);
 }
@@ -2545,203 +2628,23 @@ pub fn OdbcConn.WireDriver.dialect(self: &Self): Dialect {
     return self.dialect_val;
 }
 
-// SQLPrepare can scope SET LOCK_TIMEOUT to the prepared batch and lose a savepoint
-// across calls. Recognize only complete, parameterless commands. Send the original
-// SQL unchanged. Ambiguous or executable comments stay on the prepared path.
-fn skip_direct_trivia(b: Slice<u8>, start: usize): usize {
-    var i = start;
-    while (i < b.len()) {
-        if (b[i].is_ascii_whitespace()) {
-            i += 1;
-        } else if (i + 2 < b.len() && b[i] == b'-' && b[i + 1] == b'-' && b[i + 2].is_ascii_whitespace()) {
-            // MySQL requires whitespace after "--".
-            i += 2;
-            while (i < b.len() && b[i] != b'\n' && b[i] != b'\r') {
-                i += 1;
-            }
-        } else if (i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*') {
-            let open = i;
-            i += 2;
-            if ((i < b.len() && b[i] == b'!') ||
-                (i + 1 < b.len() && b[i].to_ascii_lowercase() == b'm' && b[i + 1] == b'!')) {
-                return open;
-            }
-            while (i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/')) {
-                if (b[i] == b'/' && b[i + 1] == b'*') {
-                    return open;
-                }
-                i += 1;
-            }
-            if (i + 1 >= b.len()) {
-                return open;
-            }
-            i += 2;
-        } else {
-            break;
-        }
-    }
-    return i;
-}
-
-fn take_direct_keyword(b: Slice<u8>, pos: &mut usize, word: StringView): bool {
-    if (!starts_with_keyword_ci(b[*pos..], word)) {
-        return false;
-    }
-    let end = *pos + word.byte_len();
-    // starts_with_keyword_ci checks ASCII word boundaries only.
-    if (end < b.len() && (b[end] == b'$' || b[end] >= 128)) {
-        return false;
-    }
-    *pos = skip_direct_trivia(b, end);
-    return true;
-}
-
-// Accept one simple name or one delimited identifier. PostgreSQL uses double quotes,
-// MySQL uses backticks. Doubling the delimiter escapes it in either dialect.
-fn take_savepoint_name(b: Slice<u8>, pos: &mut usize): bool {
-    var i = *pos;
-    if (i == b.len()) {
-        return false;
-    }
-    let first = b[i];
-    if (first == b'"' || first == b'`') {
-        i += 1;
-        while (i < b.len()) {
-            // Preserve the prepared fallback for ambiguous escapes, markers and batches.
-            if (b[i] == b'\\' || b[i] == b'?' || b[i] == b';' || b[i] == 0) {
-                return false;
-            }
-            if (b[i] == first) {
-                if (i + 1 == b.len() || b[i + 1] != first) {
-                    if (i == *pos + 1) {
-                        return false;
-                    }
-                    *pos = i + 1;
-                    return true;
-                }
-                i += 1;
-            }
-            i += 1;
-        }
-        return false;
-    }
-    // Preserve UTF-8 identifiers and internal dollar signs. The server validates the name.
-    if (!(first.is_ascii_alphabetic() || first == b'_' || first >= 128)) {
-        return false;
-    }
-    while (i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 128)) {
-        i += 1;
-    }
-    *pos = i;
-    return true;
-}
-
-fn needs_direct_execution(sql: StringView): bool {
-    let b = sql.bytes();
-    var i = skip_direct_trivia(b, 0);
-    if (take_direct_keyword(b, &mut i, "set")) {
-        if (!take_direct_keyword(b, &mut i, "lock_timeout") || i == b.len()) {
-            return false;
-        }
-        if (i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'1') {
-            i += 2;
-        } else {
-            let start = i;
-            while (i < b.len() && b[i].is_ascii_digit()) {
-                i += 1;
-            }
-            if (i == start) {
-                return false;
-            }
-        }
-    } else {
-        if (take_direct_keyword(b, &mut i, "rollback")) {
-            if (!take_direct_keyword(b, &mut i, "to")) {
-                return false;
-            }
-        } else {
-            take_direct_keyword(b, &mut i, "release");
-        }
-        if (!take_direct_keyword(b, &mut i, "savepoint")) {
-            return false;
-        }
-        if (!take_savepoint_name(b, &mut i)) {
-            return false;
-        }
-    }
-    i = skip_direct_trivia(b, i);
-    if (i < b.len() && b[i] == b';') {
-        i = skip_direct_trivia(b, i + 1);
-    }
-    return i == b.len();
-}
-
-@build::test
-test "ODBC session and savepoint commands bypass server preparation" {
-    assert(needs_direct_execution("SET LOCK_TIMEOUT 300"));
-    assert(needs_direct_execution("SAVEPOINT sp_one"));
-    assert(needs_direct_execution(" rollback to savepoint sp_one; "));
-    assert(needs_direct_execution("RELEASE SAVEPOINT sp_two"));
-    assert(!needs_direct_execution("SAVEPOINT_extra"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT ?"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 300; SELECT 1"));
-    assert(!needs_direct_execution("SELECT 1"));
-}
-
-@build::test
-test "ODBC direct execution accepts whitespace and ordinary SQL comments" {
-    assert(needs_direct_execution(" /* session */ SeT\tLOCK_TIMEOUT\r\n419; -- next request\n"));
-    assert(needs_direct_execution("SET /* gap */ LOCK_TIMEOUT -1"));
-    assert(needs_direct_execution("SET LOCK_TIMEOUT 0; /* ? ; */"));
-    assert(needs_direct_execution("-- save\nSaVePoInT\tsp_1"));
-    assert(needs_direct_execution("SAVEPOINT sp$1"));
-    assert(needs_direct_execution("SAVEPOINT/**/é"));
-    assert(!needs_direct_execution("SAVEPOINTé"));
-    assert(needs_direct_execution("RELEASE SAVEPOINT sp_café"));
-    assert(needs_direct_execution("RELEASE/**/SAVEPOINT _ok; -- done"));
-    assert(needs_direct_execution("SAVEPOINT \"mixed name\""));
-    assert(needs_direct_execution("RELEASE SAVEPOINT \"two\"\"words\";"));
-    assert(needs_direct_execution("ROLLBACK TO SAVEPOINT `name``with gap`"));
-    assert(needs_direct_execution("ROLLBACK /* why */ TO\nSAVEPOINT sp_one"));
-}
-
-@build::test
-test "ODBC direct execution leaves parameters, batches and unrelated text prepared" {
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT /* gap */ ?"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 3; ;"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT -10"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 3; -- next\nSELECT ?"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 3 --not_portable SELECT ?"));
-    assert(!needs_direct_execution("SAVEPOINT ?"));
-    assert(!needs_direct_execution("SAVEPOINT \"\""));
-    assert(!needs_direct_execution("SAVEPOINT \"bad"));
-    assert(!needs_direct_execution("SAVEPOINT \"abc\" extra"));
-    assert(!needs_direct_execution("SAVEPOINT \"abc\"; SELECT ?"));
-    assert(!needs_direct_execution("RELEASE SAVEPOINT `abc` ?"));
-    assert(!needs_direct_execution("SAVEPOINT 'not an identifier'"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 42; /* gap */ SELECT ?"));
-    assert(!needs_direct_execution("SAVEPOINT s; -- next\nSELECT 1"));
-    assert(!needs_direct_execution("SAVEPOINT s; SELECT 1"));
-    assert(!needs_direct_execution("SELECT 'SAVEPOINT cmd; -- ?'"));
-    assert(!needs_direct_execution("/* SAVEPOINT cmd */ SELECT ?"));
-    assert(!needs_direct_execution("SET search_path TO public"));
-    assert(!needs_direct_execution("SAVEPOINT"));
-    assert(!needs_direct_execution("SAVEPOINT s extra"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 42 + 1"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT '/* ? */'"));
-    assert(!needs_direct_execution("ROLLBACK TO SAVEPOINT s /* unterminated"));
-    assert(!needs_direct_execution("SAVEPOINT s /*! SELECT 1 */"));
-    assert(!needs_direct_execution("SAVEPOINT s /*M! SELECT 1 */"));
-    assert(!needs_direct_execution("SAVEPOINT s /* nested /* marker */ text */"));
-}
-
-fn OdbcConn.execute_direct_wire(self: &mut Self, idx: usize, args: &WireArgs): u64 fails SqlError {
+fn OdbcConn.execute_direct_wire(
+    self: &mut Self,
+    idx: usize,
+    args: &WireArgs
+): u64 fails SqlError {
     if (args.len() != 0) {
-        return err(SqlError.with_detail(.invalid_argument, 0, "unexpected parameters for direct SQL"));
+        return err(
+            SqlError.with_detail(.invalid_argument, 0, "unexpected parameters for direct SQL")
+        );
     }
     match exec_direct_odbc(&*self, self.wire_stmts[idx].cache_sql.view()) {
-        ok(n) => { return ok(n); },
-        err(e) => { return err(self.note_error(move e)); },
+        ok(n) => {
+            return ok(n);
+        },
+        err(e) => {
+            return err(self.note_error(move e));
+        },
     }
 }
 
@@ -2800,20 +2703,41 @@ pub fn OdbcConn.WireDriver.close_stmt(self: &mut Self, id: u32) {
                 handle: entry.handle,
             };
             entry.handle = null;
-            if (!entry.failed && !self.broken && entry.cache_sql.len() > 0) {
+            if (!entry.failed && !self.broken && !entry.cache_sql.is_empty()) {
                 self.store_stmt_for(entry.cache_sql.view(), &mut guard);
             }
         }
     }
 }
 
+fn OdbcConn.execute_wire_params(
+    self: &mut Self,
+    idx: usize,
+    handle: void*?,
+    params: Slice<SqlParam>
+): u64 fails SqlError {
+    return match exec_prepared_odbc_raw(&self.api, handle, params) {
+        ok(n) => ok(n),
+        err(e) => {
+            self.wire_stmts[idx].failed = true;
+            return err(self.note_error(move e));
+        },
+    };
+}
+
 /// Executes wire statement `id` with `args`.
 /// @fails SqlError on binding, execution, or `SQLRowCount` failure.
-pub fn OdbcConn.WireDriver.execute(self: &mut Self, id: u32, args: &WireArgs): u64 fails SqlError {
+pub fn OdbcConn.WireDriver.execute(
+    self: &mut Self,
+    id: u32,
+    args: &WireArgs
+): u64 fails SqlError {
     if (self.broken) {
         return err(broken_error());
     }
-    let idx = if let found = self.find_wire_stmt_idx(id) {
+    let idx = if let found = self.find_wire_stmt_idx(
+        id
+    ) {
         found
     } else {
         return err(SqlError.with_detail(.invalid_argument, 0, "invalid statement handle"));
@@ -2824,39 +2748,40 @@ pub fn OdbcConn.WireDriver.execute(self: &mut Self, id: u32, args: &WireArgs): u
     }
     match args {
         .params { p } => {
-            match exec_prepared_odbc_raw(&self.api, h, *p) {
-                ok(n) => {
-                    return ok(n);
-                },
-                err(e) => {
-                    self.wire_stmts[idx].failed = true;
-                    return err(self.note_error(move e));
-                },
-            }
+            return self.execute_wire_params(idx, h, *p);
         },
         .args { a } => {
             let owned = try odbc_args_to_params(*a);
-            match exec_prepared_odbc_raw(&self.api, h, owned.as_slice()) {
-                ok(n) => {
-                    return ok(n);
-                },
-                err(e) => {
-                    self.wire_stmts[idx].failed = true;
-                    return err(self.note_error(move e));
-                },
-            }
+            return self.execute_wire_params(idx, h, owned.as_slice());
         },
     }
 }
 
+fn prepared_cursor_error(
+    api: &OdbcApi,
+    handle: void*?,
+    params: Slice<SqlParam>
+): SqlError? {
+    return match execute_prepared_handle(api, handle, params) {
+        ok() => null,
+        err(e) => e,
+    };
+}
+
 /// Executes wire statement `id` and opens its ODBC result cursor.
 /// @fails SqlError on binding, execution, or column description failure.
-pub fn OdbcConn.WireDriver.open_cursor(self: &mut Self, id: u32, args: &WireArgs) fails SqlError {
+pub fn OdbcConn.WireDriver.open_cursor(
+    self: &mut Self,
+    id: u32,
+    args: &WireArgs
+) fails SqlError {
     self.close_wire_cursor();
     if (self.broken) {
         return err(broken_error());
     }
-    let idx = if let found = self.find_wire_stmt_idx(id) {
+    let idx = if let found = self.find_wire_stmt_idx(
+        id
+    ) {
         found
     } else {
         return err(SqlError.with_detail(.invalid_argument, 0, "invalid statement handle"));
@@ -2867,27 +2792,17 @@ pub fn OdbcConn.WireDriver.open_cursor(self: &mut Self, id: u32, args: &WireArgs
         self.cur_header = RowHeader.new(ArrayList<String>.new());
         return ok();
     }
-    var r: SqlError? = null;
+    var failure: SqlError? = null;
     match args {
         .params { p } => {
-            match execute_prepared_handle(&self.api, h, *p) {
-                ok() => {},
-                err(e) => {
-                    r = move e;
-                },
-            }
+            failure = prepared_cursor_error(&self.api, h, *p);
         },
         .args { a } => {
             let owned = try odbc_args_to_params(*a);
-            match execute_prepared_handle(&self.api, h, owned.as_slice()) {
-                ok() => {},
-                err(e) => {
-                    r = move e;
-                },
-            }
+            failure = prepared_cursor_error(&self.api, h, owned.as_slice());
         },
     }
-    if let e = move r {
+    if let e = move failure {
         self.wire_stmts[idx].failed = true;
         return err(self.note_error(move e));
     }
@@ -2932,7 +2847,12 @@ pub fn OdbcConn.WireDriver.fetch(self: &mut Self): bool fails SqlError {
     if (!self.cur_open || self.cur_handle == null) {
         return ok(false);
     }
-    match fetch_row_into(&self.api, self.cur_handle, &self.cur_col_types, &mut self.cur_row) {
+    match fetch_row_into(
+        &self.api,
+        self.cur_handle,
+        &self.cur_col_types,
+        &mut self.cur_row
+    ) {
         ok(got) => {
             if (!got) {
                 self.close_wire_cursor();
@@ -2991,7 +2911,10 @@ pub fn OdbcConn.WireDriver.set_broken(self: &mut Self) {
 
 /// Sets `SQL_ATTR_QUERY_TIMEOUT`.
 /// @fails SqlError on invalid timeout.
-pub fn OdbcConn.WireDriver.set_query_timeout(self: &mut Self, timeout: Duration?) fails SqlError {
+pub fn OdbcConn.WireDriver.set_query_timeout(
+    self: &mut Self,
+    timeout: Duration?
+) fails SqlError {
     return self.set_query_timeout(timeout);
 }
 
@@ -3042,6 +2965,8 @@ pub fn OdbcConn.ColReader.col_double(self: &Self, idx: usize): f64 {
 }
 
 /// UTF-8 text of column `idx`.
+/// @fails This reader returns an empty view for a non-text cell and never raises a conversion
+/// error.
 pub fn OdbcConn.ColReader.col_text(self: &Self, idx: usize): StringView fails SqlError {
     match self.cur_row.get_at(idx) {
         .text_val { v } => {
@@ -3126,7 +3051,11 @@ pub fn connect_auto(conn_str: StringView): Connection fails SqlError {
 
 /// Opens an ODBC connection pool with explicit `dialect`.
 /// @fails SqlError if initial connection fails.
-pub fn open_pool(conn_str: StringView, dialect: Dialect, cfg: PoolConfig): Pool fails SqlError {
+pub fn open_pool(
+    conn_str: StringView,
+    dialect: Dialect,
+    cfg: PoolConfig
+): Pool fails SqlError {
     let connector = WireConnector.new(OdbcConnector.with_dialect(conn_str, dialect));
     return Pool.from_connector(move connector, cfg);
 }
