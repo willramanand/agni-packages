@@ -14,6 +14,13 @@ spec.loader.exec_module(plan)
 
 
 class Policy(unittest.TestCase):
+    def test_local_policy_does_not_create_a_release(self):
+        changes = ["packages/veyl/agni-lint.toml", "packages/rhift/window/agni-lint.toml",
+                   "scripts/check_package_policy.py"]
+        self.assertFalse(plan.releasable(changes))
+        self.assertTrue(plan.releasable([*changes, "packages/veyl/src/lib.agni"]))
+        self.assertTrue(plan.releasable(["packages/foo/agni-lint.toml.example"]))
+
     def test_versions(self):
         self.assertEqual(plan.next_version("0.3.9", ["fix: draw"]), "0.3.10")
         self.assertEqual(plan.next_version("0.3.9", ["feat(ui): click"]), "0.4.0")
