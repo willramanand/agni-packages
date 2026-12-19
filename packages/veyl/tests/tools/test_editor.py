@@ -48,8 +48,12 @@ class Grammar(unittest.TestCase):
         self.assertNotRegex("admin@module.com", pattern)
         self.assertRegex("<ui.Button", repo["tag"]["begin"])
         self.assertIn({"include": "#expression"}, repo["expression"]["patterns"])
+        tokens = {p["name"]: p["match"] for p in repo["tokens"]["patterns"]}
+        self.assertRegex("model<User>", tokens["storage.type.uix"])
+        self.assertRegex("required", tokens["keyword.control.uix"])
+        self.assertRegex("bind(reject)", tokens["keyword.control.uix"])
         attrs = next(p["match"] for p in repo["tag"]["patterns"] if "binding" in p.get("name", ""))
-        for name in ("@bind:value", "bind:value", "class:active", "style:width", "on:action.save"):
+        for name in ("@bind:value", "bind:value", "class:active", "style:width", "on:action.save", "let:item"):
             self.assertIsNotNone(re.fullmatch(attrs, name))
 
 
@@ -322,6 +326,26 @@ class Editor(unittest.TestCase):
         self.assertEqual(len(fixes), 1)
         self.assertEqual(edited(source, fixes[0], self.uri), source.replace("@ui 9", "@ui 2"))
         self.assertEqual(empty, [[], [], [], []])
+
+    def test_edition_fixes_preserve_comments_and_validate_result(self):
+        first = "\ufeff/* header */\r\n@ui 1\r\n"
+        modern = "@component demo.New\r\n@state count: i64 = 0\r\n<text>{count}</text>"
+        for src, wanted in [(modern, "@ui 2\r\n" + modern),
+                            (first + "@ui 2\r\n" + modern, first.replace("@ui 1", "") + "@ui 2\r\n" + modern)]:
+            self.open(src)
+            self.actions()
+            diagnostics, actions = self.run_server()
+            self.assertTrue(diagnostics)
+            self.assertEqual(len(actions), 1, actions)
+            self.assertEqual(edited(src, actions[0], self.uri), wanted)
+            self.open(wanted)
+            self.assertEqual(self.run_server(), [[]])
+        # Removing a repeated header must not leave another parser error.
+        self.open(first + "@ui 1\r\n@component demo.Bad\r\n<column>")
+        self.actions()
+        diagnostics, actions = self.run_server()
+        self.assertTrue(diagnostics)
+        self.assertEqual(actions, [])
 
     def test_switch_edition_only_when_syntax_matches(self):
         v1 = "@component demo.Main\n@state i64 count = 0\n<text>@count</text>"
