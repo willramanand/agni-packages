@@ -6,6 +6,20 @@ Veyl supports two host integration models:
 
 ---
 
+## Building one generation
+
+From the Veyl package root, build the role example and its C++17 bindings together.
+
+```sh
+veyl build tests/data/events/roles/veyl.json -o build/app.uib --meta-dir build/meta --bindings-dir build/gen --lang cpp
+```
+
+Choose `c`, `cpp`, `agni`, or `csharp`. The native CLI checks the complete generation before changing the named outputs. With shared Agni or C# definitions, include the generated `veyl_types` tree once. Single-component generation also works through `veyl bindgen --meta build/meta/demo_parent.meta.json --lang cpp --out build/gen/demo_parent.hpp`.
+
+To consume a coherent multi-file build during watch mode, read `build/app.uib.veyl/current.json` once. For each file, read `objects/<sha256>` relative to that manifest and verify the digest and byte count. The manifest's logical names include `bundle.uib`, component metadata and the requested binding sources. Older objects stay available to readers that pinned a previous generation. The named files are for independent consumers. On a write failure the CLI restores changed files and leaves the previous manifest active.
+
+A scalar-only interface can use metadata format 1. Format 2 records qualified names, signed tags, optional fields, row identities, keys and slot permissions. Preserve the interface hash as a 16-digit hexadecimal string. A color change or unrelated type leaves the hash intact. Regenerate bindings when an event field, requiredness, key, record layout, or public enum member changes.
+
 ## Keyed lists and user activation
 
 The [external C++17 test](../../tests/abi/host_cpp_events.cpp) mounts the same [keyed component](../../tests/data/events/keyed/) as the headless renderer. It subscribes to `navigated`, supplies seven records, reorders them, and checks that activating Display delivers ID 701 once. See [the build and host test](../../tests/tools/test_event_host.py) for shared-library discovery. Provide the absolute paths `VEYL_CLI` and `VEYL_RUNTIME` to exercise prebuilt binaries.
@@ -14,7 +28,23 @@ The [external C++17 test](../../tests/abi/host_cpp_events.cpp) mounts the same [
 * Request `VEYL_API_DEBUG` 1.1 for semantic activation by label. It requires a unique enabled target. The 1.0 prefix remains usable. Activation goes through the mounted event route. Programmatic writes do not trigger user activation.
 * Read event arguments during the callback. The pump publishes committed values before invoking subscribers. A callback write belongs to a later transaction. Do not retain borrowed pointers beyond the callback.
 
+### Data 1.1
+
+Negotiate the 1.1 table before calling its appended entries. The [C header](../../include/veyl/veyl_framework.h) defines each sized descriptor. The [data project](../../tests/data/events/data/) and [Agni](../../tests/abi/host_data.agni), [C++](../../tests/abi/host_cpp_events.cpp) and [C#](../../tests/abi/host_data.cs) consumers use a shared schema.
+
+| Operation | Lifetime and validation |
+|---|---|
+| `set_value` | Supply one scalar or one flat record in declaration order. The runtime copies accepted data. Supply a tagged NONE for an absent optional field. An absent optional record has no row. |
+| `patch` | Pass the declared key field and either a complete row for upsert or one key cell for removal. An unchanged row preserves its revision. Issue the patch outside an active batch or callback. A rejected patch invalidates that batch. |
+| `read_range` | Request a bounded range of committed rows. On `VEYL_BUFFER_TOO_SMALL`, allocate the reported cell and UTF-8 capacities and retry with the reported revision. Returned strings refer to the caller's buffer. Copy data before reusing that buffer. |
+
+Use the slot revision to reject a stale edit. A zero expected revision accepts the current value. Read a materialized model using the same range call. Lazy provider attachment remains a native API.
+
 The engine and framework table sizes stay unchanged. Negotiate extensions through `veyl_get_api` and check the result before using any optional entry point.
+
+### Reloading a screen
+
+The default reload preserves state by name, kind, nominal schema and key. It rejects losing a state slot or changing its type. The previous screen remains active if compilation, validation or propagation fails. To deliberately reset incompatible state, use `ComponentInstance.reload_with_policy` with `.reset_incompatible` and check `preserved`, `initialized` and `dropped` in the result. End pending edits before swapping the generation. Transactions created against the old generation cannot commit to the new one.
 
 ## 1. Agni-Native Desktop Host (`SceneHost` + Platform Host)
 

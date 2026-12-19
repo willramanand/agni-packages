@@ -26,6 +26,37 @@ Give public props and event parameters explicit types, as in `@prop title: strin
 
 Compare [edition 1](../../tests/data/events/fixed/Parent.uix) and [edition 2](../../tests/data/events/modern/Parent.uix) for the same imported event. The field name is part of the contract.
 
+### Shared types and constants
+
+Place shared types in a module with no template or mutable state. Use explicit signed 32-bit tags. Keep published tag meanings stable and reserve a removed tag when revising the contract. A host transports a member as a checked 64-bit integer.
+
+```uix
+@ui 2
+@module demo.types
+
+@enum Role { guest = -7, editor = 2, owner = 20 }
+@record User { id: i64; email: string?; role: Role }
+@const default_limit: i64 = 50
+```
+
+With a path import, write `@import "./Types.uix" as types`, `@state role: types.Role = .guest`, and `@state page_size = types.default_limit`. A project that owns the `demo` namespace can select symbols using `@import demo::types::{Role, User}`. Keep declarations dotted. The import resolver checks the owning manifest and declared dependencies.
+
+Use `Role.editor` where the expression determines its own type. Use `.editor` where exactly one enum is expected. A quoted child prop such as `role="editor"` checks the spelling against its declared enum. Numeric expressions cannot replace a member. Two types with equal tag sets have different identities. See the [working role example](../../tests/data/events/roles/Parent.uix).
+
+A missing `string?` differs from an empty string. Compare with `null` or supply a fallback of the same underlying type using `email ?? "No address"`. A field that expects a required value rejects an optional input without an explicit fallback.
+
+### Reviewing a migration
+
+Run these commands in a project with the old sources committed or backed up. Preview shows edits and diagnostics without writing files. Resolve missing dependency declarations in the consuming manifest before applying the migration.
+
+```sh
+veyl migrate veyl.json --to 2 --check
+veyl migrate veyl.json --to 2 --write
+veyl migrate veyl.json --to 2 --check
+```
+
+The last preview should report zero changes. Keep the local `.veyl-migration` receipt private. To restore the previous sources use `veyl migrate veyl.json --rollback`. Keep the corresponding previously built bundle and runtime available as a pair. Check the restored project with its original toolchain. Rollback refuses to overwrite unrelated edits.
+
 ### Edition 1
 
 Keep the header for clarity when mixing files from different projects.
