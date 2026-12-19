@@ -5,6 +5,9 @@ module veyl;
 
 import std::collection::ArrayList;
 import std::memory;
+import std::dylib::Library;
+import std::shared::Shared;
+import std::cell::Cell as LocalCell;
 import std::string::String;
 import std::string::StringView;
 import std::string::utf8;
@@ -509,19 +512,22 @@ fn drop_handle_raw(eng: const VeylEngineApi*, h: &mut VeylHandle) {
     }
 }
 
-pub struct App { api: Api; pub handle: VeylHandle; }
-pub struct Window { api: Api; pub handle: VeylHandle; }
-pub struct Bundle { api: Api; pub handle: VeylHandle; }
-pub struct Component { api: Api; pub handle: VeylHandle; }
-pub struct Instance { api: Api; pub handle: VeylHandle; }
-pub struct Subscription { api: Api; pub handle: VeylHandle; }
-pub struct Plugin { api: Api; pub handle: VeylHandle; }
+pub struct App impl not Transfer, not Share { api: Api; owner: Shared<Library>?; pub handle: VeylHandle; }
+pub struct Window { api: Api; owner: Shared<Library>?; app: VeylHandle; pub handle: VeylHandle; }
+pub struct Bundle { api: Api; owner: Shared<Library>?; pub handle: VeylHandle; }
+pub struct Component { api: Api; owner: Shared<Library>?; pub handle: VeylHandle; }
+pub struct Instance { api: Api; owner: Shared<Library>?; owns_mount: bool; pub handle: VeylHandle; }
+pub struct Subscription { api: Api; owner: Shared<Library>?; pub handle: VeylHandle; }
+pub struct Plugin { api: Api; owner: Shared<Library>?; pub handle: VeylHandle; }
 
 drop fn App(self: &mut App) { drop_handle_raw(self.api.eng, &mut self.handle); }
 drop fn Window(self: &mut Window) { drop_handle_raw(self.api.eng, &mut self.handle); }
 drop fn Bundle(self: &mut Bundle) { drop_handle_raw(self.api.eng, &mut self.handle); }
 drop fn Component(self: &mut Component) { drop_handle_raw(self.api.eng, &mut self.handle); }
-drop fn Instance(self: &mut Instance) { drop_handle_raw(self.api.eng, &mut self.handle); }
+drop fn Instance(self: &mut Instance) {
+    match self.detach() { ok() => {}, err(_) => {}, }
+    drop_handle_raw(self.api.eng, &mut self.handle);
+}
 drop fn Plugin(self: &mut Plugin) { drop_handle_raw(self.api.eng, &mut self.handle); }
 
 drop fn Subscription(self: &mut Subscription) {
@@ -532,12 +538,103 @@ drop fn Subscription(self: &mut Subscription) {
     }
 }
 
+/// The bundled runtime is a trusted peer of this executable, never loaded
+/// from the working directory or PATH. Every derived owner pins its code.
+@target::os("windows")
+const RUNTIME_FILENAME: StringView = "veyl.dll";
+@target::os("linux")
+const RUNTIME_FILENAME: StringView = "libveyl.so";
+
+fn retain_library(owner: &(Shared<Library>?)): Shared<Library>? {
+    if let lib = owner { return lib.clone(); }
+    return null;
+}
+
+/// Open the packaged runtime on the UI thread. Api.discover remains the
+/// explicit path for callers managing their own library and descriptors.
+pub fn App.open_beside_exe(): App fails VeylError {
+    // SAFETY(ffi): the installed SDK exports veyl_get_api with GetApiFn's
+    // ABI. The owning library outlives every use of a discovered table.
+    unsafe {
+        let lib = match Library.open_beside_exe(RUNTIME_FILENAME) {
+            ok(value) => move value,
+            err(_) => { return err(.missing_import); },
+        };
+        let api = try discover_library(&lib);
+        var app = try api.app_create(null);
+        app.owner = Shared<Library>.new(move lib);
+        return ok(move app);
+    }
+}
+
+unsafe fn discover_library(lib: &Library): Api fails VeylError {
+    unsafe {
+        let symbol = match lib.symbol<GetApiFn>("veyl_get_api") {
+            ok(value) => value,
+            err(_) => { return err(.version_unsupported); },
+        };
+        return Api.discover(symbol.get());
+    }
+}
+
+/// Generated components own their mount. Raw Window.mount keeps its
+/// handle-only contract for callers coordinating a separate unmount.
+pub fn Window.mount_owned(self: &Self, comp: &Component): Instance fails VeylError {
+    var inst = try self.mount(comp, null);
+    inst.owns_mount = true;
+    return ok(move inst);
+}
+
+fn Instance.detach(self: &mut Self) fails VeylError {
+    if (!self.owns_mount || self.handle == 0) { return ok(); }
+    self.owns_mount = false;
+    unsafe {
+        let st = ((*self.api.fw).unmount)(self.handle);
+        if (st != VeylStatus.ok && st != VeylStatus.queued && st != VeylStatus.stale_handle) {
+            return err(status_to_error(st));
+        }
+    }
+    return ok();
+}
+
+/// One framework batch for initialization. Passing the guard by value
+/// to commit consumes it. Early returns abort all writes.
+pub struct Initialization impl not Transfer, not Share {
+    api: Api;
+    owner: Shared<Library>?;
+    app: VeylHandle;
+}
+
+pub fn Window.begin_initialization(self: &Self): Initialization fails VeylError {
+    unsafe {
+        let status = ((*self.api.fw).batch_begin)(self.app);
+        if (status != VeylStatus.ok) { return err(status_to_error(status)); }
+    }
+    return ok(Initialization { api: self.api, owner: retain_library(&self.owner), app: self.app });
+}
+
+pub fn Initialization.commit(self: Self) fails VeylError {
+    var batch = move self;
+    unsafe {
+        let status = ((*batch.api.fw).batch_commit)(batch.app);
+        batch.app = 0;
+        if (status != VeylStatus.ok) { return err(status_to_error(status)); }
+    }
+    return ok();
+}
+
+drop fn Initialization(self: &mut Initialization) {
+    if (self.app != 0) {
+        unsafe { discard ((*self.api.fw).batch_abort)(self.app); }
+    }
+}
+
 pub fn Api.app_create(self: &Self, desc: (const VeylAppDesc*)?): App fails VeylError {
     unsafe {
         var h: VeylHandle = 0;
         let st = ((*self.eng).app_create)(desc, &raw mut h);
         if (st != VeylStatus.ok) { return err(status_to_error(st)); }
-        return ok(App { api: *self, handle: h });
+        return ok(App { api: *self, owner: null, handle: h });
     }
 }
 
@@ -546,7 +643,7 @@ pub fn App.window_create(self: &Self, desc: (const VeylWindowDesc*)?): Window fa
         var h: VeylHandle = 0;
         let st = ((*self.api.eng).window_create)(self.handle, desc, &raw mut h);
         if (st != VeylStatus.ok) { return err(status_to_error(st)); }
-        return ok(Window { api: self.api, handle: h });
+        return ok(Window { api: self.api, owner: retain_library(&self.owner), app: self.handle, handle: h });
     }
 }
 
@@ -556,7 +653,7 @@ pub fn App.bundle_load(self: &Self, bytes: Slice<u8>): Bundle fails VeylError {
         let pb = VeylBytes { ptr: bytes.as_ptr(), len: bytes.len() };
         let st = ((*self.api.fw).bundle_load)(self.handle, pb, &raw mut h);
         if (st != VeylStatus.ok) { return err(status_to_error(st)); }
-        return ok(Bundle { api: self.api, handle: h });
+        return ok(Bundle { api: self.api, owner: retain_library(&self.owner), handle: h });
     }
 }
 
@@ -567,7 +664,7 @@ pub fn App.plugin_register(self: &Self, qname: StringView, desc: &VeylPluginDesc
         let ps = VeylStr { ptr: qb.as_ptr().cast<c_char>(), len: qb.len() };
         let st = ((*self.api.fw).plugin_register)(self.handle, ps, &raw *desc, &raw mut h);
         if (st != VeylStatus.ok) { return err(status_to_error(st)); }
-        return ok(Plugin { api: self.api, handle: h });
+        return ok(Plugin { api: self.api, owner: retain_library(&self.owner), handle: h });
     }
 }
 
@@ -595,7 +692,7 @@ pub fn Bundle.component_find(self: &Self, qname: StringView, interface_hash: u64
         let ps = VeylStr { ptr: qb.as_ptr().cast<c_char>(), len: qb.len() };
         let st = ((*self.api.fw).component_find)(self.handle, ps, interface_hash, &raw mut h);
         if (st != VeylStatus.ok) { return err(status_to_error(st)); }
-        return ok(Component { api: self.api, handle: h });
+        return ok(Component { api: self.api, owner: retain_library(&self.owner), handle: h });
     }
 }
 
@@ -604,7 +701,7 @@ pub fn Window.mount(self: &Self, comp: &Component, desc: (const VeylMountDesc*)?
         var h: VeylHandle = 0;
         let st = ((*self.api.fw).mount)(self.handle, comp.handle, desc, &raw mut h);
         if (st != VeylStatus.ok) { return err(status_to_error(st)); }
-        return ok(Instance { api: self.api, handle: h });
+        return ok(Instance { api: self.api, owner: retain_library(&self.owner), owns_mount: false, handle: h });
     }
 }
 
@@ -630,6 +727,7 @@ pub fn Component.release(self: Self) fails VeylError {
 
 pub fn Instance.release(self: Self) fails VeylError {
     var s = move self;
+    try s.detach();
     return release_handle_raw(s.api.eng, &mut s.handle);
 }
 
@@ -966,4 +1064,169 @@ pub fn Instance.read_cells(
         return ok(Cells { revision: info.revision, total_rows: info.total_rows,
             present: info.present != 0, values: move values });
     }
+}
+
+/// A change carries the committed slot revision. Read through the typed
+/// getter for its current value, which may have advanced by drain time.
+pub struct Change impl Copy {
+    pub instance: VeylHandle;
+    pub slot: u32;
+    pub origin: EventOrigin;
+    pub revision: u64;
+}
+
+/// Drain after pumping. A lagging receiver fails explicitly on overflow.
+pub const MAX_PENDING_NOTICES: usize = 4096;
+
+struct Queue {
+    changes: ArrayList<Change>;
+    events: ArrayList<ArrayList<Cell>>;
+    failure: VeylError?;
+}
+
+fn Queue.empty(): Self {
+    return Queue { changes: ArrayList<Change>.new(), events: ArrayList<ArrayList<Cell>>.new(), failure: null };
+}
+
+struct Inbox {
+    target: u32;
+    instance: VeylHandle;
+    change: bool;
+    pending: Shared<LocalCell<Queue>>;
+}
+
+unsafe fn Inbox.receive(self: &Self, event: const VeylEvent*, q: &mut Queue) fails VeylError {
+    // SAFETY(ffi): delivery runs synchronously while the callback data is
+    // live. Only owned cells and plain values cross the callback boundary.
+    unsafe {
+        if ((*event).struct_size < (memory::size_of<VeylEvent>() as u32) ||
+            (*event).instance != self.instance || (*event).event_id != self.target) {
+            return err(.schema_mismatch);
+        }
+        if (q.events.len() + q.changes.len() >= MAX_PENDING_NOTICES) { return err(.budget_exhausted); }
+        if (self.change) {
+            if ((*event).slot != self.target || (*event).arg_count != 0 ||
+                (*event).origin > EventOrigin.user.raw()) { return err(.schema_mismatch); }
+            q.changes.push(Change {
+                instance: self.instance, slot: self.target,
+                origin: EventOrigin.from_raw((*event).origin), revision: (*event).revision,
+            });
+        } else {
+            q.events.push(try event_cells(event, self.target));
+        }
+    }
+    return ok();
+}
+
+unsafe fn enqueue(inbox: &Inbox, data: const void*): VeylStatus {
+    unsafe {
+        let slot = inbox.pending.get();
+        var pending = slot.replace(Queue.empty());
+        if (pending.failure == null) {
+            match inbox.receive(data.cast<VeylEvent>(), &mut pending) {
+                ok() => {},
+                err(e) => { pending.failure = e; },
+            }
+        }
+        let failed = pending.failure != null;
+        slot.set(move pending);
+        if (failed) { return VeylStatus.callback_failed; }
+        return VeylStatus.ok;
+    }
+}
+
+extern C fn receive_notice(ctx: void*?, _unused: void*?, payload: (const void*)?): VeylStatus {
+    // SAFETY(ffi): the runtime owns this allocation until drop_inbox.
+    // No application code runs here and no callback data is retained.
+    unsafe {
+        if let address = ctx {
+            if let data = payload {
+                return enqueue(&*address.cast<Inbox>(), data);
+            }
+        }
+    }
+    return VeylStatus.invalid_argument;
+}
+
+extern C fn drop_inbox(ctx: void*?, _unused: void*?) {
+    // SAFETY(alloc): registration transfers one initialized Inbox on
+    // success. The caller runs this same cleanup on registration failure.
+    unsafe {
+        if let address = ctx {
+            let inbox = address.cast<Inbox>().read();
+            memory::free(address.cast<u8>(), memory::size_of<Inbox>(), memory::align_of<Inbox>());
+            discard move inbox;
+        }
+    }
+}
+
+struct Receiver impl not Transfer, not Share {
+    subscription: Subscription;
+    pending: Shared<LocalCell<Queue>>;
+}
+
+fn Instance.subscribe(self: &Self, target: u32, change: bool): Receiver fails VeylError {
+    let pending = Shared<LocalCell<Queue>>.new(LocalCell<Queue>.new(Queue.empty()));
+    if let storage = memory::alloc(memory::size_of<Inbox>(), memory::align_of<Inbox>()) {
+        // SAFETY(alloc): fresh aligned storage. The runtime copies the
+        // descriptor by value and invokes drop_inbox once, even on unmount.
+        unsafe {
+            storage.cast<Inbox>().write(Inbox {
+                target: target, instance: self.handle, change: change, pending: pending.clone(),
+            });
+            let cb = VeylCallback {
+                struct_size: memory::size_of<VeylCallback>() as u32, reserved: 0,
+                fn_ptr: receive_notice, ud1: storage.cast<void>(), ud2: null, drop_ptr: drop_inbox,
+            };
+            var h: VeylHandle = 0;
+            let register = if (change) { (*self.api.fw).on_change } else { (*self.api.fw).on };
+            let status = register(self.handle, target, &raw cb, &raw mut h);
+            if (status != VeylStatus.ok) {
+                drop_inbox(cb.ud1, null);
+                return err(status_to_error(status));
+            }
+            return ok(Receiver {
+                subscription: Subscription { api: self.api, handle: h, owner: retain_library(&self.owner) },
+                pending: move pending,
+            });
+        }
+    }
+    return err(.out_of_memory);
+}
+
+fn Receiver.take(self: &Self): Queue fails VeylError {
+    let q = self.pending.get().replace(Queue.empty());
+    if let failure = q.failure { return err(failure); }
+    return ok(move q);
+}
+
+pub struct Changes { receiver: Receiver; }
+
+pub fn Instance.watch(self: &Self, slot: u32): Changes fails VeylError {
+    return ok(Changes { receiver: try self.subscribe(slot, true) });
+}
+
+pub fn Changes.drain(self: &Self): ArrayList<Change> fails VeylError {
+    let Queue { changes, events, failure } = try self.receiver.take();
+    return ok(move changes);
+}
+
+pub fn Changes.off(self: Self) fails VeylError {
+    return (move self.receiver.subscription).off();
+}
+
+/// Low-level stream used by generated event-specific decoders.
+pub struct Events { receiver: Receiver; }
+
+pub fn Instance.events(self: &Self, event_id: u32): Events fails VeylError {
+    return ok(Events { receiver: try self.subscribe(event_id, false) });
+}
+
+pub fn Events.drain(self: &Self): ArrayList<ArrayList<Cell>> fails VeylError {
+    let Queue { changes, events, failure } = try self.receiver.take();
+    return ok(move events);
+}
+
+pub fn Events.off(self: Self) fails VeylError {
+    return (move self.receiver.subscription).off();
 }

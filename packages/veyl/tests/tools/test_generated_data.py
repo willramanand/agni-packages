@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -71,6 +72,52 @@ class GeneratedDataTest(unittest.TestCase):
         command([agni_executable(), "build", stage / "host.agni", "-j", "1", "--module-root", stage,
                  "--cache-root", stage / "cache", "-o", exe], stage)
         command([exe, self.dll], stage)
+
+    def test_agni_packaged_client(self):
+        # Separate source, executable and working directories. A valid runtime
+        # in cwd must never substitute for a missing executable-side library.
+        src = self.case / "client source"
+        src.mkdir()
+        shutil.copy2(self.case / "Types.uix", src)
+        for name in ("client.agni", "Client.uix"):
+            shutil.copy2(REPO_ROOT / "tests/abi/generated" / name, src)
+        shutil.copy2(REPO_ROOT / "bindings/agni/veyl.agni", src)
+        (src / "veyl.json").write_text(
+            '{"uiVersion":2,"components":["Types.uix","Client.uix"]}\n', encoding="utf-8")
+        command([self.cli, "build", "veyl.json", "-o", "client.uib", "--meta-dir", "meta"], src)
+        command([self.cli, "bindgen", "--meta", "meta/demo_client.meta.json",
+                 "--lang", "agni", "--out", "demo_client.agni"], src)
+
+        agni = agni_executable()
+        flags = ["-j", "1", "--module-root", src, "--cache-root", src / "cache"]
+        exe = src / ("client.exe" if os.name == "nt" else "client")
+        command([agni, "build", src / "client.agni", "--release", *flags, "-o", exe], src)
+        denied = src / "denied.agni"
+        denied.write_text(
+            "module denied;\nimport demo_client::Client;\nimport veyl::VeylError;\n"
+            "pub fn write(c: &Client) fails VeylError { try c.set_doubled(7); return ok(); }\n",
+            encoding="utf-8")
+        result = subprocess.run([agni, "check", denied, *flags], cwd=src,
+                                text=True, capture_output=True, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("E0100: unknown function 'set_doubled'", result.stdout + result.stderr)
+
+        installed = self.case / "relocated app"
+        cwd = self.case / "unrelated cwd"
+        installed.mkdir()
+        cwd.mkdir()
+        app = installed / exe.name
+        shutil.copy2(exe, app)
+        shutil.copy2(src / "client.uib", cwd)
+        library = "veyl.dll" if os.name == "nt" else "libveyl.so"
+        shutil.copy2(self.dll, cwd / library)
+        env = {"PATH": ""}
+        if os.name == "nt":
+            env.update(SystemRoot=os.environ["SystemRoot"],
+                       PATH=os.path.join(os.environ["SystemRoot"], "System32"))
+        command([app, "expect-missing"], cwd, env)
+        shutil.copy2(self.dll, installed / library)
+        command([app], cwd, env)
 
     def test_csharp(self):
         stage = self.stage("csharp", "Parent.cs", "Host.cs")
