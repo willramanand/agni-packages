@@ -57,6 +57,139 @@ static void populate(const VeylDataApi& data, const veyl::Instance& parent, uint
     labels[6][0] = 'X'; // No C++ storage may be retained.
 }
 
+static VeylValue integer(int64_t n) {
+    VeylValue v{};
+    v.type = VEYL_VALUE_I64;
+    v.as.i = n;
+    return v;
+}
+
+static VeylValue string_cell(std::string_view text_value) {
+    VeylValue v{};
+    v.type = VEYL_VALUE_STRING;
+    v.as.s = text(text_value);
+    return v;
+}
+
+static std::string_view as_text(const VeylValue& v) {
+    REQUIRE(v.type == VEYL_VALUE_STRING);
+    return {v.as.s.ptr, v.as.s.len};
+}
+
+static void exercise_data(const veyl::Api& api, veyl::App& app, veyl::Instance& obj, uint64_t hash) {
+    REQUIRE(obj.supports_data_1_1());
+    const auto id = obj.handle();
+    std::string label = "Display";
+    VeylValue row[] = {integer(701), {}, integer(2), string_cell(label)};
+    VeylValueDesc record{sizeof(VeylValueDesc), 4, hash, 1, row};
+    uint64_t rev = 0;
+    REQUIRE(obj.set_value(0, record, &rev) && rev == 2);
+    REQUIRE(obj.set_value(0, record).status() == VEYL_MODEL_INCONSISTENT);
+    record.expected_revision = 2;
+    row[2] = integer(3);
+    REQUIRE(obj.set_value(0, record).status() == VEYL_TYPE_MISMATCH);
+    auto user = obj.read_cells(0, hash, 4, 0, 1, 2);
+    REQUIRE(user && user.value().info.present && user.value().values.size() == 4);
+    REQUIRE(user.value().values[1].type == VEYL_VALUE_NONE && user.value().values[2].as.i == 2);
+    REQUIRE(as_text(user.value().values[3]) == "Display");
+    row[2] = integer(2);
+    auto missing = obj.read_cells(5, hash, 4, 0, 1, 1);
+    REQUIRE(missing && !missing.value().info.present && missing.value().values.empty());
+    VeylValueDesc maybe{sizeof(VeylValueDesc), 4, hash, 1, row};
+    REQUIRE(obj.set_value(5, maybe, &rev) && rev == 2);
+    maybe.expected_revision = 2;
+    maybe.values = nullptr;
+    REQUIRE(obj.set_value(5, maybe, &rev) && rev == 3);
+    auto cleared = obj.read_cells(5, hash, 4, 0, 1, rev);
+    REQUIRE(cleared && !cleared.value().info.present && cleared.value().info.total_rows == 0);
+    VeylListDesc history{sizeof(VeylListDesc), 4, hash, 1, row, {}};
+    REQUIRE(obj.set_list(6, history, &rev) && rev == 2);
+    auto history_row = obj.read_cells(6, hash, 4, 0, 1, rev);
+    REQUIRE(history_row && history_row.value().values[0].as.i == 701);
+    auto absent = obj.read_cells(1, hash, 1, 0, 1, 1);
+    REQUIRE(absent && !absent.value().info.present && absent.value().values[0].type == VEYL_VALUE_NONE);
+    VeylValue email = string_cell("contact@example.org");
+    VeylValueDesc scalar{sizeof(VeylValueDesc), 1, hash, 1, &email};
+    REQUIRE(obj.set_value(1, scalar, &rev) && rev == 2);
+    auto present = obj.read_cells(1, hash, 1, 0, 1, 2);
+    REQUIRE(present && present.value().info.present);
+    email = {};
+    scalar.expected_revision = 2;
+    REQUIRE(obj.set_value(1, scalar, &rev) && rev == 3);
+    REQUIRE(as_text(present.value().values[0]) == "contact@example.org");
+    REQUIRE(!obj.read_cells(1, hash, 1, 0, 1, 3).value().info.present);
+
+    record.expected_revision = 1;
+    VeylPatchDesc edit{sizeof(VeylPatchDesc), VEYL_PATCH_UPSERT, text("id"), record};
+    REQUIRE(obj.patch(2, edit, &rev) && rev == 2);
+    REQUIRE(obj.patch(2, edit).status() == VEYL_MODEL_INCONSISTENT);
+    edit.data.expected_revision = 2;
+    REQUIRE(obj.patch(2, edit, &rev) && rev == 2);
+    label[0] = 'X';
+    row[0] = integer(42);
+    row[1] = string_cell("x@example.org");
+    row[2] = integer(20);
+    row[3] = string_cell("Other");
+    REQUIRE(obj.patch(2, edit, &rev) && rev == 3);
+    edit.data.expected_revision = 3;
+    row[2] = integer(21);
+    REQUIRE(obj.patch(2, edit).status() == VEYL_TYPE_MISMATCH);
+    row[2] = integer(-7);
+    edit.key = text("label");
+    REQUIRE(obj.patch(2, edit).status() == VEYL_SCHEMA_MISMATCH);
+    edit.key = text("id");
+    REQUIRE(obj.read_cells(2, hash ^ 1, 4, 0, 1).status() == VEYL_SCHEMA_MISMATCH);
+    REQUIRE(obj.read_cells(2, hash, 3, 0, 1).status() == VEYL_SCHEMA_MISMATCH);
+    REQUIRE(obj.read_cells(2, hash, 4, SIZE_MAX, 1).status() == VEYL_INVALID_ARGUMENT);
+    auto page = obj.read_cells(2, hash, 4, 1, SIZE_MAX, 3);
+    REQUIRE(page && page.value().info.total_rows == 2 && page.value().info.rows == 1);
+    REQUIRE(page.value().values[0].as.i == 42 && page.value().values[2].as.i == 20);
+    REQUIRE(as_text(page.value().values[1]) == "x@example.org");
+    REQUIRE(as_text(page.value().values[3]) == "Other");
+    VeylValue untouched = integer(555);
+    char buf[] = "a";
+    VeylRangeDesc short_read{sizeof(VeylRangeDesc), 4, hash, 3, 0, 1, &untouched, 1, buf, 1};
+    VeylRangeInfo sizing{};
+    sizing.struct_size = sizeof(sizing);
+    REQUIRE(obj.read_range(2, short_read, &sizing).status() == VEYL_BUFFER_TOO_SMALL);
+    REQUIRE(sizing.byte_count == 7 && sizing.value_count == 4 && sizing.revision == 3);
+    REQUIRE(untouched.as.i == 555 && buf[0] == 'a');
+    REQUIRE(obj.patch(2, edit, &rev) && rev == 4);
+    REQUIRE(obj.read_cells(2, hash, 4, 1, 1, 4).value().values[2].as.i == -7);
+    REQUIRE(page.value().values[2].as.i == 20);
+    REQUIRE(obj.activate("Display") && app.pump());
+    REQUIRE(obj.read_cells(3, hash, 1, 0, 1, 2).value().values[0].as.i == 1);
+    REQUIRE(obj.read_cells(4, hash, 1, 0, 1, 2).value().values[0].as.i == 2);
+    REQUIRE(obj.set_i64(3, 3));
+    REQUIRE(obj.read_cells(4, hash, 1, 0, 1, 3).value().values[0].as.i == 6);
+
+    edit.operation = VEYL_PATCH_REMOVE;
+    edit.data.field_count = 1;
+    edit.data.expected_revision = 4;
+    REQUIRE(api.fw->batch_begin(app.handle()) == VEYL_OK);
+    REQUIRE(obj.set_i64(3, 8));
+    REQUIRE(obj.patch(2, edit).status() == VEYL_EDIT_ACTIVE);
+    REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_EDIT_ACTIVE);
+    REQUIRE(obj.get_i64(3).value() == 3);
+    REQUIRE(obj.read_cells(2, hash, 4, 0, 0, 4).value().info.total_rows == 2);
+    REQUIRE(obj.patch(2, edit, &rev) && rev == 5);
+    edit.data.expected_revision = 5;
+    REQUIRE(obj.patch(2, edit, &rev) && rev == 5);
+    REQUIRE(obj.read_cells(2, hash, 4, 0, 0).value().info.total_rows == 1);
+    REQUIRE(api.fw->batch_begin(app.handle()) == VEYL_OK);
+    REQUIRE(obj.set_i64(3, 10));
+    record.expected_revision = 2;
+    REQUIRE(obj.set_value(0, record));
+    REQUIRE(api.fw->batch_commit(app.handle()) == VEYL_OK);
+    REQUIRE(obj.read_cells(4, hash, 1, 0, 1, 4).value().values[0].as.i == 20);
+    REQUIRE(obj.read_cells(0, hash, 4, 0, 1, 3).value().values[0].as.i == 42);
+    REQUIRE(api.fw->unmount(id) == VEYL_OK);
+    REQUIRE(obj.patch(2, edit).status() == VEYL_STALE_HANDLE);
+    REQUIRE(obj.read_cells(2, hash, 4, 0, 1).status() == VEYL_STALE_HANDLE);
+    REQUIRE(as_text(user.value().values[3]) == "Display");
+    std::cout << "data=1.1 records=ok patch=ok ranges=ok\n";
+}
+
 static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
                      const std::vector<uint8_t>& uib, uint64_t hash, std::string_view fixture) {
     auto discovery = veyl::Api::discover();
@@ -76,6 +209,7 @@ static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
     REQUIRE(mounted);
     auto parent = std::move(mounted).take();
     const auto instance = parent.handle();
+    if (fixture == "data") { exercise_data(api, app, parent, hash); return; }
     const bool keyed = fixture == "keyed";
     const bool roles = fixture == "roles";
     const char* label = roles ? "Editor" : "Display";
@@ -174,6 +308,10 @@ int main(int argc, char** argv) try {
     REQUIRE(veyl_get_api(VEYL_API_DEBUG, 1, sizeof(VeylDebugApi), &raw) == VEYL_OK && raw == old_prefix);
     const auto& debug = *static_cast<const VeylDebugApi*>(raw);
     REQUIRE(veyl_get_api(VEYL_API_DATA, 2, sizeof(VeylDataApi), &raw) == VEYL_VERSION_UNSUPPORTED && !raw);
+    REQUIRE(veyl_get_api(VEYL_API_DATA, 1, 32, &raw) == VEYL_OK && raw);
+    const auto* prefix = static_cast<const VeylDataApi*>(raw);
+    REQUIRE(prefix->set_list && prefix->header.minor >= 1);
+    REQUIRE(veyl_get_api(VEYL_API_DATA, 1, sizeof(VeylDataApi) + 1, &raw) == VEYL_VERSION_UNSUPPORTED && !raw);
     REQUIRE(veyl_get_api(VEYL_API_DATA, 1, sizeof(VeylDataApi), &raw) == VEYL_OK && raw);
     const auto& data = *static_cast<const VeylDataApi*>(raw);
     REQUIRE(data.header.struct_size >= sizeof(VeylDataApi) && data.header.major == 1);
@@ -183,7 +321,7 @@ int main(int argc, char** argv) try {
     REQUIRE(!uib.empty());
     const auto hash = std::stoull(argv[2], nullptr, 16);
     const std::string_view fixture = argv[3];
-    REQUIRE(fixture == "keyed" || fixture == "fixed" || fixture == "modern" || fixture == "roles");
+    REQUIRE(fixture == "keyed" || fixture == "fixed" || fixture == "modern" || fixture == "roles" || fixture == "data");
     exercise(debug, data, uib, hash, fixture);
     uint64_t live = 1;
     REQUIRE(debug.live_handle_count(&live) == VEYL_OK && live == 0);

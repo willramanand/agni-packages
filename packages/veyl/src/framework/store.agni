@@ -4337,6 +4337,15 @@ pub fn ComponentInstance.commit_txn(
     a11y: &mut A11yRegistry,
     now_ms: u64,
 ) fails StoreError {
+    return self.commit_tracking(move txn, store, a11y, now_ms, null);
+}
+
+/// Publish the existing dirty mask only after successful propagation. The ABI
+/// consumes it for revisions without snapshotting strings, lists or records.
+pub(pkg) fn ComponentInstance.commit_tracking(
+    self: &mut ComponentInstance, txn: BatchTxn, store: &mut NodeStore,
+    a11y: &mut A11yRegistry, now_ms: u64, changed: (&mut ArrayList<bool>)?,
+) fails StoreError {
     if let first = txn.first_error() {
         (move txn).consume();
         return err(first.cause);
@@ -4363,7 +4372,9 @@ pub fn ComponentInstance.commit_txn(
         pending.write(&mut self.slot_values, &mut self.list_lens, &mut dirty, write.slot, move write.value);
     }
     if (pending.undo.is_empty()) { return ok(); }
-    return self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms);
+    try self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms);
+    if let dest = move changed { *dest = move dirty; }
+    return ok();
 }
 
 fn ComponentInstance.finish_updates(
@@ -4423,11 +4434,26 @@ pub fn ComponentInstance.apply_list_patch(
     a11y: &mut A11yRegistry,
     now_ms: u64,
 ): bool fails StoreError {
+    return self.patch_slot(slot, patch, false, store, a11y, now_ms, null);
+}
+
+/// The C API may also write a root prop, just like BatchTxn.set_root_value.
+pub(pkg) fn ComponentInstance.apply_root_list_patch(
+    self: &mut ComponentInstance, slot: u16, patch: &UiListPatch,
+    store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64, changed: (&mut ArrayList<bool>)?,
+): bool fails StoreError {
+    return self.patch_slot(slot, patch, true, store, a11y, now_ms, move changed);
+}
+
+fn ComponentInstance.patch_slot(
+    self: &mut ComponentInstance, slot: u16, patch: &UiListPatch, allow_prop: bool,
+    store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64, changed: (&mut ArrayList<bool>)?,
+): bool fails StoreError {
     if (self.generation == 0 || self.comp_idx >= self.bundle.comps.len()) { return err(.unmounted); }
     let comp = &self.bundle.comps[self.comp_idx];
     if ((slot as u32) >= comp.slot_count) { return err(.invalid_slot); }
     let srec = &self.bundle.slots[(comp.slot_first + (slot as u32)) as usize];
-    if (srec.kind != SLOT_STATE) { return err(.read_only); }
+    if (srec.kind != SLOT_STATE && !(allow_prop && srec.kind == SLOT_PROP)) { return err(.read_only); }
     let tb = type_base(srec.type_word);
     if (tb != TYPE_LIST && tb != TYPE_MODEL) { return err(.type_mismatch); }
 
@@ -4452,7 +4478,9 @@ pub fn ComponentInstance.apply_list_patch(
             // An unset slot has no materialized list to edit in place.
             var initial = UiList.new();
             if (!try initial.apply_patch(patch)) { return ok(false); }
-            try self.set_list_state(slot, move initial, store, a11y, now_ms);
+            var txn = self.begin_txn();
+            txn.set_root_value(&*self, slot, .list_val { v: move initial });
+            try self.commit_tracking(move txn, store, a11y, now_ms, move changed);
             return ok(true);
         },
     }
@@ -4462,7 +4490,10 @@ pub fn ComponentInstance.apply_list_patch(
     var dirty = ArrayList<bool>.with_capacity(self.slot_values.len());
     for (i in 0..self.slot_values.len()) { dirty.push(i == index); }
     match self.finish_updates(&mut pending, &mut dirty, store, a11y, now_ms) {
-        ok() => { return ok(true); },
+        ok() => {
+            if let dest = move changed { *dest = move dirty; }
+            return ok(true);
+        },
         err(cause) => {
             if let undo = move previous {
                 match &mut self.slot_values[index] {
@@ -5903,7 +5934,7 @@ fn ComponentInstance.publish_interaction(
 fn ComponentInstance.dispatch_interaction(
     self: &mut ComponentInstance, owner: i32, local_site: u32, event_id: u32,
     rows: &ArrayList<RecordRow>, args: &ArrayList<Value>,
-    store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64,
+    store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64, changed: (&mut ArrayList<bool>)?,
 ): ArrayList<HandlerEffect> fails StoreError {
     if (self.generation == 0 || self.comp_idx >= self.bundle.comps.len()) { return err(.unmounted); }
     var action = Interaction {
@@ -5918,6 +5949,22 @@ fn ComponentInstance.dispatch_interaction(
         err(e) => { self.undo_interaction(&mut action); return err(e); },
         ok() => {},
     }
+    if let dest = move changed {
+        for (i in 0..action.stages.len()) {
+            let stage = &mut action.stages[i];
+            if (stage.owner >= 0) { continue; }
+            // A handler may write the same slot repeatedly. Only the first
+            // undo entry reflects the value before the whole interaction.
+            var n = stage.pending.undo.len();
+            while (n > 0) {
+                n -= 1;
+                let prior = &stage.pending.undo[n];
+                stage.dirty[prior.slot] = !prior.previous.eq(&self.slot_values[prior.slot]);
+            }
+            *dest = memory::replace(&mut stage.dirty, ArrayList<bool>.new());
+            break;
+        }
+    }
     let Interaction { emitted, .. } = move action;
     return ok(emitted);
 }
@@ -5928,7 +5975,7 @@ pub fn ComponentInstance.dispatch_event_with_rows(
     rows: &ArrayList<RecordRow>, args: &ArrayList<Value>,
     store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64,
 ): ArrayList<HandlerEffect> fails StoreError {
-    return self.dispatch_interaction(-1, local_site, event_id, rows, args, store, a11y, now_ms);
+    return self.dispatch_interaction(-1, local_site, event_id, rows, args, store, a11y, now_ms, null);
 }
 
 pub fn ComponentInstance.dispatch_event(
@@ -5945,7 +5992,7 @@ pub fn ComponentInstance.dispatch_child_event(
 ): ArrayList<HandlerEffect> fails StoreError {
     if (child_idx >= self.children.len()) { return err(.invalid_index); }
     let rows = ArrayList<RecordRow>.new();
-    return self.dispatch_interaction(child_idx as i32, local_site, event_id, &rows, args, store, a11y, now_ms);
+    return self.dispatch_interaction(child_idx as i32, local_site, event_id, &rows, args, store, a11y, now_ms, null);
 }
 
 pub enum StateMigration: u8 impl ops::Eq, Copy {
@@ -6295,6 +6342,13 @@ pub fn ComponentInstance.dispatch_node_event_checked(
     self: &mut ComponentInstance, nid: NodeId, event_name: StringView,
     store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64,
 ): ArrayList<HandlerEffect> fails StoreError {
+    return self.dispatch_node_tracking(nid, event_name, store, a11y, now_ms, null);
+}
+
+pub(pkg) fn ComponentInstance.dispatch_node_tracking(
+    self: &mut ComponentInstance, nid: NodeId, event_name: StringView, store: &mut NodeStore,
+    a11y: &mut A11yRegistry, now_ms: u64, changed: (&mut ArrayList<bool>)?,
+): ArrayList<HandlerEffect> fails StoreError {
     if (self.generation == 0) { return err(.unmounted); }
     if (!store.is_alive(nid)) { return err(.invalid_index); }
     if (event_name != "blur" && !self.can_activate(nid, &*store)) { return err(.invalid_index); }
@@ -6302,7 +6356,7 @@ pub fn ComponentInstance.dispatch_node_event_checked(
         var rows = ArrayList<RecordRow>.new();
         if let ri = hit.row { rows = self.build_each_rows_stack(ri); }
         let args = ArrayList<Value>.new();
-        return self.dispatch_interaction(hit.owner, hit.local_site, hit.event, &rows, &args, store, a11y, now_ms);
+        return self.dispatch_interaction(hit.owner, hit.local_site, hit.event, &rows, &args, store, a11y, now_ms, move changed);
     }
     return err(.unknown_field);
 }

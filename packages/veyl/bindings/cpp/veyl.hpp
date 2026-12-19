@@ -2,6 +2,8 @@
 #define VEYL_CPP_VENEER_HPP
 
 #include <cstdint>
+#include <cstddef>
+#include <vector>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -130,9 +132,12 @@ struct Api final {
                 d->header.minor >= VEYL_DEBUG_ABI_MINOR) out.debug = d;
         }
         raw = nullptr;
-        if (fn(VEYL_API_DATA, VEYL_DATA_ABI_MAJOR, sizeof(VeylDataApi), &raw) == VEYL_OK && raw) {
+        // Data 1.0 is usable for set_list. Check its advertised tail before
+        // dereferencing any member added in 1.1.
+        constexpr uint32_t prefix = offsetof(VeylDataApi, set_value);
+        if (fn(VEYL_API_DATA, VEYL_DATA_ABI_MAJOR, prefix, &raw) == VEYL_OK && raw) {
             const auto* d = static_cast<const VeylDataApi*>(raw);
-            if (d->header.struct_size >= sizeof(*d) && d->header.major == VEYL_DATA_ABI_MAJOR) out.data = d;
+            if (d->header.struct_size >= prefix && d->header.major == VEYL_DATA_ABI_MAJOR) out.data = d;
         }
         return Result<Api>::ok(out);
     }
@@ -644,6 +649,19 @@ private:
     VeylBundle handle_ = 0;
 };
 
+// Cell strings point into bytes. Moving the vectors transfers their storage
+// together. Copying would leave pointers referencing the original object.
+struct Cells final {
+    VeylRangeInfo info{};
+    std::vector<VeylValue> values;
+    std::vector<char> bytes;
+    Cells() = default;
+    Cells(const Cells&) = delete;
+    Cells& operator=(const Cells&) = delete;
+    Cells(Cells&&) noexcept = default;
+    Cells& operator=(Cells&&) noexcept = default;
+};
+
 class Instance final {
 public:
     Instance() noexcept = default;
@@ -691,6 +709,50 @@ public:
         if (!api_.debug || !api_.debug->activate) return Result<void>::err(VEYL_UNSUPPORTED);
         const VeylStatus st = api_.debug->activate(handle_, detail::to_veyl_str(label));
         return st == VEYL_OK ? Result<void>::ok() : Result<void>::err(st);
+    }
+
+    bool supports_data_1_1() const noexcept {
+        return api_.data && api_.data->header.struct_size >= sizeof(VeylDataApi)
+            && api_.data->header.minor >= 1;
+    }
+
+    Result<void> set_value(uint32_t slot, const VeylValueDesc& desc, uint64_t* rev = nullptr) const noexcept {
+        if (!supports_data_1_1() || !api_.data->set_value) return Result<void>::err(VEYL_UNSUPPORTED);
+        const auto st = api_.data->set_value(handle_, slot, &desc, rev);
+        return st == VEYL_OK ? Result<void>::ok() : Result<void>::err(st);
+    }
+
+    Result<void> patch(uint32_t slot, const VeylPatchDesc& desc, uint64_t* rev = nullptr) const noexcept {
+        if (!supports_data_1_1() || !api_.data->patch) return Result<void>::err(VEYL_UNSUPPORTED);
+        const auto st = api_.data->patch(handle_, slot, &desc, rev);
+        return st == VEYL_OK ? Result<void>::ok() : Result<void>::err(st);
+    }
+
+    Result<void> read_range(uint32_t slot, const VeylRangeDesc& desc, VeylRangeInfo* info) const noexcept {
+        if (!supports_data_1_1() || !api_.data->read_range) return Result<void>::err(VEYL_UNSUPPORTED);
+        const auto st = api_.data->read_range(handle_, slot, &desc, info);
+        return st == VEYL_OK ? Result<void>::ok() : Result<void>::err(st);
+    }
+
+    Result<Cells> read_cells(uint32_t slot, uint64_t hash, uint32_t width,
+                             size_t first, size_t count, uint64_t expected = 0) const {
+        Cells cells;
+        cells.info.struct_size = sizeof(VeylRangeInfo);
+        VeylRangeDesc range{sizeof(VeylRangeDesc), width, hash, expected, first, count,
+                            nullptr, 0, nullptr, 0};
+        auto result = read_range(slot, range, &cells.info);
+        if (result.status() == VEYL_BUFFER_TOO_SMALL) {
+            range.expected_revision = cells.info.revision;
+            cells.values.resize(cells.info.value_count);
+            cells.bytes.resize(cells.info.byte_count);
+            range.values = cells.values.data();
+            range.value_capacity = cells.values.size();
+            range.bytes = cells.bytes.data();
+            range.byte_capacity = cells.bytes.size();
+            result = read_range(slot, range, &cells.info);
+        }
+        if (!result) return Result<Cells>::err(result.status());
+        return Result<Cells>::ok(std::move(cells));
     }
 
     Result<void> set_list(uint32_t slot, const VeylListDesc& rows, uint64_t* out_rev = nullptr) const noexcept {

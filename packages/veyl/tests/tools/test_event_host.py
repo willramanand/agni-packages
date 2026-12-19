@@ -105,6 +105,20 @@ class EventHostTest(unittest.TestCase):
         result = command([self.exe, "parent.uib", meta["interface_hash"], case], fixture, self.host_env)
         self.assertIn(f"selected={expected} navigated=1 revision=2", result)
 
+    def test_record_optional_keyed_patch_and_ranges(self):
+        fixture = self.stage / "data"
+        shutil.copytree(REPO_ROOT / "tests/data/events/data", fixture)
+        command([self.cli, "build", "veyl.json", "-o", "parent.uib", "--meta-dir", "meta"], fixture)
+        meta = json.loads((fixture / "meta/demo_parent.meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["format"], 2)
+        self.assertEqual([s["name"] for s in meta["slots"]], [
+            "user", "email", "users", "count", "doubled", "maybe", "history",
+        ])
+        self.assertEqual(meta["slots"][2]["key"], "id")
+        self.assertEqual(meta["slots"][2]["row"], meta["slots"][0]["type"])
+        result = command([self.exe, "parent.uib", meta["interface_hash"], "data"], fixture, self.host_env)
+        self.assertIn("data=1.1 records=ok patch=ok ranges=ok", result)
+
     def test_child_selection_after_commit(self):
         self.exercise("fixed", 42)
 

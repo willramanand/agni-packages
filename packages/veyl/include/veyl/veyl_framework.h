@@ -62,7 +62,7 @@ typedef struct VeylEvent {
    One call accepts up to 262144 cells and 16 MiB of field name and string
    bytes in total. Keys are non-optional i64 or UTF-8 strings. */
 #define VEYL_DATA_ABI_MAJOR 1u
-#define VEYL_DATA_ABI_MINOR 0u
+#define VEYL_DATA_ABI_MINOR 1u
 
 typedef struct VeylListDesc {
     uint32_t struct_size;
@@ -73,9 +73,71 @@ typedef struct VeylListDesc {
     VeylStr key;
 } VeylListDesc;
 
+/* Data 1.1. Operations use the live instance, component hash, slot and
+   declaration-order field count. Revision zero selects the current committed
+   revision. A stale nonzero revision returns VEYL_MODEL_INCONSISTENT.
+   Descriptors and inputs are borrowed until return. The main thread and
+   framework batch rules apply. Scalar and record writes can be batched.
+   set_list accepts an empty key only for collections without a declared
+   identity and also handles materialized models. Lazy handles are excluded. */
+typedef struct VeylValueDesc {
+    uint32_t struct_size;
+    uint32_t field_count;
+    uint64_t interface_hash;
+    uint64_t expected_revision;
+    const VeylValue* values;
+} VeylValueDesc;
+
+#define VEYL_PATCH_UPSERT 1u
+#define VEYL_PATCH_REMOVE 2u
+
+/* Supply the declared key field name and either one complete row (upsert)
+   or its one key value (remove). No-op edits preserve the revision. Patch
+   rejects an active batch with VEYL_EDIT_ACTIVE and poisons that batch. */
+typedef struct VeylPatchDesc {
+    uint32_t struct_size;
+    uint32_t operation;
+    VeylStr key;
+    VeylValueDesc data;
+} VeylPatchDesc;
+
+/* Read committed scalar or record data as a single row, or a bounded range
+   of a materialized collection. Use NONE for absent optional cells. A missing
+   optional record or collection has zero rows. To clear it, pass NULL values at full width.
+   Rows are clamped to the available suffix, first must not exceed total_rows.
+   A zero row_count requests only the total. Use distinct caller-owned output
+   buffers. VEYL_BUFFER_TOO_SMALL fills info only, so retry with the reported
+   counts and revision. Returned UTF-8 spans point into the caller's bytes
+   array and do not include a terminating NUL. Empty spans may have NULL ptr. */
+typedef struct VeylRangeDesc {
+    uint32_t struct_size;
+    uint32_t field_count;
+    uint64_t interface_hash;
+    uint64_t expected_revision;
+    size_t first;
+    size_t row_count;
+    VeylValue* values;
+    size_t value_capacity;
+    char* bytes;
+    size_t byte_capacity;
+} VeylRangeDesc;
+
+typedef struct VeylRangeInfo {
+    uint32_t struct_size;
+    uint32_t present;
+    uint64_t revision;
+    size_t total_rows;
+    size_t rows;
+    size_t value_count;
+    size_t byte_count;
+} VeylRangeInfo;
+
 typedef struct VeylDataApi {
     VeylApiHeader header;
     VeylStatus (*set_list)(VeylInstance inst, uint32_t slot, const VeylListDesc* desc, uint64_t* out_rev);
+    VeylStatus (*set_value)(VeylInstance inst, uint32_t slot, const VeylValueDesc* desc, uint64_t* out_rev);
+    VeylStatus (*patch)(VeylInstance inst, uint32_t slot, const VeylPatchDesc* desc, uint64_t* out_rev);
+    VeylStatus (*read_range)(VeylInstance inst, uint32_t slot, const VeylRangeDesc* desc, VeylRangeInfo* info);
 } VeylDataApi;
 
 typedef struct VeylMountDesc {
