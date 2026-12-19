@@ -744,9 +744,9 @@ OVERLAY_SHA256 = "25babcabfbb27f8ee4ac57a41aa1e10608b31675324b83e1febb408cac31d1
 RECEIPTS = {
     "d3d12": Receipt(
         "windows-x64",
-        "cd146ff24bc11ed77e3d9aee727f83c8557115aed053b30c38151bcda69ad0b7",
-        "f8176c93e318680b24e49e95d3d1d054a6b13ebb73a1f21132a07ed6534234c5",
-        "6dee9a3d8056dfc9e25d8011307c3dd37a0ccb050fcdf972b69acdd303dd4266",
+        "2bfe721dd7f18505f77603fe843157273ec3d4c956d07248a08aaca639353dcb",
+        "b9da3dcbbcef714b3c96401ea92c0249208a541d3d4e3a503a9ad392e185def5",
+        "bf8ad60b25a1c7a95ef3f0b6f56e7053c92af6986cb7e4cc3f1a3b9dd1a13e68",
     ),
     "win32": Receipt(
         "windows-x64",
