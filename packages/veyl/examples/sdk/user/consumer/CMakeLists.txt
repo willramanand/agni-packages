@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.21)
+project(UserCard LANGUAGES CXX)
+find_package(Veyl CONFIG REQUIRED)
+add_executable(user-card main.cpp UserCard.hpp)
+target_compile_features(user-card PRIVATE cxx_std_17)
+target_link_libraries(user-card PRIVATE Veyl::runtime)
+set_target_properties(user-card PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN"
+    MSVC_RUNTIME_LIBRARY "MultiThreaded")
+install(TARGETS user-card RUNTIME DESTINATION .)
+install(FILES "$<TARGET_FILE:Veyl::runtime>" "${CMAKE_CURRENT_SOURCE_DIR}/users.uib" DESTINATION .)
