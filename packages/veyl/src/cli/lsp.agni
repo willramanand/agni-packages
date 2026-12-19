@@ -1,15 +1,32 @@
 module cli::lsp;
 
+import bundle::format::SLOT_STATE;
+import cli::project_sources;
+import cli::source_paths;
 import std::collection::ArrayList;
 import std::io;
+import std::json;
+import std::memory;
+import std::net::url;
+import std::slice;
 import std::string::String;
 import std::string::StringView;
 import std::string::utf8;
-import uix::compiler::compile_uix;
-import uix::diag::Severity;
+import uix::ast::EXPR_BOOL;
+import uix::ast::EXPR_F64;
+import uix::ast::EXPR_I64;
+import uix::ast::EXPR_STR;
+import uix::ast::SlotDecl;
+import uix::ast::STMT_ASSIGN;
+import uix::ast::UixFile;
+import uix::compiler::compile_uix_project_with;
+import uix::compiler::SourceConfig;
+import uix::compiler::UixSource;
+import uix::diag::DiagBag;
+import uix::diag::Span;
+import uix::diag::UixDiag;
 import uix::diag::push_usize;
-import uix::diag::sv_eq;
-import uix::diag::sv_slice;
+import uix::parser::parse_uix_edition;
 
 pub struct LspAction {
     pub has_reply: bool;
@@ -20,224 +37,646 @@ pub struct LspAction {
 fn is_ws(c: u8): bool => c == 32 || c == 9 || c == 10 || c == 13;
 
 fn push_json_str(out: &mut String, s: StringView) {
-    out.push('"');
-    let b = s.bytes();
-    for (var i: usize = 0; i < b.len(); i += 1) {
-        let c = b[i];
-        if (c == 34) { out.push_str("\\\""); }
-        else if (c == 92) { out.push_str("\\\\"); }
-        else if (c == 10) { out.push_str("\\n"); }
-        else if (c == 13) { out.push_str("\\r"); }
-        else if (c == 9) { out.push_str("\\t"); }
-        else { out.push_str(sv_slice(s, i, i + 1)); }
+    let text = String.from(s);
+    match json::encode(&text) {
+        ok(value) => { out.push_str(value.view()); },
+        // An empty string is a valid JSON fallback for the field.
+        err(_) => { out.push_str("\"\""); },
     }
-    out.push('"');
 }
 
-fn read_json_str_at(src: StringView, pos: &mut usize): String? {
-    let b = src.bytes();
-    while (*pos < b.len() && is_ws(b[*pos])) { *pos += 1; }
-    if (*pos >= b.len() || b[*pos] != 34) { return null; }
-    *pos += 1;
+// Map only local file URIs to project inputs. Untitled documents and unknown
+// schemes are still checked as standalone buffers, never relative to the cwd.
+fn document_path(uri: StringView): String {
+    if (!uri.starts_with("file:///")) { return String.from(uri); }
+    let decoded = match url::percent_decode_str(uri.slice(7, uri.byte_len())) {
+        ok(s) => move s,
+        err(_) => { return String.from(uri); },
+    };
+    var file = decoded.view();
+    if (file.byte_len() > 3 && file.byte(2) == b':' && file.byte(3) == b'/') {
+        file = file.slice(1, file.byte_len());
+    }
+    match source_paths::canonical(file) {
+        ok(path) => { return path; },
+        // A missing leaf is non-fatal, its parent may still identify the buffer.
+        err(_) => {},
+    }
+    // Newly created files have no physical leaf yet.
+    let dir = source_paths::parent(file);
+    if (!dir.is_empty()) {
+        match source_paths::canonical(dir) {
+            ok(base) => {
+                let leaf = file.slice(dir.byte_len(), file.byte_len());
+                match source_paths::join(base.view(), leaf.strip_prefix("/") ?? leaf) {
+                    ok(path) => { return path; },
+                    // Standalone fallback when the path cannot represent this buffer.
+                    err(_) => {},
+                }
+            },
+            // A missing directory is harmless for a standalone document.
+            err(_) => {},
+        }
+    }
+    return String.from(uri);
+}
+
+fn file_uri(path: StringView): String {
+    let clean = path.replace("\\", "/");
+    var out = String.from("file://");
+    for (part in clean.view().split("/")) {
+        if (part.is_empty()) { continue; }
+        out.push('/');
+        if (part.byte_len() == 2 && part.ends_with(":")) { out.push_str(part); }
+        else { out.push_str(url::percent_encode(part).view()); }
+    }
+    return out;
+}
+
+struct Position {
+    line: usize;
+    character: usize;
+}
+
+struct Range {
+    first: Position;
+    last: Position;
+}
+
+// UIX spans count UTF-8 bytes. LSP defaults to zero-based UTF-16 positions.
+fn position(src: StringView, at: usize): Position {
+    var p = Position { line: 0, character: 0 };
+    for (var i: usize = 0; i < at && i < src.byte_len(); i += 1) {
+        let b = src.byte(i);
+        if (b == 10 || b == 13) {
+            if (b == 13 && i + 1 < src.byte_len() && src.byte(i + 1) == 10) { continue; }
+            p.line += 1;
+            p.character = 0;
+        } else if (b < 128 || b >= 192) {
+            p.character += if (b >= 240) { 2 } else { 1 };
+        }
+    }
+    return p;
+}
+
+fn span_range(src: StringView, span: Span): Range {
+    let start = span.start as usize;
+    var end = span.end as usize;
+    if (end <= start && start < src.byte_len()) {
+        end = start + 1;
+        while (end < src.byte_len() && src.byte(end) >= 128 && src.byte(end) < 192) { end += 1; }
+    }
+    if (span.start == span.end && start < src.byte_len() && src.byte(start) == 64) {
+        end = name_end(src, start + 1);
+    }
+    return { first: position(src, start), last: position(src, end) };
+}
+
+fn push_position(out: &mut String, p: Position) {
+    out.push_str("{\"line\":");
+    push_usize(out, p.line);
+    out.push_str(",\"character\":");
+    push_usize(out, p.character);
+    out.push('}');
+}
+
+fn push_range(out: &mut String, r: Range) {
+    out.push_str("{\"start\":");
+    push_position(out, r.first);
+    out.push_str(",\"end\":");
+    push_position(out, r.last);
+    out.push('}');
+}
+
+fn before(a: Position, b: Position): bool =>
+    a.line < b.line || (a.line == b.line && a.character < b.character);
+
+fn read_position(p: json::Value): Position {
+    return { line: (p.get("line").as_u64() ?? 0) as usize,
+             character: (p.get("character").as_u64() ?? 0) as usize };
+}
+
+struct Fix {
+    code: String;
+    diagnostic: Range;
+    action: String;
+}
+
+struct Report {
+    uri: String;
+    watched: ArrayList<String>;
+    fixes: ArrayList<Fix>;
+    json: String;
+}
+
+fn Report.new(uri: StringView): Report {
+    var out = String.from("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+    push_json_str(&mut out, uri);
+    out.push_str(",\"diagnostics\":[");
+    return { uri: String.from(uri), watched: ArrayList<String>.new(), fixes: ArrayList<Fix>.new(), json: move out };
+}
+
+fn Report.finish(self: &mut Report): String {
+    self.json.push_str("]}}");
+    return memory::replace(&mut self.json, String.new());
+}
+
+struct Suggestion {
+    title: String;
+    replacement: String;
+    edit: Range;
+}
+
+struct Detail {
+    span: Range;
+    related: String;
+    suffix: String;
+    edits: ArrayList<Suggestion>;
+}
+
+fn Detail.relate(self: &mut Detail, uri: StringView, r: Range, label: StringView) {
+    self.related = String.from(",\"relatedInformation\":[{\"location\":{\"uri\":");
+    push_json_str(&mut self.related, uri);
+    self.related.push_str(",\"range\":");
+    push_range(&mut self.related, r);
+    self.related.push_str("},\"message\":");
+    push_json_str(&mut self.related, label);
+    self.related.push_str("}]");
+}
+
+fn Detail.suggest(self: &mut Detail, r: Range, title: StringView, replacement: StringView) {
+    self.edits.push(Suggestion { title: String.from(title), replacement: String.from(replacement), edit: r });
+}
+
+fn Report.add(self: &mut Report, diag: &UixDiag, detail: &Detail) {
+    var item = String.from("{\"range\":");
+    push_range(&mut item, detail.span);
+    item.push_str(",\"severity\":");
+    push_usize(&mut item, match diag.severity { .error => 1, .warning => 2, });
+    item.push_str(",\"code\":");
+    push_json_str(&mut item, diag.code.view());
+    item.push_str(",\"source\":\"veyl\",\"message\":");
+    let msg = String.format($"{diag.message}{detail.suffix}");
+    push_json_str(&mut item, msg.view());
+    item.push_str(detail.related.view());
+    item.push('}');
+    if (!self.json.view().ends_with("[")) { self.json.push(','); }
+    self.json.push_str(item.view());
+    for (i in 0..detail.edits.len()) {
+        let fix = &detail.edits[i];
+        var action = String.from("{\"kind\":\"quickfix\",\"title\":");
+        push_json_str(&mut action, fix.title.view());
+        action.push_str(",\"diagnostics\":[");
+        action.push_str(item.view());
+        action.push_str("],\"edit\":{\"changes\":{");
+        push_json_str(&mut action, self.uri.view());
+        action.push_str(":[{\"range\":");
+        push_range(&mut action, fix.edit);
+        action.push_str(",\"newText\":");
+        push_json_str(&mut action, fix.replacement.view());
+        action.push_str("}]}}}");
+        self.fixes.push(Fix { code: diag.code.clone(), diagnostic: detail.span, action: move action });
+    }
+}
+
+fn at(src: StringView, offset: usize, token: StringView): bool {
+    if (offset + token.byte_len() > src.byte_len()) { return false; }
+    for (i in 0..token.byte_len()) { if (src.byte(offset + i) != token.byte(i)) { return false; } }
+    return true;
+}
+
+fn trivia(src: StringView, offset: usize): usize {
+    var i = offset;
+    while (i < src.byte_len()) {
+        if (is_ws(src.byte(i))) { i += 1; }
+        else if (at(src, i, "//")) {
+            while (i < src.byte_len() && src.byte(i) != 10) { i += 1; }
+        } else if (at(src, i, "/*") || at(src, i, "@*")) {
+            let end = if (src.byte(i) == 47) { "*/" } else { "*@" };
+            i += 2;
+            while (i < src.byte_len() && !at(src, i, end)) { i += 1; }
+            if (i < src.byte_len()) { i += 2; }
+        } else { break; }
+    }
+    return i;
+}
+
+fn name_byte(c: u8): bool => c == 95 || (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+
+fn name_end(src: StringView, start: usize): usize {
+    var i = start;
+    while (i < src.byte_len() && name_byte(src.byte(i))) { i += 1; }
+    return i;
+}
+
+fn bytes_range(src: StringView, start: usize, end: usize): Range =>
+    Range { first: position(src, start), last: position(src, end) };
+
+// Check the proposed document with the real parser. Never overwrite a
+// declaration following an empty @ui, or drop comments with the directive.
+fn edition_fix(detail: &mut Detail, src: StringView, d: &UixDiag, edition: u32) {
+    var bom: usize = 0;
+    if (src.byte_len() >= 3 && src.byte(0) == 239 && src.byte(1) == 187 && src.byte(2) == 191) { bom = 3; }
+    let head = trivia(src, bom);
+    let invalid = d.code == "UI1001";
+    let first = if (invalid) { d.span.start as usize } else { head };
+    let explicit = at(src, first, "@ui") && name_end(src, first + 1) == first + 3;
+    var begin = bom;
+    var end = bom;
+    if (explicit) {
+        begin = trivia(src, first + 3);
+        end = begin;
+        while (end < src.byte_len() && (name_byte(src.byte(end)) || src.byte(end) == 46)) { end += 1; }
+        if (invalid) {
+            // A valid first directive can coincide with a broken manifest's
+            // diagnostic at byte zero. A source edit cannot repair uiVersion.
+            let value = src.slice(begin, end);
+            if (first == head && (value == "1" || value == "2")) { return; }
+            detail.span = bytes_range(src, first, end);
+            if (first != head) {
+                if (begin == first + 3 || !src.slice(first + 3, begin).trim().is_empty()) { return; }
+                detail.suggest(detail.span, "Remove misplaced UIX edition header", "");
+                return;
+            }
+        }
+    } else if (invalid) { return; }
+    let r = bytes_range(src, begin, end);
+    for (var ver: u32 = 1; ver <= 2; ver += 1) {
+        let n = if (ver == 1) { "1" } else { "2" };
+        if (explicit && src.slice(begin, end) == n) { continue; }
+        if (!explicit && ver == edition) { continue; }
+        var text = String.from(n);
+        if (!explicit) {
+            text = String.format($"@ui {n}\n");
+        } else if (begin == end) {
+            text = String.format($" {n}\n");
+        }
+        var trial = String.from(src.slice(0, begin));
+        trial.push_str(text.view());
+        trial.push_str(src.slice(end, src.byte_len()));
+        let check = parse_uix_edition(trial.view(), ver);
+        if (!check.diags.has_errors) {
+            let title = String.format($"Use UIX {n} for this file");
+            detail.suggest(r, title.view(), text.view());
+        }
+    }
+}
+
+// The parser records literal kinds even without an annotation. Leave arbitrary
+// inference to the compiler and never propose a replacement of unknown type.
+fn slot_type(file: &UixFile, slot: &SlotDecl): String {
+    var ty = slot.type_name.clone();
+    if (ty.is_empty() && (slot.default_expr as usize) < file.exprs.len()) {
+        let kind = file.exprs[slot.default_expr as usize].kind;
+        if (kind == EXPR_I64) { return String.from("i64"); }
+        if (kind == EXPR_F64) { return String.from("f64"); }
+        if (kind == EXPR_STR) { return String.from("string"); }
+        if (kind == EXPR_BOOL) { return String.from("bool"); }
+    }
+    if (!slot.inner_type.is_empty()) {
+        ty.push('<');
+        ty.push_str(slot.inner_type.view());
+        ty.push('>');
+    }
+    if (slot.optional) { ty.push('?'); }
+    return ty;
+}
+
+fn state_fix(detail: &mut Detail, uri: StringView, src: StringView, d: &UixDiag, edition: u32) {
+    let parsed = parse_uix_edition(src, edition);
+    let file = &parsed.file;
+    for (i in 0..file.stmts.len()) {
+        let stmt = &file.stmts[i];
+        if (stmt.kind != STMT_ASSIGN || stmt.span.start != d.span.start) { continue; }
+        let start = stmt.span.start as usize;
+        let name = stmt.target.view();
+        if (!at(src, start, name) || name_end(src, start) != start + name.byte_len()) { continue; }
+        for (j in 0..file.slots.len()) {
+            let slot = &file.slots[j];
+            if (slot.name != name || slot.kind == SLOT_STATE) { continue; }
+            detail.span = bytes_range(src, start, start + name.byte_len());
+            let type_name = slot_type(file, slot);
+            let ty = type_name.view();
+            let actual = if (ty.is_empty()) { "inferred" } else { ty };
+            let label = String.format($"Read-only {name} ({actual}) declared here");
+            detail.relate(uri, span_range(src, slot.span), label.view());
+            detail.suffix = String.format($"; expected writable @state, found read-only {name} ({actual})");
+            if (ty.is_empty()) { return; }
+            for (k in 0..file.slots.len()) {
+                let candidate = &file.slots[k];
+                if (candidate.kind != SLOT_STATE || slot_type(file, candidate) != ty) { continue; }
+                let title = String.format($"Write to @state {candidate.name} ({ty})");
+                detail.suggest(detail.span, title.view(), candidate.name.view());
+            }
+            return;
+        }
+    }
+}
+
+fn payload_fix(detail: &mut Detail, src: StringView, d: &UixDiag, decl: &UixSource,
+               edition: u32, related: Span, uri: StringView) {
+    let parsed = parse_uix_edition(decl.src.view(), edition);
+    for (i in 0..parsed.file.events.len()) {
+        let event = &parsed.file.events[i];
+        if (event.span.start != related.start) { continue; }
+        var sig = String.format($"@event {event.name}(");
+        let dot = d.span.start as usize;
+        var begin = dot;
+        if (at(src, dot, "?.")) { begin += 2; }
+        else if (at(src, dot, ".")) { begin += 1; }
+        let end = name_end(src, begin);
+        let valid = begin > dot && end > begin;
+        if (valid) { detail.span = bytes_range(src, begin, end); }
+        for (j in 0..event.arg_names.len()) {
+            let name = event.arg_names[j].view();
+            let ty = event.arg_types[j].view();
+            if (j > 0) { sig.push_str(", "); }
+            sig.push_str(name);
+            sig.push_str(": ");
+            sig.push_str(ty);
+            if (valid && begin == dot + 1 && src.slice(begin, end) != name) {
+                let title = String.format($"Use event.{name} ({ty})");
+                detail.suggest(detail.span, title.view(), name);
+            }
+        }
+        sig.push(')');
+        detail.relate(uri, span_range(decl.src.view(), related), sig.view());
+        detail.suffix = String.format($"; expected a field of {sig}");
+        return;
+    }
+}
+
+fn enum_fix(detail: &mut Detail, src: StringView, d: &UixDiag, decl: &UixSource,
+            edition: u32, related: Span, uri: StringView) {
+    let parsed = parse_uix_edition(decl.src.view(), edition);
+    for (i in 0..parsed.file.enums.len()) {
+        let domain = &parsed.file.enums[i];
+        if (domain.span.start != related.start) { continue; }
+        let ty = domain.name.view();
+        let label = String.format($"@enum {ty} declared here");
+        detail.relate(uri, span_range(decl.src.view(), related), label.view());
+        var begin = d.span.start as usize;
+        if (at(src, begin, ".")) { begin += 1; }
+        else if (at(src, begin, ty) && at(src, begin + ty.byte_len(), ".")) {
+            begin += ty.byte_len() + 1;
+        }
+        var end = name_end(src, begin);
+        if (begin == 0 || begin >= src.byte_len() || src.byte(begin - 1) != 46) {
+            // For a checked literal the compiler supplies the enclosing
+            // attribute span. Preserve the name, trivia and both quotes.
+            let eq = trivia(src, end);
+            if (!at(src, eq, "=")) { return; }
+            let quote = trivia(src, eq + 1);
+            let last = d.span.end as usize;
+            if (!at(src, quote, "\"") || last < quote + 2 || !at(src, last - 1, "\"")) { return; }
+            begin = quote + 1;
+            end = last - 1;
+        } else if (end == begin) { return; }
+        let member = src.slice(begin, end);
+        detail.span = bytes_range(src, begin, end);
+        for (j in 0..domain.members.len()) {
+            let name = domain.members[j].name.view();
+            if (name == member) { continue; }
+            let title = String.format($"Use {ty}.{name}");
+            detail.suggest(detail.span, title.view(), name);
+        }
+        return;
+    }
+}
+
+struct Session {
+    buffers: ArrayList<UixSource>;
+    reports: ArrayList<Report>;
+    pending: ArrayList<String>;
+}
+
+fn Session.new(): Session {
+    return { buffers: ArrayList<UixSource>.new(), reports: ArrayList<Report>.new(), pending: ArrayList<String>.new() };
+}
+
+fn Session.uri_for(self: &Session, path: StringView): String {
+    for (i in 0..self.buffers.len()) {
+        if (self.buffers[i].path == path) { return self.reports[i].uri.clone(); }
+    }
+    return file_uri(path);
+}
+
+fn Session.diagnostics(self: &Session, report: &mut Report, bag: &DiagBag, active: usize,
+                       sources: Slice<UixSource>, configs: Slice<SourceConfig>, foreign: StringView) {
+    let src = sources[active].src.view();
+    var edition: u32 = 1;
+    if (active < configs.len()) { edition = configs[active].edition; }
+    var checked = false;
+    for (i in 0..bag.items.len()) {
+        let d = &bag.items[i];
+        if (d.source_index != 0xFFFFFFFF && d.source_index as usize != active) { continue; }
+        var detail = Detail { span: span_range(src, d.span), related: String.new(), suffix: String.new(),
+                              edits: ArrayList<Suggestion>.new() };
+        if (!foreign.is_empty()) {
+            detail.span = bytes_range(src, 0, 0);
+            detail.suffix = String.format($" (in {foreign})");
+        } else if (d.code == "UI1001" || (!checked &&
+                   (d.code == "UI1010" || d.code == "UI2103" || d.code == "UI1201"))) {
+            // On a project parse failure there is no configured graph. Try both
+            // editions there. In a configured graph only try the other edition.
+            let known = if (configs.is_empty()) { 0 as u32 } else { edition };
+            edition_fix(&mut detail, src, d, known);
+            checked = true;
+        } else if (d.code == "UI2201") {
+            state_fix(&mut detail, report.uri.view(), src, d, edition);
+        } else if let related = d.related_span {
+            let index = d.related_index as usize;
+            if (index < sources.len()) {
+                let default_edition = if (index < configs.len()) { configs[index].edition } else { 1 };
+                let decl = &sources[index];
+                let uri = self.uri_for(decl.path.view());
+                detail.relate(uri.view(), span_range(decl.src.view(), related), "Declared here");
+                if (d.code == "UI2102") {
+                    payload_fix(&mut detail, src, d, decl, default_edition, related, uri.view());
+                } else if (d.code == "UI2113") {
+                    enum_fix(&mut detail, src, d, decl, default_edition, related, uri.view());
+                }
+            }
+        }
+        report.add(d, &detail);
+    }
+}
+
+fn Session.analyze(self: &Session, active: usize): Report {
+    var report = Report.new(self.reports[active].uri.view());
+    let path = self.buffers[active].path.view();
+    let one = self.buffers.as_slice()[active..active + 1];
+    let empty = slice::empty<SourceConfig>();
+    if (path == report.uri.view()) {
+        let output = compile_uix_project_with(one, empty);
+        self.diagnostics(&mut report, &output.diags, 0, one, empty, "");
+        return report;
+    }
+    match project_sources::load_overlays(path, self.buffers.as_slice(), &mut report.watched) {
+        ok(project) => {
+            let sources = project.sources.as_slice();
+            let configs = project.configs.as_slice();
+            let output = compile_uix_project_with(sources, configs);
+            for (i in 0..sources.len()) {
+                if (sources[i].path != path) { continue; }
+                self.diagnostics(&mut report, &project.warnings, i, sources, configs, "");
+                self.diagnostics(&mut report, &output.diags, i, sources, configs, "");
+            }
+        },
+        err(problem) => {
+            let foreign = if (problem.path == path) { "" } else { problem.path.view() };
+            self.diagnostics(&mut report, &problem.diags, 0, one, empty, foreign);
+        },
+    }
+    return report;
+}
+
+fn Session.find(self: &Session, uri: StringView): usize? {
+    for (i in 0..self.reports.len()) {
+        if (self.reports[i].uri == uri) { return i; }
+    }
+    return null;
+}
+
+fn Session.refresh(self: &mut Session, index: usize): String {
+    var next = self.analyze(index);
+    let notification = next.finish();
+    self.reports[index] = move next;
+    return notification;
+}
+
+fn Session.update(self: &mut Session, uri: StringView, text: StringView, close: bool): String {
+    let path = document_path(uri);
     var out = String.new();
-    while (*pos < b.len()) {
-        let c = b[*pos];
-        if (c == 34) {
-            *pos += 1;
-            return out;
+    if (close) {
+        if let i = self.find(uri) {
+            self.buffers.swap_remove(i);
+            self.reports.swap_remove(i);
         }
-        if (c == 92) {
-            *pos += 1;
-            if (*pos >= b.len()) { return null; }
-            let esc = b[*pos];
-            *pos += 1;
-            if (esc == 34) { out.push('"'); }
-            else if (esc == 92) { out.push('\\'); }
-            else if (esc == 47) { out.push('/'); }
-            else if (esc == 110) { out.push('\n'); }
-            else if (esc == 114) { out.push('\r'); }
-            else if (esc == 116) { out.push('\t'); }
-            else { out.push_str(sv_slice(src, *pos - 1, *pos)); }
+        var clear = Report.new(uri);
+        out = clear.finish();
+    } else {
+        let buffer = UixSource { path: path.clone(), src: String.from(text) };
+        if let i = self.find(uri) {
+            self.buffers[i] = move buffer;
+            out = self.refresh(i);
         } else {
-            out.push_str(sv_slice(src, *pos, *pos + 1));
-            *pos += 1;
+            let index = self.reports.len();
+            self.buffers.push(move buffer);
+            self.reports.push(Report.new(uri));
+            out = self.refresh(index);
         }
     }
-    return null;
-}
-
-fn skip_json_ws(src: StringView, pos: &mut usize) {
-    let b = src.bytes();
-    while (*pos < b.len() && is_ws(b[*pos])) { *pos += 1; }
-}
-
-// Find a top-level string field `"key": "..."` or extract raw value inside JSON object.
-fn find_string_field(json: StringView, key: StringView): String? {
-    var needle = String.from("\"");
-    needle.push_str(key);
-    needle.push('"');
-    let nb = needle.view().bytes();
-    let jb = json.bytes();
-    if (nb.len() > jb.len()) { return null; }
-    var pos: usize = 0;
-    while (pos + nb.len() <= jb.len()) {
-        // Scan outside string values cheaply; good enough for well-formed JSON-RPC payloads
-        var matched = true;
-        for (var k: usize = 0; k < nb.len(); k += 1) {
-            if (jb[pos + k] != nb[k]) { matched = false; break; }
-        }
-        if (matched) {
-            var p = pos + nb.len();
-            skip_json_ws(json, &mut p);
-            if (p < jb.len() && jb[p] == 58) {
-                p += 1;
-                skip_json_ws(json, &mut p);
-                if (p < jb.len() && jb[p] == 34) {
-                    if let s = read_json_str_at(json, &mut p) {
-                        return s;
-                    }
-                }
+    // Invalidate open importers too, including when a child reverts to disk.
+    for (i in 0..self.reports.len()) {
+        if (self.reports[i].uri == uri) { continue; }
+        for (j in 0..self.reports[i].watched.len()) {
+            if (self.reports[i].watched[j] == path) {
+                let msg = self.refresh(i);
+                self.pending.push(move msg);
+                break;
             }
         }
-        pos += 1;
     }
-    return null;
+    return out;
 }
 
-// Finds raw JSON token for `"id"` (number or quoted string) or `"null"`.
-fn find_id_raw(json: StringView): String {
-    let jb = json.bytes();
-    let key = "\"id\"".bytes();
-    var pos: usize = 0;
-    while (pos + key.len() <= jb.len()) {
-        var matched = true;
-        for (var k: usize = 0; k < key.len(); k += 1) {
-            if (jb[pos + k] != key[k]) { matched = false; break; }
+fn Fix.matches(self: &Fix, diag: json::Value): bool {
+    if ((diag.get("code").as_str() ?? "") != self.code.view() ||
+        (diag.get("source").as_str() ?? "veyl") != "veyl") { return false; }
+    let r = diag.get("range");
+    if (r.kind() == json::ValueKind.missing) { return true; }
+    let start = read_position(r.get("start"));
+    let end = read_position(r.get("end"));
+    return start.line == self.diagnostic.first.line && start.character == self.diagnostic.first.character &&
+           end.line == self.diagnostic.last.line && end.character == self.diagnostic.last.character;
+}
+
+fn Session.actions(self: &Session, uri: StringView, params: json::Value): String {
+    let range = params.get("range");
+    let first = read_position(range.get("start"));
+    let last = read_position(range.get("end"));
+    let context = params.get("context");
+    let kinds = context.get("only");
+    var quickfix = kinds.len() == 0;
+    for (i in 0..kinds.len()) { if ((kinds.at(i).as_str() ?? "") == "quickfix") { quickfix = true; } }
+    let diagnostics = context.get("diagnostics");
+    var out = String.from("[");
+    if let doc = self.find(uri) {
+        let fixes = &self.reports[doc].fixes;
+        for (i in 0..fixes.len()) {
+            let fix = &fixes[i];
+            if (!quickfix || before(last, fix.diagnostic.first) || before(fix.diagnostic.last, first)) { continue; }
+            var matches = diagnostics.len() == 0;
+            for (j in 0..diagnostics.len()) {
+                if (fix.matches(diagnostics.at(j))) { matches = true; break; }
+            }
+            if (!matches) { continue; }
+            if (out.view().byte_len() > 1) { out.push(','); }
+            out.push_str(fix.action.view());
         }
-        if (matched) {
-            var p = pos + key.len();
-            skip_json_ws(json, &mut p);
-            if (p < jb.len() && jb[p] == 58) {
-                p += 1;
-                skip_json_ws(json, &mut p);
-                let val_start = p;
-                if (p < jb.len() && jb[p] == 34) {
-                    var scan = p;
-                    if let _s = read_json_str_at(json, &mut scan) {
-                        discard move _s;
-                        return String.from(sv_slice(json, val_start, scan));
-                    }
-                }
-                while (p < jb.len() && !is_ws(jb[p]) && jb[p] != 44 && jb[p] != 125) {
-                    p += 1;
-                }
-                if (p > val_start) {
-                    return String.from(sv_slice(json, val_start, p));
-                }
+    }
+    out.push(']');
+    return out;
+}
+
+fn reply(body: String): LspAction => LspAction { has_reply: true, reply_json: move body, exit_requested: false };
+
+fn result(id: json::Value, value: StringView): LspAction {
+    var rep = String.from("{\"jsonrpc\":\"2.0\",\"id\":");
+    match json::value_to_string(id, json::Format.compact()) {
+        ok(raw) => { rep.push_str(raw.view()); },
+        // JSON-RPC specifies a null fallback for an unknown id.
+        err(_) => { rep.push_str("null"); },
+    }
+    rep.push_str(",\"result\":");
+    rep.push_str(value);
+    rep.push('}');
+    return reply(move rep);
+}
+
+fn Session.handle(self: &mut Session, payload: StringView): LspAction {
+    let none = LspAction { has_reply: false, reply_json: String.new(), exit_requested: false };
+    let doc = match json::parse(payload) {
+        ok(d) => move d,
+        err(_) => { return none; },
+    };
+    let msg = doc.root();
+    let m = msg.get("method").as_str() ?? "";
+    let id = msg.get("id");
+    if (m == "initialize") {
+        return result(id, "{\"capabilities\":{\"textDocumentSync\":1,\"codeActionProvider\":true},\"serverInfo\":{\"name\":\"veyl-lsp\",\"version\":\"0.1.0\"}}");
+    }
+    if (m == "shutdown") { return result(id, "null"); }
+    if (m == "exit") { return { has_reply: false, reply_json: String.new(), exit_requested: true }; }
+    let params = msg.get("params");
+    let td = params.get("textDocument");
+    let uri = td.get("uri").as_str() ?? "";
+    if (m == "textDocument/codeAction") {
+        let actions = self.actions(uri, params);
+        return result(id, actions.view());
+    }
+    if (uri.is_empty()) { return none; }
+    if (m == "textDocument/didClose") { return reply(self.update(uri, "", true)); }
+    if (m == "textDocument/didOpen") {
+        if let text = td.get("text").as_str() { return reply(self.update(uri, text, false)); }
+    }
+    if (m == "textDocument/didChange") {
+        let changes = params.get("contentChanges");
+        if (changes.len() > 0) {
+            if let text = changes.at(changes.len() - 1).get("text").as_str() {
+                return reply(self.update(uri, text, false));
             }
         }
-        pos += 1;
     }
-    return String.from("null");
+    return none;
 }
 
-fn find_last_text_field(json: StringView): String? {
-    // Handles both `textDocument.text` (`didOpen`) and last `contentChanges[].text` (`didChange`).
-    var last: String? = null;
-    let key = "\"text\"".bytes();
-    let jb = json.bytes();
-    var pos: usize = 0;
-    while (pos + key.len() <= jb.len()) {
-        var matched = true;
-        for (var k: usize = 0; k < key.len(); k += 1) {
-            if (jb[pos + k] != key[k]) { matched = false; break; }
-        }
-        if (matched) {
-            var p = pos + key.len();
-            skip_json_ws(json, &mut p);
-            if (p < jb.len() && jb[p] == 58) {
-                p += 1;
-                skip_json_ws(json, &mut p);
-                if (p < jb.len() && jb[p] == 34) {
-                    var scan = p;
-                    if let s = read_json_str_at(json, &mut scan) {
-                        last = move s;
-                        pos = scan;
-                        continue;
-                    }
-                }
-            }
-        }
-        pos += 1;
-    }
-    return last;
-}
-
-fn build_publish_diags(uri: StringView, src: StringView): String {
-    let out = compile_uix(src);
-    var json = String.from("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
-    push_json_str(&mut json, uri);
-    json.push_str(",\"diagnostics\":[");
-    for (var i: usize = 0; i < out.diags.items.len(); i += 1) {
-        if (i > 0) { json.push(','); }
-        let d = &out.diags.items[i];
-        var l0: usize = 0;
-        var c0: usize = 0;
-        if (d.span.line > 0) { l0 = (d.span.line - 1) as usize; }
-        if (d.span.col > 0) { c0 = (d.span.col - 1) as usize; }
-        let sev: usize = match d.severity { .error => 1, .warning => 2, };
-        json.push_str("{\"range\":{\"start\":{\"line\":");
-        push_usize(&mut json, l0);
-        json.push_str(",\"character\":");
-        push_usize(&mut json, c0);
-        json.push_str("},\"end\":{\"line\":");
-        push_usize(&mut json, l0);
-        json.push_str(",\"character\":");
-        push_usize(&mut json, c0 + 1);
-        json.push_str("}},\"severity\":");
-        push_usize(&mut json, sev);
-        json.push_str(",\"code\":");
-        push_json_str(&mut json, d.code.view());
-        json.push_str(",\"source\":\"veyl\",\"message\":");
-        push_json_str(&mut json, d.message.view());
-        json.push('}');
-    }
-    json.push_str("]}}");
-    return json;
-}
-
-/// Processes a single decoded LSP JSON-RPC payload and returns any response notification.
+/// Process a single payload in isolation. The stdio server retains open documents.
 pub fn lsp_handle_message(payload: StringView): LspAction {
-    let method_opt = find_string_field(payload, "method");
-    if let method_s = move method_opt {
-        let m = method_s.view();
-        if (sv_eq(m, "initialize")) {
-            let id_raw = find_id_raw(payload);
-            var rep = String.from("{\"jsonrpc\":\"2.0\",\"id\":");
-            rep.push_str(id_raw.view());
-            rep.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1},\"serverInfo\":{\"name\":\"veyl-lsp\",\"version\":\"0.1.0\"}}}");
-            return { has_reply: true, reply_json: move rep, exit_requested: false };
-        }
-        if (sv_eq(m, "shutdown")) {
-            let id_raw = find_id_raw(payload);
-            var rep = String.from("{\"jsonrpc\":\"2.0\",\"id\":");
-            rep.push_str(id_raw.view());
-            rep.push_str(",\"result\":null}");
-            return { has_reply: true, reply_json: move rep, exit_requested: false };
-        }
-        if (sv_eq(m, "exit")) {
-            return { has_reply: false, reply_json: String.new(), exit_requested: true };
-        }
-        if (sv_eq(m, "textDocument/didOpen") || sv_eq(m, "textDocument/didChange")) {
-            if let uri_s = find_string_field(payload, "uri") {
-                if let text_s = find_last_text_field(payload) {
-                    let notif = build_publish_diags(uri_s.view(), text_s.view());
-                    return { has_reply: true, reply_json: move notif, exit_requested: false };
-                }
-            }
-        }
-    }
-    return { has_reply: false, reply_json: String.new(), exit_requested: false };
+    var session = Session.new();
+    return session.handle(payload);
 }
 
 fn read_line_bytes(inp: &mut io::Stdin, line_out: &mut ArrayList<u8>): bool {
@@ -267,7 +706,7 @@ fn parse_content_length(line: Slice<u8>): usize? {
     // Case-insensitive match for `Content-Length:`
     let prefix = "content-length:".bytes();
     if (line.len() < prefix.len()) { return null; }
-    for (var i: usize = 0; i < prefix.len(); i += 1) {
+    for (i in 0..prefix.len()) {
         var c = line[i];
         if (c >= 65 && c <= 90) { c += 32; }
         if (c != prefix[i]) { return null; }
@@ -278,6 +717,7 @@ fn parse_content_length(line: Slice<u8>): usize? {
     var any = false;
     while (i < line.len() && line[i] >= 48 && line[i] <= 57) {
         any = true;
+        if (val > 16 * 1024 * 1024) { return val; }
         val = val * 10 + ((line[i] - 48) as usize);
         i += 1;
     }
@@ -296,6 +736,7 @@ fn write_lsp_frame(out: &mut io::Stdout, body: StringView) {
 
 /// Runs Content-Length framed JSON-RPC LSP server over stdin/stdout until `exit` or EOF.
 pub fn run_lsp_stdio(): i32 {
+    var session = Session.new();
     var inp = io::stdin();
     var out = io::stdout();
     var line = ArrayList<u8>.new();
@@ -319,7 +760,7 @@ pub fn run_lsp_stdio(): i32 {
         if (content_len > 16 * 1024 * 1024) { return 1; }
 
         var body = ArrayList<u8>.new();
-        for (var zi: usize = 0; zi < content_len; zi += 1) {
+        for (_ in 0..content_len) {
             body.push(0);
         }
         var read_total: usize = 0;
@@ -342,10 +783,14 @@ pub fn run_lsp_stdio(): i32 {
             err(_) => { continue; },
         };
 
-        let act = lsp_handle_message(payload_s.view());
+        let act = session.handle(payload_s.view());
         if (act.has_reply) {
             write_lsp_frame(&mut out, act.reply_json.view());
         }
+        for (i in 0..session.pending.len()) {
+            write_lsp_frame(&mut out, session.pending[i].view());
+        }
+        session.pending.clear();
         if (act.exit_requested) {
             return 0;
         }
