@@ -5,14 +5,8 @@ on:
   push:
     branches: ["**"]
     tags:
-      - "*-v[0-9]+.[0-9]+.[0-9]+*"
+      - "packages-v*"
   workflow_dispatch:
-    inputs:
-      package:
-        description: "Package name to publish (or 'all' to publish all unpublished versions)"
-        required: true
-        default: "all"
-
 permissions:
   contents: read
 
@@ -29,18 +23,26 @@ jobs:
       - run: python scripts/check_pins_and_locks.py --no-agni
       - run: python scripts/test_check_pins_and_locks.py --no-agni
       - run: python scripts/test_agni_tools.py
+      - run: python -IB scripts/test_publish_package.py
+      - run: python -IB scripts/test_release_plan.py
+      - run: python -IB scripts/test_bump_packages.py
+      - run: python -IB scripts/publish_package.py all --dry-run
 
   resolver:
+    outputs:
+      ship: ${{ steps.plan.outputs.ship }}
+      tag: ${{ steps.plan.outputs.tag }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           path: agni-packages
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: willramanand/agni
-          ref: 27eea648b5dfb7423612852208e4f92e420d8965
+          ref: 030966367c1cdfb5a2cb98c9e6ffb2ae296076df
           path: agni
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -75,6 +77,49 @@ jobs:
             -DAGNI_LLVM_LIBRARY="$lib/libLLVM-23.so" -DAGNI_LIBCLANG_LIBRARY="$lib/libclang.so"
           cmake --build build --parallel 2 --target agni
           echo "AGNI_BIN=$PWD/build/agni" >> "$GITHUB_ENV"
+      - name: Prepare synchronized versions and release notes
+        id: plan
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/master' && !github.event.deleted) ||
+          (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/packages-v'))) ||
+          (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted)
+        working-directory: agni-packages
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            git merge-base --is-ancestor HEAD origin/master
+            python -IB scripts/release_plan.py --verify="$GITHUB_REF_NAME"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            current=$(python -c "import tomllib; print(tomllib.load(open('packages/rhift/agni.toml','rb'))['package']['version'])")
+            python -IB scripts/release_plan.py --verify="$current"
+          else
+            python -IB scripts/release_plan.py --agni "$AGNI_BIN"
+          fi
+          git diff --check
+          git diff --binary HEAD > "$RUNNER_TEMP/release.patch"
+          if ! git diff --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -am "chore(release): prepare packages after $GITHUB_SHA"
+          fi
+      - name: Check archives against the selected package set
+        if: steps.plan.outputs.ship == 'true'
+        working-directory: agni-packages
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          python -IB scripts/bump_packages.py --check --version "${TAG#packages-v}" --agni "$AGNI_BIN"
+          python -IB scripts/publish_package.py all --tag "$TAG" --dry-run
+          git rev-parse HEAD^{tree} > "$RUNNER_TEMP/release.tree"
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.ship == 'true'
+        with:
+          name: verified-release
+          path: |
+            ${{ runner.temp }}/release.patch
+            ${{ runner.temp }}/release.tree
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify every required lock twice and exercise negative controls
         working-directory: agni-packages
         run: |
@@ -94,31 +139,53 @@ jobs:
 
   publish:
     needs: [static, resolver]
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted)
-    runs-on: ubuntu-latest
+    if: needs.resolver.outputs.ship == 'true'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-agni-packages
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.resolver.outputs.tag }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Resolve target package
-        id: target
-        shell: bash
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: ${{ runner.temp }}/candidate
+      - name: Reproduce the tested Git tree
+        id: stage
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "pkg=${{ github.event.inputs.package }}" >> "$GITHUB_OUTPUT"
-          else
-            TAG="${GITHUB_REF_NAME}"
-            PKG="${TAG%-v*}"
-            echo "pkg=${PKG}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" != tag && "$(git rev-parse origin/master)" != "$(git rev-parse HEAD)" ]]; then
+            echo "Skipping superseded master revision"
+            exit 0
           fi
-
-      - name: Publish package(s) to pkg.agnilang.org
+          if [[ -s "$RUNNER_TEMP/candidate/release.patch" ]]; then
+            git apply --index "$RUNNER_TEMP/candidate/release.patch"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "chore(release): $TAG"
+          fi
+          test "$(git rev-parse HEAD^{tree})" = "$(cat "$RUNNER_TEMP/candidate/release.tree")"
+          python -IB scripts/release_plan.py --verify="$TAG"
+          python -IB scripts/publish_package.py all --tag "$TAG" --check-registry
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "$TAG^{commit}")" = "$(git rev-parse HEAD)"
+          else
+            git tag "$TAG"
+            git push --atomic origin HEAD:refs/heads/master "refs/tags/$TAG"
+          fi
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+      - name: Publish verified packages and check the registry
+        if: steps.stage.outputs.ready == 'true'
         env:
           AGNI_REGISTRY_TOKEN: ${{ secrets.AGNI_REGISTRY_TOKEN }}
           AGNI_REGISTRY_URL: https://pkg.agnilang.org
-        run: python3 scripts/publish_package.py "${{ steps.target.outputs.pkg }}"
+        run: python -IB scripts/publish_package.py all --tag "$TAG"
