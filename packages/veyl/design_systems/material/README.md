@@ -13,6 +13,20 @@ Reusable `.uix` implementation of Google's **Material Design 3 (Material You)** 
 - **State Layers & Motion:** Hover (`+8%` state tint), focus-visible (`2px` primary ring), and pressed (`+12%` state tint) use Veyl `:hover`/`:active`/`:focus-visible` transitions. *(Note: pointer-origin radial ink ripples are not a built-in engine shader primitive, so Material buttons/chips use uniform M3 state-layer tinting instead.)*
 - **Typography:** Uses Veyl's font stack (`Segoe UI Variable` / `Geist` / `Roboto` fallback).
 
+## UIX 2 field and action controls
+
+The field owns its input by default. Set `bind:value` and the field supplies its label, placeholder, validation status, and description to the native editor.
+
+```uix
+<MdTextField label="Search tasks" bind:value={search} placeholder="Filter by keyword..." />
+<MdChip label="Completed" selected={show_done} on:change={show_done = event.selected} />
+<MdCheckbox label="Publish" checked={ready} on:change={ready = event.checked} />
+```
+
+A projected child in the default slot of `MdTextField` or `MdSearchBar` replaces the built-in editor. Existing projected inputs remain supported and retain their own binding and labels. New callers can remove the projected child and bind the field directly. A checkbox emits `change(checked: bool)` followed by the legacy `toggled()`. A chip emits `change(selected: bool)` followed by `toggle()`. Subscribe to one of the two forms per action. Disabled controls reject activation. A dialog accepts `confirm_disabled` and guards confirm and cancel while closed.
+
+These source adapters have no scheduled removal. Rebuild bundles and regenerate external bindings after the public signatures change. The [unchanged UIX 1 Tasks project](../../tests/data/tasks_v1/) exercises the previous contract. The [current Tasks sample](../../examples/samples/tasks_app/) uses the typed controls.
+
 ## Complete Component Set (27 Package Modules + Showcase)
 
 | Component | `@component` | Spec Notes & Props |
