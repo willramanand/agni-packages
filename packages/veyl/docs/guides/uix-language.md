@@ -183,8 +183,31 @@ The [parent](../../tests/data/events/keyed/Parent.uix) passes its list and uses 
 - **Numeric inline styles:** `style:width="fill_px"` (expression must be `i64` or `f64`). Supported properties: `width`, `height`, `min-width`, `min-height`, `max-width`, `max-height`, `top`, `right`, `bottom`, `left`, `margin-top`, `margin-right`, `margin-bottom`, `margin-left`, `opacity`, `gap`, `padding`, `border-radius`, `border-width`, `font-size`, `font-weight`, `shadow-blur`, `backdrop-blur`, `backdrop-saturate`, `flex-grow`, `flex-shrink`.
 - **Dynamic `aria-label`:** `aria-label="@label"` accepts any `string` expression.
 
-### Two-Way Binding (`@bind:value`) & Wrapper Pattern
-`@bind:value="slot_name"` works directly on native `<text-input>`, `<textarea>`, and `<slider>` elements bound to a `@state` slot (`UI2301` rejects `@bind` on custom child components).
+### Two-way binding in edition 2
+
+Declare a writable component input with `@bindable value: string`. A parent can supply a state slot or forward a writable input of exactly the same type. When the declaration includes a default, omitting the binding gives the child its own local value. Without a default the binding is required, including when the type is optional. Ordinary props stay read-only.
+
+```uix
+@ui 2
+@component demo.Field
+@prop label: string
+@bindable value: string = ""
+
+<text-input aria-label={label} bind:value={value} />
+```
+
+A parent with `@state title = ""` uses `<Field label="Title" bind:value={title} />`. The [forwarding example](../../tests/data/events/binding/) passes an edit through three children. The runtime stages the owner and its dependents together and publishes events after the interaction succeeds. `UI2301` identifies a duplicate input, one-way assignment to a bindable, computed target, type mismatch or read-only target. Bind editable collections through keyed events and host updates.
+
+During composition, the scene host queues the latest competing single-field write until commit, cancellation or blur. The setter reports no immediate change. Add `bind(reject)` after the state initializer for an explicit `edit_active` error. A mixed batch that would have to queue part of its changes fails as a unit.
+
+### Named actions and projected content
+
+A private action such as `@fn reset() { title = "" }` can be used in `on:click={reset}`. The compiler checks the typed parameter list against the event, including its order. [Named and inline actions](../../tests/data/events/named/) share the same instructions. Actions support assignments, bounded branches and emissions. They cannot recurse or call other handlers.
+
+Declare a required row template with `@slot required row(item: types.User)`. Inside a repeated row invoke `<slot name="row" item={user} />`. The caller supplies `<fill slot="row" let:item><text>{item.label}</text></fill>`. Other names in the fill resolve in the caller. A slot can wrap fallback content. Ordinary children fill the default slot. See the [scoped row test](../../tests/uix_projection.agni) for keyed movement, accessible labels and removal.
+
+### Edition 1 field wrappers
+`@bind:value="slot_name"` works directly on native `<text-input>`, `<textarea>`, and `<slider>` elements bound to a `@state` slot when the underlying native field owns the edit.
 
 For styled design-system field wrappers (`LmTextField`, `MdTextField`, `FlInput`), project the native `<text-input>` through `<slot/>`:
 

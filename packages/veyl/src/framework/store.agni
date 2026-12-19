@@ -1,6 +1,8 @@
 module framework::store;
 
 import a11y::tree::A11Y_FOCUSABLE;
+import a11y::tree::A11Y_HIDDEN;
+import bundle::format::SITE_A11Y_HIDDEN;
 import a11y::tree::A11yCheckpoint;
 import a11y::tree::A11yRegistry;
 import a11y::tree::A11ySpec;
@@ -17,11 +19,12 @@ import a11y::tree::ROLE_WINDOW;
 import behavior::plugin::BehaviorPluginRegistry;
 import behavior::plugin::PluginEvent;
 import behavior::plugin::PluginOutcome;
-import bundle::format::BIND_A11Y;
 import bundle::format::BIND_PROP;
 import bundle::format::PROP_DISABLED;
+import bundle::format::BIND_A11Y;
 import bundle::format::BIND_CHILD_PROP;
 import bundle::format::read_u16_le;
+import bundle::format::BIND_CONTENT;
 import bundle::format::BIND_CLASS_TOGGLE;
 import bundle::format::BIND_DERIVED;
 import bundle::format::BIND_IF_COND;
@@ -1977,6 +1980,9 @@ pub fn ComponentInstance.empty(): ComponentInstance {
 }
 
 pub struct EachRowInstance impl ops::Clone {
+    // A projected row retains its physical parent for disposal, but the
+    // caller sees only the values declared on the content slot.
+    pub projection: NodeId? = null;
     pub owner: i32;
     pub each_local_site: u32;
     pub parent_row_id: u32;
@@ -2076,6 +2082,7 @@ fn copy_node_keys(keys: &Map<u64, NodeId>): Map<u64, NodeId> {
 
 pub fn EachRowInstance.clone(self: &EachRowInstance): EachRowInstance {
     return {
+        projection: self.projection,
         owner: self.owner,
         each_local_site: self.each_local_site,
         parent_row_id: self.parent_row_id,
@@ -2389,6 +2396,7 @@ fn ComponentInstance.init_site_node_common(
     if (srec.elem == ELEM_TEXT_INPUT || srec.elem == ELEM_TEXTAREA || srec.elem == ELEM_BUTTON || srec.elem == ELEM_SLIDER) {
         spec.states = A11Y_FOCUSABLE;
     }
+    if ((srec.flags & SITE_A11Y_HIDDEN) != 0) { spec.states |= A11Y_HIDDEN; }
     var txt = String.new();
     if (srec.text != 0 && srec.text != NONE_U32 && (srec.text as usize) < self.bundle.strings.len()) {
         let tv = String.from(self.bundle.str_at(srec.text));
@@ -2479,25 +2487,107 @@ fn ComponentInstance.mount_single_site(
     return nid;
 }
 
-fn find_child_slot_pos(ch: &ChildInstance, bundle: &Bundle, want_name_id: u32): usize? {
-    let want_sv = bundle.str_at(want_name_id);
-    for (var i: usize = 0; i < ch.slot_name_ids.len(); i += 1) {
-        let sid = ch.slot_name_ids[i] as usize;
-        if (sid < bundle.strings.len() && bundle.strings[sid] == want_sv) {
-            return i;
-        }
+// A fill belongs to the caller. A fallback belongs to the component
+// declaring the placeholder. Resolve direct children only, so nested
+// components cannot accidentally consume an enclosing slot.
+fn ComponentInstance.fill_site(self: &ComponentInstance, ci: usize, name: u32): u32? {
+    let owner = self.children[ci].parent_child_idx;
+    let first = self.bundle.comps[self.owner_comp_idx(owner)].site_first;
+    let child = self.children[ci].parent_local_site;
+    let end = self.bundle.sites[(first + child) as usize].end;
+    var k = child + 1;
+    while (k < end) {
+        let site = self.bundle.sites[(first + k) as usize];
+        if (site.kind == SITE_FILL && site.ref_idx == name) { return k; }
+        if (site.kind != SITE_FILL && self.bundle.str_at(name) == "default") { return child; }
+        k = site.end;
     }
     return null;
 }
 
-fn find_child_default_slot_pos(ch: &ChildInstance, bundle: &Bundle): usize? {
-    for (var i: usize = 0; i < ch.slot_name_ids.len(); i += 1) {
-        let sid = ch.slot_name_ids[i] as usize;
-        if (sid < bundle.strings.len() && bundle.strings[sid] == "default") {
-            return i;
+// A child branch may appear after its caller already published its own
+// bindings. Populate the fragment from current caller state on every mount.
+fn ComponentInstance.mount_fragment(
+    self: &mut ComponentInstance, owner: i32, first: u32, start: u32, end: u32, parent: u32, node: NodeId,
+    store: &mut NodeStore, a11y: &mut A11yRegistry,
+) fails StoreError {
+    try self.mount_site_range(owner, start, end, node, parent, store, a11y);
+    try self.apply_bindings_in_range(owner, first + start, first + end, store, a11y, 0);
+    return self.sync_each_sites_in_range(owner, start, end, store, a11y, 0);
+}
+
+fn ComponentInstance.release_content(
+    self: &mut ComponentInstance, ci: usize, local: u32, store: &mut NodeStore, a11y: &mut A11yRegistry
+) {
+    let comp = self.bundle.comps[self.children[ci].comp_idx];
+    let site = self.bundle.sites[(comp.site_first + local) as usize];
+    let owner = self.children[ci].parent_child_idx;
+    let child = self.children[ci].parent_local_site;
+    let first = self.bundle.comps[self.owner_comp_idx(owner)].site_first;
+    let end = self.bundle.sites[(first + child) as usize].end;
+    var k = child + 1;
+    while (k < end) {
+        let sr = self.bundle.sites[(first + k) as usize];
+        if ((sr.kind == SITE_FILL && sr.ref_idx == site.ref_idx) ||
+            (sr.kind != SITE_FILL && self.bundle.str_at(site.ref_idx) == "default")) {
+            self.destroy_each_rows_in_site_range(owner, k, sr.end, store, a11y);
+            for (s in k..sr.end) {
+                if let nested = self.find_child_at_site(owner, s) {
+                    self.deactivate_child_recursive(nested, a11y);
+                }
+                let nid = self.owner_site_node(owner, s);
+                if (nid.is_valid()) {
+                    if (s != k || sr.kind != SITE_FILL) { a11y.remove_node(nid); }
+                    self.set_owner_site_node(owner, s, NodeId.invalid());
+                }
+            }
+        }
+        k = sr.end;
+    }
+    for (i in 0..self.children[ci].slot_local_sites.len()) {
+        if (self.children[ci].slot_local_sites[i] == local) {
+            self.children[ci].slot_local_sites.remove(i);
+            self.children[ci].slot_name_ids.remove(i);
+            self.children[ci].slot_node_ids.remove(i);
+            self.children[ci].slot_filled.remove(i);
+            break;
         }
     }
-    return null;
+}
+
+fn ComponentInstance.mount_content(
+    self: &mut ComponentInstance, ci: usize, local: u32, node: NodeId,
+    store: &mut NodeStore, a11y: &mut A11yRegistry,
+) fails StoreError {
+    let comp = self.bundle.comps[self.children[ci].comp_idx];
+    let site = self.bundle.sites[(comp.site_first + local) as usize];
+    let owner = self.children[ci].parent_child_idx;
+    let child = self.children[ci].parent_local_site;
+    let first = self.bundle.comps[self.owner_comp_idx(owner)].site_first;
+    let end = self.bundle.sites[(first + child) as usize].end;
+    var filled = false;
+    var k = child + 1;
+    while (k < end) {
+        let sr = self.bundle.sites[(first + k) as usize];
+        if (sr.kind == SITE_FILL && sr.ref_idx == site.ref_idx) {
+            filled = true;
+            // Scoped fragments mount once their argument values are available.
+            if (sr.aux == 0) {
+                self.set_owner_site_node(owner, k, node);
+                try self.mount_fragment(owner, first, k + 1, sr.end, k, node, store, a11y);
+            }
+        } else if (sr.kind != SITE_FILL && self.bundle.str_at(site.ref_idx) == "default") {
+            filled = true;
+            try self.mount_fragment(owner, first, k, sr.end, child, node, store, a11y);
+        }
+        k = sr.end;
+    }
+    self.children[ci].slot_name_ids.push(site.ref_idx);
+    self.children[ci].slot_local_sites.push(local);
+    self.children[ci].slot_node_ids.push(node);
+    self.children[ci].slot_filled.push(filled);
+    if (!filled) { try self.mount_site_range(ci as i32, local + 1, site.end, node, local, store, a11y); }
+    return ok();
 }
 
 fn ComponentInstance.instantiate_and_mount_child(
@@ -2505,7 +2595,6 @@ fn ComponentInstance.instantiate_and_mount_child(
     parent_owner: i32,
     child_site: u32,
     child_comp_idx: usize,
-    parent_child_end: u32,
     attach_nid: NodeId,
     store: &mut NodeStore,
     a11y: &mut A11yRegistry,
@@ -2558,7 +2647,7 @@ fn ComponentInstance.instantiate_and_mount_child(
         }
     );
 
-    // 1. Mount child's own non-branch, non-slot-fallback sites under `attach_nid`.
+    // Resolve each placeholder when its node is mounted, including branches.
     try self.mount_site_range(
         child_owner,
         0,
@@ -2582,86 +2671,7 @@ fn ComponentInstance.instantiate_and_mount_child(
         }
     }
 
-    // 2. Project <fill> and unwrapped default children from parent into child's <slot> containers.
-    let parent_comp_i = self.owner_comp_idx(parent_owner);
-    let parent_sf = self.bundle.comps[parent_comp_i].site_first;
-    var proj_skip: u32 = 0;
-    for (var k = child_site + 1; k < parent_child_end; k += 1) {
-        if (k < proj_skip) {
-            continue;
-        }
-        let ksr = self.bundle.sites[(parent_sf + k) as usize];
-        if (ksr.parent != child_site) {
-            continue;
-        }
-        if (ksr.kind == SITE_FILL) {
-            var slot_nid = NodeId.invalid();
-            if let sp = find_child_slot_pos(
-                &self.children[child_idx],
-                &self.bundle,
-                ksr.ref_idx
-            ) {
-                self.children[child_idx].slot_filled[sp] = true;
-                slot_nid = self.children[child_idx].slot_node_ids[sp];
-            }
-            if (slot_nid.is_valid()) {
-                self.set_owner_site_node(parent_owner, k, slot_nid);
-                try self.mount_site_range(
-                    parent_owner,
-                    k + 1,
-                    ksr.end,
-                    slot_nid,
-                    k,
-                    store,
-                    a11y
-                );
-            }
-            proj_skip = ksr.end;
-        } else {
-            var def_nid = NodeId.invalid();
-            if let dp = find_child_default_slot_pos(
-                &self.children[child_idx],
-                &self.bundle
-            ) {
-                self.children[child_idx].slot_filled[dp] = true;
-                def_nid = self.children[child_idx].slot_node_ids[dp];
-            }
-            if (def_nid.is_valid()) {
-                try self.mount_site_range(
-                    parent_owner,
-                    k,
-                    ksr.end,
-                    def_nid,
-                    child_site,
-                    store,
-                    a11y
-                );
-            }
-            proj_skip = ksr.end;
-        }
-    }
-
-    // 3. Mount fallback interior sites for unfilled child <slot>s.
-    let n_slots = self.children[child_idx].slot_local_sites.len();
-    for (var sp: usize = 0; sp < n_slots; sp += 1) {
-        if (self.children[child_idx].slot_filled[sp]) {
-            continue;
-        }
-        let slot_local_s = self.children[child_idx].slot_local_sites[sp];
-        let slot_end = self.bundle.sites[(child_comp.site_first + slot_local_s) as usize].end;
-        let slot_nid = self.children[child_idx].slot_node_ids[sp];
-        try self.mount_site_range(
-            child_owner,
-            slot_local_s + 1,
-            slot_end,
-            slot_nid,
-            slot_local_s,
-            store,
-            a11y
-        );
-    }
-
-    // 4. Evaluate child's initial derived DAG and bindings.
+    // Evaluate the child before publishing its scoped projections.
     var child_dirty = ArrayList<bool>.new();
     for (var si: u32 = 0; si < child_comp.slot_count; si += 1) {
         child_dirty.push(true);
@@ -2691,24 +2701,16 @@ fn ComponentInstance.mount_site_range(
             skip_until = sr.end;
             continue;
         }
-        if (sr.kind == SITE_IF || sr.kind == SITE_EACH) {
+        if (sr.kind == SITE_IF) { continue; }
+        if (sr.kind == SITE_EACH) {
+            // Row nodes are mounted by sync_each_site, never statically.
+            skip_until = sr.end;
             continue;
         }
         if (sr.kind == SITE_SLOT) {
-            let slot_nid = self.mount_single_site(
-                owner,
-                local_s,
-                override_root,
-                root_parent_site,
-                store,
-                a11y
-            );
+            let slot_nid = self.mount_single_site(owner, local_s, override_root, root_parent_site, store, a11y);
             if (owner >= 0 && slot_nid.is_valid()) {
-                let ci = owner as usize;
-                self.children[ci].slot_name_ids.push(sr.ref_idx);
-                self.children[ci].slot_local_sites.push(local_s);
-                self.children[ci].slot_node_ids.push(slot_nid);
-                self.children[ci].slot_filled.push(false);
+                try self.mount_content(owner as usize, local_s, slot_nid, store, a11y);
                 skip_until = sr.end;
             }
             continue;
@@ -2737,7 +2739,6 @@ fn ComponentInstance.mount_site_range(
                 owner,
                 local_s,
                 sr.ref_idx,
-                sr.end,
                 attach_nid,
                 store,
                 a11y
@@ -2912,7 +2913,7 @@ fn ComponentInstance.apply_bindings_in_range(
     let n_binds = self.bundle.binds.len();
     for (var bi: usize = 0; bi < n_binds; bi += 1) {
         let br = self.bundle.binds[bi];
-        if (br.scope > 0 || br.target_kind == BIND_DERIVED) {
+        if (br.scope > 0 || br.target_kind == BIND_CONTENT || br.target_kind == BIND_DERIVED) {
             continue;
         }
         if (br.site < abs_start || br.site >= abs_end) {
@@ -3086,6 +3087,9 @@ fn ComponentInstance.apply_binding_value_for(
                         if (ksr.kind == SITE_IF) {
                             self.set_owner_site_state(owner, k, 0);
                         }
+                        if (owner >= 0 && ksr.kind == SITE_SLOT && self.owner_site_node(owner, k).is_valid()) {
+                            self.release_content(owner as usize, k, store, a11y);
+                        }
                         if (ksr.kind == SITE_CHILD) {
                             if let ci = self.find_child_at_site(owner, k) {
                                 self.deactivate_child_recursive(ci, a11y);
@@ -3113,6 +3117,9 @@ fn ComponentInstance.apply_binding_value_for(
             var spec = A11ySpec.new(role_for_elem(elem_kind));
             if (elem_kind == ELEM_TEXT_INPUT || elem_kind == ELEM_TEXTAREA || elem_kind == ELEM_SLIDER || elem_kind == ELEM_BUTTON) {
                 spec.states = A11Y_FOCUSABLE;
+            }
+            if ((self.bundle.sites[(c.site_first + local_s) as usize].flags & SITE_A11Y_HIDDEN) != 0) {
+                spec.states |= A11Y_HIDDEN;
             }
             spec.name = String.from(sv);
             spec.value = String.from(sv);
@@ -3167,7 +3174,6 @@ fn ComponentInstance.apply_binding_value_for(
         } else {
             let txt_sv = val.as_str_view();
             if (owner < 0 && local_s == self.edit_site && !self.edit_ctrl.equals_str(txt_sv)) {
-                discard self.edit_ctrl.end_edit_and_flush();
                 discard self.edit_ctrl.host_set_value(txt_sv);
             }
             if (nid.is_valid()) {
@@ -3398,7 +3404,7 @@ fn ComponentInstance.build_each_rows_stack(self: &ComponentInstance, row_idx: us
         if let idx = cur_idx {
             rev.push(self.each_rows[idx].row_data.clone());
             let pid = self.each_rows[idx].parent_row_id;
-            if (pid == NONE_U32) {
+            if (pid == NONE_U32 || self.each_rows[idx].projection != null) {
                 cur_idx = null;
             } else {
                 cur_idx = self.find_each_row_index_by_id(pid);
@@ -3579,6 +3585,9 @@ fn ComponentInstance.mount_each_row_range(
             skip_until = sr.end;
             continue;
         }
+        if (sr.kind == SITE_SLOT && owner >= 0 && self.fill_site(owner as usize, sr.ref_idx) != null) {
+            skip_until = sr.end;
+        }
         let rel = (s - b_start) as usize;
         if (self.each_rows[row_idx].site_nodes[rel].is_valid()) {
             continue;
@@ -3638,7 +3647,7 @@ fn ComponentInstance.eval_and_apply_each_row_bindings(
     let n_binds = self.bundle.binds.len();
     for (var bi: usize = 0; bi < n_binds; bi += 1) {
         let br = self.bundle.binds[bi];
-        if (br.target_kind == BIND_DERIVED || br.scope > depth) {
+        if (br.target_kind == BIND_CONTENT || br.target_kind == BIND_DERIVED || br.scope > depth) {
             continue;
         }
         if (br.site < comp.site_first + b_start || br.site >= comp.site_first + b_end) {
@@ -3830,6 +3839,9 @@ fn ComponentInstance.apply_row_view(
             if (elem_kind == ELEM_TEXT_INPUT || elem_kind == ELEM_TEXTAREA || elem_kind == ELEM_SLIDER || elem_kind == ELEM_BUTTON) {
                 spec.states = A11Y_FOCUSABLE;
             }
+            if ((self.bundle.sites[(comp.site_first + local_s) as usize].flags & SITE_A11Y_HIDDEN) != 0) {
+                spec.states |= A11Y_HIDDEN;
+            }
             spec.name = String.from(sv);
             spec.value = String.from(sv);
             a11y.set_spec(nid, move spec);
@@ -3869,6 +3881,162 @@ fn ComponentInstance.apply_row_view(
             );
         }
     }
+}
+
+// One frame per mounted placeholder, independent of physical row order.
+struct Invocation {
+    child: usize;
+    start: u32;
+    end: u32;
+    site: u32;
+    fill: u32;
+    row_id: u32;
+    node: NodeId;
+}
+
+fn ComponentInstance.queue_fragments(
+    self: &ComponentInstance, calls: &mut ArrayList<Invocation>, ci: usize, site: u32,
+    fill: u32, row: u32, node: NodeId
+) {
+    let parent = self.children[ci].parent_child_idx;
+    let first = self.bundle.comps[self.owner_comp_idx(parent)].site_first;
+    let sr = self.bundle.sites[(first + fill) as usize];
+    if (sr.kind == SITE_FILL) {
+        calls.push(Invocation { child: ci, site: site, fill: fill, row_id: row, node: node, start: fill + 1, end: sr.end });
+    } else {
+        var k = fill + 1;
+        while (k < sr.end) {
+            let part = self.bundle.sites[(first + k) as usize];
+            if (part.kind != SITE_FILL) {
+                calls.push(Invocation { child: ci, site: site, fill: fill, row_id: row, node: node, start: k, end: part.end });
+            }
+            k = part.end;
+        }
+    }
+}
+
+fn ComponentInstance.project(
+    self: &mut ComponentInstance, call: Invocation,
+    store: &mut NodeStore, a11y: &mut A11yRegistry, now: u64
+) fails StoreError {
+    let ci = call.child;
+    let owner = self.children[ci].parent_child_idx;
+    let first = self.bundle.comps[self.owner_comp_idx(owner)].site_first;
+    let fill = self.bundle.sites[(first + call.fill) as usize];
+    let site = self.bundle.sites[call.site as usize];
+    var params = RecordRow.new(0, "");
+    if (fill.aux != 0) {
+        if (site.aux != fill.aux || (((fill.aux - 1) as usize) >= self.bundle.content_slots.len())) {
+            return err(.invalid_slot);
+        }
+        let sig = self.bundle.content_slots[((fill.aux - 1) as usize)];
+        let stack = if let ri = self.find_each_row_index_by_id(call.row_id) {
+            self.build_each_rows_stack(ri)
+        } else { ArrayList<RecordRow>.new() };
+        var budget = EvalBudget.default();
+        for (i in 0..sig.arg_count) {
+            var found = false;
+            for (bi in 0..self.bundle.binds.len()) {
+                let br = self.bundle.binds[bi];
+                if (br.target_kind != BIND_CONTENT || br.site != call.site || (br.prop as u32) != i) { continue; }
+                let v = match eval_expr(&self.bundle, br.code, &self.children[ci].slot_values,
+                                         &self.children[ci].list_lens, &stack, &mut budget) {
+                    ok(x) => move x, err(_) => { return err(.vm_failed); },
+                };
+                // OP_ROW is a local VM reference. Materialize its declared
+                // fields before entering the caller's lexical environment.
+                if let .handle_val { v: depth } = &v {
+                    let word = self.bundle.content_args[(sig.arg_first + i) as usize].type_word;
+                    if (type_base(word) != TYPE_RECORD || *depth >= (stack.len() as u64)) { return err(.type_mismatch); }
+                    let rec = self.bundle.type_recs[type_ref(word) as usize];
+                    let src = &stack[*depth as usize];
+                    if ((rec.fld_count as usize) != src.fields.len()) { return err(.type_mismatch); }
+                    var item = UiRecord.new();
+                    for (j in 0..rec.fld_count) {
+                        let field = self.bundle.type_fields[(rec.fld_first + j) as usize];
+                        item.set_field(self.bundle.str_at(field.name), src.fields[j as usize].clone());
+                    }
+                    params.fields.push(.record_val { v: move item });
+                } else { params.fields.push(move v); }
+                found = true;
+                break;
+            }
+            if (!found) { return err(.invalid_slot); }
+        }
+    }
+
+    for (ri in 0..self.each_rows.len()) {
+        if let anchor = self.each_rows[ri].projection {
+            if (anchor.eq(call.node) && self.each_rows[ri].body_start == call.start) {
+                self.each_rows[ri].row_data = move params;
+                let id = self.each_rows[ri].row_id;
+                return self.eval_and_apply_each_row_bindings(id, call.node, store, a11y, now);
+            }
+        }
+    }
+    let id = self.next_each_row_id;
+    self.next_each_row_id += 1;
+    let start = call.start;
+    let count = (call.end - start) as usize;
+    var nodes = ArrayList<NodeId>.with_capacity(count);
+    var texts = ArrayList<String>.with_capacity(count);
+    var states = ArrayList<u16>.with_capacity(count);
+    var shown = ArrayList<bool>.with_capacity(count);
+    for (i in 0..count) {
+        nodes.push(NodeId.invalid());
+        texts.push(String.new());
+        states.push(0);
+        shown.push(false);
+    }
+    let ri = self.each_rows.len();
+    self.each_rows.push(EachRowInstance {
+        projection: call.node, owner: owner, each_local_site: call.fill, parent_row_id: call.row_id,
+        row_id: id, depth: if (fill.aux == 0) { 0 } else { 1 }, key_val: .none_val,
+        key_hash: call.node.repr(), row_data: move params, body_start: start, body_end: call.end,
+        site_nodes: move nodes, site_texts: move texts, site_states: move states, if_shown: move shown,
+    });
+    self.mount_each_row_range(ri, start, call.end, call.node, true, store, a11y);
+    return self.eval_and_apply_each_row_bindings(id, call.node, store, a11y, now);
+}
+
+fn ComponentInstance.refresh_content(
+    self: &mut ComponentInstance, owner: i32, store: &mut NodeStore, a11y: &mut A11yRegistry, now: u64
+) fails StoreError {
+    var retired = ArrayList<u32>.new();
+    for (i in 0..self.each_rows.len()) {
+        if let nid = self.each_rows[i].projection {
+            if (!store.is_alive(nid)) { retired.push(self.each_rows[i].row_id); }
+        }
+    }
+    for (i in 0..retired.len()) { self.destroy_each_row_tree(retired[i], store, a11y); }
+
+    var calls = ArrayList<Invocation>.new();
+    for (ci in 0..self.children.len()) {
+        let child = &self.children[ci];
+        if (child.parent_child_idx == -2 || (owner != ci as i32 && owner != child.parent_child_idx)) { continue; }
+        let comp = self.bundle.comps[child.comp_idx];
+        for (s in 0..comp.site_count) {
+            let site = self.bundle.sites[(comp.site_first + s) as usize];
+            if (site.kind != SITE_SLOT) { continue; }
+            if let fill = self.fill_site(ci, site.ref_idx) {
+                let static_node = child.site_nodes[s as usize];
+                if (static_node.is_valid() && fill != child.parent_local_site && site.aux != 0 &&
+                    self.bundle.content_slots[(site.aux - 1) as usize].arg_count > 0) {
+                    self.queue_fragments(&mut calls, ci, comp.site_first + s, fill, NONE_U32, static_node);
+                }
+                for (ri in 0..self.each_rows.len()) {
+                    let row = &self.each_rows[ri];
+                    if (row.owner != ci as i32 || s < row.body_start || s >= row.body_end) { continue; }
+                    let node = row.site_nodes[(s - row.body_start) as usize];
+                    if (node.is_valid() && store.is_alive(node)) {
+                        self.queue_fragments(&mut calls, ci, comp.site_first + s, fill, row.row_id, node);
+                    }
+                }
+            }
+        }
+    }
+    for (i in 0..calls.len()) { try self.project(calls[i], store, a11y, now); }
+    return ok();
 }
 
 fn ComponentInstance.sync_each_site(
@@ -4222,7 +4390,7 @@ fn Propagation.evaluate(
 
     for (bi in 0..bundle.binds.len()) {
         let br = bundle.binds[bi];
-        if (br.scope > 0 || br.target_kind == BIND_DERIVED) { continue; }
+        if (br.scope > 0 || br.target_kind == BIND_CONTENT || br.target_kind == BIND_DERIVED) { continue; }
         if (br.site < comp.site_first || br.site >= comp.site_first + comp.site_count) { continue; }
         if ((*bind_counts)[bi] != 0 && !reads_any_dirty_slot(bundle, br.code, &*dirty)) { continue; }
         match eval_expr(bundle, br.code, &*slots, &*lengths, &empty_rows, &mut budget) {
@@ -4307,6 +4475,9 @@ fn ComponentInstance.publish(
         if (mounted) {
             try self.sync_each_site(owner, s, NONE_U32, 1, &empty_rows, store, a11y, now_ms);
         }
+    }
+    if (!self.bundle.content_slots.is_empty()) {
+        try self.refresh_content(owner, store, a11y, now_ms);
     }
     return ok();
 }
@@ -4419,7 +4590,7 @@ fn ComponentInstance.finish_updates(
     // Only structural bindings can fail after evaluation (child propagation,
     // conditional mounting or keyed row reconciliation).
     var saved: CommitCheckpoint? = null;
-    if (pending.structural) {
+    if (pending.structural || !self.bundle.content_args.is_empty()) {
         saved = self.checkpoint(&*store, &*a11y);
     }
     match self.publish(-1, pending, store, a11y, now_ms) {
@@ -5913,7 +6084,7 @@ fn ComponentInstance.restore_event_rows(
 fn ComponentInstance.stage_event_rows(
     self: &mut ComponentInstance, stage: &mut EventStage, views: &mut ArrayList<EventRowView>,
 ) fails StoreError {
-    if (stage.pending.collections.is_empty()) { return ok(); }
+    if (stage.pending.collections.is_empty() || !self.bundle.content_args.is_empty()) { return ok(); }
     let owner = stage.owner;
     let first = self.bundle.comps[self.owner_comp_idx(owner)].site_first;
     var rows = ArrayList<RecordRow>.new();
@@ -5949,7 +6120,7 @@ fn ComponentInstance.publish_interaction(
     self: &mut ComponentInstance, action: &mut Interaction,
     store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64,
 ) fails StoreError {
-    let structural = try self.prepare_interaction(action);
+    let structural = try self.prepare_interaction(action) || !self.bundle.content_args.is_empty();
     var saved: CommitCheckpoint? = null;
     var views = ArrayList<EventRowView>.new();
     if (structural) {
