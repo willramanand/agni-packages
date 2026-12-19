@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
+import tempfile
+from unittest import mock
 import pathlib
 import subprocess
 import sys
@@ -14,6 +18,27 @@ COMPILE_SCRIPT = REPO_ROOT / "tools" / "compile_shaders.py"
 
 
 class ShaderBuildTest(unittest.TestCase):
+    def test_shared_rhift_toolchain_uses_manifest_version(self) -> None:
+        spec = importlib.util.spec_from_file_location("veyl_shaders", COMPILE_SCRIPT)
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"RHIFT_TOOLCHAIN_DIR": tmp}):
+            root = pathlib.Path(tmp)
+            tool.REPO_ROOT = root / "veyl"
+            manifest = root / "rhift/shaders/dependencies.json"
+            manifest.parent.mkdir(parents=True)
+            digest = tool.hashlib.sha256(b"selected").hexdigest()
+            manifest.write_text(json.dumps({"slang": {"version": "v1", "files": {"bin/slangc.exe": digest}}}))
+            for version in ["v1", "v9"]:
+                folder = root / f"slang-{version}"
+                folder.mkdir()
+                (folder / "slangc.exe").write_bytes(b"selected" if version == "v1" else b"unrelated")
+            selected = root / "slang-v1/slangc.exe"
+            self.assertEqual(tool.rhift_tool("slang", "slangc.exe"), str(selected))
+            selected.write_bytes(b"mismatch")
+            with self.assertRaisesRegex(RuntimeError, "mismatched"):
+                tool.rhift_tool("slang", "slangc.exe")
+
     def test_compile_all_shaders_dxil_spirv_and_layout_parity(self) -> None:
         res = subprocess.run(
             [sys.executable, str(COMPILE_SCRIPT), "--check"],

@@ -106,7 +106,18 @@ Select the executable with `AGNI_BIN`, `AGNI` or `agni` on `PATH`, in that order
 The PowerShell scripts also accept `-AgniBin PATH`. The Windows multihost test
 links runtime objects directly and requires an Agni development build. Point
 `AGNI_BIN` at that build’s executable, next to the `generated/runtime` directory
-containing `panic-O0.o` and `builtins.a`.
+containing `panic-O0.o` and `builtins.a`. With an installed compiler, set
+`VEYL_TEST_AGNI_RUNTIME` to the matching development runtime directory.
+For tests against a Windows SDK set `VEYL_CLI` to `bin/veyl.exe` and
+`VEYL_RUNTIME` to `bin/veyl.dll` under the SDK root. The C and C++ tests
+resolve its import library in `lib/veyl.lib`.
+
+The offline shader check uses Rhift's versions from `shaders/dependencies.json`
+in the Rhift package. For a linked checkout, point `RHIFT_TOOLCHAIN_DIR`
+at the shared directory containing the versioned Slang and SPIRV-Tools
+folders. Explicit `SLANGC` and `SPIRV_VAL` paths take precedence. Run
+`python tools/compile_shaders.py --check` to reproduce both formats and
+check layout parity without replacing committed shaders.
 
 ```powershell
 # Run the Agni test suite (Windows Debug & Release)

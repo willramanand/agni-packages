@@ -34,13 +34,30 @@ ENTRYPOINTS: list[tuple[str, str, str, str]] = [
 ]
 
 
+def rhift_tool(name: str, executable: str) -> str | None:
+    """Use Rhift's declared version even when multiple Slang releases are installed."""
+    rhift = REPO_ROOT.parent / "rhift"
+    manifest = rhift / "shaders" / "dependencies.json"
+    if not manifest.is_file():
+        return None
+    spec = json.loads(manifest.read_text(encoding="utf-8"))[name]
+    root = pathlib.Path(os.environ.get("RHIFT_TOOLCHAIN_DIR") or rhift / ".local" / "toolchain")
+    directory = root / f"{name}-{spec['version']}"
+    if not directory.is_dir():
+        return None
+    for relative, expected in spec["files"].items():
+        tool = directory / pathlib.Path(relative).name
+        if not tool.is_file() or hashlib.sha256(tool.read_bytes()).hexdigest() != expected:
+            raise RuntimeError(f"missing or mismatched Rhift shader tool: {tool}")
+    return str(directory / executable)
+
+
 def find_slangc() -> str:
     env = os.environ.get("SLANGC")
     if env and pathlib.Path(env).is_file():
         return env
-    pinned = sorted(glob.glob(str(REPO_ROOT.parent / "rhift" / ".local" / "toolchain" / "slang-*" / "slangc.exe")), reverse=True)
-    if pinned:
-        return pinned[0]
+    if pinned := rhift_tool("slang", "slangc.exe"):
+        return pinned
     on_path = shutil.which("slangc")
     if on_path:
         return on_path
@@ -54,9 +71,8 @@ def find_spirv_val() -> str | None:
     env = os.environ.get("SPIRV_VAL")
     if env and pathlib.Path(env).is_file():
         return env
-    pinned = sorted(glob.glob(str(REPO_ROOT.parent / "rhift" / ".local" / "toolchain" / "spirv_tools-*" / "spirv-val.exe")), reverse=True)
-    if pinned:
-        return pinned[0]
+    if pinned := rhift_tool("spirv_tools", "spirv-val.exe"):
+        return pinned
     on_path = shutil.which("spirv-val")
     if on_path:
         return on_path
