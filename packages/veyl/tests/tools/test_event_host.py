@@ -92,10 +92,14 @@ class EventHostTest(unittest.TestCase):
         self.assertEqual((meta["slots"][0]["id"], meta["slots"][0]["name"]), (0, "selected"))
         self.assertEqual(meta["events"][0]["name"], "navigated")
         self.assertEqual(meta["events"][0]["id"], 0)
+        self.assertEqual(meta["format"], 2 if case in ("roles", "keyed") else 1)
         if case == "roles":
-            self.assertEqual(meta["events"][0]["args"], [{"name": "role", "type": "types.Role"}])
+            expected_arg = {"name": "role", "type": "demo.types.Role", "optional": False}
+        elif case == "keyed":
+            expected_arg = {"name": "id", "type": "i64", "optional": False}
         else:
-            self.assertEqual(meta["events"][0]["args"], [{"name": "id", "type": "i64"}])
+            expected_arg = {"name": "id", "type": "i64"}
+        self.assertEqual(meta["events"][0]["args"], [expected_arg])
         if case == "keyed":
             self.assertEqual((meta["slots"][1]["id"], meta["slots"][1]["name"]), (1, "tabs"))
         result = command([self.exe, "parent.uib", meta["interface_hash"], case], fixture, self.host_env)
