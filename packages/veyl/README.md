@@ -1,5 +1,7 @@
 # veyl
 
+Start with the [UIX 2 language guide](docs/guides/uix-language.md), [standalone SDK](docs/guides/standalone-sdk.md) or [Agni project integration](docs/guides/host-integration.md#an-agni-project-with-generated-views). The [Settings app](examples/samples/settings_app) uses generated typed bindings and the [Tasks example](examples/samples/tasks_app) demonstrates filtering and undo with keyed rows.
+
 Independent native desktop and embedded UI engine + language-agnostic UI framework written in **Agni** and rendered on GPU via **Rhift** (Direct3D 12 + Vulkan 1.3).
 
 Use `veyl` to build hardware-accelerated desktop applications, embedded engine UIs (`EmbeddedHost<B>`), or multi-language UI hosts (C11, C++17, Agni, C#) authored in declarative `.uix` markup with compile-time reactivity, Flexbox/Grid layout, native text shaping, and OS accessibility (Windows UIA & Linux AT-SPI2).
@@ -7,7 +9,7 @@ Use `veyl` to build hardware-accelerated desktop applications, embedded engine U
 ## Architecture Overview
 
 1. **Retained UI Engine (`src/`):** Scoped `TaskScheduler` & timers (`core`), generational SoA scene tree (`tree`), Flexbox + CSS Grid + `fixed`/`sticky` + `calc()`/`clamp()` + `@container` layout (`layout`), DirectWrite / FreeType+HarfBuzz+ICU text shaping, BiDi rich text, piece-table `TextDocument`, and `GlyphAtlas` (`text`), hit-testing/scrollbars/keymaps (`input`), accessibility tree (`a11y`), display list, shadows/gradients/clip-path, `DevToolsInspector` (`F12`), `MultiWindowHub`, and GPU rendering on `rhift` (`render`), plus Win32 and Linux (XCB + Wayland) platform seams.
-2. **Framework, Controls, Tooling & ABI (`controls`, `uix`, `bundle`, `framework`, `behavior`, `cli`, `abi`):** Razor-flavored `.uix` compiler with design tokens (`:root`/`[data-theme]`, `var()`), state-preserving `hot_reload_uix`, validated `.uib` bytecode bundles, 14 headless primitives + 8 enterprise controls (`DataGridControl`, `TreeViewControl`, `ComboboxControl`, `DatePickerControl`, `ColorPickerControl`, `SplitPaneControl`, `DockTabsControl`, `ContextMenuControl`), reusable design systems (**Lumen**, **Material Design 3**, **Fluent 2**), `veyl-cli` (`check`, `build`, `inspect`, `watch`, `bindgen`, `lsp`), and a single versioned, never-abort C11 ABI (`veyl_get_api` in `include/veyl/`).
+2. **Framework, Controls, Tooling & ABI (`controls`, `uix`, `bundle`, `framework`, `behavior`, `cli`, `abi`):** Razor-flavored `.uix` compiler with design tokens (`:root`/`[data-theme]`, `var()`), state-preserving `hot_reload_uix`, validated `.uib` bytecode bundles, 14 headless primitives + 8 enterprise controls (`DataGridControl`, `TreeViewControl`, `ComboboxControl`, `DatePickerControl`, `ColorPickerControl`, `SplitPaneControl`, `DockTabsControl`, `ContextMenuControl`), reusable design systems (**Lumen**, **Material Design 3**, **Fluent 2**), `veyl-cli` (`check`, `build`, `inspect`, `watch`, `bindgen`, `migrate`, `fmt`, `lsp`), and a single versioned, never-abort C11 ABI (`veyl_get_api` in `include/veyl/`).
 
 ## Installation
 

@@ -57,6 +57,10 @@ veyl migrate veyl.json --to 2 --check
 
 The last preview should report zero changes. Keep the local `.veyl-migration` receipt private. To restore the previous sources use `veyl migrate veyl.json --rollback`. Keep the corresponding previously built bundle and runtime available as a pair. Check the restored project with its original toolchain. Rollback refuses to overwrite unrelated edits.
 
+### Formatting a source or package
+
+`veyl fmt veyl.json --check --json` previews parser-owned whitespace changes. A pending change returns exit code 1 with `ok` true. Use `--write` to apply them. A single `.uix` path restricts the edit to that file. The formatter preserves literal text, CSS, expressions and comments and checks a second formatting pass. Mountable projects must also produce the same bundle. Use `migrate` separately to change editions.
+
 ### Edition 1
 
 Keep the header for clarity when mixing files from different projects.
@@ -254,6 +258,10 @@ Expressions are total (bounded, no loops or arbitrary recursion). String literal
 - **Strings / Lists:** `len(s_or_list)`, `empty(s_or_list)`, `trim(s)`, `contains(s, sub)`, `starts_with(s, pre)`, `ends_with(s, suf)`
 
 ---
+
+## Request state and recovery
+
+The [Search example](../../examples/resources/README.md) models idle, pending, success, empty and failure as enum members. Use a separate resource per query stream. The host owns execution and submits an explicit result and count. A superseded or cancelled result leaves the current screen unchanged. Scope a recoverable error to the panel that needs fallback content. Retain diagnostics in the host and use an explicit retry action.
 
 ## 7. Common Compiler Diagnostics
 

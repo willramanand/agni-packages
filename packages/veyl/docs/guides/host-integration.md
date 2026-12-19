@@ -20,6 +20,49 @@ To consume a coherent multi-file build during watch mode, read `build/app.uib.ve
 
 A scalar-only interface can use metadata format 1. Format 2 records qualified names, signed tags, optional fields, row identities, keys and slot permissions. Preserve the interface hash as a 16-digit hexadecimal string. A color change or unrelated type leaves the hash intact. Regenerate bindings when an event field, requiredness, key, record layout, or public enum member changes.
 
+## An Agni project with generated views
+
+Install the [native SDK](standalone-sdk.md). Set `AGNI_VEYL_SDK` to the absolute path of the extracted `veyl-sdk` directory, or place it in the Agni installation root. Use the version paired with the compiler and the native target. With no `[veyl]` table an Agni project never searches for the SDK.
+
+The [Settings manifest](../../examples/samples/settings_app/agni.toml) names a UIX project relative to the package root.
+
+```toml
+[veyl]
+project = "veyl.json"
+module = "ui"
+```
+
+Run `agni check` to check every generated component. `agni build` deploys the runtime beside the program. `agni run` builds and executes the same project. Import `ui::{App, SettingsApp, SettingsApp_Props, load}` and call `try load(&app)`. A component module such as `ui::sample_settings_app` also exports its shared row types. `ui::views` provides the SDK's typed filtering and paging helpers. See the [complete host](../../examples/samples/settings_app/src/main.agni).
+
+Development uses an executable-relative `.uib` sidecar. To reload after a successful rebuild, call `try ui::reload(&app, &bundle)` between pumps. Release embeds the bundle. Use `assets = "external"` or `assets = "embed"` to choose explicitly. An embedded build has no sidecar reload helper. A host still owns event pumping, deployment of other application resources, and any decision to retry a failed operation.
+
+Run `agni check` after changes to refresh `.agni/veyl`. Both language servers use the published declarations, UTF-8 source ranges and content hashes for navigation. Rename updates the original files and skips generated wrappers. Save edits and check again when the index is stale.
+
+### Exporting selected Agni models
+
+Set `models = "models.toml"` in `[veyl]`. The selector is relative to the Agni project. Its source path is relative to the selector. Match `generated` to the module chosen above.
+
+```toml
+source = "src/app/types.agni"
+module = "app.types"
+generated = "ui"
+enums = ["app::types::UserRole"]
+
+[records]
+"app::types::User" = ["id", "name", "email", "role"]
+```
+
+Write `@import app::types::{User, UserRole}` in UIX. The exporter checks the model independently, before UIX generation. A model importing its generated view creates a cycle. Choose explicit public portable fields. Keep pointers, callbacks, package-private fields and application-only state in the host. A partial export accepts the native record on input and returns a projection on reads. This preserves private state and distinguishes a missing email from an empty string.
+
+A producer can also run the steps separately. Use the same SDK and module root as the project.
+
+```sh
+agni check src/app/types.agni --module-root src --veyl-export models.toml --veyl-out build/model
+veyl build veyl.json -o build/app.uib --types build/model/types.uix --origins build/model/types.origin.json --meta-dir build/meta --bindings-dir build/gen --lang agni --inputs build/inputs.json
+```
+
+`--types` supplies the portable module. `--origins` verifies its correspondence to the native model. The [SDK publishing example](../../examples/sdk/user/README.md) distributes a portable schema and component to C++ and C# without the producer's sources or tools.
+
 ## Generated Agni clients
 
 For a standalone app, generate with `--lang agni`, put the [Agni runtime veneer](../../bindings/agni/veyl.agni) beside the generated modules, and ship the matching `veyl.dll` or `libveyl.so` beside the executable. Open it on the UI thread with `App.open_beside_exe()`. This loads only the executable's copy and pins its code until the last derived handle drops. If you supply an explicit `GetApiFn` via `Api.discover`, keep its provider loaded yourself through final cleanup.

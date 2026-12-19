@@ -10,7 +10,37 @@ Reusable `.uix` implementation of **Microsoft Fluent 2**, featuring the full 30-
   - `high-contrast` (`[data-theme="high-contrast"]`): Windows High Contrast (`#000000` canvas, `#FFFFFF` text, `#1AEBFF` highlight/brand, `#FFFF00` focus/selected, `0px` blur)
 - **Materials:** Sidebar NavigationView and floating panes use Kawase `backdrop-filter: blur(var(--fl-blur-mica))` over translucent neutral tints. *(Live OS DWM Mica compositing behind transparent HWNDs requires a desktop Win32 session via `set_window_backdrop`; in-window panes provide matching visual Acrylic/Mica tokens across both Windows and Linux.)*
 
-## Complete Component Set (30 Package Modules + Showcase)
+## UIX 2 components
+
+Import controls from the `fluent` package. The [Settings example](../../examples/samples/settings_app/SettingsApp.uix) combines typed tab rows with a sidebar. A shared `section` ID owns selection. The [gallery](FluentShowcase.uix) also demonstrates declarative static tabs with `TabBar` and `TabItem`.
+
+```uix
+@ui 2
+@component demo.Workspace
+@import fluent::{Input, Slider, Switch, Tabs}
+@import fluent::types::{Tab}
+@prop pages: list<Tab>
+@state selected: i64?
+@state name = ""
+@state sounds = true
+@state brightness = 80.0
+@event changed(id: i64)
+<column>
+    <Tabs tabs={pages} bind:selected={selected} on:select={emit changed(event.id)} />
+    <Input label="Name" bind:value={name} />
+    <Switch label="Sounds" bind:checked={sounds} />
+    <Slider label="Brightness" min={0.0} max={100.0} step={5.0}
+            suffix="%" show_value buttons bind:value={brightness} />
+</column>
+```
+
+`Tab` has `id: i64`, `label: string` and `disabled: bool`. Keep each ID unique and stable across edits. `Tabs` supports an empty list, repeated labels, disabled entries and keyboard selection. `Button` accepts a label or projected content. `Card` and `Dialog` take projected content. Use `bind:open` for dialogs. `Checkbox` supports `bind:checked`.
+
+## Existing projects
+
+UIX 1 imports can retain the original `Fl` names. Keep the adapters while migrating to UIX 2. No removal date is scheduled. Existing `FlTabList` maps its numbered inputs and events to shared tab items. Replace it with `Tabs` for data-driven content. Replace `FlButton` with `Button`, `FlInput` plus projected native markup with `Input`, and `FlSlider` plus host calculations with `Slider`. The latter handles formatting, range, increments and proportional fill. Rebuild the project and matching host wrappers together.
+
+## Original component names
 
 | Component | `@component` | Spec Notes & Props |
 | --- | --- | --- |
