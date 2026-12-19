@@ -14,6 +14,10 @@ Keep `App.handle` for a synchronous exchange passed by value. `App.handle_async`
 
 ## Rhift
 
+- Direct users of `hal::d3d12::state` now use `u32` and `NO_ROOT_PARAMETER` for an absent root parameter. The sentinel retains the bit pattern `0xFFFFFFFF`. The exported C header and packed handles are unchanged.
+- Within the C API implementation, use `HandleKind` and `HandleBackend` variants for the former `KIND_*` and `BE_*` tags. Pass a native table index (`usize`) to `DeviceState.res_idx`. The allocator checks that the slot fits the 16-bit field.
+- Use `GraphError.description()` to display a borrowed diagnostic description.
+
 - Replace `BACKEND_NULL`, `BACKEND_D3D12`, `BACKEND_VULKAN` with `NativeBackend.null_backend`, `.d3d12`, `.vulkan` respectively. Their raw IDs remain 0, 1 and 2. Use `.failure(code, site)` for known devices, `.raw()` at a byte boundary and `.cache_id()` in a cache fingerprint. Raw diagnostics retain the original byte. `CacheFingerprint.backend_kind()` refuses unknown and high-bit values.
 - Replace the six `HAZARD_*` constants with `Hazard.none`, `.barrier_state_mismatch`, `.copy_state_or_uninit`, `.render_pass_state`, `.unclosed_render_pass` and `.write_without_barrier`. The facade exposes `Hazard` and the typed observation remains optional. Raw codes 0 through 5 and the raw accessor are unchanged.
 - `load_linux_ext_fns` now takes `LinuxFdExtensions { memory, semaphore }`. The sample's `run_window_demo` takes `WindowOptions { max_frames, visible, debug }`. Its Vulkan instance function loader takes `InstanceExtensions { debug_utils, surface }`. Existing CLI behavior and render paths are unchanged.
