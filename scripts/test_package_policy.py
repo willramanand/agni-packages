@@ -176,30 +176,17 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(invoked.call_count, 2)
         self.assertFalse((self.root / project.directory / "agni.lock").exists())
 
-    def test_warning_growth_and_duplicate_imports(self):
-        folder = self.root / "packages/app"
-        limits = {"packages/app/src/main.agni W0925": 1}
-        seen = {}
-        def check(code="W0925", line=5, file="src/main.agni", severity="warning"):
+    def test_no_diagnostic_allowances(self):
+        gate.require_clean_diagnostics({"diagnostics": []})
+        for report in ({}, {"diagnostics": None}, {"diagnostics": {}}, {"diagnostics": ""}):
+            with self.subTest(report=report), self.assertRaises(ValueError):
+                gate.require_clean_diagnostics(report)
+        for code, severity in (("W0925", "warning"), ("W0967", "note"), ("W0921", "error")):
             diagnostic = dict(code=code, severity=severity, message="sample",
-                              primary_span=dict(file=file, start_line=line, start_column=12))
-            gate.review_diagnostics({"diagnostics": [diagnostic]}, self.root, folder, seen, limits)
-        check()
-        check(file=str(folder / "src/main.agni"))
-        limits["packages/app/src/main.agni W0967"] = 1
-        check(code="W0967", severity="note")
-        with self.assertRaises(ValueError):
-            check(code="W0967", severity="error")
-        with self.assertRaises(ValueError):
-            check(code="W0967", severity="note", line=7)
-        with self.assertRaises(ValueError):
-            check(line=6)
-        with self.assertRaises(ValueError):
-            check(file="src/other.agni")
-        with self.assertRaises(ValueError):
-            check(code="W0928")
-        with self.assertRaises(ValueError):
-            check(code="W0921", file="gfx/src/lib.agni")
+                              primary_span=dict(file="src/main.agni", start_line=5, start_column=12))
+            with self.subTest(code=code), self.assertRaisesRegex(
+                    ValueError, f"src/main.agni:5:12: {severity} {code}: sample"):
+                gate.require_clean_diagnostics({"diagnostics": [diagnostic]})
 
     def test_nonempty_test_diagnostics_are_checked(self):
         def with_warning(*args):

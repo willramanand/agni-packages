@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 from dataclasses import dataclass
 import json
 from pathlib import Path, PurePosixPath
@@ -196,24 +195,17 @@ def check_format(agni: str, root: Path, sources: list[str]):
     exact("formatted files", set(sources), seen)
 
 
-def review_diagnostics(nested, root, folder, seen, limits):
-    # Each test rechecks some dependencies. Count one site once per project,
-    # even if a transitive source occurs in several reports.
-    for diagnostic in nested["diagnostics"]:
-        span = diagnostic["primary_span"]
-        path = (folder / span["file"]).resolve().relative_to(root.resolve()).as_posix()
-        code = diagnostic["code"]
-        key = f"{path} {code}"
-        location = (span["start_line"], span["start_column"])
-        # Compiler JSON renders informational lints as notes.
-        expected = {"W0925": "warning", "W0967": "note"}
-        if code not in expected or diagnostic["severity"] != expected[code]:
-            raise ValueError(f"{key} at {location}: {diagnostic['message']}")
-        sites = seen.setdefault(key, set())
-        sites.add(location)
-        limit = limits.get(key, 0)
-        require(type(limit) is int and len(sites) <= limit,
-                f"{key} at {location} exceeds reviewed count {limit}: {diagnostic['message']}")
+def require_clean_diagnostics(nested):
+    diagnostics = nested.get("diagnostics")
+    require(isinstance(diagnostics, list), "missing or invalid compiler diagnostics")
+    if diagnostics:
+        details = []
+        for diagnostic in diagnostics:
+            span = diagnostic["primary_span"]
+            details.append(
+                f"{span['file']}:{span['start_line']}:{span['start_column']}: "
+                f"{diagnostic['severity']} {diagnostic['code']}: {diagnostic['message']}")
+        raise ValueError("\n".join(details))
 
 
 def check_lint(agni: str, root: Path, project: Project):
@@ -233,21 +225,14 @@ def check_lint(agni: str, root: Path, project: Project):
         require(any(p["name"] == "veyl" for p in report["phases"]), "missing Veyl SDK phase")
     tests = report["tests"]
     require(sorted(t["path"] for t in tests) == project.tests, "incomplete lint test program list")
-    seen = {}
-    policy = ROOT / "scripts/first_party_limits.json"
-    limits = json.loads(policy.read_text(encoding="utf8"))["diagnostics"] if policy.exists() else {}
     for row in [report, *tests]:
         truncated = "compiler_output_truncated" if row is report else "output_truncated"
         require(row[truncated] is False and row["exit_code"] == 0, "failed or truncated check")
         nested = json.loads(row["compiler_report_json"])
         require(nested["status"] == "success" and nested["target"] == target
                 and nested["command"] == "check", "incomplete compiler report")
-        review_diagnostics(nested, root, folder, seen, limits)
-    totals = Counter()
-    for key, sites in seen.items():
-        totals[key.split()[-1]] += len(sites)
-    print(f"LINT {project.directory} target={target} tests={len(tests)} "
-          f"review={dict(sorted(totals.items()))}", *project.tests)
+        require_clean_diagnostics(nested)
+    print(f"LINT {project.directory} target={target} tests={len(tests)} diagnostics=0", *project.tests)
 
 
 def check_lockless(agni: str, root: Path, project: Project, files: set[str]):

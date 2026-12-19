@@ -6,6 +6,20 @@ import bundle::format::AttrRec;
 import bundle::format::A11ySiteRec;
 import bundle::format::BindRec;
 import bundle::format::CAP_THEM_MODES;
+import bundle::format::{
+    CAP_BUNDLE_BYTES,
+    CAP_CODE_BYTES,
+    CAP_CODE_BYTES_TOTAL,
+    CAP_CODE_DESCS,
+    CAP_CODE_INSTRS,
+    CAP_CONSTS,
+    CAP_ONE_STRING,
+    CAP_SECTIONS,
+    CAP_STACK,
+    CAP_STRING_BYTES,
+    CAP_STRINGS,
+    CAP_SUBTABLES
+};
 import bundle::format::CODE_EXPR;
 import bundle::format::CodeDesc;
 import bundle::format::CompRec;
@@ -75,6 +89,7 @@ import bundle::format::type_word;
 import std::result;
 import std::option;
 import std::collection::ArrayList;
+import std::math;
 import std::memory;
 import std::string::String;
 import std::string::StringView;
@@ -124,6 +139,7 @@ pub struct CodeBuilder {
     pub cur_stack: u8;
     /// Highest operand depth observed while emitting this program.
     pub max_stack: u8;
+    invalid_jump: bool = false;
     labels: ArrayList<usize>;
     patch_offs: ArrayList<usize>;
     patch_labels: ArrayList<usize>;
@@ -144,9 +160,20 @@ pub fn CodeBuilder.new(): CodeBuilder {
     };
 }
 
+// Keep the first over-limit count visible to cost diagnostics. No later
+// emission can wrap it back to a valid instruction count.
+fn CodeBuilder.begin_instruction(self: &mut CodeBuilder): bool {
+    if (self.instrs > CAP_CODE_INSTRS) {
+        return false;
+    }
+    self.instrs += 1;
+    return self.instrs <= CAP_CODE_INSTRS;
+}
+
 fn CodeBuilder.bump_stack(self: &mut CodeBuilder, pops: u8, pushes: u8) {
     if (self.cur_stack >= pops) {
-        self.cur_stack = self.cur_stack - pops + pushes;
+        let depth = (self.cur_stack - pops) as u16;
+        self.cur_stack = (depth + pushes).saturating_to_u8();
     } else {
         self.cur_stack = pushes;
     }
@@ -169,41 +196,51 @@ pub fn CodeBuilder.bind(self: &mut CodeBuilder, lbl: usize) {
 
 /// Writes an operand-free opcode and adjusts stack accounting by the supplied effect.
 pub fn CodeBuilder.op0(self: &mut CodeBuilder, op: u8, pops: u8, pushes: u8) {
+    if (!self.begin_instruction()) {
+        return;
+    }
     self.bytes.push(op);
-    self.instrs += 1;
     self.bump_stack(pops, pushes);
 }
 
 /// Writes an opcode and one-byte operand, then records the supplied stack effect.
 pub fn CodeBuilder.op_u8(self: &mut CodeBuilder, op: u8, v: u8, pops: u8, pushes: u8) {
+    if (!self.begin_instruction()) {
+        return;
+    }
     self.bytes.push(op);
     self.bytes.push(v);
-    self.instrs += 1;
     self.bump_stack(pops, pushes);
 }
 
 /// Writes an opcode with a little-endian 16-bit operand and records the stack effect.
 pub fn CodeBuilder.op_u16(self: &mut CodeBuilder, op: u8, v: u16, pops: u8, pushes: u8) {
+    if (!self.begin_instruction()) {
+        return;
+    }
     self.bytes.push(op);
     push_u16_le(&mut self.bytes, v);
-    self.instrs += 1;
     self.bump_stack(pops, pushes);
 }
 
 /// Writes an opcode with a little-endian 32-bit operand and records the stack effect.
 pub fn CodeBuilder.op_u32(self: &mut CodeBuilder, op: u8, v: u32, pops: u8, pushes: u8) {
+    if (!self.begin_instruction()) {
+        return;
+    }
     self.bytes.push(op);
     push_u32_le(&mut self.bytes, v);
-    self.instrs += 1;
     self.bump_stack(pops, pushes);
 }
 
 /// Encodes an event ID and argument count and removes those arguments from the simulated stack.
 pub fn CodeBuilder.op_emit(self: &mut CodeBuilder, ev: u16, nargs: u8) {
+    if (!self.begin_instruction()) {
+        return;
+    }
     self.bytes.push(OP_EMIT);
     push_u16_le(&mut self.bytes, ev);
     self.bytes.push(nargs);
-    self.instrs += 1;
     self.bump_stack(nargs, 0);
 }
 
@@ -215,6 +252,9 @@ pub fn CodeBuilder.jump(
     pops: u8,
     pushes: u8
 ) {
+    if (!self.begin_instruction()) {
+        return;
+    }
     self.bytes.push(op);
     let patch_off = self.bytes.len();
     push_u16_le(&mut self.bytes, 0);
@@ -222,7 +262,6 @@ pub fn CodeBuilder.jump(
     self.patch_offs.push(patch_off);
     self.patch_labels.push(lbl);
     self.patch_next_pcs.push(next_pc);
-    self.instrs += 1;
     self.bump_stack(pops, pushes);
 }
 
@@ -230,9 +269,23 @@ pub fn CodeBuilder.jump(
 /// forward distances within 16 bits.
 pub fn CodeBuilder.resolve_jumps(self: &mut CodeBuilder) {
     for (var i: usize = 0; i < self.patch_offs.len(); i += 1) {
-        let tgt = self.labels[self.patch_labels[i]];
+        let label = self.patch_labels[i];
+        if (label >= self.labels.len()) {
+            self.invalid_jump = true;
+            return;
+        }
+        let tgt = self.labels[label];
         let next_pc = self.patch_next_pcs[i];
-        let delta = (tgt - next_pc) as u16;
+        if (tgt < next_pc || tgt > self.bytes.len()) {
+            self.invalid_jump = true;
+            return;
+        }
+        let distance = tgt - next_pc;
+        if (distance > 65535) {
+            self.invalid_jump = true;
+            return;
+        }
+        let delta = distance as u16;
         let off = self.patch_offs[i];
         self.bytes[off] = (delta & 0xFF) as u8;
         self.bytes[off + 1] = ((delta >> 8) & 0xFF) as u8;
@@ -245,8 +298,10 @@ struct SubEntry {
     data: ArrayList<u8>;
 }
 
-/// Deterministic `.uib` binary container writer (used by tests and P4 `.uix` compiler).
+/// Assembles a deterministic binary bundle. The first capacity error invalidates
+/// the writer. Discard provisional IDs and start a fresh writer after an error.
 pub struct BundleWriter {
+    limit: String;
     /// Requests the instruction set supporting projected content.
     pub uses_projection: bool = false;
     /// Intern pool with index zero reserved for empty text.
@@ -312,6 +367,7 @@ pub fn BundleWriter.new(): BundleWriter {
     var strings = ArrayList<String>.new();
     strings.push(String.new()); // ID 0 always ""
     return {
+        limit: String.new(),
         strings: move strings,
         i64_consts: ArrayList<i64>.new(),
         f64_consts: ArrayList<f64>.new(),
@@ -343,38 +399,73 @@ pub fn BundleWriter.new(): BundleWriter {
     };
 }
 
-/// Scans for an exact match and copies the text into the string pool only on first use.
-pub fn BundleWriter.intern_str(self: &mut BundleWriter, s: StringView): u32 {
-    for (var i: usize = 0; i < self.strings.len(); i += 1) {
-        if (self.strings[i] == s) {
-            return i as u32;
-        }
+fn BundleWriter.reject(self: &mut Self, reason: StringView) {
+    if (self.limit.is_empty()) {
+        self.limit = String.from(reason);
     }
-    let idx = self.strings.len() as u32;
-    self.strings.push(String.from(s));
-    return idx;
 }
 
-/// Returns the first matching signed constant index or appends a new value.
-pub fn BundleWriter.add_i64(self: &mut BundleWriter, v: i64): u16 {
-    for (var i: usize = 0; i < self.i64_consts.len(); i += 1) {
-        if (self.i64_consts[i] == v) {
-            return i as u16;
+/// Returns the first builder limit violation, or an empty view while the writer is valid.
+pub fn BundleWriter.limit_error(self: &Self): StringView => self.limit.view();
+
+/// Interns an exact copy on first use. On capacity failure returns the empty
+/// string ID and records the reason for rejecting the bundle.
+pub fn BundleWriter.intern_str(self: &mut BundleWriter, s: StringView): u32 {
+    if (s.byte_len() > CAP_ONE_STRING) {
+        self.reject("string exceeds 1 MiB");
+        return 0;
+    }
+    let count = self.strings.len();
+    for (i in 0..count) {
+        if (self.strings[i] == s) {
+            return i.checked_to_u32().expect("interned string ID fits STRS");
         }
     }
-    let idx = self.i64_consts.len() as u16;
+    if (count >= CAP_STRINGS) {
+        self.reject("string pool is full");
+        return 0;
+    }
+    self.strings.push(String.from(s));
+    return count.checked_to_u32().expect("new ID below CAP_STRINGS");
+}
+
+fn BundleWriter.constant_space(self: &mut Self): bool {
+    if (self.i64_consts.len() + self.f64_consts.len() >= CAP_CONSTS) {
+        self.reject("combined integer and float pools exceed 65536 constants");
+        return false;
+    }
+    return true;
+}
+
+/// Reuses an equal signed constant before testing the combined pool limit.
+/// A failed append invalidates the bundle and returns zero.
+pub fn BundleWriter.add_i64(self: &mut BundleWriter, v: i64): u16 {
+    for (i in 0..self.i64_consts.len()) {
+        if (self.i64_consts[i] == v) {
+            return i.checked_to_u16().expect("integer ID below CAP_CONSTS");
+        }
+    }
+    if (!self.constant_space()) {
+        return 0;
+    }
+    let idx = self.i64_consts.len().checked_to_u16().expect("integer ID below CAP_CONSTS");
     self.i64_consts.push(v);
     return idx;
 }
 
-/// Appends a double-precision constant and returns its index without deduplicating it.
+/// Appends a float without deduplication. If the combined pool is full,
+/// invalidates the bundle and returns zero.
 pub fn BundleWriter.add_f64(self: &mut BundleWriter, v: f64): u16 {
-    let idx = self.f64_consts.len() as u16;
+    if (!self.constant_space()) {
+        return 0;
+    }
+    let idx = self.f64_consts.len().checked_to_u16().expect("float ID below CAP_CONSTS");
     self.f64_consts.push(v);
     return idx;
 }
 
-/// Resolves program jumps and appends its bytes and descriptor to the bundle.
+/// Resolves program jumps before appending bytes and a descriptor. An invalid
+/// jump or exceeded program limit invalidates the bundle and returns NONE_U32.
 pub fn BundleWriter.add_code(
     self: &mut BundleWriter,
     comp: u32,
@@ -384,11 +475,29 @@ pub fn BundleWriter.add_code(
     arg_schema: u32,
     cb: &mut CodeBuilder,
 ): u32 {
+    let size = cb.bytes.len();
+    if (size > CAP_CODE_BYTES || cb.instrs > CAP_CODE_INSTRS || cb.max_stack > CAP_STACK) {
+        self.reject("program exceeds bytecode, instruction or stack limit");
+        return NONE_U32;
+    }
+    if (
+        self.code_descs.len() >= CAP_CODE_DESCS ||
+            self.code_bytes.len() > (CAP_CODE_BYTES_TOTAL as usize) - size
+    ) {
+        self.reject("code section exceeds bundle limit");
+        return NONE_U32;
+    }
     cb.resolve_jumps();
-    let off = self.code_bytes.len() as u32;
-    let blen = cb.bytes.len() as u16;
+    if (cb.invalid_jump) {
+        self.reject("jump must name a bound forward target within this program");
+        return NONE_U32;
+    }
+    let off = self.code_bytes.len().checked_to_u32().expect(
+        "code offset below CAP_CODE_BYTES_TOTAL"
+    );
+    let blen = size.checked_to_u16().expect("program size bounded by CAP_CODE_BYTES");
+    let id = self.code_descs.len().checked_to_u32().expect("code index below CAP_CODE_DESCS");
     self.code_bytes.extend_from_slice(cb.bytes.as_slice());
-    let id = self.code_descs.len() as u32;
     self.code_descs.push(
         CodeDesc {
             off: off,
@@ -408,7 +517,8 @@ pub fn BundleWriter.add_code(
 
 fn encode_section(subs: &ArrayList<SubEntry>): ArrayList<u8> {
     var sec = ArrayList<u8>.new();
-    push_u32_le(&mut sec, subs.len() as u32);
+    assert(subs.len() <= CAP_SUBTABLES, "bundle schema exceeds subtable limit");
+    push_u32_le(&mut sec, subs.len().checked_to_u32().expect("bounded schema"));
     push_u32_le(&mut sec, 0);
     let dir_start = sec.len();
     for (_ in 0..subs.len()) {
@@ -418,7 +528,11 @@ fn encode_section(subs: &ArrayList<SubEntry>): ArrayList<u8> {
     }
     for (i in 0..subs.len()) {
         align8(&mut sec);
-        let rel_off = sec.len() as u32;
+        let offset = sec.len();
+        if (offset > CAP_BUNDLE_BYTES || subs[i].data.len() > CAP_BUNDLE_BYTES - offset) {
+            return ArrayList<u8>.new();
+        }
+        let rel_off = offset.checked_to_u32().expect("subtable offset fits section");
         // The encoded table, including any offset sentinel, determines its record
         // count. Do not maintain a second count alongside each input collection.
         let bytes = subs[i].data.as_slice();
@@ -431,7 +545,11 @@ fn encode_section(subs: &ArrayList<SubEntry>): ArrayList<u8> {
         sec[d + 1] = ((subs[i].id >> 8) & 0xFF) as u8;
         sec[d + 2] = (subs[i].rec_size & 0xFF) as u8;
         sec[d + 3] = ((subs[i].rec_size >> 8) & 0xFF) as u8;
-        write_u32_le_at(&mut sec, d + 4, count as u32);
+        write_u32_le_at(
+            &mut sec,
+            d + 4,
+            count.checked_to_u32().expect("record count bounded by section bytes")
+        );
         write_u32_le_at(&mut sec, d + 8, rel_off);
         write_u32_le_at(&mut sec, d + 12, 0);
     }
@@ -445,9 +563,20 @@ struct BuiltSec {
     payload: ArrayList<u8>;
 }
 
-/// Recomputes interface hashes and serializes the assembled tables into a binary bundle.
+/// Recomputes interface hashes and serializes the assembled tables. Returns an
+/// empty array on a limit violation. Inspect limit_error() for the first failure.
 pub fn BundleWriter.build(self: &mut BundleWriter): ArrayList<u8> {
-    // Recompute all component interface hashes automatically before encoding!
+    if (!self.limit.is_empty()) {
+        return ArrayList<u8>.new();
+    }
+    if (
+        self.strings.len() > CAP_STRINGS ||
+            self.i64_consts.len() + self.f64_consts.len() > CAP_CONSTS
+    ) {
+        self.reject("string or constant pool exceeds bundle limit");
+        return ArrayList<u8>.new();
+    }
+    // Update interface hashes before serializing COMP.
     for (var ci: usize = 0; ci < self.comps.len(); ci += 1) {
         var c = self.comps[ci];
         c.interface_hash = compute_comp_interface_hash(
@@ -475,8 +604,19 @@ pub fn BundleWriter.build(self: &mut BundleWriter): ArrayList<u8> {
         var bytes = ArrayList<u8>.new();
         push_u32_le(&mut offs, 0);
         for (var i: usize = 0; i < self.strings.len(); i += 1) {
-            bytes.extend_from_slice(self.strings[i].view().bytes());
-            push_u32_le(&mut offs, bytes.len() as u32);
+            let text = self.strings[i].view().bytes();
+            if (
+                text.len() > CAP_ONE_STRING ||
+                    text.len() > (CAP_STRING_BYTES as usize) - bytes.len()
+            ) {
+                self.reject("strings exceed the per-string or combined byte limit");
+                return ArrayList<u8>.new();
+            }
+            bytes.extend_from_slice(text);
+            push_u32_le(
+                &mut offs,
+                bytes.len().checked_to_u32().expect("STRS byte limit checked")
+            );
         }
         var subs = ArrayList<SubEntry>.new();
         subs.push(SubEntry { id: 1, rec_size: 4, data: move offs });
@@ -897,7 +1037,7 @@ pub fn BundleWriter.build(self: &mut BundleWriter): ArrayList<u8> {
             ab.push(a.live);
             push_u32_le(&mut ab, a.labelledby_site);
             push_u32_le(&mut ab, a.author_id_str);
-            push_u16_le(&mut ab, a.tabindex as u16);
+            push_u16_le(&mut ab, memory::bitcast<u16>(a.tabindex));
             push_u16_le(&mut ab, a.flags);
             push_u32_le(&mut ab, a.reserved);
         }
@@ -940,7 +1080,11 @@ pub fn BundleWriter.build(self: &mut BundleWriter): ArrayList<u8> {
         }
     );
     push_u32_le(&mut out, 64); // header_size
-    push_u32_le(&mut out, built.len() as u32);
+    assert(built.len() <= CAP_SECTIONS, "bundle schema exceeds section limit");
+    push_u32_le(
+        &mut out,
+        built.len().checked_to_u32().expect("bounded section directory")
+    );
     push_u64_le(&mut out, 0); // total_length patched later
     push_u64_le(&mut out, 0); // required_features
     push_u64_le(&mut out, 0); // optional_features
@@ -956,8 +1100,17 @@ pub fn BundleWriter.build(self: &mut BundleWriter): ArrayList<u8> {
     }
     for (i in 0..built.len()) {
         align8(&mut out);
-        let soff = out.len() as u32;
-        let slen = built[i].payload.len() as u32;
+        let size = built[i].payload.len();
+        // Every section has a directory, including tables with no entries.
+        // A zero payload indicates encode_section exceeded the file limit.
+        if (
+            size == 0 || out.len() > CAP_BUNDLE_BYTES || size > CAP_BUNDLE_BYTES - out.len()
+        ) {
+            self.reject("encoded bundle exceeds 64 MiB");
+            return ArrayList<u8>.new();
+        }
+        let soff = out.len().checked_to_u32().expect("offset fits bounded bundle");
+        let slen = size.checked_to_u32().expect("payload fits bounded bundle");
         out.extend_from_slice(built[i].payload.as_slice());
         let d = dir_start + i * 16;
         write_u32_le_at(&mut out, d, built[i].id);
@@ -1399,4 +1552,56 @@ test "bundle_verifier_rules_cycles_and_unknown_sections" {
             }
         }
     }
+}
+
+test "writer_rejects_unencodable_programs_before_appending" {
+    var w = BundleWriter.new();
+    var cb = CodeBuilder.new();
+    let label = cb.label();
+    cb.jump(OP_JMP, label, 0, 0);
+    cb.op0(OP_RET, 1, 0);
+    let id = w.add_code(
+        0,
+        CODE_EXPR,
+        0,
+        type_word(TYPE_I64, 0, false),
+        NONE_U32,
+        &mut cb
+    );
+    assert(id == NONE_U32 && w.code_descs.is_empty() && w.code_bytes.is_empty());
+    assert(w.build().is_empty() && !w.limit_error().is_empty());
+
+    var too_long = CodeBuilder.new();
+    for (_ in 0..CAP_CODE_INSTRS) {
+        too_long.op0(OP_END, 0, 0);
+    }
+    assert(too_long.instrs == CAP_CODE_INSTRS);
+    too_long.op0(OP_END, 0, 0);
+    assert(too_long.instrs > CAP_CODE_INSTRS && too_long.bytes.len() == CAP_CODE_INSTRS);
+    var rejected = BundleWriter.new();
+    let overflow = rejected.add_code(0, CODE_EXPR, 0, 0, NONE_U32, &mut too_long);
+    assert(overflow == NONE_U32 && rejected.code_descs.is_empty());
+    assert(!rejected.limit_error().is_empty());
+}
+
+test "writer_checks_combined_constant_indices_and_preserves_deduplication" {
+    var w = BundleWriter.new();
+    assert(w.add_i64(37) == 0);
+    for (_ in 0..(CAP_CONSTS - 1)) {
+        w.add_f64(0.25);
+    }
+    assert(w.add_i64(37) == 0 && w.limit_error().is_empty());
+    assert(w.add_f64(1.0) == 0 && !w.limit_error().is_empty());
+    assert(w.f64_consts.len() == CAP_CONSTS - 1);
+    assert(w.build().is_empty());
+}
+
+test "writer_accepts_the_final_unsigned_constant_index" {
+    var w = BundleWriter.new();
+    for (_ in 0..(CAP_CONSTS - 1)) {
+        w.add_f64(0.0);
+    }
+    assert(w.add_f64(1.5) == 65535 && w.limit_error().is_empty());
+    assert(!w.build().is_empty());
+    assert(w.add_f64(1.25) == 0 && w.build().is_empty());
 }
