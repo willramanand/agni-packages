@@ -15,6 +15,9 @@ from test_bindgen import agni_executable, REPO_ROOT
 
 
 PROJECTS = [
+    ("tests/data/legacy_controls/fluent/veyl.json", "fluent.FlButton", 2),
+    ("tests/data/legacy_controls/lumen/veyl.json", "lumen.LmButton", 2),
+    ("tests/data/legacy_controls/material/veyl.json", "material.MdButton", 2),
     ("design_systems/lumen/veyl.json", "lumen.Showcase", 14),
     ("design_systems/material/veyl.json", "material.Showcase", 28),
     ("design_systems/fluent/veyl.json", "fluent.Showcase", 31),
