@@ -119,6 +119,36 @@ class GeneratedDataTest(unittest.TestCase):
         shutil.copy2(self.dll, installed / library)
         command([app], cwd, env)
 
+    def test_agni_reload(self):
+        src = self.case / "reload"
+        src.mkdir()
+        shutil.copy2(REPO_ROOT / "tests/abi/generated/reload.agni", src)
+        shutil.copy2(REPO_ROOT / "bindings/agni/veyl.agni", src)
+        shutil.copy2(self.dll, src / ("veyl.dll" if os.name == "nt" else "libveyl.so"))
+        (src / "veyl.json").write_text(
+            '{"uiVersion":2,"components":["Anchor.uix","Board.uix"]}\n', encoding="utf-8")
+        (src / "Anchor.uix").write_text(
+            "@ui 2\n@component demo.Anchor\n<text>Unchanged</text>\n", encoding="utf-8")
+        for name, expr in (("old", "title"), ("changed", "title"),
+                           ("broken", "title + title"), ("next", 'title + " next"')):
+            button = "Before" if name == "old" else "After"
+            extra = "@state extra: bool = false\n" if name == "changed" else ""
+            more = "" if name == "old" else "<text>New structure</text>"
+            (src / "Board.uix").write_text(
+                "@ui 2\n@component demo.Board\n@state count: i64 = 1\n"
+                f'@state title: string = "Start"\n{extra}@derived display: string = {expr}\n'
+                "@event bump(id: i64)\n<column>\n"
+                '    <button on:click={count = count + 1; emit bump(count)}>'
+                f"{button}</button>\n    <text>{{display}}</text>{more}\n</column>\n",
+                encoding="utf-8")
+            command([self.cli, "build", "veyl.json", "-o", name + ".uib", "--meta-dir", name], src)
+        command([self.cli, "bindgen", "--meta", "old/demo_board.meta.json",
+                 "--lang", "agni", "--out", "demo_board.agni"], src)
+        exe = src / ("reload.exe" if os.name == "nt" else "reload")
+        command([agni_executable(), "build", src / "reload.agni", "--release", "-j", "1",
+                 "--module-root", src, "--cache-root", src / "cache", "-o", exe], src)
+        command([exe], src)
+
     def test_csharp(self):
         stage = self.stage("csharp", "Parent.cs", "Host.cs")
         shutil.copy2(REPO_ROOT / "bindings/csharp/Veyl.cs", stage)

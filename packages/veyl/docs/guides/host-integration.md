@@ -20,6 +20,33 @@ To consume a coherent multi-file build during watch mode, read `build/app.uib.ve
 
 A scalar-only interface can use metadata format 1. Format 2 records qualified names, signed tags, optional fields, row identities, keys and slot permissions. Preserve the interface hash as a 16-digit hexadecimal string. A color change or unrelated type leaves the hash intact. Regenerate bindings when an event field, requiredness, key, record layout, or public enum member changes.
 
+## Generated Agni clients
+
+For a standalone app, generate with `--lang agni`, put the [Agni runtime veneer](../../bindings/agni/veyl.agni) beside the generated modules, and ship the matching `veyl.dll` or `libveyl.so` beside the executable. Open it on the UI thread with `App.open_beside_exe()`. This loads only the executable's copy and pins its code until the last derived handle drops. If you supply an explicit `GetApiFn` via `Api.discover`, keep its provider loaded yourself through final cleanup.
+
+The [complete client](../../tests/abi/generated/client.agni) uses the [test interface](../../tests/abi/generated/Client.uix). Its setup takes a borrowed bundle byte slice and a caller-owned `Client_Props`. The props record contains every writable prop, including optional values, but excludes state and derived values.
+
+```agni
+let app = try App.open_beside_exe();
+let window = try app.window_create(null);
+let bundle = try app.bundle_load(bytes);
+let client = try Client.mount_with(&window, &bundle, &props);
+let changes = try client.watch_selected();
+let navigation = try client.on_navigated();
+
+try client.set_selected(8);
+let doubled = try client.get_doubled();
+discard try app.pump(0);
+let updates = try changes.drain();
+let events = try navigation.drain();
+```
+
+* `mount_with` mounts the UIX defaults and applies the props in one batch before returning. A conversion or commit failure unwinds the batch and mount. For components using only UIX defaults, use `mount_from`. Generated getters follow slot types and setters appear only on writable slots.
+* Pump on the UI thread and drain each subscription there. Each change records instance, slot, origin and revision. The getter returns the current value. Named event records own their payloads, so strings survive unmount. Each receiver holds at most `MAX_PENDING_NOTICES` undrained notices. On overflow, drain reports `budget_exhausted`, clears the failed batch, and allows future deliveries.
+* Consume a subscription with `try (move navigation).off()` or let it drop. Use `try (move client).release()` for explicit error handling. Generated mounts automatically unmount on drop. Unmount cancels outstanding subscriptions and all cloned handles to those subscriptions. Explicit cancellation after unmount reports `stale_handle`.
+* Call `try app.bundle_reload(&bundle, bytes)` between pumps with no open batch or active composition. A compatible replacement prepares all active mounts before publishing any of them. It preserves root state and props, recomputes derived values, retains subscriptions and discards queued messages from the replaced generation. Unrelated bundles keep their messages. The report counts state slots across affected mounts. Its hash identifies the first component in the new bundle. A schema mismatch or a failed reactive expression leaves the prior generation in place.
+* Unmount behavior plugins before replacing their owning screen. A reload cannot roll back external attach and detach callbacks. See the [multi-window reload test](../../tests/abi/generated/reload.agni) for rollback, retained component handles and revision checks.
+
 ## Keyed lists and user activation
 
 The [external C++17 test](../../tests/abi/host_cpp_events.cpp) mounts the same [keyed component](../../tests/data/events/keyed/) as the headless renderer. It subscribes to `navigated`, supplies seven records, reorders them, and checks that activating Display delivers ID 701 once. See [the build and host test](../../tests/tools/test_event_host.py) for shared-library discovery. Provide the absolute paths `VEYL_CLI` and `VEYL_RUNTIME` to exercise prebuilt binaries.
