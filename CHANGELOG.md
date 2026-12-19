@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0
+
+- ci: verify packages with the lean UUID import closure ([4e00e5233](https://github.com/willramanand/agni-packages/commit/4e00e52336b4524064351ee56777dd54ac9a06df))
+- feat(packages)!: use named wire and UI options and verify public contracts ([fa7d76cbf](https://github.com/willramanand/agni-packages/commit/fa7d76cbfb19ccaf6bd346b10d653a904949326f))
+- docs(packages): explain application state, units and package helper contracts ([4f573e1ac](https://github.com/willramanand/agni-packages/commit/4f573e1ac818747c99486f07e258216d844fd1a6))
+- fix(packages): handle optional Linux paths and enforce public source contracts ([c57f1d2f7](https://github.com/willramanand/agni-packages/commit/c57f1d2f7a4ce9e17bf44f5a5ae972683fee944b))
+- feat(packages)!: adopt typed options and enforce first-party code quality ([b99e18bfe](https://github.com/willramanand/agni-packages/commit/b99e18bfef48f31fa6b281d4b7be0324cbcc77e5))
+- fix(packages): apply strict checks to Linux backends and platform tests ([b2d135368](https://github.com/willramanand/agni-packages/commit/b2d135368a86ff5b95348a98b35038b76ca120cb))
+- ci: install pinned LLVM archive verification tools for Linux builds ([0d92e71ed](https://github.com/willramanand/agni-packages/commit/0d92e71ede4eda3416d6ada2683c910665ea8cfb))
+- ci: check every package with the pinned compiler and matching Veyl SDK ([ba4cbdedc](https://github.com/willramanand/agni-packages/commit/ba4cbdedc78786f81f75e5baab3bc67f6383fe9b))
+- ci(packages): verify strict coverage and exclude local policy from archives ([ac7a3899c](https://github.com/willramanand/agni-packages/commit/ac7a3899cdb749e945821035e9baceaad59ad33f))
+- refactor(sql-odbc): preserve cursor allocation metadata at lookup guards ([2a09be2c4](https://github.com/willramanand/agni-packages/commit/2a09be2c46bc6598810048b58c79774031cc78c9))
+- docs(weft): name the WebSocket send error variant ([5522775ea](https://github.com/willramanand/agni-packages/commit/5522775ea94e9461b1c560fc71ab0851b30acd80))
+- docs(syn): group failure details for the directory error type ([d293cc13d](https://github.com/willramanand/agni-packages/commit/d293cc13db3dc5187f9ad99823fef362534db1d6))
+- fix(seam): keep palette focus above an open dialog ([fcb82234a](https://github.com/willramanand/agni-packages/commit/fcb82234a7e20994b32a5931b67cf1a533b261e4))
+- refactor(packages): simplify control flow and preserve error and ownership boundaries ([f38f9bc7a](https://github.com/willramanand/agni-packages/commit/f38f9bc7aad6fed7cd1cf2f45615d60e8e4296f5))
+- feat(policy): adopt strict checks in all 50 Agni projects ([f667d0736](https://github.com/willramanand/agni-packages/commit/f667d0736f49b007ef8f93764d0e94c3ce8c1dda))
+
 ## 0.3.0
 
 - All 25 first-party libraries and the two Rhift backend bindings use the same version. Registry packages declare their dependencies using registry versions, and checkout examples retain local paths.
