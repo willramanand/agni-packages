@@ -2017,6 +2017,7 @@ pub fn ComponentInstance.empty(): ComponentInstance {
         row_indices: Map<usize, KeyIndex>.new(),
         row_positions: Map<u64, usize>.new(),
         next_each_row_id: 1,
+        projectors: ArrayList<usize>.new(),
     };
 }
 
@@ -2024,6 +2025,7 @@ pub struct EachRowInstance impl ops::Clone {
     // A projected row retains its physical parent for disposal, but the
     // caller sees only the values declared on the content slot.
     pub projection: NodeId? = null;
+    pub lexical_row: u32 = NONE_U32;
     pub owner: i32;
     pub each_local_site: u32;
     pub parent_row_id: u32;
@@ -2042,6 +2044,9 @@ pub struct EachRowInstance impl ops::Clone {
 
 /// Mounted child component instance owned by a parent `ComponentInstance`.
 pub struct ChildInstance impl ops::Clone {
+    // NONE_U32 denotes a static invocation. A row id survives every reorder,
+    // but a fresh row with the same user key gets a new lifetime.
+    pub parent_row_id: u32 = NONE_U32;
     pub parent_child_idx: i32;
     pub parent_local_site: u32;
     pub comp_idx: usize;
@@ -2104,6 +2109,7 @@ pub struct ComponentInstance {
     pub transitions_armed: bool;
     pub each_rows: ArrayList<EachRowInstance>;
     pub next_each_row_id: u32;
+    projectors: ArrayList<usize>;
     row_indices: Map<usize, KeyIndex>;
     row_positions: Map<u64, usize>;
 }
@@ -2126,6 +2132,7 @@ fn copy_node_keys(keys: &Map<u64, NodeId>): Map<u64, NodeId> {
 pub fn EachRowInstance.clone(self: &EachRowInstance): EachRowInstance {
     return {
         projection: self.projection,
+        lexical_row: self.lexical_row,
         owner: self.owner,
         each_local_site: self.each_local_site,
         parent_row_id: self.parent_row_id,
@@ -2147,6 +2154,7 @@ pub fn ChildInstance.clone(self: &ChildInstance): ChildInstance {
     return {
         parent_child_idx: self.parent_child_idx,
         parent_local_site: self.parent_local_site,
+        parent_row_id: self.parent_row_id,
         comp_idx: self.comp_idx,
         root_node: self.root_node,
         slot_values: self.slot_values.clone(),
@@ -2203,6 +2211,7 @@ pub(pkg) fn ComponentInstance.checkpoint(self: &ComponentInstance, store: &NodeS
         row_indices: Map<usize, KeyIndex>.new(),
         row_positions: Map<u64, usize>.new(),
         next_each_row_id: self.next_each_row_id,
+        projectors: copy_items(&self.projectors),
     };
     return { state: move state, nodes: store.checkpoint(), accessibility: a11y.checkpoint() };
 }
@@ -2352,8 +2361,35 @@ fn ComponentInstance.branch_is_mounted(
 fn ComponentInstance.deactivate_child_recursive(
     self: &mut ComponentInstance,
     child_idx: usize,
+    store: &mut NodeStore,
     a11y: &mut A11yRegistry
 ) {
+    if (self.children[child_idx].parent_child_idx == -2) { return; }
+    // Includes child-owned nested collections. Cross-owner projections
+    // are identified by their mounted anchor, never by a shared site id.
+    var retired = ArrayList<u32>.new();
+    for (i in 0..self.each_rows.len()) {
+        let row = &self.each_rows[i];
+        if (row.owner == child_idx as i32) { retired.push(row.row_id); }
+        else if let anchor = row.projection {
+            for (k in 0..self.children[child_idx].slot_node_ids.len()) {
+                if (self.children[child_idx].slot_node_ids[k].eq(anchor)) {
+                    retired.push(row.row_id);
+                    break;
+                }
+            }
+        }
+    }
+    for (i in 0..retired.len()) { self.destroy_each_row_tree(retired[i], store, a11y); }
+    for (i in 0..self.projectors.len()) {
+        if (self.projectors[i] == child_idx) { self.projectors.remove(i); break; }
+    }
+    // Release retained props and derived values even when an inactive
+    // owner index must remain available for other live owner references.
+    self.children[child_idx].slot_values.clear();
+    self.children[child_idx].last_bind_values.clear();
+    self.children[child_idx].site_texts.clear();
+    self.children[child_idx].parent_row_id = NONE_U32;
     self.children[child_idx].parent_child_idx = -2;
     self.children[child_idx].root_node = NodeId.invalid();
     for (var si: usize = 0; si < self.children[child_idx].site_nodes.len(); si += 1) {
@@ -2366,7 +2402,7 @@ fn ComponentInstance.deactivate_child_recursive(
     let ci_i32 = child_idx as i32;
     for (var j: usize = 0; j < self.children.len(); j += 1) {
         if (self.children[j].parent_child_idx == ci_i32) {
-            self.deactivate_child_recursive(j, a11y);
+            self.deactivate_child_recursive(j, store, a11y);
         }
     }
 }
@@ -2580,16 +2616,26 @@ fn ComponentInstance.release_content(
         let sr = self.bundle.sites[(first + k) as usize];
         if ((sr.kind == SITE_FILL && sr.ref_idx == site.ref_idx) ||
             (sr.kind != SITE_FILL && self.bundle.str_at(site.ref_idx) == "default")) {
-            self.destroy_each_rows_in_site_range(owner, k, sr.end, store, a11y);
+            let row_id = self.children[ci].parent_row_id;
+            if (row_id == NONE_U32) {
+                self.destroy_each_rows_in_site_range(owner, k, sr.end, store, a11y);
+            }
             for (s in k..sr.end) {
-                if let nested = self.find_child_at_site(owner, s) {
-                    self.deactivate_child_recursive(nested, a11y);
+                if let nested = self.child_in_row(owner, s, row_id) {
+                    self.deactivate_child_recursive(nested, store, a11y);
                 }
-                let nid = self.owner_site_node(owner, s);
-                if (nid.is_valid()) {
-                    if (s != k || sr.kind != SITE_FILL) { a11y.remove_node(nid); }
+                var nid = NodeId.invalid();
+                if let ri = self.find_each_row_index_by_id(row_id) {
+                    let rel = (s - self.each_rows[ri].body_start) as usize;
+                    nid = self.each_rows[ri].site_nodes[rel];
+                    self.each_rows[ri].site_nodes[rel] = NodeId.invalid();
+                    self.each_rows[ri].site_texts[rel] = String.new();
+                    self.each_rows[ri].if_shown[rel] = false;
+                } else {
+                    nid = self.owner_site_node(owner, s);
                     self.set_owner_site_node(owner, s, NodeId.invalid());
                 }
+                if (nid.is_valid() && (s != k || sr.kind != SITE_FILL)) { a11y.remove_node(nid); }
             }
         }
         k = sr.end;
@@ -2603,6 +2649,20 @@ fn ComponentInstance.release_content(
             break;
         }
     }
+}
+
+fn ComponentInstance.mount_row_fragment(
+    self: &mut ComponentInstance, ri: usize, child: u32, start: u32, end: u32,
+    parent: u32, node: NodeId, store: &mut NodeStore, a11y: &mut A11yRegistry,
+) fails StoreError {
+    let row_id = self.each_rows[ri].row_id;
+    let mounted = self.each_rows[ri].site_nodes[(child - self.each_rows[ri].body_start) as usize].is_valid();
+    try self.mount_each_row_range(ri, start, end, node, true, parent, store, a11y);
+    if (mounted) {
+        // A child condition can open without a change in the caller.
+        try self.eval_row_range(row_id, node, start, end, store, a11y, 0);
+    }
+    return ok();
 }
 
 fn ComponentInstance.mount_content(
@@ -2622,13 +2682,24 @@ fn ComponentInstance.mount_content(
         if (sr.kind == SITE_FILL && sr.ref_idx == site.ref_idx) {
             filled = true;
             // Scoped fragments mount once their argument values are available.
+            if (sr.aux != 0) { self.register_projector(ci); }
             if (sr.aux == 0) {
-                self.set_owner_site_node(owner, k, node);
-                try self.mount_fragment(owner, first, k + 1, sr.end, k, node, store, a11y);
+                if let row = self.find_each_row_index_by_id(self.children[ci].parent_row_id) {
+                    let at = (k - self.each_rows[row].body_start) as usize;
+                    self.each_rows[row].site_nodes[at] = node;
+                    try self.mount_row_fragment(row, child, k + 1, sr.end, k, node, store, a11y);
+                } else {
+                    self.set_owner_site_node(owner, k, node);
+                    try self.mount_fragment(owner, first, k + 1, sr.end, k, node, store, a11y);
+                }
             }
         } else if (sr.kind != SITE_FILL && self.bundle.str_at(site.ref_idx) == "default") {
             filled = true;
-            try self.mount_fragment(owner, first, k, sr.end, child, node, store, a11y);
+            if let row = self.find_each_row_index_by_id(self.children[ci].parent_row_id) {
+                try self.mount_row_fragment(row, child, k, sr.end, child, node, store, a11y);
+            } else {
+                try self.mount_fragment(owner, first, k, sr.end, child, node, store, a11y);
+            }
         }
         k = sr.end;
     }
@@ -2645,6 +2716,7 @@ fn ComponentInstance.instantiate_and_mount_child(
     parent_owner: i32,
     child_site: u32,
     child_comp_idx: usize,
+    row_id: u32,
     attach_nid: NodeId,
     store: &mut NodeStore,
     a11y: &mut A11yRegistry,
@@ -2674,10 +2746,17 @@ fn ComponentInstance.instantiate_and_mount_child(
         last_bind_values.push(.none_val);
     }
 
-    let child_idx = self.children.len();
+    // A child owner must follow its caller. Recycle only retired owners
+    // beyond that caller, preserving parent-before-child transaction order.
+    var child_idx = self.children.len();
+    if (row_id != NONE_U32) {
+        for (i in ((parent_owner + 1) as usize)..self.children.len()) {
+            if (self.children[i].parent_child_idx == -2) { child_idx = i; break; }
+        }
+    }
     let child_owner = child_idx as i32;
-    self.children.push(
-        ChildInstance {
+    let instance = ChildInstance {
+            parent_row_id: row_id,
             parent_child_idx: parent_owner,
             parent_local_site: child_site,
             comp_idx: child_comp_idx,
@@ -2694,8 +2773,9 @@ fn ComponentInstance.instantiate_and_mount_child(
             slot_local_sites: ArrayList<u32>.new(),
             slot_node_ids: ArrayList<NodeId>.new(),
             slot_filled: ArrayList<bool>.new(),
-        }
-    );
+    };
+    if (child_idx == self.children.len()) { self.children.push(move instance); }
+    else { self.children[child_idx] = move instance; }
 
     // Resolve each placeholder when its node is mounted, including branches.
     try self.mount_site_range(
@@ -2708,8 +2788,16 @@ fn ComponentInstance.instantiate_and_mount_child(
         a11y
     );
     let child_root = self.owner_root(child_owner);
-    self.set_owner_site_node(parent_owner, child_site, child_root);
-    if (attach_nid.is_valid() && child_root.is_valid() && !attach_nid.eq(child_root)) {
+    if (row_id == NONE_U32) {
+        self.set_owner_site_node(parent_owner, child_site, child_root);
+        if (child_site == 0 && !self.owner_root(parent_owner).is_valid()) {
+            self.set_owner_root(parent_owner, child_root);
+        }
+    } else if let ri = self.find_each_row_index_by_id(row_id) {
+        let index = (child_site - self.each_rows[ri].body_start) as usize;
+        self.each_rows[ri].site_nodes[index] = child_root;
+    } else { return err(.invalid_index); }
+    if (row_id == NONE_U32 && attach_nid.is_valid() && child_root.is_valid() && !attach_nid.eq(child_root)) {
         let next_sib = self.find_next_mounted_sibling(
             parent_owner,
             child_site,
@@ -2789,6 +2877,7 @@ fn ComponentInstance.mount_site_range(
                 owner,
                 local_s,
                 sr.ref_idx,
+                NONE_U32,
                 attach_nid,
                 store,
                 a11y
@@ -2816,8 +2905,13 @@ pub fn ComponentInstance.find_child_at_site(
     parent_owner: i32,
     local_site: u32
 ): usize? {
-    for (var i: usize = 0; i < self.children.len(); i += 1) {
-        if (self.children[i].parent_child_idx == parent_owner && self.children[i].parent_local_site == local_site) {
+    return self.child_in_row(parent_owner, local_site, NONE_U32);
+}
+
+fn ComponentInstance.child_in_row(self: &ComponentInstance, parent_owner: i32, local_site: u32, row: u32): usize? {
+    for (i in 0..self.children.len()) {
+        if (self.children[i].parent_child_idx == parent_owner && self.children[i].parent_local_site == local_site &&
+            self.children[i].parent_row_id == row) {
             return i;
         }
     }
@@ -2916,6 +3010,7 @@ fn prepare_instance(bundle: Bundle, comp_idx: usize): ComponentInstance {
         row_indices: Map<usize, KeyIndex>.new(),
         row_positions: Map<u64, usize>.new(),
         next_each_row_id: 1,
+        projectors: ArrayList<usize>.new(),
     };
 
 }
@@ -3064,6 +3159,20 @@ fn apply_native_property(node: NodeId, prop: u16, val: &Value, store: &mut NodeS
     }
 }
 
+fn ComponentInstance.refresh_child_prop(
+    self: &mut ComponentInstance, child: usize, slot: usize, val: &Value,
+    store: &mut NodeStore, a11y: &mut A11yRegistry, now: u64,
+) fails StoreError {
+    let count = self.children[child].slot_values.len();
+    if (slot >= count) { return err(.invalid_slot); }
+    if (val.eq(&self.children[child].slot_values[slot])) { return ok(); }
+    self.children[child].list_lens[slot] = list_length(val);
+    self.children[child].slot_values[slot] = val.clone();
+    var changed = ArrayList<bool>.with_capacity(count);
+    for (i in 0..count) { changed.push(i == slot); }
+    return self.propagate_owner_dirty(child as i32, &mut changed, store, a11y, now);
+}
+
 fn ComponentInstance.apply_binding_value_for(
     self: &mut ComponentInstance,
     owner: i32,
@@ -3151,7 +3260,7 @@ fn ComponentInstance.apply_binding_value_for(
                         }
                         if (ksr.kind == SITE_CHILD) {
                             if let ci = self.find_child_at_site(owner, k) {
-                                self.deactivate_child_recursive(ci, a11y);
+                                self.deactivate_child_recursive(ci, store, a11y);
                             }
                         }
                         let nid = self.owner_site_node(owner, k);
@@ -3270,24 +3379,7 @@ fn ComponentInstance.apply_binding_value_for(
         }
     } else if (br.target_kind == BIND_CHILD_PROP) {
         if let child_idx = self.find_child_at_site(owner, local_s) {
-            let prop_slot = br.prop as usize;
-            if (prop_slot < self.children[child_idx].slot_values.len()) {
-                if (!val.eq(&self.children[child_idx].slot_values[prop_slot])) {
-                    self.children[child_idx].list_lens[prop_slot] = list_length(&val);
-                    self.children[child_idx].slot_values[prop_slot] = val.clone();
-                    var child_dirty = ArrayList<bool>.new();
-                    for (var si: usize = 0; si < self.children[child_idx].slot_values.len(); si += 1) {
-                        child_dirty.push(si == prop_slot);
-                    }
-                    try self.propagate_owner_dirty(
-                        child_idx as i32,
-                        &mut child_dirty,
-                        store,
-                        a11y,
-                        now_ms
-                    );
-                }
-            }
+            try self.refresh_child_prop(child_idx, br.prop as usize, &val, store, a11y, now_ms);
         }
     }
     if (owner < 0) {
@@ -3452,8 +3544,9 @@ fn ComponentInstance.build_each_rows_stack(self: &ComponentInstance, row_idx: us
     while (cur_idx != null && guard < 16) {
         if let idx = cur_idx {
             rev.push(self.each_rows[idx].row_data.clone());
-            let pid = self.each_rows[idx].parent_row_id;
-            if (pid == NONE_U32 || self.each_rows[idx].projection != null) {
+            let pid = if (self.each_rows[idx].projection != null) { self.each_rows[idx].lexical_row }
+                      else { self.each_rows[idx].parent_row_id };
+            if (pid == NONE_U32) {
                 cur_idx = null;
             } else {
                 cur_idx = self.find_each_row_index_by_id(pid);
@@ -3484,6 +3577,11 @@ fn ComponentInstance.destroy_each_row_tree(
     }
     for (var ci: usize = 0; ci < child_ids.len(); ci += 1) {
         self.destroy_each_row_tree(child_ids[ci], store, a11y);
+    }
+    for (ci in 0..self.children.len()) {
+        if (self.children[ci].parent_row_id == row_id) {
+            self.deactivate_child_recursive(ci, store, a11y);
+        }
     }
     if let ridx = self.find_each_row_index_by_id(row_id) {
         let b_start = self.each_rows[ridx].body_start;
@@ -3611,9 +3709,11 @@ fn ComponentInstance.mount_each_row_range(
     end_s: u32,
     each_dom_parent: NodeId,
     insert_into_dom: bool,
+    fragment_parent: u32,
     store: &mut NodeStore,
     a11y: &mut A11yRegistry,
-) {
+) fails StoreError {
+    let row_id = self.each_rows[row_idx].row_id;
     let owner = self.each_rows[row_idx].owner;
     let comp_i = self.owner_comp_idx(owner);
     let comp = self.bundle.comps[comp_i];
@@ -3637,7 +3737,20 @@ fn ComponentInstance.mount_each_row_range(
             continue;
         }
         if (sr.kind == SITE_SLOT && owner >= 0 && self.fill_site(owner as usize, sr.ref_idx) != null) {
+            self.register_projector(owner as usize);
             skip_until = sr.end;
+        }
+        let pnode = if (sr.parent == fragment_parent && fragment_parent != NONE_U32) { each_dom_parent }
+                    else { self.each_row_parent_dom(row_idx, s, each_dom_parent, &*store) };
+        if (sr.kind == SITE_CHILD) {
+            if (self.child_in_row(owner, s, row_id) == null) {
+                let parent = if (sr.parent == self.each_rows[row_idx].each_local_site && !insert_into_dom) {
+                    NodeId.invalid()
+                } else { pnode };
+                try self.instantiate_and_mount_child(owner, s, sr.ref_idx, row_id, parent, store, a11y);
+            }
+            skip_until = sr.end;
+            continue;
         }
         let rel = (s - b_start) as usize;
         if (self.each_rows[row_idx].site_nodes[rel].is_valid()) {
@@ -3660,7 +3773,6 @@ fn ComponentInstance.mount_each_row_range(
         }
         self.each_rows[row_idx].site_nodes[rel] = nid;
 
-        let pnode = self.each_row_parent_dom(row_idx, s, each_dom_parent, &*store);
         if (pnode.is_valid() && !pnode.eq(nid)) {
             if (sr.parent != self.each_rows[row_idx].each_local_site || insert_into_dom) {
                 discard store.append_child(pnode, nid);
@@ -3671,6 +3783,7 @@ fn ComponentInstance.mount_each_row_range(
             self.each_rows[row_idx].site_texts[rel] = move tv;
         }
     }
+    return ok();
 }
 
 fn ComponentInstance.eval_and_apply_each_row_bindings(
@@ -3680,6 +3793,13 @@ fn ComponentInstance.eval_and_apply_each_row_bindings(
     store: &mut NodeStore,
     a11y: &mut A11yRegistry,
     now_ms: u64,
+) fails StoreError {
+    return self.eval_row_range(row_id, each_dom_parent, 0, NONE_U32, store, a11y, now_ms);
+}
+
+fn ComponentInstance.eval_row_range(
+    self: &mut ComponentInstance, row_id: u32, each_dom_parent: NodeId,
+    start: u32, end: u32, store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64,
 ) fails StoreError {
     var row_idx_opt = self.find_each_row_index_by_id(row_id);
     if (row_idx_opt == null) {
@@ -3705,6 +3825,7 @@ fn ComponentInstance.eval_and_apply_each_row_bindings(
             continue;
         }
         let local_s = br.site - comp.site_first;
+        if (local_s < start || local_s >= end) { continue; }
         // Skip sites inside nested SITE_EACH blocks; nested sync handles them.
         var in_nested_each = false;
         var check_p = self.bundle.sites[br.site as usize].parent;
@@ -3792,12 +3913,13 @@ fn ComponentInstance.eval_and_apply_each_row_bindings(
                         }
                         if (anc_ok && !self.each_rows[cur_ridx].if_shown[rel]) {
                             self.each_rows[cur_ridx].if_shown[rel] = true;
-                            self.mount_each_row_range(
+                            try self.mount_each_row_range(
                                 cur_ridx,
                                 if_start,
                                 if_end,
                                 each_dom_parent,
                                 true,
+                                NONE_U32,
                                 store,
                                 a11y
                             );
@@ -3806,6 +3928,9 @@ fn ComponentInstance.eval_and_apply_each_row_bindings(
                         self.each_rows[cur_ridx].if_shown[rel] = false;
                         for (var ks = if_start; ks < if_end; ks += 1) {
                             let krel = (ks - b_start) as usize;
+                            if let ci = self.child_in_row(owner, ks, row_id) {
+                                self.deactivate_child_recursive(ci, store, a11y);
+                            }
                             let knid = self.each_rows[cur_ridx].site_nodes[krel];
                             if (knid.is_valid()) {
                                 a11y.remove_node(knid);
@@ -3816,14 +3941,18 @@ fn ComponentInstance.eval_and_apply_each_row_bindings(
                     }
                 }
             }
+        } else if (br.target_kind == BIND_CHILD_PROP) {
+            if let ci = self.child_in_row(owner, local_s, row_id) {
+                try self.refresh_child_prop(ci, br.prop as usize, &next_val, store, a11y, now_ms);
+            }
         } else {
             self.apply_row_view(cur_ridx, bi, &next_val, &rows_stack, store, a11y);
         }
     }
 
     // Sync any nested SITE_EACH inside this row
-    var skip_nested: u32 = 0;
-    for (var s = b_start; s < b_end; s += 1) {
+    var skip_nested: u32 = start;
+    for (var s = b_start; s < b_end && s < end; s += 1) {
         if (s < skip_nested) {
             continue;
         }
@@ -4029,15 +4158,32 @@ fn ComponentInstance.project(
         states.push(0);
         shown.push(false);
     }
+    let outer = self.children[ci].parent_row_id;
+    var depth: u8 = if (fill.aux == 0) { 0 } else { 1 };
+    if let ri = self.find_each_row_index_by_id(outer) { depth += self.each_rows[ri].depth; }
     let ri = self.each_rows.len();
     self.each_rows.push(EachRowInstance {
-        projection: call.node, owner: owner, each_local_site: call.fill, parent_row_id: call.row_id,
-        row_id: id, depth: if (fill.aux == 0) { 0 } else { 1 }, key_val: .none_val,
+        projection: call.node, owner: owner, each_local_site: call.fill, lexical_row: outer,
+        parent_row_id: if (call.row_id == NONE_U32) { outer } else { call.row_id },
+        row_id: id, depth: depth, key_val: .none_val,
         key_hash: call.node.repr(), row_data: move params, body_start: start, body_end: call.end,
         site_nodes: move nodes, site_texts: move texts, site_states: move states, if_shown: move shown,
     });
-    self.mount_each_row_range(ri, start, call.end, call.node, true, store, a11y);
+    try self.mount_each_row_range(ri, start, call.end, call.node, true, NONE_U32, store, a11y);
     return self.eval_and_apply_each_row_bindings(id, call.node, store, a11y, now);
+}
+
+fn ComponentInstance.register_projector(self: &mut ComponentInstance, ci: usize) {
+    for (i in 0..self.projectors.len()) { if (self.projectors[i] == ci) { return; } }
+    self.projectors.push(ci);
+}
+
+fn ComponentInstance.projects(self: &ComponentInstance, owner: i32): bool {
+    for (i in 0..self.projectors.len()) {
+        let ci = self.projectors[i];
+        if (owner == ci as i32 || owner == self.children[ci].parent_child_idx) { return true; }
+    }
+    return false;
 }
 
 fn ComponentInstance.refresh_content(
@@ -4052,9 +4198,10 @@ fn ComponentInstance.refresh_content(
     for (i in 0..retired.len()) { self.destroy_each_row_tree(retired[i], store, a11y); }
 
     var calls = ArrayList<Invocation>.new();
-    for (ci in 0..self.children.len()) {
+    for (i in 0..self.projectors.len()) {
+        let ci = self.projectors[i];
         let child = &self.children[ci];
-        if (child.parent_child_idx == -2 || (owner != ci as i32 && owner != child.parent_child_idx)) { continue; }
+        if (owner != ci as i32 && owner != child.parent_child_idx) { continue; }
         let comp = self.bundle.comps[child.comp_idx];
         for (s in 0..comp.site_count) {
             let site = self.bundle.sites[(comp.site_first + s) as usize];
@@ -4188,7 +4335,7 @@ fn ComponentInstance.sync_each_site(
                 }
             );
             self.row_positions.insert(built[i].key_hash, ridx);
-            self.mount_each_row_range(ridx, b_start, b_end, pnode, false, store, a11y);
+            try self.mount_each_row_range(ridx, b_start, b_end, pnode, false, NONE_U32, store, a11y);
             ordered_row_ids.push(new_rid);
             is_new_row.push(true);
         }
@@ -4591,7 +4738,7 @@ fn ComponentInstance.publish(
             try self.sync_each_site(owner, s, NONE_U32, 1, &empty_rows, store, a11y, now_ms);
         }
     }
-    if (!self.bundle.content_slots.is_empty()) {
+    if (self.projects(owner)) {
         try self.refresh_content(owner, store, a11y, now_ms);
     }
     return ok();
@@ -4955,7 +5102,7 @@ fn ComponentInstance.finish_updates(
     a11y: &mut A11yRegistry,
     now_ms: u64,
 ) fails StoreError {
-    if (pending.undo.is_empty() && pending.edits.len() == 1 && self.bundle.content_args.is_empty()) {
+    if (pending.undo.is_empty() && pending.edits.len() == 1 && !self.projects(-1)) {
         match self.refresh_record(&pending.edits[0], store, a11y) {
             ok(done) => { if (done) { return ok(); } },
             err(e) => {
@@ -4976,7 +5123,7 @@ fn ComponentInstance.finish_updates(
     // Only structural bindings can fail after evaluation (child propagation,
     // conditional mounting or keyed row reconciliation).
     var saved: CommitCheckpoint? = null;
-    if (pending.structural || !self.bundle.content_args.is_empty()) {
+    if (pending.structural || self.projects(-1)) {
         saved = self.checkpoint_views(&*store, &*a11y);
     }
     match self.publish(-1, pending, store, a11y, now_ms) {
@@ -6372,8 +6519,11 @@ fn ComponentInstance.route_interaction(
                         let parent = self.children[owner as usize].parent_child_idx;
                         let site = self.children[owner as usize].parent_local_site;
                         if (parent >= owner) { return err(.vm_failed); }
-                        let empty_rows = ArrayList<RecordRow>.new();
-                        try self.route_interaction(action, parent, site, ev.name, &empty_rows, &payload);
+                        let row = self.children[owner as usize].parent_row_id;
+                        let caller = if let ri = self.find_each_row_index_by_id(row) {
+                            self.build_each_rows_stack(ri)
+                        } else { ArrayList<RecordRow>.new() };
+                        try self.route_interaction(action, parent, site, ev.name, &caller, &payload);
                     }
                 },
             }
@@ -6409,6 +6559,7 @@ fn ComponentInstance.prepare_interaction(
         if (index == action.stages.len()) { break; }
         let owner = action.stages[index].owner;
         let comp_i = self.owner_comp_idx(owner);
+        if (self.projects(owner)) { structural = true; }
         let first = self.bundle.comps[comp_i].site_first;
         {
             let stage = &mut action.stages[index];
@@ -6442,7 +6593,7 @@ fn ComponentInstance.prepare_interaction(
             }
             for (bi in 0..self.bundle.binds.len()) {
                 let br = self.bundle.binds[bi];
-                if (br.scope > 0 && br.target_kind == BIND_IF_COND && br.site >= first
+                if (br.scope > 0 && (br.target_kind == BIND_IF_COND || br.target_kind == BIND_CHILD_PROP) && br.site >= first
                     && br.site < first + self.bundle.comps[comp_i].site_count
                     && reads_any_dirty_slot(&self.bundle, br.code, &stage.dirty)) { structural = true; }
             }
@@ -6483,7 +6634,7 @@ fn ComponentInstance.restore_event_rows(
 fn ComponentInstance.stage_event_rows(
     self: &mut ComponentInstance, stage: &mut EventStage, views: &mut ArrayList<EventRowView>,
 ) fails StoreError {
-    if (stage.pending.collections.is_empty() || !self.bundle.content_args.is_empty()) { return ok(); }
+    if (stage.pending.collections.is_empty()) { return ok(); }
     let owner = stage.owner;
     let first = self.bundle.comps[self.owner_comp_idx(owner)].site_first;
     var rows = ArrayList<RecordRow>.new();
@@ -6519,7 +6670,7 @@ fn ComponentInstance.publish_interaction(
     self: &mut ComponentInstance, action: &mut Interaction,
     store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64,
 ) fails StoreError {
-    let structural = try self.prepare_interaction(action) || !self.bundle.content_args.is_empty();
+    let structural = try self.prepare_interaction(action);
     var saved: CommitCheckpoint? = null;
     var views = ArrayList<EventRowView>.new();
     if (structural) {
@@ -6533,6 +6684,15 @@ fn ComponentInstance.publish_interaction(
     }
     for (i in 0..action.stages.len()) {
         let owner = action.stages[i].owner;
+        if (owner >= 0) {
+            let child = &self.children[owner as usize];
+            if (child.parent_child_idx == -2) { continue; }
+            // A prior stage can replace an entire row. Do not publish old
+            // effects into an owner recycled by the same transaction.
+            if let prior = &saved {
+                if (!prior.state.children[owner as usize].root_node.eq(child.root_node)) { continue; }
+            }
+        }
         match self.publish(owner, &mut action.stages[i].pending, store, a11y, now_ms) {
             ok() => {},
             err(e) => {
@@ -7202,6 +7362,7 @@ pub fn ComponentInstance.unmount(
     }
     self.each_rows.clear();
     self.row_positions.clear();
+    self.projectors.clear();
     self.row_indices.clear();
     for (var ci: usize = 0; ci < self.children.len(); ci += 1) {
         for (var si: usize = 0; si < self.children[ci].site_nodes.len(); si += 1) {
