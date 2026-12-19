@@ -6,25 +6,30 @@ import allocator::AllocHandle;
 import error::GpuError;
 import error::InvalidKind;
 import error::MemoryKind;
+import hal::backend::next_slot_index;
 import hal::backend::RawSlot;
 import rhift_d3d12::d3d12 as d3d;
 import std::collection::ArrayList;
 import std::flags::Flags;
+@build::test
+import std::result;
 import std::os::windows::com::Com;
-import types::AccelStructKind;
 import types::BindGroupDesc;
+import types::BindResource;
+import types::ResourceKey;
 import types::BindGroupLayoutDesc;
 import types::BindGroupLayoutEntry;
 import types::BindingKind;
 import types::BorderColor;
 import types::Format;
 import types::MAX_DYNAMIC_OFFSETS;
-import types::MemoryUsage;
 import types::TextureAspect;
 import types::TextureViewDim;
 import types::ShaderStage;
 import hal::d3d12::state::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 import hal::d3d12::state::D3d12DeviceRef;
+import hal::d3d12::state::D3d12DeviceShared;
+import hal::d3d12::state::D3d12Store;
 import hal::d3d12::state::D3d12GroupFast;
 import hal::d3d12::state::D3d12GroupSlot;
 import hal::d3d12::state::D3d12LayoutSlot;
@@ -42,7 +47,8 @@ pub unsafe fn d3d12_create_bind_group_layout(
     dev_raw: D3d12DeviceRef,
     desc: &BindGroupLayoutDesc,
 ): RawSlot fails GpuError {
-    if (desc.entries.len() > 16) {
+    let count = desc.entries.len();
+    if (count > 16) {
         return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
     }
     let zero_ent = BindGroupLayoutEntry {
@@ -75,7 +81,7 @@ pub unsafe fn d3d12_create_bind_group_layout(
     var dyn_kinds: BindingKind[MAX_DYNAMIC_OFFSETS] = [
         BindingKind.dynamic_uniform_buffer; MAX_DYNAMIC_OFFSETS
     ];
-    for (var i: usize = 0; i < desc.entries.len(); i += 1) {
+    for (i in 0..desc.entries.len()) {
         entries[i] = desc.entries[i];
         let k = desc.entries[i].kind;
         if (k == BindingKind.sampler) {
@@ -94,7 +100,7 @@ pub unsafe fn d3d12_create_bind_group_layout(
         }
     }
     // Sort dynamic bindings by ascending binding index so offset order is uniform with Vulkan.
-    for (var i: u32 = 1; i < dyn_count; i += 1) {
+    for (i in 1..dyn_count) {
         let kb = dyn_bindings[i as usize];
         let kk = dyn_kinds[i as usize];
         var j = i;
@@ -123,7 +129,7 @@ pub unsafe fn d3d12_create_bind_group_layout(
                 }
                 st.layouts[i] = D3d12LayoutSlot {
                     entries: entries,
-                    entry_count: desc.entries.len() as u32,
+                    entry_count: count as u32,
                     res_count: res_count,
                     samp_count: samp_count,
                     dynamic_count: dyn_count,
@@ -135,11 +141,11 @@ pub unsafe fn d3d12_create_bind_group_layout(
                 return ok(RawSlot { slot: free_i, generation: gen });
             }
         }
-        let slot = st.layouts.len() as u32;
+        let slot = try next_slot_index(st.layouts.len());
         try st.layouts.try_push(
             D3d12LayoutSlot {
                 entries: entries,
-                entry_count: desc.entries.len() as u32,
+                entry_count: count as u32,
                 res_count: res_count,
                 samp_count: samp_count,
                 dynamic_count: dyn_count,
@@ -177,6 +183,903 @@ pub unsafe fn d3d12_destroy_bind_group_layout(
     }
 }
 
+// Preflight resolves each layout binding exactly once before any descriptor allocation.
+// The store remains locked from validation through publication.
+struct GroupPlan {
+    match_idx: usize[16];
+    kinds: BindingKind[MAX_DYNAMIC_OFFSETS];
+    addresses: u64[MAX_DYNAMIC_OFFSETS];
+    available: u64[MAX_DYNAMIC_OFFSETS];
+    sizes: u64[MAX_DYNAMIC_OFFSETS];
+}
+
+fn storage_range(available: u64, offset: u64, size: u64, stride: u64): u64 fails GpuError {
+    if (stride == 0 || stride % 4 != 0 || offset % stride != 0) {
+        return err(GpuError.invalid { what: InvalidKind.alignment });
+    }
+    if (offset > available) {
+        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    }
+    let remaining = available - offset;
+    let effective = if (size == 0) { remaining } else { size };
+    if (
+        effective < stride || effective % stride != 0 || effective > remaining ||
+            effective / stride > 0xFFFFFFFF
+    ) {
+        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    }
+    return ok(effective);
+}
+
+fn uniform_range(available: u64, offset: u64, size: u64): u64 fails GpuError {
+    if (offset % 256 != 0) {
+        return err(GpuError.invalid { what: InvalidKind.alignment });
+    }
+    if (offset > available) {
+        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    }
+    let remaining = available - offset;
+    let effective = if (size == 0) { remaining } else { size };
+    if (effective == 0 || effective > remaining || effective > 65536) {
+        return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
+    }
+    return ok(effective);
+}
+
+struct BoundBuffer {
+    key: ResourceKey;
+    offset: u64;
+    size: u64;
+    stride: u32?;
+}
+
+fn plan_buffer(
+    st: &D3d12Store,
+    plan: &mut GroupPlan,
+    layout: &D3d12LayoutSlot,
+    entry: BindGroupLayoutEntry,
+    binding: BoundBuffer,
+) fails GpuError {
+    let bs = binding.key.slot as usize;
+    if (
+        bs >= st.buffers.len() || !st.buffers[bs].alive ||
+            st.buffers[bs].generation != binding.key.generation
+    ) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    let buffer = &st.buffers[bs];
+    var effective: u64 = 0;
+    let kind = entry.kind;
+    if (kind == .uniform_buffer || kind == .dynamic_uniform_buffer) {
+        if (binding.stride != null || !buffer.usage.contains(.uniform)) {
+            return err(GpuError.invalid { what: InvalidKind.invalid_state });
+        }
+        effective = try uniform_range(buffer.size, binding.offset, binding.size);
+    } else {
+        if (!buffer.usage.contains(.storage)) {
+            return err(GpuError.invalid { what: InvalidKind.invalid_state });
+        }
+        if (kind == .storage_buffer) {
+            if (binding.stride != null || buffer.memory != .device) {
+                return err(GpuError.invalid { what: InvalidKind.invalid_state });
+            }
+        } else if (
+            (kind != .read_only_storage_buffer && kind != .dynamic_storage_buffer) ||
+                buffer.memory == .readback
+        ) {
+            return err(GpuError.invalid { what: InvalidKind.invalid_state });
+        }
+        effective = try storage_range(
+            buffer.size,
+            binding.offset,
+            binding.size,
+            binding.stride ?? 4
+        );
+    }
+    if (kind == .dynamic_uniform_buffer || kind == .dynamic_storage_buffer) {
+        for (dk in 0..layout.dynamic_count) {
+            let pos = dk as usize;
+            if (layout.dynamic_bindings[pos] == entry.binding) {
+                if let r = &buffer.res {
+                    plan.kinds[pos] = kind;
+                    plan.addresses[pos] = r.get().GetGPUVirtualAddress() + binding.offset;
+                    plan.available[pos] = buffer.size - binding.offset;
+                    plan.sizes[pos] = effective;
+                }
+                break;
+            }
+        }
+    }
+    return ok();
+}
+
+fn plan_resource(
+    st: &D3d12Store,
+    plan: &mut GroupPlan,
+    layout: &D3d12LayoutSlot,
+    entry: BindGroupLayoutEntry,
+    resource: BindResource,
+) fails GpuError {
+    match resource {
+        .buffer { key, offset, size } => {
+            return plan_buffer(
+                st,
+                plan,
+                layout,
+                entry,
+                BoundBuffer { key: key, offset: offset, size: size, stride: null }
+            );
+        },
+        .structured_buffer { key, offset, size, stride } => {
+            return plan_buffer(
+                st,
+                plan,
+                layout,
+                entry,
+                BoundBuffer { key: key, offset: offset, size: size, stride: stride }
+            );
+        },
+        .texture_view { key } => {
+            let i = key.slot as usize;
+            if (
+                i >= st.views.len() || !st.views[i].alive ||
+                    st.views[i].generation != key.generation
+            ) {
+                return err(GpuError.invalid { what: InvalidKind.invalid_state });
+            }
+            let view = &st.views[i];
+            if (entry.kind == .sampled_texture) {
+                if (
+                    !view.tex_usage.contains(.sampled) ||
+                        view.srv_dxgi_format == d3d::DXGI_FORMAT.DXGI_FORMAT_UNKNOWN
+                ) {
+                    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+                }
+            } else if (
+                entry.kind != .storage_texture || view.is_depth ||
+                    !view.tex_usage.contains(.storage)
+            ) {
+                return err(GpuError.invalid { what: InvalidKind.invalid_state });
+            }
+        },
+        .accel_struct { key } => {
+            let i = key.slot as usize;
+            if (
+                entry.kind != .accel_struct || i >= st.accels.len() || !st.accels[i].alive ||
+                    st.accels[i].generation != key.generation || st.accels[i].kind != .top_level
+            ) {
+                return err(GpuError.invalid { what: InvalidKind.invalid_state });
+            }
+        },
+        .sampler { key } => {
+            let i = key.slot as usize;
+            if (
+                entry.kind != .sampler || i >= st.samplers.len() || !st.samplers[i].alive ||
+                    st.samplers[i].generation != key.generation
+            ) {
+                return err(GpuError.invalid { what: InvalidKind.invalid_state });
+            }
+        },
+    }
+    return ok();
+}
+
+fn plan_group(
+    st: &D3d12Store,
+    desc: &BindGroupDesc,
+    layout: &D3d12LayoutSlot
+): GroupPlan fails GpuError {
+    if (desc.entries.len() != (layout.entry_count as usize)) {
+        return err(GpuError.invalid { what: InvalidKind.invalid_state });
+    }
+    var plan = GroupPlan {
+        match_idx: [0; 16],
+        kinds: [BindingKind.dynamic_uniform_buffer; MAX_DYNAMIC_OFFSETS],
+        addresses: [0; MAX_DYNAMIC_OFFSETS],
+        available: [0; MAX_DYNAMIC_OFFSETS],
+        sizes: [0; MAX_DYNAMIC_OFFSETS],
+    };
+    for (i in 0..desc.entries.len()) {
+        let entry = layout.entries[i];
+        var found = false;
+        for (j in 0..desc.entries.len()) {
+            if (desc.entries[j].binding == entry.binding) {
+                if (found) {
+                    return err(GpuError.invalid { what: InvalidKind.invalid_state });
+                }
+                found = true;
+                plan.match_idx[i] = j;
+            }
+        }
+        if (!found) {
+            return err(GpuError.invalid { what: InvalidKind.invalid_state });
+        }
+        let resource = desc.entries[plan.match_idx[i]].resource;
+        try plan_resource(st, &mut plan, layout, entry, resource);
+    }
+    return ok(plan);
+}
+
+struct DescriptorTables {
+    res_alloc: AllocHandle?;
+    samp_alloc: AllocHandle?;
+    res_cpu: u64;
+    samp_cpu: u64;
+    res_gpu: d3d::D3D12_GPU_DESCRIPTOR_HANDLE;
+    samp_gpu: d3d::D3D12_GPU_DESCRIPTOR_HANDLE;
+}
+
+// The caller owns these allocations until the live slot takes them.
+fn release_tables(st: &mut D3d12Store, tables: &DescriptorTables) {
+    if let res = tables.res_alloc {
+        st.cbv_srv_uav_alloc.free(res);
+    }
+    if let samp = tables.samp_alloc {
+        st.sampler_alloc.free(samp);
+    }
+}
+
+fn allocate_tables(
+    st: &mut D3d12Store,
+    layout: &D3d12LayoutSlot
+): DescriptorTables fails GpuError {
+    var res_alloc: AllocHandle? = null;
+    var res_gpu = d3d::D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 };
+    var res_cpu_base: u64 = 0;
+    if (layout.res_count > 0) {
+        match st.cbv_srv_uav_alloc.allocate(layout.res_count, 1) {
+            ok(ah) => {
+                let cbase = st.cbv_srv_uav_heap.get().GetCPUDescriptorHandleForHeapStart();
+                let gbase = st.cbv_srv_uav_heap.get().GetGPUDescriptorHandleForHeapStart();
+                res_cpu_base = cbase.ptr + ah.offset * (st.cbv_srv_uav_stride as u64);
+                res_gpu = d3d::D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: gbase.ptr + ah.offset * (st.cbv_srv_uav_stride as u64),
+                };
+                res_alloc = ah;
+            },
+            err(_) => {
+                return err(GpuError.out_of_memory { kind: MemoryKind.descriptor });
+            },
+        }
+    }
+
+    var samp_alloc: AllocHandle? = null;
+    var samp_gpu = d3d::D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 };
+    var samp_cpu_base: u64 = 0;
+    if (layout.samp_count > 0) {
+        match st.sampler_alloc.allocate(layout.samp_count, 1) {
+            ok(ah) => {
+                let cbase = st.sampler_heap.get().GetCPUDescriptorHandleForHeapStart();
+                let gbase = st.sampler_heap.get().GetGPUDescriptorHandleForHeapStart();
+                samp_cpu_base = cbase.ptr + ah.offset * (st.sampler_stride as u64);
+                samp_gpu = d3d::D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: gbase.ptr + ah.offset * (st.sampler_stride as u64),
+                };
+                samp_alloc = ah;
+            },
+            err(_) => {
+                if let ra = res_alloc {
+                    st.cbv_srv_uav_alloc.free(ra);
+                }
+                return err(GpuError.out_of_memory { kind: MemoryKind.descriptor });
+            },
+        }
+    }
+    return ok(
+        DescriptorTables {
+            res_alloc: res_alloc,
+            samp_alloc: samp_alloc,
+            res_cpu: res_cpu_base,
+            samp_cpu: samp_cpu_base,
+            res_gpu: res_gpu,
+            samp_gpu: samp_gpu,
+        }
+    );
+}
+
+fn reserve_group_slot(st: &mut D3d12Store): usize fails GpuError {
+    while let fi = st.free_groups.pop() {
+        if ((fi as usize) < st.groups.len() && !st.groups[fi as usize].alive) {
+            return ok(fi as usize);
+        }
+    }
+    try st.groups.try_reserve(1);
+    return ok(st.groups.len());
+}
+
+fn retain_resource(
+    retained: &mut ArrayList<Com<d3d::IUnknown>>,
+    resource: &Com<d3d::ID3D12Resource>
+) {
+    match resource.cast<d3d::IUnknown>() {
+        ok(u) => {
+            retained.push_within_capacity(move u);
+        },
+        // Retaining IUnknown is best-effort. The group's pin keeps this generation live.
+        err(_) => {},
+    }
+}
+
+unsafe fn write_constant_buffer(
+    dev: &D3d12DeviceShared,
+    st: &D3d12Store,
+    cpu_h: d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: BindResource,
+    retained: &mut ArrayList<Com<d3d::IUnknown>>,
+) {
+    /// SAFETY(ffi): The checked constant-buffer range is aligned and fits the underlying allocation.
+    /// The locked store and reserved descriptor range remain live for the synchronous call.
+    unsafe {
+        match resource {
+            .buffer { key, offset, size } => {
+                let b = &st.buffers[key.slot as usize];
+                if let r = &b.res {
+                    var eff = size;
+                    if (eff == 0) {
+                        eff = b.size - offset;
+                    }
+                    let mask: u64 = 255;
+                    var aligned = (eff + mask) & (~mask);
+                    if (aligned > b.alloc_size - offset) {
+                        aligned = b.alloc_size - offset;
+                    }
+                    let cbv_desc = d3d::D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                        BufferLocation: r.get().GetGPUVirtualAddress() + offset,
+                        // uniform_range caps the byte count at 64 KiB, itself 256-byte aligned.
+                        SizeInBytes: aligned as u32,
+                    };
+                    dev.device.get().CreateConstantBufferView(&raw cbv_desc, cpu_h);
+                    retain_resource(retained, r);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+unsafe fn write_storage_buffer(
+    dev: &D3d12DeviceShared,
+    st: &D3d12Store,
+    cpu_h: d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: BindResource,
+    retained: &mut ArrayList<Com<d3d::IUnknown>>,
+) {
+    /// SAFETY(ffi): Validation established a nonempty device buffer range of whole 32-bit words.
+    /// The locked store and reserved descriptor range remain live for the synchronous call.
+    unsafe {
+        match resource {
+            .buffer { key, offset, size } => {
+                let b = &st.buffers[key.slot as usize];
+                if let r = &b.res {
+                    var eff = size;
+                    if (eff == 0) {
+                        eff = b.size - offset;
+                    }
+                    let uav_desc = d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: d3d::DXGI_FORMAT.DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: d3d::D3D12_UAV_DIMENSION.D3D12_UAV_DIMENSION_BUFFER,
+                        anonymous: d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: d3d::D3D12_BUFFER_UAV {
+                                FirstElement: offset / 4,
+                                // storage_range checked the raw element count against UINT_MAX under this store lock.
+                                NumElements: (eff / 4) as u32,
+                                StructureByteStride: 0,
+                                CounterOffsetInBytes: 0,
+                                Flags: d3d::D3D12_BUFFER_UAV_FLAGS.D3D12_BUFFER_UAV_FLAG_RAW,
+                            },
+                        },
+                    };
+                    dev.device.get().CreateUnorderedAccessView(
+                        r.get(),
+                        null,
+                        &raw uav_desc,
+                        cpu_h
+                    );
+                    retain_resource(retained, r);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+unsafe fn write_read_buffer(
+    dev: &D3d12DeviceShared,
+    st: &D3d12Store,
+    cpu_h: d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: BindResource,
+    retained: &mut ArrayList<Com<d3d::IUnknown>>,
+) {
+    /// SAFETY(ffi): The view has a whole number of elements at a nonzero, validated stride.
+    /// The locked store and reserved descriptor range remain live for the synchronous call.
+    unsafe {
+        match resource {
+            .buffer { key, offset, size } => {
+                let b = &st.buffers[key.slot as usize];
+                if let r = &b.res {
+                    var eff = size;
+                    if (eff == 0) {
+                        eff = b.size - offset;
+                    }
+                    let srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: d3d::DXGI_FORMAT.DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: d3d::D3D12_BUFFER_SRV {
+                                FirstElement: offset / 4,
+                                // storage_range checked the raw element count against UINT_MAX under this store lock.
+                                NumElements: (eff / 4) as u32,
+                                StructureByteStride: 0,
+                                Flags: d3d::D3D12_BUFFER_SRV_FLAGS.D3D12_BUFFER_SRV_FLAG_RAW,
+                            },
+                        },
+                    };
+                    dev.device.get().CreateShaderResourceView(
+                        r.get(),
+                        &raw srv_desc,
+                        cpu_h
+                    );
+                    retain_resource(retained, r);
+                }
+            },
+            .structured_buffer { key, offset, size, stride } => {
+                let b = &st.buffers[key.slot as usize];
+                if let r = &b.res {
+                    var eff = size;
+                    if (eff == 0) {
+                        eff = b.size - offset;
+                    }
+                    let stride64 = stride as u64;
+                    let srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: d3d::DXGI_FORMAT.DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: d3d::D3D12_BUFFER_SRV {
+                                FirstElement: offset / stride64,
+                                // The structured stride is the nonzero value used for the storage_range bounds check.
+                                NumElements: (eff / stride64) as u32,
+                                StructureByteStride: stride,
+                                Flags: d3d::D3D12_BUFFER_SRV_FLAGS.D3D12_BUFFER_SRV_FLAG_NONE,
+                            },
+                        },
+                    };
+                    dev.device.get().CreateShaderResourceView(
+                        r.get(),
+                        &raw srv_desc,
+                        cpu_h
+                    );
+                    retain_resource(retained, r);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+unsafe fn write_sampled_texture(
+    dev: &D3d12DeviceShared,
+    st: &D3d12Store,
+    cpu_h: d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: BindResource,
+    retained: &mut ArrayList<Com<d3d::IUnknown>>,
+) {
+    /// SAFETY(ffi): The validated view determines the active SRV union member and the pinned texture.
+    /// The locked store and reserved descriptor range remain live for the synchronous call.
+    unsafe {
+        match resource {
+            .texture_view { key } => {
+                let v = &st.views[key.slot as usize];
+                if let r = &v.res {
+                    var plane_slice: u32 = 0;
+                    if (v.aspect == TextureAspect.stencil) {
+                        plane_slice = 1;
+                    }
+                    var srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: v.srv_dxgi_format,
+                        ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: d3d::D3D12_TEX2D_SRV {
+                                MostDetailedMip: v.base_mip,
+                                MipLevels: v.mip_count,
+                                PlaneSlice: plane_slice,
+                                ResourceMinLODClamp: 0.0,
+                            },
+                        },
+                    };
+                    if (v.dim == TextureViewDim.d2_array) {
+                        if (v.sample_count > 1) {
+                            srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: v.srv_dxgi_format,
+                                ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2DMSArray: d3d::D3D12_TEX2DMS_ARRAY_SRV {
+                                        FirstArraySlice: v.base_layer,
+                                        ArraySize: v.layer_count,
+                                    },
+                                },
+                            };
+                        } else {
+                            srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: v.srv_dxgi_format,
+                                ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2DArray: d3d::D3D12_TEX2D_ARRAY_SRV {
+                                        MostDetailedMip: v.base_mip,
+                                        MipLevels: v.mip_count,
+                                        FirstArraySlice: v.base_layer,
+                                        ArraySize: v.layer_count,
+                                        PlaneSlice: plane_slice,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                },
+                            };
+                        }
+                    } else if (v.dim == TextureViewDim.cube) {
+                        srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: v.srv_dxgi_format,
+                            ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURECUBE,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCube: d3d::D3D12_TEXCUBE_SRV {
+                                    MostDetailedMip: v.base_mip,
+                                    MipLevels: v.mip_count,
+                                    ResourceMinLODClamp: 0.0,
+                                },
+                            },
+                        };
+                    } else if (v.dim == TextureViewDim.cube_array) {
+                        srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: v.srv_dxgi_format,
+                            ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCubeArray: d3d::D3D12_TEXCUBE_ARRAY_SRV {
+                                    MostDetailedMip: v.base_mip,
+                                    MipLevels: v.mip_count,
+                                    First2DArrayFace: v.base_layer,
+                                    NumCubes: v.layer_count / 6,
+                                    ResourceMinLODClamp: 0.0,
+                                },
+                            },
+                        };
+                    } else if (v.dim == TextureViewDim.d3) {
+                        srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: v.srv_dxgi_format,
+                            ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE3D,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture3D: d3d::D3D12_TEX3D_SRV {
+                                    MostDetailedMip: v.base_mip,
+                                    MipLevels: v.mip_count,
+                                    ResourceMinLODClamp: 0.0,
+                                },
+                            },
+                        };
+                    } else if (v.sample_count > 1) {
+                        srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: v.srv_dxgi_format,
+                            ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE2DMS,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2DMS: d3d::D3D12_TEX2DMS_SRV {
+                                    UnusedField_NothingToDefine: 0
+                                },
+                            },
+                        };
+                    }
+                    dev.device.get().CreateShaderResourceView(
+                        r.get(),
+                        &raw srv_desc,
+                        cpu_h
+                    );
+                    retain_resource(retained, r);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+unsafe fn write_storage_texture(
+    dev: &D3d12DeviceShared,
+    st: &D3d12Store,
+    cpu_h: d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: BindResource,
+    retained: &mut ArrayList<Com<d3d::IUnknown>>,
+) {
+    /// SAFETY(ffi): The pinned, storage-capable non-depth view determines the active UAV member.
+    /// The locked store and reserved descriptor range remain live for the synchronous call.
+    unsafe {
+        match resource {
+            .texture_view { key } => {
+                let v = &st.views[key.slot as usize];
+                if let r = &v.res {
+                    var uav_desc = d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: v.uav_dxgi_format,
+                        ViewDimension: d3d::D3D12_UAV_DIMENSION.D3D12_UAV_DIMENSION_TEXTURE2D,
+                        anonymous: d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2D: d3d::D3D12_TEX2D_UAV {
+                                MipSlice: v.base_mip,
+                                PlaneSlice: 0,
+                            },
+                        },
+                    };
+                    if (v.dim == TextureViewDim.d3) {
+                        uav_desc = d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: v.uav_dxgi_format,
+                            ViewDimension: d3d::D3D12_UAV_DIMENSION.D3D12_UAV_DIMENSION_TEXTURE3D,
+                            anonymous: d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Texture3D: d3d::D3D12_TEX3D_UAV {
+                                    MipSlice: v.base_mip,
+                                    FirstWSlice: v.base_layer,
+                                    WSize: v.layer_count,
+                                },
+                            },
+                        };
+                    } else if (
+                        v.dim != TextureViewDim.d2 || v.base_layer > 0 || v.layer_count > 1
+                    ) {
+                        uav_desc = d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: v.uav_dxgi_format,
+                            ViewDimension: d3d::D3D12_UAV_DIMENSION.D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                            anonymous: d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Texture2DArray: d3d::D3D12_TEX2D_ARRAY_UAV {
+                                    MipSlice: v.base_mip,
+                                    FirstArraySlice: v.base_layer,
+                                    ArraySize: v.layer_count,
+                                    PlaneSlice: 0,
+                                },
+                            },
+                        };
+                    }
+                    dev.device.get().CreateUnorderedAccessView(
+                        r.get(),
+                        null,
+                        &raw uav_desc,
+                        cpu_h
+                    );
+                    retain_resource(retained, r);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+unsafe fn write_sampler(
+    dev: &D3d12DeviceShared,
+    st: &D3d12Store,
+    cpu_h: d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: BindResource,
+) {
+    /// SAFETY(ffi): The sampler generation is live and its state is copied into a reserved sampler slot.
+    /// The locked store and reserved descriptor range remain live for the synchronous call.
+    unsafe {
+        match resource {
+            .sampler { key } => {
+                let sd = st.samplers[key.slot as usize].desc;
+                var max_aniso = sd.max_anisotropy;
+                if (max_aniso == 0) {
+                    max_aniso = 1;
+                }
+                if (max_aniso > 16) {
+                    max_aniso = 16;
+                }
+                var cmp_fn = d3d::D3D12_COMPARISON_FUNC.D3D12_COMPARISON_FUNC_NEVER;
+                if (sd.compare_enable) {
+                    cmp_fn = d3d12_compare_op(sd.compare_op);
+                }
+                let border: f32[4] = match sd.border_color {
+                    .transparent_black => [0.0, 0.0, 0.0, 0.0],
+                    .opaque_black => [0.0, 0.0, 0.0, 1.0],
+                    .opaque_white => [1.0, 1.0, 1.0, 1.0],
+                };
+                let d3d_sd = d3d::D3D12_SAMPLER_DESC {
+                    Filter: d3d12_filter(&sd),
+                    AddressU: d3d12_address_mode(sd.address_u),
+                    AddressV: d3d12_address_mode(sd.address_v),
+                    AddressW: d3d12_address_mode(sd.address_w),
+                    MipLODBias: sd.mip_lod_bias,
+                    MaxAnisotropy: max_aniso,
+                    ComparisonFunc: cmp_fn,
+                    BorderColor: border,
+                    MinLOD: sd.lod_min,
+                    MaxLOD: sd.lod_max,
+                };
+                dev.device.get().CreateSampler(&raw d3d_sd, cpu_h);
+            },
+            _ => {},
+        }
+    }
+}
+
+unsafe fn write_accel(
+    dev: &D3d12DeviceShared,
+    st: &D3d12Store,
+    cpu_h: d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: BindResource,
+    retained: &mut ArrayList<Com<d3d::IUnknown>>,
+) {
+    /// SAFETY(ffi): The pinned acceleration structure is a live top-level object and retains its GPU address.
+    /// The locked store and reserved descriptor range remain live for the synchronous call.
+    unsafe {
+        match resource {
+            .accel_struct { key } => {
+                let acc = &st.accels[key.slot as usize];
+                let srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: d3d::DXGI_FORMAT.DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        RaytracingAccelerationStructure: d3d::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                            Location: acc.gpu_va,
+                        },
+                    },
+                };
+                dev.device.get().CreateShaderResourceView(null, &raw srv_desc, cpu_h);
+                if let r = &acc.res {
+                    retain_resource(retained, r);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn retain_dynamic(
+    st: &D3d12Store,
+    retained: &mut ArrayList<Com<d3d::IUnknown>>,
+    resource: BindResource
+) {
+    match resource {
+        .buffer {
+            key,
+            offset: _,
+            size: _
+        } | .structured_buffer { key, offset: _, size: _, stride: _ } => {
+            if let r = &st.buffers[key.slot as usize].res {
+                retain_resource(retained, r);
+            }
+        },
+        _ => {},
+    }
+}
+
+unsafe fn write_group(
+    dev: &D3d12DeviceShared,
+    st: &D3d12Store,
+    desc: &BindGroupDesc,
+    layout: &D3d12LayoutSlot,
+    plan: &GroupPlan,
+    tables: &DescriptorTables,
+    retained: &mut ArrayList<Com<d3d::IUnknown>>,
+) {
+    var res_i: u64 = 0;
+    var samp_i: u64 = 0;
+    for (i in 0..desc.entries.len()) {
+        let kind = layout.entries[i].kind;
+        let resource = desc.entries[plan.match_idx[i]].resource;
+        /// SAFETY(handle): Preflight validated the binding and its generation under this same lock.
+        /// The layout reserved one slot per static binding in the appropriate descriptor heap.
+        unsafe {
+            if (kind == .sampler) {
+                let cpu = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: tables.samp_cpu + samp_i * (st.sampler_stride as u64)
+                };
+                write_sampler(dev, st, cpu, resource);
+                samp_i += 1;
+                continue;
+            }
+            if (kind == .dynamic_uniform_buffer || kind == .dynamic_storage_buffer) {
+                retain_dynamic(st, retained, resource);
+                continue;
+            }
+            let cpu = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: tables.res_cpu + res_i * (st.cbv_srv_uav_stride as u64)
+            };
+            match kind {
+                .uniform_buffer => write_constant_buffer(dev, st, cpu, resource, retained),
+                .storage_buffer => write_storage_buffer(dev, st, cpu, resource, retained),
+                .read_only_storage_buffer => write_read_buffer(
+                    dev,
+                    st,
+                    cpu,
+                    resource,
+                    retained
+                ),
+                .sampled_texture => write_sampled_texture(dev, st, cpu, resource, retained),
+                .storage_texture => write_storage_texture(dev, st, cpu, resource, retained),
+                .accel_struct => write_accel(dev, st, cpu, resource, retained),
+                _ => {},
+            }
+            res_i += 1;
+        }
+    }
+}
+
+// Called with the device store locked and one reserved group entry. Publication is
+// the last fallible step. Until it succeeds the caller owns both table ranges.
+fn publish_group(
+    dev: &D3d12DeviceShared,
+    st: &mut D3d12Store,
+    idx: usize,
+    fast: D3d12GroupFast,
+    tables: &DescriptorTables,
+    retained: ArrayList<Com<d3d::IUnknown>>,
+): RawSlot fails GpuError {
+    let reuse = idx < st.groups.len();
+    var gen: u32 = 1;
+    if (reuse) {
+        gen = st.groups[idx].generation +% 1;
+        if (gen == 0) {
+            gen = 1;
+        }
+    }
+    // The fast table has at most 65,536 entries. Reject a full table
+    // before narrowing the index, with the same host allocation failure.
+    if (idx >= 65536) {
+        return err(GpuError.out_of_memory { kind: MemoryKind.host });
+    }
+    let slot = idx as u32;
+    try dev.fast_groups.publish(slot, gen, fast);
+    let group = D3d12GroupSlot {
+        layout_slot: fast.layout_slot,
+        layout_gen: fast.layout_gen,
+        res_alloc: tables.res_alloc,
+        res_gpu: tables.res_gpu,
+        samp_alloc: tables.samp_alloc,
+        samp_gpu: tables.samp_gpu,
+        retained: move retained,
+        generation: gen,
+        alive: true,
+    };
+    if (reuse) {
+        st.groups[idx] = move group;
+    } else {
+        st.groups.push_within_capacity(move group);
+    }
+    return ok(RawSlot { slot: slot, generation: gen });
+}
+
+fn fill_group(
+    dev: &D3d12DeviceShared,
+    st: &mut D3d12Store,
+    desc: &BindGroupDesc,
+    layout: &D3d12LayoutSlot,
+    plan: &GroupPlan,
+    tables: &DescriptorTables,
+): RawSlot fails GpuError {
+    // Reserve before writing any native descriptors. Each non-sampler can
+    // contribute one extra IUnknown reference, including dynamic bindings.
+    var retained = ArrayList<Com<d3d::IUnknown>>.new();
+    try retained.try_reserve((layout.res_count + layout.dynamic_count) as usize);
+    let idx = try reserve_group_slot(st);
+    /// SAFETY(handle): Validation and allocation used this layout while holding the same
+    /// store lock. Both descriptor ranges are exclusively owned until publication.
+    unsafe {
+        write_group(dev, st, desc, layout, plan, tables, &mut retained);
+    }
+    let fast = D3d12GroupFast {
+        layout_slot: desc.layout.slot,
+        layout_gen: desc.layout.generation,
+        has_res: tables.res_alloc != null,
+        res_gpu: tables.res_gpu,
+        has_samp: tables.samp_alloc != null,
+        samp_gpu: tables.samp_gpu,
+        dynamic_count: layout.dynamic_count,
+        dynamic_kinds: plan.kinds,
+        dynamic_gpu_va: plan.addresses,
+        dynamic_avail: plan.available,
+        dynamic_bound_size: plan.sizes,
+    };
+    return publish_group(dev, st, idx, fast, tables, move retained);
+}
+
 /// D3D12 implementation of Backend.create_bind_group.
 /// Create a matching group from live device resources. Retain its dependencies until destruction.
 /// @fails invalid Could not resolve binding resources or allocate the descriptors. Check the reported reason (invalid_state, alignment, out_of_bounds).
@@ -204,953 +1107,17 @@ pub unsafe fn d3d12_create_bind_group(
             return err(GpuError.invalid { what: InvalidKind.invalid_state });
         }
         let layout = st.layouts[lslot];
-        if (desc.entries.len() != (layout.entry_count as usize)) {
-            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-        }
-
-        var dyn_kinds: BindingKind[MAX_DYNAMIC_OFFSETS] = [
-            BindingKind.dynamic_uniform_buffer; MAX_DYNAMIC_OFFSETS
-        ];
-        var dyn_gpu_va: u64[MAX_DYNAMIC_OFFSETS] = [0; MAX_DYNAMIC_OFFSETS];
-        var dyn_avail: u64[MAX_DYNAMIC_OFFSETS] = [0; MAX_DYNAMIC_OFFSETS];
-        var dyn_bound_size: u64[MAX_DYNAMIC_OFFSETS] = [0; MAX_DYNAMIC_OFFSETS];
-
-        // Pre-validate every layout entry has a unique matching bind-group entry of the expected kind.
-        var match_idx: usize[16] = [0; 16];
-        for (var i: usize = 0; i < (layout.entry_count as usize); i += 1) {
-            let lent = layout.entries[i];
-            var found = false;
-            for (var j: usize = 0; j < desc.entries.len(); j += 1) {
-                if (desc.entries[j].binding == lent.binding) {
-                    if (found) {
-                        return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                    }
-                    found = true;
-                    match_idx[i] = j;
-                }
-            }
-            if (!found) {
-                return err(GpuError.invalid { what: InvalidKind.invalid_state });
-            }
-            let gent = desc.entries[match_idx[i]];
-            var dyn_pos: usize = MAX_DYNAMIC_OFFSETS;
-            for (var dk: u32 = 0; dk < layout.dynamic_count; dk += 1) {
-                if (layout.dynamic_bindings[dk as usize] == lent.binding) {
-                    dyn_pos = dk as usize;
-                    break;
-                }
-            }
-            if (
-                lent.kind == BindingKind.uniform_buffer ||
-                    lent.kind == BindingKind.dynamic_uniform_buffer
-            ) {
-                match gent.resource {
-                    .buffer { key, offset, size } => {
-                        let bs = key.slot as usize;
-                        if (
-                            bs >= st.buffers.len() || !st.buffers[bs].alive ||
-                                st.buffers[bs].generation != key.generation
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if (!st.buffers[bs].usage.contains(.uniform)) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if ((offset % 256) != 0) {
-                            return err(GpuError.invalid { what: InvalidKind.alignment });
-                        }
-                        if (offset > st.buffers[bs].size) {
-                            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-                        }
-                        var eff = size;
-                        if (eff == 0) {
-                            eff = st.buffers[bs].size - offset;
-                        }
-                        if (eff == 0 || eff > st.buffers[bs].size - offset || eff > 65536) {
-                            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-                        }
-                        if (
-                            lent.kind == BindingKind.dynamic_uniform_buffer &&
-                                dyn_pos < (layout.dynamic_count as usize)
-                        ) {
-                            if let r = &st.buffers[bs].res {
-                                dyn_kinds[dyn_pos] = BindingKind.dynamic_uniform_buffer;
-                                dyn_gpu_va[dyn_pos] = r.get().GetGPUVirtualAddress() + offset;
-                                dyn_avail[dyn_pos] = st.buffers[bs].size - offset;
-                                dyn_bound_size[dyn_pos] = eff;
-                            }
-                        }
-                    },
-                    _ => {
-                        return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                    },
-                }
-            } else if (lent.kind == BindingKind.storage_buffer) {
-                match gent.resource {
-                    .buffer { key, offset, size } => {
-                        let bs = key.slot as usize;
-                        if (
-                            bs >= st.buffers.len() || !st.buffers[bs].alive ||
-                                st.buffers[bs].generation != key.generation
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if (
-                            !st.buffers[bs].usage.contains(.storage) ||
-                                st.buffers[bs].memory != MemoryUsage.device
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if ((offset % 4) != 0) {
-                            return err(GpuError.invalid { what: InvalidKind.alignment });
-                        }
-                        if (offset > st.buffers[bs].size) {
-                            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-                        }
-                        var eff = size;
-                        if (eff == 0) {
-                            eff = st.buffers[bs].size - offset;
-                        }
-                        if (
-                            eff < 4 || (eff % 4) != 0 || eff > st.buffers[bs].size - offset ||
-                                (eff / 4) > 0xFFFFFFFF
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-                        }
-                    },
-                    _ => {
-                        return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                    },
-                }
-            } else if (
-                lent.kind == BindingKind.read_only_storage_buffer ||
-                    lent.kind == BindingKind.dynamic_storage_buffer
-            ) {
-                match gent.resource {
-                    .buffer { key, offset, size } => {
-                        let bs = key.slot as usize;
-                        if (
-                            bs >= st.buffers.len() || !st.buffers[bs].alive ||
-                                st.buffers[bs].generation != key.generation
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if (
-                            !st.buffers[bs].usage.contains(.storage) ||
-                                st.buffers[bs].memory == MemoryUsage.readback
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if ((offset % 4) != 0) {
-                            return err(GpuError.invalid { what: InvalidKind.alignment });
-                        }
-                        if (offset > st.buffers[bs].size) {
-                            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-                        }
-                        var eff = size;
-                        if (eff == 0) {
-                            eff = st.buffers[bs].size - offset;
-                        }
-                        if (
-                            eff < 4 || (eff % 4) != 0 || eff > st.buffers[bs].size - offset ||
-                                (eff / 4) > 0xFFFFFFFF
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-                        }
-                        if (
-                            lent.kind == BindingKind.dynamic_storage_buffer &&
-                                dyn_pos < (layout.dynamic_count as usize)
-                        ) {
-                            if let r = &st.buffers[bs].res {
-                                dyn_kinds[dyn_pos] = BindingKind.dynamic_storage_buffer;
-                                dyn_gpu_va[dyn_pos] = r.get().GetGPUVirtualAddress() + offset;
-                                dyn_avail[dyn_pos] = st.buffers[bs].size - offset;
-                                dyn_bound_size[dyn_pos] = eff;
-                            }
-                        }
-                    },
-                    .structured_buffer { key, offset, size, stride } => {
-                        let bs = key.slot as usize;
-                        if (
-                            bs >= st.buffers.len() || !st.buffers[bs].alive ||
-                                st.buffers[bs].generation != key.generation
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if (
-                            !st.buffers[bs].usage.contains(.storage) ||
-                                st.buffers[bs].memory == MemoryUsage.readback
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if (stride == 0 || (stride % 4) != 0) {
-                            return err(GpuError.invalid { what: InvalidKind.alignment });
-                        }
-                        let stride64 = stride as u64;
-                        if ((offset % stride64) != 0) {
-                            return err(GpuError.invalid { what: InvalidKind.alignment });
-                        }
-                        if (offset > st.buffers[bs].size) {
-                            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-                        }
-                        var eff = size;
-                        if (eff == 0) {
-                            eff = st.buffers[bs].size - offset;
-                        }
-                        if (
-                            eff < stride64 || (eff % stride64) != 0 ||
-                                eff > st.buffers[bs].size - offset || (eff / stride64) > 0xFFFFFFFF
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.out_of_bounds });
-                        }
-                        if (
-                            lent.kind == BindingKind.dynamic_storage_buffer &&
-                                dyn_pos < (layout.dynamic_count as usize)
-                        ) {
-                            if let r = &st.buffers[bs].res {
-                                dyn_kinds[dyn_pos] = BindingKind.dynamic_storage_buffer;
-                                dyn_gpu_va[dyn_pos] = r.get().GetGPUVirtualAddress() + offset;
-                                dyn_avail[dyn_pos] = st.buffers[bs].size - offset;
-                                dyn_bound_size[dyn_pos] = eff;
-                            }
-                        }
-                    },
-                    _ => {
-                        return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                    },
-                }
-            } else if (lent.kind == BindingKind.sampled_texture) {
-                match gent.resource {
-                    .texture_view { key } => {
-                        let vs = key.slot as usize;
-                        if (
-                            vs >= st.views.len() || !st.views[vs].alive ||
-                                st.views[vs].generation != key.generation
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if (
-                            !st.views[vs].tex_usage.contains(.sampled) ||
-                                st.views[vs].srv_dxgi_format == d3d::DXGI_FORMAT.DXGI_FORMAT_UNKNOWN
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                    },
-                    _ => {
-                        return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                    },
-                }
-            } else if (lent.kind == BindingKind.storage_texture) {
-                match gent.resource {
-                    .texture_view { key } => {
-                        let vs = key.slot as usize;
-                        if (
-                            vs >= st.views.len() || !st.views[vs].alive ||
-                                st.views[vs].generation != key.generation
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                        if (
-                            st.views[vs].is_depth || !st.views[vs].tex_usage.contains(.storage)
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                    },
-                    _ => {
-                        return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                    },
-                }
-            } else if (lent.kind == BindingKind.accel_struct) {
-                match gent.resource {
-                    .accel_struct { key } => {
-                        let aslot = key.slot as usize;
-                        if (
-                            aslot >= st.accels.len() || !st.accels[aslot].alive ||
-                                st.accels[aslot].generation != key.generation ||
-                                st.accels[aslot].kind != AccelStructKind.top_level
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                    },
-                    _ => {
-                        return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                    },
-                }
-            } else {
-                match gent.resource {
-                    .sampler { key } => {
-                        let ss = key.slot as usize;
-                        if (
-                            ss >= st.samplers.len() || !st.samplers[ss].alive ||
-                                st.samplers[ss].generation != key.generation
-                        ) {
-                            return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                        }
-                    },
-                    _ => {
-                        return err(GpuError.invalid { what: InvalidKind.invalid_state });
-                    },
-                }
-            }
-        }
-
-        // Allocate descriptor ranges from shader-visible heaps via OffsetAllocator.
-        var res_alloc: AllocHandle? = null;
-        var res_gpu = d3d::D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 };
-        var res_cpu_base: u64 = 0;
-        if (layout.res_count > 0) {
-            match st.cbv_srv_uav_alloc.allocate(layout.res_count, 1) {
-                ok(ah) => {
-                    let cbase = st.cbv_srv_uav_heap.get().GetCPUDescriptorHandleForHeapStart();
-                    let gbase = st.cbv_srv_uav_heap.get().GetGPUDescriptorHandleForHeapStart();
-                    res_cpu_base = cbase.ptr + ah.offset * (st.cbv_srv_uav_stride as u64);
-                    res_gpu = d3d::D3D12_GPU_DESCRIPTOR_HANDLE {
-                        ptr: gbase.ptr + ah.offset * (st.cbv_srv_uav_stride as u64),
-                    };
-                    res_alloc = ah;
-                },
-                err(_) => {
-                    return err(GpuError.out_of_memory { kind: MemoryKind.descriptor });
-                },
-            }
-        }
-
-        var samp_alloc: AllocHandle? = null;
-        var samp_gpu = d3d::D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 };
-        var samp_cpu_base: u64 = 0;
-        if (layout.samp_count > 0) {
-            match st.sampler_alloc.allocate(layout.samp_count, 1) {
-                ok(ah) => {
-                    let cbase = st.sampler_heap.get().GetCPUDescriptorHandleForHeapStart();
-                    let gbase = st.sampler_heap.get().GetGPUDescriptorHandleForHeapStart();
-                    samp_cpu_base = cbase.ptr + ah.offset * (st.sampler_stride as u64);
-                    samp_gpu = d3d::D3D12_GPU_DESCRIPTOR_HANDLE {
-                        ptr: gbase.ptr + ah.offset * (st.sampler_stride as u64),
-                    };
-                    samp_alloc = ah;
-                },
-                err(_) => {
-                    if let ra = res_alloc {
-                        st.cbv_srv_uav_alloc.free(ra);
-                    }
-                    return err(GpuError.out_of_memory { kind: MemoryKind.descriptor });
-                },
-            }
-        }
-
-        // Pre-reserve retained list & group slot capacity before writing descriptors so failure rolls back cleanly.
-        var retained = ArrayList<Com<d3d::IUnknown>>.new();
-        match retained.try_reserve((layout.res_count + layout.dynamic_count) as usize) {
-            ok() => {},
-            err(e) => {
-                if let ra = res_alloc {
-                    st.cbv_srv_uav_alloc.free(ra);
-                }
-                if let sa = samp_alloc {
-                    st.sampler_alloc.free(sa);
-                }
-                return err(GpuError.alloc { cause: e });
+        let plan = try plan_group(st, desc, &layout);
+        let tables = try allocate_tables(st, &layout);
+        match fill_group(dev, st, desc, &layout, &plan, &tables) {
+            ok(slot) => {
+                return ok(slot);
             },
-        }
-        var free_idx: usize? = null;
-        while let fi = st.free_groups.pop() {
-            if ((fi as usize) < st.groups.len() && !st.groups[fi as usize].alive) {
-                free_idx = fi as usize;
-                break;
-            }
-        }
-        if (free_idx == null) {
-            match st.groups.try_reserve(1) {
-                ok() => {},
-                err(e) => {
-                    if let ra = res_alloc {
-                        st.cbv_srv_uav_alloc.free(ra);
-                    }
-                    if let sa = samp_alloc {
-                        st.sampler_alloc.free(sa);
-                    }
-                    return err(GpuError.alloc { cause: e });
-                },
-            }
-        }
-
-        var res_i: u64 = 0;
-        var samp_i: u64 = 0;
-        for (var i: usize = 0; i < (layout.entry_count as usize); i += 1) {
-            let lent = layout.entries[i];
-            let gent = desc.entries[match_idx[i]];
-            match lent.kind {
-                .dynamic_uniform_buffer => {
-                    match gent.resource {
-                        .buffer { key, offset, size } => {
-                            offset;
-                            size;
-                            let b = &st.buffers[key.slot as usize];
-                            if let r = &b.res {
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                        },
-                        .structured_buffer { key, offset, size, stride } => {
-                            offset;
-                            size;
-                            stride;
-                            let b = &st.buffers[key.slot as usize];
-                            if let r = &b.res {
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                        },
-                        _ => {},
-                    }
-                },
-                .dynamic_storage_buffer => {
-                    match gent.resource {
-                        .buffer { key, offset, size } => {
-                            offset;
-                            size;
-                            let b = &st.buffers[key.slot as usize];
-                            if let r = &b.res {
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                        },
-                        .structured_buffer { key, offset, size, stride } => {
-                            offset;
-                            size;
-                            stride;
-                            let b = &st.buffers[key.slot as usize];
-                            if let r = &b.res {
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                        },
-                        _ => {},
-                    }
-                },
-                .uniform_buffer => {
-                    match gent.resource {
-                        .buffer { key, offset, size } => {
-                            let b = &st.buffers[key.slot as usize];
-                            if let r = &b.res {
-                                var eff = size;
-                                if (eff == 0) {
-                                    eff = b.size - offset;
-                                }
-                                let mask: u64 = 255;
-                                var aligned = (eff + mask) & (~mask);
-                                if (aligned > b.alloc_size - offset) {
-                                    aligned = b.alloc_size - offset;
-                                }
-                                let cbv_desc = d3d::D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                                    BufferLocation: r.get().GetGPUVirtualAddress() + offset,
-                                    SizeInBytes: aligned as u32,
-                                };
-                                let cpu_h = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
-                                    ptr: res_cpu_base + res_i * (st.cbv_srv_uav_stride as u64),
-                                };
-                                dev.device.get().CreateConstantBufferView(&raw cbv_desc, cpu_h);
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                            res_i += 1;
-                        },
-                        _ => {},
-                    }
-                },
-                .storage_buffer => {
-                    match gent.resource {
-                        .buffer { key, offset, size } => {
-                            let b = &st.buffers[key.slot as usize];
-                            if let r = &b.res {
-                                var eff = size;
-                                if (eff == 0) {
-                                    eff = b.size - offset;
-                                }
-                                let uav_desc = d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                                    Format: d3d::DXGI_FORMAT.DXGI_FORMAT_R32_TYPELESS,
-                                    ViewDimension: d3d::D3D12_UAV_DIMENSION.D3D12_UAV_DIMENSION_BUFFER,
-                                    anonymous: d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                                        Buffer: d3d::D3D12_BUFFER_UAV {
-                                            FirstElement: offset / 4,
-                                            NumElements: (eff / 4) as u32,
-                                            StructureByteStride: 0,
-                                            CounterOffsetInBytes: 0,
-                                            Flags: d3d::D3D12_BUFFER_UAV_FLAGS.D3D12_BUFFER_UAV_FLAG_RAW,
-                                        },
-                                    },
-                                };
-                                let cpu_h = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
-                                    ptr: res_cpu_base + res_i * (st.cbv_srv_uav_stride as u64),
-                                };
-                                dev.device.get().CreateUnorderedAccessView(
-                                    r.get(),
-                                    null,
-                                    &raw uav_desc,
-                                    cpu_h
-                                );
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                            res_i += 1;
-                        },
-                        _ => {},
-                    }
-                },
-                .read_only_storage_buffer => {
-                    match gent.resource {
-                        .buffer { key, offset, size } => {
-                            let b = &st.buffers[key.slot as usize];
-                            if let r = &b.res {
-                                var eff = size;
-                                if (eff == 0) {
-                                    eff = b.size - offset;
-                                }
-                                let srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                    Format: d3d::DXGI_FORMAT.DXGI_FORMAT_R32_TYPELESS,
-                                    ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_BUFFER,
-                                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                    anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                        Buffer: d3d::D3D12_BUFFER_SRV {
-                                            FirstElement: offset / 4,
-                                            NumElements: (eff / 4) as u32,
-                                            StructureByteStride: 0,
-                                            Flags: d3d::D3D12_BUFFER_SRV_FLAGS.D3D12_BUFFER_SRV_FLAG_RAW,
-                                        },
-                                    },
-                                };
-                                let cpu_h = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
-                                    ptr: res_cpu_base + res_i * (st.cbv_srv_uav_stride as u64),
-                                };
-                                dev.device.get().CreateShaderResourceView(
-                                    r.get(),
-                                    &raw srv_desc,
-                                    cpu_h
-                                );
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                            res_i += 1;
-                        },
-                        .structured_buffer { key, offset, size, stride } => {
-                            let b = &st.buffers[key.slot as usize];
-                            if let r = &b.res {
-                                var eff = size;
-                                if (eff == 0) {
-                                    eff = b.size - offset;
-                                }
-                                let stride64 = stride as u64;
-                                let srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                    Format: d3d::DXGI_FORMAT.DXGI_FORMAT_UNKNOWN,
-                                    ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_BUFFER,
-                                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                    anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                        Buffer: d3d::D3D12_BUFFER_SRV {
-                                            FirstElement: offset / stride64,
-                                            NumElements: (eff / stride64) as u32,
-                                            StructureByteStride: stride,
-                                            Flags: d3d::D3D12_BUFFER_SRV_FLAGS.D3D12_BUFFER_SRV_FLAG_NONE,
-                                        },
-                                    },
-                                };
-                                let cpu_h = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
-                                    ptr: res_cpu_base + res_i * (st.cbv_srv_uav_stride as u64),
-                                };
-                                dev.device.get().CreateShaderResourceView(
-                                    r.get(),
-                                    &raw srv_desc,
-                                    cpu_h
-                                );
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                            res_i += 1;
-                        },
-                        _ => {},
-                    }
-                },
-                .sampled_texture => {
-                    match gent.resource {
-                        .texture_view { key } => {
-                            let v = &st.views[key.slot as usize];
-                            if let r = &v.res {
-                                var plane_slice: u32 = 0;
-                                if (v.aspect == TextureAspect.stencil) {
-                                    plane_slice = 1;
-                                }
-                                var srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                    Format: v.srv_dxgi_format,
-                                    ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE2D,
-                                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                    anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                        Texture2D: d3d::D3D12_TEX2D_SRV {
-                                            MostDetailedMip: v.base_mip,
-                                            MipLevels: v.mip_count,
-                                            PlaneSlice: plane_slice,
-                                            ResourceMinLODClamp: 0.0,
-                                        },
-                                    },
-                                };
-                                if (v.dim == TextureViewDim.d2_array) {
-                                    if (v.sample_count > 1) {
-                                        srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                            Format: v.srv_dxgi_format,
-                                            ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
-                                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                            anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                                Texture2DMSArray: d3d::D3D12_TEX2DMS_ARRAY_SRV {
-                                                    FirstArraySlice: v.base_layer,
-                                                    ArraySize: v.layer_count,
-                                                },
-                                            },
-                                        };
-                                    } else {
-                                        srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                            Format: v.srv_dxgi_format,
-                                            ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                            anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                                Texture2DArray: d3d::D3D12_TEX2D_ARRAY_SRV {
-                                                    MostDetailedMip: v.base_mip,
-                                                    MipLevels: v.mip_count,
-                                                    FirstArraySlice: v.base_layer,
-                                                    ArraySize: v.layer_count,
-                                                    PlaneSlice: plane_slice,
-                                                    ResourceMinLODClamp: 0.0,
-                                                },
-                                            },
-                                        };
-                                    }
-                                } else if (v.dim == TextureViewDim.cube) {
-                                    srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                        Format: v.srv_dxgi_format,
-                                        ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURECUBE,
-                                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                        anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                            TextureCube: d3d::D3D12_TEXCUBE_SRV {
-                                                MostDetailedMip: v.base_mip,
-                                                MipLevels: v.mip_count,
-                                                ResourceMinLODClamp: 0.0,
-                                            },
-                                        },
-                                    };
-                                } else if (v.dim == TextureViewDim.cube_array) {
-                                    srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                        Format: v.srv_dxgi_format,
-                                        ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
-                                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                        anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                            TextureCubeArray: d3d::D3D12_TEXCUBE_ARRAY_SRV {
-                                                MostDetailedMip: v.base_mip,
-                                                MipLevels: v.mip_count,
-                                                First2DArrayFace: v.base_layer,
-                                                NumCubes: v.layer_count / 6,
-                                                ResourceMinLODClamp: 0.0,
-                                            },
-                                        },
-                                    };
-                                } else if (v.dim == TextureViewDim.d3) {
-                                    srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                        Format: v.srv_dxgi_format,
-                                        ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE3D,
-                                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                        anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                            Texture3D: d3d::D3D12_TEX3D_SRV {
-                                                MostDetailedMip: v.base_mip,
-                                                MipLevels: v.mip_count,
-                                                ResourceMinLODClamp: 0.0,
-                                            },
-                                        },
-                                    };
-                                } else if (v.sample_count > 1) {
-                                    srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                        Format: v.srv_dxgi_format,
-                                        ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_TEXTURE2DMS,
-                                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                        anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                            Texture2DMS: d3d::D3D12_TEX2DMS_SRV {
-                                                UnusedField_NothingToDefine: 0
-                                            },
-                                        },
-                                    };
-                                }
-                                let cpu_h = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
-                                    ptr: res_cpu_base + res_i * (st.cbv_srv_uav_stride as u64),
-                                };
-                                dev.device.get().CreateShaderResourceView(
-                                    r.get(),
-                                    &raw srv_desc,
-                                    cpu_h
-                                );
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                            res_i += 1;
-                        },
-                        _ => {},
-                    }
-                },
-                .storage_texture => {
-                    match gent.resource {
-                        .texture_view { key } => {
-                            let v = &st.views[key.slot as usize];
-                            if let r = &v.res {
-                                var uav_desc = d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                                    Format: v.uav_dxgi_format,
-                                    ViewDimension: d3d::D3D12_UAV_DIMENSION.D3D12_UAV_DIMENSION_TEXTURE2D,
-                                    anonymous: d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                                        Texture2D: d3d::D3D12_TEX2D_UAV {
-                                            MipSlice: v.base_mip,
-                                            PlaneSlice: 0,
-                                        },
-                                    },
-                                };
-                                if (v.dim == TextureViewDim.d3) {
-                                    uav_desc = d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                                        Format: v.uav_dxgi_format,
-                                        ViewDimension: d3d::D3D12_UAV_DIMENSION.D3D12_UAV_DIMENSION_TEXTURE3D,
-                                        anonymous: d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                                            Texture3D: d3d::D3D12_TEX3D_UAV {
-                                                MipSlice: v.base_mip,
-                                                FirstWSlice: v.base_layer,
-                                                WSize: v.layer_count,
-                                            },
-                                        },
-                                    };
-                                } else if (
-                                    v.dim != TextureViewDim.d2 || v.base_layer > 0 ||
-                                        v.layer_count > 1
-                                ) {
-                                    uav_desc = d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                                        Format: v.uav_dxgi_format,
-                                        ViewDimension: d3d::D3D12_UAV_DIMENSION.D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
-                                        anonymous: d3d::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                                            Texture2DArray: d3d::D3D12_TEX2D_ARRAY_UAV {
-                                                MipSlice: v.base_mip,
-                                                FirstArraySlice: v.base_layer,
-                                                ArraySize: v.layer_count,
-                                                PlaneSlice: 0,
-                                            },
-                                        },
-                                    };
-                                }
-                                let cpu_h = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
-                                    ptr: res_cpu_base + res_i * (st.cbv_srv_uav_stride as u64),
-                                };
-                                dev.device.get().CreateUnorderedAccessView(
-                                    r.get(),
-                                    null,
-                                    &raw uav_desc,
-                                    cpu_h
-                                );
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                            res_i += 1;
-                        },
-                        _ => {},
-                    }
-                },
-                .sampler => {
-                    match gent.resource {
-                        .sampler { key } => {
-                            let sd = st.samplers[key.slot as usize].desc;
-                            var max_aniso = sd.max_anisotropy;
-                            if (max_aniso == 0) {
-                                max_aniso = 1;
-                            }
-                            if (max_aniso > 16) {
-                                max_aniso = 16;
-                            }
-                            var cmp_fn = d3d::D3D12_COMPARISON_FUNC.D3D12_COMPARISON_FUNC_NEVER;
-                            if (sd.compare_enable) {
-                                cmp_fn = d3d12_compare_op(sd.compare_op);
-                            }
-                            let border: f32[4] = match sd.border_color {
-                                .transparent_black => [0.0, 0.0, 0.0, 0.0],
-                                .opaque_black => [0.0, 0.0, 0.0, 1.0],
-                                .opaque_white => [1.0, 1.0, 1.0, 1.0],
-                            };
-                            let d3d_sd = d3d::D3D12_SAMPLER_DESC {
-                                Filter: d3d12_filter(&sd),
-                                AddressU: d3d12_address_mode(sd.address_u),
-                                AddressV: d3d12_address_mode(sd.address_v),
-                                AddressW: d3d12_address_mode(sd.address_w),
-                                MipLODBias: sd.mip_lod_bias,
-                                MaxAnisotropy: max_aniso,
-                                ComparisonFunc: cmp_fn,
-                                BorderColor: border,
-                                MinLOD: sd.lod_min,
-                                MaxLOD: sd.lod_max,
-                            };
-                            let cpu_h = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
-                                ptr: samp_cpu_base + samp_i * (st.sampler_stride as u64),
-                            };
-                            dev.device.get().CreateSampler(&raw d3d_sd, cpu_h);
-                            samp_i += 1;
-                        },
-                        _ => {},
-                    }
-                },
-                .accel_struct => {
-                    match gent.resource {
-                        .accel_struct { key } => {
-                            let acc = &st.accels[key.slot as usize];
-                            let srv_desc = d3d::D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                Format: d3d::DXGI_FORMAT.DXGI_FORMAT_UNKNOWN,
-                                ViewDimension: d3d::D3D12_SRV_DIMENSION.D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
-                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                anonymous: d3d::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                    RaytracingAccelerationStructure: d3d::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
-                                        Location: acc.gpu_va,
-                                    },
-                                },
-                            };
-                            let cpu_h = d3d::D3D12_CPU_DESCRIPTOR_HANDLE {
-                                ptr: res_cpu_base + res_i * (st.cbv_srv_uav_stride as u64),
-                            };
-                            dev.device.get().CreateShaderResourceView(
-                                null,
-                                &raw srv_desc,
-                                cpu_h
-                            );
-                            if let r = &acc.res {
-                                match r.cast<d3d::IUnknown>() {
-                                    ok(u) => {
-                                        retained.push_within_capacity(move u);
-                                    },
-                                    // The resource generation remains pinned by the group. Only the extra COM reference is omitted.
-                                    err(_) => {},
-                                }
-                            }
-                            res_i += 1;
-                        },
-                        _ => {},
-                    }
-                },
-            }
-        }
-
-        let gf = D3d12GroupFast {
-            layout_slot: desc.layout.slot,
-            layout_gen: desc.layout.generation,
-            has_res: res_alloc != null,
-            res_gpu: res_gpu,
-            has_samp: samp_alloc != null,
-            samp_gpu: samp_gpu,
-            dynamic_count: layout.dynamic_count,
-            dynamic_kinds: dyn_kinds,
-            dynamic_gpu_va: dyn_gpu_va,
-            dynamic_avail: dyn_avail,
-            dynamic_bound_size: dyn_bound_size,
-        };
-        if let idx = free_idx {
-            var gen = st.groups[idx].generation +% 1;
-            if (gen == 0) {
-                gen = 1;
-            }
-            match dev.fast_groups.publish(idx as u32, gen, gf) {
-                ok() => {},
-                err(e) => {
-                    if let ra = res_alloc {
-                        st.cbv_srv_uav_alloc.free(ra);
-                    }
-                    if let sa = samp_alloc {
-                        st.sampler_alloc.free(sa);
-                    }
-                    return err(e);
-                },
-            }
-            st.groups[idx] = D3d12GroupSlot {
-                layout_slot: desc.layout.slot,
-                layout_gen: desc.layout.generation,
-                res_alloc: res_alloc,
-                res_gpu: res_gpu,
-                samp_alloc: samp_alloc,
-                samp_gpu: samp_gpu,
-                retained: move retained,
-                generation: gen,
-                alive: true,
-            };
-            return ok(RawSlot { slot: idx as u32, generation: gen });
-        }
-        let slot = st.groups.len() as u32;
-        match dev.fast_groups.publish(slot, 1, gf) {
-            ok() => {},
             err(e) => {
-                if let ra = res_alloc {
-                    st.cbv_srv_uav_alloc.free(ra);
-                }
-                if let sa = samp_alloc {
-                    st.sampler_alloc.free(sa);
-                }
+                release_tables(st, &tables);
                 return err(e);
             },
         }
-        st.groups.push_within_capacity(
-            D3d12GroupSlot {
-                layout_slot: desc.layout.slot,
-                layout_gen: desc.layout.generation,
-                res_alloc: res_alloc,
-                res_gpu: res_gpu,
-                samp_alloc: samp_alloc,
-                samp_gpu: samp_gpu,
-                retained: move retained,
-                generation: 1,
-                alive: true,
-            }
-        );
-        return ok(RawSlot { slot: slot, generation: 1 });
     }
 }
 
@@ -1181,4 +1148,21 @@ pub unsafe fn d3d12_destroy_bind_group(dev_raw: D3d12DeviceRef, slot: u32, gener
             }
         }
     }
+}
+
+@build::test
+test "D3D12 descriptor preflight validates offset, stride, extent and element count" {
+    assert(uniform_range(512, 256, 0).unwrap_or(0) == 256);
+    assert(uniform_range(65536, 0, 65536).unwrap_or(0) == 65536);
+    assert(storage_range(64, 16, 0, 16).unwrap_or(0) == 48);
+    assert(storage_range(32, 16, 16, 16).unwrap_or(0) == 16);
+    assert(storage_range(0x3FFFFFFFC, 0, 0, 4).unwrap_or(0) == 0x3FFFFFFFC);
+    assert(uniform_range(512, 1, 0).err() != null);
+    assert(uniform_range(512, 512, 0).err() != null);
+    assert(uniform_range(65792, 0, 0).err() != null);
+    assert(storage_range(32, 0, 32, 0).err() != null);
+    assert(storage_range(32, 0, 32, 2).err() != null);
+    assert(storage_range(32, 4, 16, 16).err() != null);
+    assert(storage_range(32, 16, 32, 16).err() != null);
+    assert(storage_range(0x400000000, 0, 0, 4).err() != null);
 }

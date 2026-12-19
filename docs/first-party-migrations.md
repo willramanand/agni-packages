@@ -2,7 +2,21 @@
 
 These changes require source updates for callers of the affected APIs. The values on disk and the supported native interfaces retain their existing representations.
 
+## SQL drivers
+
+`ColReader.col_type` now returns `std::sql::ColumnKind`. The SQLite, ODBC and wire drivers share the same cases. Replace `COL_INTEGER` with `ColumnKind.integer`, `COL_FLOAT` with `.floating`, `COL_BOOL` with `.boolean` and `COL_NULL` with `.null_value`. The other names map to `.text`, `.blob`, `.date`, `.time`, `.timestamp`, `.decimal` and `.uuid`. Use `.raw()` at an integer boundary. Check the optional result of `ColumnKind.from_raw` before using an external tag.
+
+## Weft and Seam callbacks
+
+`App.visit_routes`, the controller registration callbacks for `register_with`, `register_scoped_with`, `register_v2_with` and `register_v2_scoped_with`, and the frame and event callbacks to `SeamApp.run_with` accept `FnMut`. Capture mutable state directly. A closure that only reads captures still works. Keep borrowed state alive while the caller can invoke the callback.
+
+Keep `App.handle` for a synchronous exchange passed by value. `App.handle_async` borrows `&mut Exchange` while the server shard can suspend and resume the request. Choose `App.ws_async` or `HostBuilder.ws_async` for a WebSocket handler that runs on that shard. Their handler bounds express the scheduling and sharing requirements.
+
 ## Rhift
+
+- Direct users of `hal::d3d12::state` now use `u32` and `NO_ROOT_PARAMETER` for an absent root parameter. The sentinel retains the bit pattern `0xFFFFFFFF`. The exported C header and packed handles are unchanged.
+- Within the C API implementation, use `HandleKind` and `HandleBackend` variants for the former `KIND_*` and `BE_*` tags. Pass a native table index (`usize`) to `DeviceState.res_idx`. The allocator checks that the slot fits the 16-bit field.
+- Use `GraphError.description()` to display a borrowed diagnostic description.
 
 - Replace `BACKEND_NULL`, `BACKEND_D3D12`, `BACKEND_VULKAN` with `NativeBackend.null_backend`, `.d3d12`, `.vulkan` respectively. Their raw IDs remain 0, 1 and 2. Use `.failure(code, site)` for known devices, `.raw()` at a byte boundary and `.cache_id()` in a cache fingerprint. Raw diagnostics retain the original byte. `CacheFingerprint.backend_kind()` refuses unknown and high-bit values.
 - Replace the six `HAZARD_*` constants with `Hazard.none`, `.barrier_state_mismatch`, `.copy_state_or_uninit`, `.render_pass_state`, `.unclosed_render_pass` and `.write_without_barrier`. The facade exposes `Hazard` and the typed observation remains optional. Raw codes 0 through 5 and the raw accessor are unchanged.

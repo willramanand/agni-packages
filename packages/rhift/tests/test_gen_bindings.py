@@ -175,6 +175,30 @@ class TestReviewedBindings(unittest.TestCase):
                 self.assertEqual(entry["output"], tomllib.loads(manifest.decode())["output"])
                 self.assertNotEqual(entry["sha256"], hashlib.sha256(derived).hexdigest())
 
+    def test_windows_hresult_is_fixed_width_even_on_lp64_hosts(self):
+        # HRESULT crosses com::require as an i32, even when the package is
+        # typechecked with Linux's 64-bit c_long. Preserve unrelated SDK types.
+        raw, derived, _ = self.pairs["d3d12"]
+        signatures = (
+            b"pub QueryInterface: extern C fn(IUnknown*, (const com::Guid*)?, void**?): i32;",
+            b"pub GetDeviceRemovedReason: extern C fn(ID3D12Device*): i32;",
+            b"pub DeviceRemovedReason: i32;",
+            b"pub type PFN_D3D12_CREATE_DEVICE = extern C fn(IUnknown*?, D3D_FEATURE_LEVEL, (const com::Guid*)?, void**?): i32;",
+            b"pub CompleteCall: extern C fn(IAsyncManager*, i32): i32;",
+            b"pub fn IAsyncManager.CompleteCall(self: &IAsyncManager, Result_: i32) fails com::HResult {",
+            b"pub AddRef: extern C fn(IUnknown*): c_ulong;",
+            b"pub left: c_long;",
+            b"pub Pull: extern C fn(IPipeLong*, c_long*?, c_ulong, c_ulong*?): i32;",
+        )
+        for stage, source in (("native", raw), ("derived", derived)):
+            with self.subTest(stage=stage):
+                lines = {line.strip() for line in source.splitlines()}
+                for signature in signatures:
+                    self.assertTrue(signature in lines, f"Missing expected SDK signature {signature!r}")
+                create = [line for line in lines if line.startswith(b"pub extern C fn D3D12CreateDevice(")]
+                self.assertEqual(1, len(create))
+                self.assertTrue(create[0].endswith(b"): i32;"), create[0])
+
     def test_preserve_com_moves_and_noncopy_ownership(self):
         raw, derived, manifest = self.pairs["d3d12"]
         moves = [line for line in raw.splitlines() if b"move " in line]

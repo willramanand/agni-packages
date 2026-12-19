@@ -10,6 +10,7 @@ import error::InvalidKind;
 import error::LostReason;
 import hal::backend::box_raw;
 import hal::backend::unbox_raw;
+import std::memory;
 import std::collection::ArrayList;
 import std::memory::Uninit;
 import types::AliasingBarrier;
@@ -92,7 +93,9 @@ pub unsafe fn vk_cmd_begin(
         let bci = vk::VkCommandBufferBeginInfo {
             sType: vk::VkStructureType.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             pNext: null,
-            flags: vk::VkCommandBufferUsageFlagBits.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT.raw() as u32,
+            flags: memory::bitcast<u32>(
+                vk::VkCommandBufferUsageFlagBits.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT.raw()
+            ),
             pInheritanceInfo: null,
         };
 
@@ -133,7 +136,9 @@ pub unsafe fn vk_cmd_begin(
             let pci = vk::VkCommandPoolCreateInfo {
                 sType: vk::VkStructureType.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                 pNext: null,
-                flags: vk::VkCommandPoolCreateFlagBits.VK_COMMAND_POOL_CREATE_TRANSIENT_BIT.raw() as u32,
+                flags: memory::bitcast<u32>(
+                    vk::VkCommandPoolCreateFlagBits.VK_COMMAND_POOL_CREATE_TRANSIENT_BIT.raw()
+                ),
                 queueFamilyIndex: (*pool_h).family,
             };
             try check_vk_dev(
@@ -326,7 +331,7 @@ pub unsafe fn vk_cmd_barriers(
             }
         }
 
-        for (var i: usize = 0; i < tex_barriers.len(); i += 1) {
+        for (i in 0..tex_barriers.len()) {
             let tb = tex_barriers[i];
             if let t = dev.fast_textures.get(tb.texture.slot, tb.texture.generation) {
                 let is_d = t.is_depth;
@@ -380,7 +385,7 @@ pub unsafe fn vk_cmd_barriers(
                 return;
             }
         }
-        for (var i: usize = 0; i < buf_barriers.len(); i += 1) {
+        for (i in 0..buf_barriers.len()) {
             let bb = buf_barriers[i];
             if let b = dev.fast_buffers.get(bb.buffer.slot, bb.buffer.generation) {
                 let src = vk_state_info(bb.before, false, (*cl).kind);
@@ -517,6 +522,74 @@ pub unsafe fn vk_cmd_copy_buffer(
     }
 }
 
+// Vulkan accepts signed offsets, while Rhift expresses nonnegative texture
+// coordinates. Validate once before encoding either end of a copy.
+fn copy_offset(x: u32, y: u32, z: u32): vk::VkOffset3D? {
+    if (x > 0x7FFFFFFF || y > 0x7FFFFFFF || z > 0x7FFFFFFF) {
+        return null;
+    }
+    return vk::VkOffset3D { x: x as i32, y: y as i32, z: z as i32 };
+}
+
+// Pitch uses bytes in Rhift and texels in Vulkan. Convert through whole
+// compressed blocks. Array slices select layers, 3D slices select Z.
+fn buffer_image_region(
+    sub: TextureCopySubresource,
+    width: u32,
+    height: u32,
+    depth: u32,
+    row_pitch: u32,
+    slice_pitch: u64,
+    buffer_offset: u64,
+    blk_sz: u32,
+    blk_bytes: u32,
+    dim: TextureDim,
+    aspect: u32
+): vk::VkBufferImageCopy? {
+    var row_texels: u32 = 0;
+    if (row_pitch > 0 && blk_bytes > 0) {
+        let texels = ((row_pitch / blk_bytes) as u64) * (blk_sz as u64);
+        if (texels > 0xFFFFFFFF) {
+            return null;
+        }
+        row_texels = texels as u32;
+    }
+    var img_h_texels: u32 = 0;
+    if (depth > 1 && slice_pitch > 0 && row_pitch > 0 && blk_sz > 0) {
+        let rows = slice_pitch / (row_pitch as u64);
+        if (rows > 0xFFFFFFFF) {
+            return null;
+        }
+        let texels = rows * (blk_sz as u64);
+        if (texels > 0xFFFFFFFF) {
+            return null;
+        }
+        img_h_texels = texels as u32;
+    }
+    let spatial = dim == TextureDim.d3;
+    let z: u32 = if (spatial) { sub.z } else { 0 };
+    if let offset = copy_offset(sub.x, sub.y, z) {
+        return vk::VkBufferImageCopy {
+            bufferOffset: buffer_offset,
+            bufferRowLength: row_texels,
+            bufferImageHeight: img_h_texels,
+            imageSubresource: vk::VkImageSubresourceLayers {
+                aspectMask: aspect,
+                mipLevel: sub.mip_level,
+                baseArrayLayer: if (spatial) { 0 } else { sub.array_layer },
+                layerCount: 1,
+            },
+            imageOffset: offset,
+            imageExtent: vk::VkExtent3D {
+                width: width,
+                height: height,
+                depth: if (spatial) { depth } else { 1 }
+            },
+        };
+    }
+    return null;
+}
+
 /// Vulkan implementation of Backend.cmd_copy_buffer_to_texture.
 /// Upload pitched rows from an in-bounds buffer range into the selected texture subresource.
 pub unsafe fn vk_cmd_copy_buffer_to_texture(
@@ -545,7 +618,7 @@ pub unsafe fn vk_cmd_copy_buffer_to_texture(
         var blk_sz: u32 = 1;
         var blk_bytes: u32 = 4;
         var is_d = false;
-        var is_3d = false;
+        var dim = TextureDim.d2;
         if let ts = dev.fast_textures.get(tex_slot, tex_gen) {
             img = ts.image;
             blk_sz = ts.format.block_size();
@@ -554,7 +627,7 @@ pub unsafe fn vk_cmd_copy_buffer_to_texture(
                 blk_bytes = bb;
             }
             is_d = ts.is_depth;
-            is_3d = ts.dim == TextureDim.d3;
+            dim = ts.dim;
         } else {
             (*cl).fault = GpuError.invalid { what: InvalidKind.invalid_state };
             return;
@@ -565,56 +638,42 @@ pub unsafe fn vk_cmd_copy_buffer_to_texture(
             (*cl).fault = GpuError.invalid { what: InvalidKind.invalid_state };
             return;
         }
-        var row_texels: u32 = 0;
-        if (row_pitch > 0 && blk_bytes > 0) {
-            row_texels = (row_pitch / blk_bytes) * blk_sz;
-        }
-        var img_h_texels: u32 = 0;
-        if (depth > 1 && slice_pitch > 0 && row_pitch > 0) {
-            img_h_texels = ((slice_pitch / (row_pitch as u64)) as u32) * blk_sz;
-        }
-        var aspect = vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT.raw() as u32;
+        var aspect = memory::bitcast<u32>(
+            vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT.raw()
+        );
         if (is_d) {
-            aspect = vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT.raw() as u32;
-        }
-        var dst_layer: u32 = dst_sub.array_layer;
-        var dst_z: i32 = 0;
-        var copy_depth: u32 = 1;
-        if (is_3d) {
-            dst_layer = 0;
-            dst_z = dst_sub.z as i32;
-            copy_depth = depth;
-        }
-        let region = vk::VkBufferImageCopy {
-            bufferOffset: buffer_offset,
-            bufferRowLength: row_texels,
-            bufferImageHeight: img_h_texels,
-            imageSubresource: vk::VkImageSubresourceLayers {
-                aspectMask: aspect,
-                mipLevel: dst_sub.mip_level,
-                baseArrayLayer: dst_layer,
-                layerCount: 1,
-            },
-            imageOffset: vk::VkOffset3D {
-                x: dst_sub.x as i32,
-                y: dst_sub.y as i32,
-                z: dst_z
-            },
-            imageExtent: vk::VkExtent3D { width: width, height: height, depth: copy_depth },
-        };
-        if let cb = (*cl).cb {
-            (dev.vkd.cmd_copy_buffer_to_image)(
-                cb,
-                buf,
-                img,
-                vk::VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                1,
-                &raw region,
+            aspect = memory::bitcast<u32>(
+                vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT.raw()
             );
+        }
+        if let region = buffer_image_region(
+            dst_sub,
+            width,
+            height,
+            depth,
+            row_pitch,
+            slice_pitch,
+            buffer_offset,
+            blk_sz,
+            blk_bytes,
+            dim,
+            aspect
+        ) {
+            if let cb = (*cl).cb {
+                (dev.vkd.cmd_copy_buffer_to_image)(
+                    cb,
+                    buf,
+                    img,
+                    vk::VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &raw region,
+                );
+            }
+        } else {
+            (*cl).fault = GpuError.invalid { what: InvalidKind.out_of_bounds };
         }
     }
 }
-
 /// Vulkan implementation of Backend.cmd_copy_texture_to_buffer.
 /// Copy a texture region into an in-bounds buffer range with compatible pitch and layout.
 pub unsafe fn vk_cmd_copy_texture_to_buffer(
@@ -643,7 +702,7 @@ pub unsafe fn vk_cmd_copy_texture_to_buffer(
         var blk_sz: u32 = 1;
         var blk_bytes: u32 = 4;
         var is_d = false;
-        var is_3d = false;
+        var dim = TextureDim.d2;
         if let ts = dev.fast_textures.get(tex_slot, tex_gen) {
             img = ts.image;
             blk_sz = ts.format.block_size();
@@ -652,7 +711,7 @@ pub unsafe fn vk_cmd_copy_texture_to_buffer(
                 blk_bytes = bb;
             }
             is_d = ts.is_depth;
-            is_3d = ts.dim == TextureDim.d3;
+            dim = ts.dim;
         } else {
             (*cl).fault = GpuError.invalid { what: InvalidKind.invalid_state };
             return;
@@ -663,52 +722,39 @@ pub unsafe fn vk_cmd_copy_texture_to_buffer(
             (*cl).fault = GpuError.invalid { what: InvalidKind.invalid_state };
             return;
         }
-        var row_texels: u32 = 0;
-        if (row_pitch > 0 && blk_bytes > 0) {
-            row_texels = (row_pitch / blk_bytes) * blk_sz;
-        }
-        var img_h_texels: u32 = 0;
-        if (depth > 1 && slice_pitch > 0 && row_pitch > 0) {
-            img_h_texels = ((slice_pitch / (row_pitch as u64)) as u32) * blk_sz;
-        }
-        var aspect = vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT.raw() as u32;
+        var aspect = memory::bitcast<u32>(
+            vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT.raw()
+        );
         if (is_d) {
-            aspect = vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT.raw() as u32;
-        }
-        var src_layer: u32 = src_sub.array_layer;
-        var src_z: i32 = 0;
-        var copy_depth: u32 = 1;
-        if (is_3d) {
-            src_layer = 0;
-            src_z = src_sub.z as i32;
-            copy_depth = depth;
-        }
-        let region = vk::VkBufferImageCopy {
-            bufferOffset: buffer_offset,
-            bufferRowLength: row_texels,
-            bufferImageHeight: img_h_texels,
-            imageSubresource: vk::VkImageSubresourceLayers {
-                aspectMask: aspect,
-                mipLevel: src_sub.mip_level,
-                baseArrayLayer: src_layer,
-                layerCount: 1,
-            },
-            imageOffset: vk::VkOffset3D {
-                x: src_sub.x as i32,
-                y: src_sub.y as i32,
-                z: src_z
-            },
-            imageExtent: vk::VkExtent3D { width: width, height: height, depth: copy_depth },
-        };
-        if let cb = (*cl).cb {
-            (dev.vkd.cmd_copy_image_to_buffer)(
-                cb,
-                img,
-                vk::VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                buf,
-                1,
-                &raw region,
+            aspect = memory::bitcast<u32>(
+                vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT.raw()
             );
+        }
+        if let region = buffer_image_region(
+            src_sub,
+            width,
+            height,
+            depth,
+            row_pitch,
+            slice_pitch,
+            buffer_offset,
+            blk_sz,
+            blk_bytes,
+            dim,
+            aspect
+        ) {
+            if let cb = (*cl).cb {
+                (dev.vkd.cmd_copy_image_to_buffer)(
+                    cb,
+                    img,
+                    vk::VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    buf,
+                    1,
+                    &raw region,
+                );
+            }
+        } else {
+            (*cl).fault = GpuError.invalid { what: InvalidKind.out_of_bounds };
         }
     }
 }
@@ -826,49 +872,118 @@ pub unsafe fn vk_cmd_copy_texture_to_texture(
             (*cl).fault = GpuError.invalid { what: InvalidKind.invalid_state };
             return;
         }
-        var aspect = vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT.raw() as u32;
+        var aspect = memory::bitcast<u32>(
+            vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_COLOR_BIT.raw()
+        );
         if (is_d) {
-            aspect = vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT.raw() as u32;
-        }
-        var sl: u32 = src_sub.array_layer;
-        var sz: i32 = 0;
-        if (src_3d) {
-            sl = 0;
-            sz = src_sub.z as i32;
-        }
-        var dl: u32 = dst_sub.array_layer;
-        var dz: i32 = 0;
-        if (dst_3d) {
-            dl = 0;
-            dz = dst_sub.z as i32;
-        }
-        let region = vk::VkImageCopy {
-            srcSubresource: vk::VkImageSubresourceLayers {
-                aspectMask: aspect,
-                mipLevel: src_sub.mip_level,
-                baseArrayLayer: sl,
-                layerCount: 1,
-            },
-            srcOffset: vk::VkOffset3D { x: src_sub.x as i32, y: src_sub.y as i32, z: sz },
-            dstSubresource: vk::VkImageSubresourceLayers {
-                aspectMask: aspect,
-                mipLevel: dst_sub.mip_level,
-                baseArrayLayer: dl,
-                layerCount: 1,
-            },
-            dstOffset: vk::VkOffset3D { x: dst_sub.x as i32, y: dst_sub.y as i32, z: dz },
-            extent: vk::VkExtent3D { width: width, height: height, depth: depth },
-        };
-        if let cb = (*cl).cb {
-            (dev.vkd.cmd_copy_image)(
-                cb,
-                src_img,
-                vk::VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dst_img,
-                vk::VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                1,
-                &raw region,
+            aspect = memory::bitcast<u32>(
+                vk::VkImageAspectFlagBits.VK_IMAGE_ASPECT_DEPTH_BIT.raw()
             );
         }
+
+        let sl: u32 = if (src_3d) { 0 } else { src_sub.array_layer };
+        let dl: u32 = if (dst_3d) { 0 } else { dst_sub.array_layer };
+        let sz: u32 = if (src_3d) { src_sub.z } else { 0 };
+        let dz: u32 = if (dst_3d) { dst_sub.z } else { 0 };
+        if let src_offset = copy_offset(src_sub.x, src_sub.y, sz) {
+            if let dst_offset = copy_offset(dst_sub.x, dst_sub.y, dz) {
+                let region = vk::VkImageCopy {
+                    srcSubresource: vk::VkImageSubresourceLayers {
+                        aspectMask: aspect,
+                        mipLevel: src_sub.mip_level,
+                        baseArrayLayer: sl,
+                        layerCount: 1,
+                    },
+
+                    srcOffset: src_offset,
+                    dstSubresource: vk::VkImageSubresourceLayers {
+                        aspectMask: aspect,
+                        mipLevel: dst_sub.mip_level,
+                        baseArrayLayer: dl,
+                        layerCount: 1,
+                    },
+
+                    dstOffset: dst_offset,
+                    extent: vk::VkExtent3D { width: width, height: height, depth: depth },
+                };
+                if let cb = (*cl).cb {
+                    (dev.vkd.cmd_copy_image)(
+                        cb,
+                        src_img,
+                        vk::VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        dst_img,
+                        vk::VkImageLayout.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1,
+                        &raw region,
+                    );
+                }
+
+                return;
+            }
+        }
+        (*cl).fault = GpuError.invalid { what: InvalidKind.out_of_bounds };
     }
+}
+
+@build::test
+test "Vulkan copy regions separate layer and depth and bound native offsets" {
+    let sub = TextureCopySubresource { mip_level: 1, array_layer: 3, x: 5, y: 6, z: 7 };
+    if let flat = buffer_image_region(
+        sub,
+        8,
+        12,
+        1,
+        32,
+        0,
+        64,
+        4,
+        8,
+        TextureDim.d2,
+        1
+    ) {
+        assert(flat.bufferRowLength == 16 && flat.bufferImageHeight == 0);
+        assert(
+            flat.imageSubresource.baseArrayLayer == 3 && flat.imageOffset.z == 0 && flat.imageExtent.depth == 1
+        );
+    } else {
+        assert(false);
+    }
+    if let volume = buffer_image_region(
+        sub,
+        8,
+        12,
+        3,
+        32,
+        96,
+        64,
+        4,
+        8,
+        TextureDim.d3,
+        1
+    ) {
+        assert(volume.bufferImageHeight == 12);
+        assert(
+            volume.imageSubresource.baseArrayLayer == 0 && volume.imageOffset.z == 7 && volume.imageExtent.depth == 3
+        );
+    } else {
+        assert(false);
+    }
+    assert(copy_offset(0x7FFFFFFF, 0, 0) != null);
+    assert(copy_offset(0, 0x80000000, 0) == null);
+    assert(copy_offset(0, 0, 0xFFFFFFFF) == null);
+    assert(
+        buffer_image_region(
+            sub,
+            1,
+            1,
+            2,
+            4,
+            0x400000000,
+            0,
+            1,
+            4,
+            TextureDim.d3,
+            1
+        ) == null
+    );
 }
