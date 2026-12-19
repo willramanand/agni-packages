@@ -430,7 +430,40 @@ static void exercise(const VeylDebugApi& debug, const VeylDataApi& data,
     writer.value().reset();
     reader.value().reset();
     REQUIRE(app.pump() && observed == 2);
-    REQUIRE(api.fw->unmount(instance) == VEYL_OK);
+    // Check before closing the app, which otherwise clears the handle
+    // table even when unmount leaked an original or cloned subscription.
+    struct Flight {
+        const VeylFrameworkApi* fw;
+        VeylInstance instance;
+        int calls;
+        int drops;
+        VeylStatus status;
+    };
+    Flight flight{api.fw, instance, 0, 0, VEYL_OK};
+    VeylCallback cb{sizeof(VeylCallback), 0, [](void* ud, void*, const void*) noexcept -> VeylStatus {
+        auto& f = *static_cast<Flight*>(ud);
+        ++f.calls;
+        f.status = f.fw->unmount(f.instance);
+        return VEYL_OK;
+    }, &flight, nullptr, [](void* ud, void*) noexcept { ++static_cast<Flight*>(ud)->drops; }};
+    uint64_t before = 0, after = 0;
+    REQUIRE(debug.live_handle_count(&before) == VEYL_OK);
+    VeylSub outstanding = 0;
+    VeylHandle clone = 0, stale = 0;
+    REQUIRE(api.fw->on_change(instance, 0, &cb, &outstanding) == VEYL_OK);
+    REQUIRE(api.eng->handle_clone(outstanding, &clone) == VEYL_OK);
+    if (fixture == "modern") {
+        REQUIRE(parent.set_i64(0, first) && app.pump());
+        REQUIRE(flight.calls == 1 && flight.status == VEYL_QUEUED);
+    } else {
+        REQUIRE(api.fw->unmount(instance) == VEYL_OK && flight.calls == 0);
+    }
+    REQUIRE(flight.drops == 1);
+    REQUIRE(api.fw->off(outstanding) == VEYL_STALE_HANDLE);
+    REQUIRE(api.eng->handle_release(clone) == VEYL_STALE_HANDLE);
+    REQUIRE(debug.live_handle_count(&after) == VEYL_OK && after == before);
+    REQUIRE(api.eng->handle_clone(outstanding, &stale) == VEYL_STALE_HANDLE);
+    REQUIRE(flight.drops == 1);
     REQUIRE(debug.activate(instance, text(label)) == VEYL_STALE_HANDLE);
     uint64_t stale_rev = 123456;
     REQUIRE(parent.get_i64(0, &stale_rev).status() == VEYL_STALE_HANDLE);
