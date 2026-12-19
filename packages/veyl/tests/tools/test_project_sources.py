@@ -74,6 +74,19 @@ class ProjectSourcesTest(unittest.TestCase):
 @record User { id: i64; name: string; email: string?; role: UserRole }
 """)
 
+    def test_unknown_field_type_names_the_field_and_type(self):
+        self.put("app/src/Types.uix",
+                          "@module app.types\n@record Contact { id: i64; email: UnknownText }\n")
+        self.put("app/src/Profile.uix", """@component app.Profile
+@import "./Types.uix" as types
+@prop contact: types.Contact
+<text>Profile</text>
+""")
+        report = self.check(self.manifest(components=["src/**/*.uix"]), "UI2103")
+        problem = next(d for d in report["diagnostics"] if d["code"] == "UI2103")
+        self.assertIn("email", problem["message"])
+        self.assertIn("UnknownText", problem["message"])
+
     def test_exported_types_and_inputs(self):
         generated = self.exported_types()
         page = self.put("app/src/views/Profile.uix", """@component app.Profile
