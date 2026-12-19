@@ -11,11 +11,24 @@ Dependency Injection, layered typed configuration, and graceful application host
 
 ## Quickstart
 
-Add `loom` to `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add loom
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-loom = { path = "../loom" }
+loom = "0.3.0"
+```
+
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
+
+```toml
+[dependencies]
+loom = { path = "../agni-packages/packages/loom" }
 ```
 
 ## Examples

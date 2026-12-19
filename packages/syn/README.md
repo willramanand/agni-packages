@@ -14,11 +14,24 @@ Design reference: [docs/architecture/syn.md](docs/architecture/syn.md).
 
 ## Quickstart
 
-Add `syn` to `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add syn
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-syn = { path = "../syn" }
+syn = "0.3.0"
+```
+
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
+
+```toml
+[dependencies]
+syn = { path = "../agni-packages/packages/syn" }
 ```
 
 ## Examples

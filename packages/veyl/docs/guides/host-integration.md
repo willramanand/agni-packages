@@ -126,8 +126,8 @@ Add `veyl` and `rhift` in `agni.toml` (see [examples/samples/hello_agni/](../../
 
 ```toml
 [dependencies]
-veyl = { path = "../../..", version = "0.2.0" }
-rhift = { path = "../../../../rhift", version = "0.2.0" }
+veyl = { path = "../../..", version = "0.3.0" }
+rhift = { path = "../../../../rhift", version = "0.3.0" }
 ```
 
 ### Key Host Types (`import veyl::*;`)

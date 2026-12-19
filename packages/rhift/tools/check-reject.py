@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 EXPECT_RE = re.compile(r"^//\s*expect-error:\s*(E\d{4})\s*$")
@@ -22,6 +23,10 @@ DIAG_ERR_RE = re.compile(r":\s*error(?:\s+|\[)(E\d{4})(?:\]|:)")
 
 def toml_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def version(root: Path) -> str:
+    return tomllib.loads((root / "agni.toml").read_text(encoding="utf-8"))["package"]["version"]
 
 
 def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
@@ -46,7 +51,7 @@ def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
         "[[packages]]",
         'id = "rhift"',
         'name = "rhift"',
-        'version = "0.2.0"',
+        f'version = "{version(rhift_root)}"',
         f'root = "{toml_escape(str(rhift_root))}"',
         'source_root = "src"',
         'entry = "src/lib.agni"',
@@ -55,7 +60,7 @@ def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
         "[[packages]]",
         'id = "jobs"',
         'name = "jobs"',
-        'version = "0.2.0"',
+        f'version = "{version(jobs_root)}"',
         f'root = "{toml_escape(str(jobs_root))}"',
         'source_root = "src"',
         'entry = "src/lib.agni"',
@@ -63,7 +68,7 @@ def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
         "[[packages]]",
         'id = "rhift_vulkan"',
         'name = "rhift_vulkan"',
-        'version = "0.1.0"',
+        f'version = "{version(vk_root)}"',
         f'root = "{toml_escape(str(vk_root))}"',
         'source_root = "src"',
         'entry = "src/lib.agni"',
@@ -71,7 +76,7 @@ def build_plan(repo_root: Path, fixture_dir: Path, entry_rel: str) -> str:
         "[[packages]]",
         'id = "rhift_d3d12"',
         'name = "rhift_d3d12"',
-        'version = "0.1.0"',
+        f'version = "{version(d3d_root)}"',
         f'root = "{toml_escape(str(d3d_root))}"',
         'source_root = "src"',
         'entry = "src/lib.agni"',

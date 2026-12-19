@@ -2,6 +2,21 @@
 
 YAML 1.2 Core Schema parser, emitter, DOM (`Value`), multi-document stream support, anchors/aliases/merge keys with alias-bomb protection, and `@serial::*` typed `decode<T>` / `encode<T>` for Agni.
 
+## Installation
+
+From your project directory, install from the Agni registry.
+
+```sh
+agni add yaml
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
+
+```toml
+[dependencies]
+yaml = "0.3.0"
+```
+
 ## Features
 
 - **YAML 1.2 Core Schema**: `null`/`~`, `true`/`false` (no YAML 1.1 `yes`/`no`/`on`/`off` surprises), decimal/`0x`/`0o` integers, floats/`.inf`/`.nan`, single/double-quoted escapes (`\uXXXX`/`\UXXXXXXXX`), literal (`|`, `|-`, `|+`) and folded (`>`, `>-`, `>+`) block scalars with chomping and indent indicators.

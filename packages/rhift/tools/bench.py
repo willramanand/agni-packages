@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import time
 from pathlib import Path
 
@@ -567,11 +568,15 @@ def write_pkg(pkg_dir: Path, name: str, main_src: str) -> Path:
     src_dir = pkg_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
     manifest = pkg_dir / "agni.toml"
+
+    def version(path: Path) -> str:
+        return tomllib.loads((path / "agni.toml").read_text(encoding="utf-8"))["package"]["version"]
+
     manifest.write_text(
         f'[package]\nname = "{name}"\nversion = "0.1.0"\nentry = "src/main.agni"\n\n'
         f'[dependencies]\n'
-        f'rhift = {{ path = "{toml_path(REPO_ROOT)}", version = "0.1.0" }}\n'
-        f'rhift_shaders = {{ path = "{toml_path(REPO_ROOT / "shaders")}", version = "0.1.0" }}\n',
+        f'rhift = {{ path = "{toml_path(REPO_ROOT)}", version = "{version(REPO_ROOT)}" }}\n'
+        f'rhift_shaders = {{ path = "{toml_path(REPO_ROOT / "shaders")}", version = "{version(REPO_ROOT / "shaders")}" }}\n',
         encoding="utf-8",
     )
     (src_dir / "main.agni").write_text(main_src, encoding="utf-8")

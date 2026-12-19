@@ -12,11 +12,24 @@ Opinionated HTTP/1.1, HTTP/2, HTTP/3, and WebSocket web framework for Agni, back
 
 ## Quickstart
 
-Add `weft` to `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add weft
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-weft = { path = "../weft" }
+weft = "0.3.0"
+```
+
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
+
+```toml
+[dependencies]
+weft = { path = "../agni-packages/packages/weft" }
 ```
 
 ### 5-Line Hello World

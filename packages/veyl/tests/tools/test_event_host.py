@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 from test_bindgen import CLANGXX, REPO_ROOT, _vcvars64_env, agni_executable
@@ -32,8 +33,9 @@ def runtime(directory: Path) -> Path:
     # only the real ABI discovery function, excluding desktop callbacks.
     package = directory / "runtime"
     shutil.copytree(REPO_ROOT / "src", package / "src")
+    version = tomllib.loads((REPO_ROOT / "agni.toml").read_text(encoding="utf-8"))["package"]["version"]
     (package / "agni.toml").write_text(
-        '[package]\nname = "veyl"\nversion = "0.2.0"\nentry = "src/abi/runtime.agni"\n'
+        f'[package]\nname = "veyl"\nversion = "{version}"\nentry = "src/abi/runtime.agni"\n'
         '\n[lib]\nkind = "shared"\n', encoding="utf-8"
     )
     agni = agni_executable()

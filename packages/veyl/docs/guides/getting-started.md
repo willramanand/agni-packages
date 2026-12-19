@@ -19,14 +19,16 @@ agni build `
   -o build/veyl.exe
 ```
 
-Run `--help` to see all subcommands:
+Use `build/veyl.exe --help` to see all options. The main commands are shown here.
 
 ```text
 veyl check <file.uix|veyl.json> [--json]
 veyl build <file.uix|veyl.json> -o <out.uib> [--meta <out.meta.json>] [--meta-dir <dir>]
 veyl inspect <file.uib> [--a11y] [--json]
-veyl watch <file.uix> -o <out.uib> [--meta <out.meta.json>] [--interval-ms <N>] [--max-ticks <N>]
+veyl watch <file.uix|veyl.json> -o <out.uib> [--meta <out.meta.json>] [--interval-ms <N>] [--max-ticks <N>]
 veyl bindgen --meta <file.meta.json> --lang <c|cpp|agni|csharp> --out <path>
+veyl fmt <file.uix|veyl.json> (--check | --write) [--json]
+veyl migrate <veyl.json> --to 2 (--check | --write | --rollback) [--json]
 veyl lsp
 ```
 
@@ -35,16 +37,15 @@ veyl lsp
 Create `Counter.uix`:
 
 ```uix
-@ui 1
+@ui 2
 @component demo.Counter
 
-@state i64 count = 0
-@derived string label = "Count: " + str(count)
+@state count: i64 = 0
 @event increment()
 
 <column class="root p-4 gap-3">
-  <text class="title">@label</text>
-  <button class="btn" on:click="count = count + 1; emit increment()">Increment</button>
+  <text class="title">Count {count}</text>
+  <button class="btn" on:click={count += 1; emit increment()}>Increment</button>
 </column>
 
 <style>
@@ -64,23 +65,25 @@ build/veyl.exe inspect Counter.uib --a11y
 
 ## 3. Multi-File Projects with `veyl.json`
 
-When a UI spans tokens, reusable components, and a root screen, declare them in a `veyl.json` manifest:
+The [System Monitor sample](../../examples/samples/system_monitor/README.md) declares its components and the Lumen package in `examples/samples/system_monitor/veyl.json`. Resolve package paths relative to this manifest.
 
 ```json
 {
+  "uiVersion": 2,
   "components": [
-    "../../design_systems/lumen/LumenTokens.uix",
-    "../../design_systems/lumen/LmButton.uix",
-    "App.uix"
-  ]
+    "SystemMonitor.uix"
+  ],
+  "packages": {
+    "lumen": "../../../design_systems/lumen"
+  }
 }
 ```
 
-Then check or build the whole project into one `.uib` bundle:
+Run the following from the Veyl package root to check the project and produce a bundle with its component metadata.
 
 ```powershell
-build/veyl.exe check veyl.json
-build/veyl.exe build veyl.json -o app.uib --meta-dir meta/
+build/veyl.exe check examples/samples/system_monitor/veyl.json
+build/veyl.exe build examples/samples/system_monitor/veyl.json -o build/monitor.uib --meta-dir build/meta
 ```
 
 ## 4. Run a Native Desktop Window

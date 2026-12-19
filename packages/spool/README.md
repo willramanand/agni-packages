@@ -13,11 +13,24 @@ Durable SQL-backed background job queues, retries with exponential backoff and j
 
 ## Quickstart
 
-Add `spool` to `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add spool
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-spool = { path = "../spool" }
+spool = "0.3.0"
+```
+
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
+
+```toml
+[dependencies]
+spool = { path = "../agni-packages/packages/spool" }
 ```
 
 ### Enqueue, Schedule, and Process Jobs

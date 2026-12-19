@@ -14,6 +14,7 @@ import runpy
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 FIXTURE = HERE / "fixtures/veyl_upload.agni.in"
@@ -99,14 +100,18 @@ def run(repo, tool, work, fixture=FIXTURE, overlay=instrument):
     app = work / "caller"
     (app / "src").mkdir(parents=True)
     shutil.copyfile(fixture, app / "src/main.agni")
-    (app / "agni.toml").write_text("""[package]
+
+    def version(name):
+        return tomllib.loads((packages / name / "agni.toml").read_text(encoding="utf-8"))["package"]["version"]
+
+    (app / "agni.toml").write_text(f"""[package]
 name = "upload_trace"
 version = "0.1.0"
 entry = "src/main.agni"
 
 [dependencies]
-rhift = { path = "../packages/rhift", version = "0.2.0" }
-veyl = { path = "../packages/veyl", version = "0.2.0" }
+rhift = {{ path = "../packages/rhift", version = "{version("rhift")}" }}
+veyl = {{ path = "../packages/veyl", version = "{version("veyl")}" }}
 """, encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AGNI_", "CRUX_"))}
     env.update(AGNI_DAEMON="off", AGNI_PACKAGES_DIR=str(packages))

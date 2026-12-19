@@ -4,14 +4,20 @@ Pure-Agni S3, Cloudflare R2, and MinIO object storage client with AWS Signature 
 
 ## Installation
 
-Add `s3` to your `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add s3
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-s3 = "0.2.0"
+s3 = "0.3.0"
 ```
 
-Or reference a local checkout:
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
 
 ```toml
 [dependencies]

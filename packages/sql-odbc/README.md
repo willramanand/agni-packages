@@ -6,14 +6,20 @@ Use `sql-odbc` to connect to SQL Server, PostgreSQL, MySQL, MariaDB, or any ente
 
 ## Installation
 
-Add `sql-odbc` to your `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add sql-odbc
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-sql-odbc = "0.2.0"
+sql-odbc = "0.3.0"
 ```
 
-Or reference a local checkout:
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
 
 ```toml
 [dependencies]

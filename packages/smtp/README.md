@@ -6,14 +6,20 @@ Use `smtp` for sending transactional emails, alerts, or MIME messages with full 
 
 ## Installation
 
-Add `smtp` to your `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add smtp
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-smtp = "0.2.0"
+smtp = "0.3.0"
 ```
 
-Or reference a local checkout:
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
 
 ```toml
 [dependencies]

@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -40,6 +41,7 @@ def toml_escape(s: str) -> str:
 
 
 def plan(syn_root: Path, fixture_dir: Path) -> str:
+    version = tomllib.loads((syn_root / "agni.toml").read_text(encoding="utf-8"))["package"]["version"]
     return "\n".join([
         "schema_version = 2",
         'entry_package = "reject_fixture"',
@@ -57,7 +59,7 @@ def plan(syn_root: Path, fixture_dir: Path) -> str:
         "[[packages]]",
         'id = "syn"',
         'name = "syn"',
-        'version = "0.1.0"',
+        f'version = "{version}"',
         f'root = "{toml_escape(str(syn_root.resolve()))}"',
         'source_root = "src"',
         'entry = "src/lib.agni"',

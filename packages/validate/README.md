@@ -6,14 +6,20 @@ Use `validate` to validate request DTOs, configuration structs, CLI inputs, or d
 
 ## Installation
 
-Add `validate` to your `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add validate
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-validate = "0.2.0"
+validate = "0.3.0"
 ```
 
-Or reference a local checkout:
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
 
 ```toml
 [dependencies]

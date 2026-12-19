@@ -6,15 +6,22 @@ Use `http3` to serve HTTP/3 traffic from any `Fn(Request): Response` handler or 
 
 ## Installation
 
-Add `http3` (and `quic` when configuring TLS `Identity` / `Trust`) to your `agni.toml`:
+From your project directory, install from the Agni registry. Include `quic` when configuring TLS `Identity` or `Trust` directly.
+
+```sh
+agni add http3
+agni add quic
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-http3 = "0.2.0"
-quic = "0.2.0"
+http3 = "0.3.0"
+quic = "0.3.0"
 ```
 
-Or reference a local checkout:
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
 
 ```toml
 [dependencies]

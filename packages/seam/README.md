@@ -4,11 +4,24 @@ Cross-platform desktop application framework for **Windows** (D3D12 / Vulkan + W
 
 ## Installation
 
-Add `seam` to your `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add seam
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-seam = { path = "../seam" }
+seam = "0.3.0"
+```
+
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
+
+```toml
+[dependencies]
+seam = { path = "../agni-packages/packages/seam" }
 ```
 
 Fetch and check your workspace:

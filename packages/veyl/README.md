@@ -9,21 +9,28 @@ Use `veyl` to build hardware-accelerated desktop applications, embedded engine U
 ## Architecture Overview
 
 1. **Retained UI Engine (`src/`):** Scoped `TaskScheduler` & timers (`core`), generational SoA scene tree (`tree`), Flexbox + CSS Grid + `fixed`/`sticky` + `calc()`/`clamp()` + `@container` layout (`layout`), DirectWrite / FreeType+HarfBuzz+ICU text shaping, BiDi rich text, piece-table `TextDocument`, and `GlyphAtlas` (`text`), hit-testing/scrollbars/keymaps (`input`), accessibility tree (`a11y`), display list, shadows/gradients/clip-path, `DevToolsInspector` (`F12`), `MultiWindowHub`, and GPU rendering on `rhift` (`render`), plus Win32 and Linux (XCB + Wayland) platform seams.
-2. **Framework, Controls, Tooling & ABI (`controls`, `uix`, `bundle`, `framework`, `behavior`, `cli`, `abi`):** Razor-flavored `.uix` compiler with design tokens (`:root`/`[data-theme]`, `var()`), state-preserving `hot_reload_uix`, validated `.uib` bytecode bundles, 14 headless primitives + 8 enterprise controls (`DataGridControl`, `TreeViewControl`, `ComboboxControl`, `DatePickerControl`, `ColorPickerControl`, `SplitPaneControl`, `DockTabsControl`, `ContextMenuControl`), reusable design systems (**Lumen**, **Material Design 3**, **Fluent 2**), `veyl-cli` (`check`, `build`, `inspect`, `watch`, `bindgen`, `migrate`, `fmt`, `lsp`), and a single versioned, never-abort C11 ABI (`veyl_get_api` in `include/veyl/`).
+2. **Framework, Controls, Tooling & ABI (`controls`, `uix`, `bundle`, `framework`, `behavior`, `cli`, `abi`):** Razor-flavored `.uix` compiler with design tokens (`:root`/`[data-theme]`, `var()`), state-preserving `hot_reload_uix`, validated `.uib` bytecode bundles, 14 headless primitives + 8 enterprise controls (`DataGridControl`, `TreeViewControl`, `ComboboxControl`, `DatePickerControl`, `ColorPickerControl`, `SplitPaneControl`, `DockTabsControl`, `ContextMenuControl`), reusable design systems (**Lumen**, **Material Design 3**, **Fluent 2**), `veyl` (`check`, `build`, `inspect`, `watch`, `bindgen`, `migrate`, `fmt`, `lsp`), and a single versioned, never-abort C11 ABI (`veyl_get_api` in `include/veyl/`).
 
 ## Installation
 
 For a standalone C++17 application, follow the [SDK guide](docs/guides/standalone-sdk.md) and [Settings example](examples/sdk/main.cpp). The prebuilt CLI compiles UIX and generates typed bindings. Maintainers can [assemble and test a native SDK](tools/sdk/README.md).
 
-Add `veyl` (and `rhift` when opening a GPU host directly) to your `agni.toml`:
+From your project directory, install from the Agni registry. Include `rhift` when opening a GPU host directly.
+
+```sh
+agni add veyl
+agni add rhift
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-veyl = "0.2.0"
-rhift = "0.2.0"
+veyl = "0.3.0"
+rhift = "0.3.0"
 ```
 
-Or reference local checkouts:
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
 
 ```toml
 [dependencies]

@@ -26,14 +26,20 @@ when matching statements in database traces.
 
 ## Installation
 
-Add `sql-wire` to your `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add sql-wire
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-sql-wire = "0.2.0"
+sql-wire = "0.3.0"
 ```
 
-Or reference a local checkout:
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
 
 ```toml
 [dependencies]

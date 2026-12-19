@@ -21,11 +21,24 @@ Callers own input URLs and any copies they make. URL parsing can use ordinary te
 
 ## Quickstart
 
-Add `redis` to `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add redis
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-redis = { path = "../redis" }
+redis = "0.3.0"
+```
+
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
+
+```toml
+[dependencies]
+redis = { path = "../agni-packages/packages/redis" }
 ```
 
 ### Basic KV, Pipeline, and Lua

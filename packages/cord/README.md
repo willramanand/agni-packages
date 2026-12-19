@@ -2,6 +2,21 @@
 
 Zero-friction CLI framework, `@meta`-driven typed argument parser, shell completion generator, and terminal TUI widget toolkit for Agni (`std::term`).
 
+## Installation
+
+From your project directory, install from the Agni registry.
+
+```sh
+agni add cord
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
+
+```toml
+[dependencies]
+cord = "0.3.0"
+```
+
 ## Features
 
 - **CLI Builder (`App` / `Command` / `Arg`)**: nested subcommands, global flags, clustered short flags (`-abc`, `-abp8080`, `-vvv`), long options (`--port 8080`, `--port=8080`), `--no-<flag>` negation, `--` end-of-options, positional & repeatable args, environment variable & default fallbacks, discrete `possible_vals`, typed `Matches` getters, and Levenshtein `"did you mean ...?"` suggestions.

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 # Rule, valid type and value, invalid type and value. Each is also checked on an absent optional.
 RULES = [
@@ -66,6 +67,7 @@ def main() -> int:
         return 2
     agni = str(Path(selected).absolute())
     root = args.package.resolve()
+    version = tomllib.loads((root / "agni.toml").read_text(encoding="utf-8"))["package"]["version"]
     failures = 0
     with tempfile.TemporaryDirectory(prefix="validate-check-") as temp:
         folder = Path(temp)
@@ -85,7 +87,7 @@ dependencies = {{ validate = "validate" }}
 [[packages]]
 id = "validate"
 name = "validate"
-version = "0.2.0"
+version = "{version}"
 root = "{root.as_posix()}"
 source_root = "src"
 entry = "src/lib.agni"

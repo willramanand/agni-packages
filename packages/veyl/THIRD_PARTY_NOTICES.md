@@ -1,6 +1,6 @@
 # Third-Party Notices & Attributions
 
-Veyl is an independent Crux-native UI engine and framework. Where specific rendering algorithms, data format codecs, or system library interfaces are adapted or dynamically loaded, their respective licenses and attributions are listed below.
+Veyl is an independent Agni-native UI engine and framework. Where specific rendering algorithms, data format codecs, or system library interfaces are adapted or dynamically loaded, their respective licenses and attributions are listed below.
 
 ## Adapted Algorithms & Specifications
 
@@ -30,4 +30,4 @@ Veyl is an independent Crux-native UI engine and framework. Where specific rende
 ## Build & Verification Tooling (Not Redistributed in Binaries)
 
 - **Slang Shader Compiler (`slangc`):** Khronos / NVIDIA Slang (Apache-2.0 with LLVM Exception).
-- **Crux Compiler (`cruxc` / `crux`):** Cairn / Crux toolchain.
+- **Agni compiler (`agni`)** from the Cairn toolchain.

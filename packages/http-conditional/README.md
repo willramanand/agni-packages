@@ -6,14 +6,20 @@ Use `http-conditional` in static file servers, asset/blob handlers, or API endpo
 
 ## Installation
 
-Add `http-conditional` to your `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add http-conditional
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-http-conditional = "0.2.0"
+http-conditional = "0.3.0"
 ```
 
-Or reference a local checkout:
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
 
 ```toml
 [dependencies]

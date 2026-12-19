@@ -8,14 +8,20 @@ Use `jobs` for short CPU-bound parallel fan-out (graphics command recording, lay
 
 ## Installation
 
-Add `jobs` to your `agni.toml`:
+From your project directory, install from the Agni registry.
+
+```sh
+agni add jobs
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-jobs = "0.2.0"
+jobs = "0.3.0"
 ```
 
-Or reference a local checkout:
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
 
 ```toml
 [dependencies]

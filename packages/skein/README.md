@@ -2,6 +2,21 @@
 
 Auto-escaped HTML & text template engine for Agni with template inheritance (`extends`/`block`/`super()`), partials (`include`), built-in & custom filters, resource limits, JSON input, and zero-boilerplate `std::meta` struct binding.
 
+## Installation
+
+From your project directory, install from the Agni registry.
+
+```sh
+agni add skein
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
+
+```toml
+[dependencies]
+skein = "0.3.0"
+```
+
 ## Features
 
 - **HTML XSS Auto-Escaping**: enabled automatically for `.html`/`.htm`/`.xml`/`.svg`/`.xhtml` templates and `render_html` (`&`, `<`, `>`, `"`, `'`), disabled for plain text (`render_text` / `.txt`). Use `| safe` for trusted HTML or `| json` for script-safe `<script>` embedding.

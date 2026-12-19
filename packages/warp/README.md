@@ -12,12 +12,27 @@ Typed SQL toolkit, micro-ORM, dialect-aware query builder, transactions, migrati
 
 ## Quickstart
 
-Add `warp` and a SQL driver (such as `sql_sqlite`) to `agni.toml`:
+From your project directory, install from the Agni registry. This example uses the SQLite driver, imported as `sql_sqlite`.
+
+```sh
+agni add warp
+agni add sql-sqlite
+```
+
+To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-warp = { path = "../warp" }
-sql_sqlite = { path = "../sql-sqlite" }
+warp = "0.3.0"
+sql-sqlite = "0.3.0"
+```
+
+For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
+
+```toml
+[dependencies]
+warp = { path = "../agni-packages/packages/warp" }
+sql_sqlite = { path = "../agni-packages/packages/sql-sqlite" }
 ```
 
 ## Examples
