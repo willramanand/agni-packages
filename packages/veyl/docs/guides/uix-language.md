@@ -45,6 +45,31 @@ Use `Role.editor` where the expression determines its own type. Use `.editor` wh
 
 A missing `string?` differs from an empty string. Compare with `null` or supply a fallback of the same underlying type using `email ?? "No address"`. A field that expects a required value rejects an optional input without an explicit fallback.
 
+### Selecting package exports
+
+[Settings](../../examples/samples/settings_app/veyl.json) uses this complete manifest. Paths resolve from the directory containing `veyl.json`.
+
+```json
+{
+  "uiVersion": 2,
+  "components": ["SettingsApp.uix"],
+  "packages": { "fluent": "../../../design_systems/fluent" }
+}
+```
+
+The [Fluent package](../../design_systems/fluent/veyl.json) maps `Tabs` to `Tabs.uix` and `types` to `Types.uix` in its `exports` table. The screen imports the control and its row type separately.
+
+```uix
+@component sample.SettingsApp
+@import fluent::{Tabs}
+@import fluent::types::{Tab}
+@prop tabs: list<Tab>
+@state section: i64? = 0
+<Tabs label="Settings pages" tabs={tabs} bind:selected={section} />
+```
+
+The selected value is a row ID. It survives a reorder. For a source tree with inferred names, set `namespace` and `sourceRoot` and list the component patterns relative to the project. A file with an explicit edition keeps it when a dependency sets a different default.
+
 ### Reviewing a migration
 
 Run these commands in a project with the old sources committed or backed up. Preview shows edits and diagnostics without writing files. Resolve missing dependency declarations in the consuming manifest before applying the migration.

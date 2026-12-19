@@ -36,6 +36,10 @@ Run `agni check` to check every generated component. `agni build` deploys the ru
 
 Development uses an executable-relative `.uib` sidecar. To reload after a successful rebuild, call `try ui::reload(&app, &bundle)` between pumps. Release embeds the bundle. Use `assets = "external"` or `assets = "embed"` to choose explicitly. An embedded build has no sidecar reload helper. A host still owns event pumping, deployment of other application resources, and any decision to retry a failed operation.
 
+In external mode a style edit can replace the bundle and metadata without invoking bindgen when the checked metadata, model projection, generator and dependency set stay unchanged. The first check discovers inputs before emitting wrappers. A new dependency or a changed contract can require a second UIX pass. Embedded builds also depend on the bundle bytes. The build validates inputs again before publishing a revision.
+
+Keep deployed DLLs, shared libraries and external bundles separate from files you edit by hand. The driver checks both the build directory and any `--copy-to` directory. A switch to embedded mode retires a previously deployed sidecar only if it still matches the recorded bytes. Retry a build interrupted during publication after resolving the disk or file-lock error.
+
 Run `agni check` after changes to refresh `.agni/veyl`. Both language servers use the published declarations, UTF-8 source ranges and content hashes for navigation. Rename updates the original files and skips generated wrappers. Save edits and check again when the index is stale.
 
 ### Exporting selected Agni models
