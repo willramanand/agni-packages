@@ -2,9 +2,13 @@
 
 The [Agni API implementation roadmap](https://github.com/willramanand/agni/blob/main/docs/architecture/agni-api-cleanup-roadmap.md) coordinates library and first-party package changes. Use its work IDs for regressions, migrations and verification.
 
+## First-party API and source review
+
+See the [source migration guide](docs/first-party-migrations.md) for the affected calls in Rhift, Spool, Veyl, Seam, Weft and SQL ODBC. The [policy checks](docs/package-policy.md) cover profile discovery, formatting, lint and the repository-wide comparison. Compiler checks use the pinned source revision. Registry publication and version selection remain separate.
+
 ## Project policy and formatting
 
-- [x] P1. Inventory all 50 tracked first-party manifests, including examples, tools and native bindings. Require the same strict profile beside each manifest. Review generated formatter inputs by exact path.
+- [x] P1. Inventory all 50 tracked first-party manifests, including examples, tools and native bindings. Require the same first-party profile beside each manifest. Review generated formatter inputs by exact path.
 - [x] P2. Check the inventory in package CI. Keep local lint settings out of registry archives and release decisions. Verify that adding policy files alone preserves archive bytes.
 - [x] P3. Provide a [full local check](docs/package-policy.md) with a policy-aware Agni binary. Verify the effective settings, check formatting without rewriting files and lint every project with its tests.
 - [x] P4. Build a matching Linux Veyl SDK from the selected package sources. Require the full check in the resolver job before publishing. Keep the existing lock and platform checks.

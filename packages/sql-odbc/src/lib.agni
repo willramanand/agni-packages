@@ -4,6 +4,8 @@
 /// Layer: os.
 module lib;
 
+import session_sql::is_cacheable_sql;
+import session_sql::needs_direct_execution;
 import std::collection::array_list::ArrayList;
 import std::context::Context;
 import std::dylib::Library;
@@ -40,7 +42,6 @@ import std::sql::wire::driver::WireConnect;
 import std::sql::wire::driver::WireConnector;
 import std::sql::wire::driver::WireDriver;
 import std::string;
-import std::string::ascii;
 import std::string::String;
 import std::string::StringView;
 import std::string::utf16;
@@ -426,8 +427,8 @@ pub fn encode_wide(text: StringView): ArrayList<u16> fails SqlError {
 
 fn append_wide(text: StringView, out: &mut ArrayList<u16>) fails SqlError {
     let bytes = text.bytes();
-    for (var i: usize = 0; i < bytes.len(); i += 1) {
-        if (bytes[i] == 0) {
+    for (byte in bytes) {
+        if (*byte == 0) {
             return err(
                 SqlError.with_detail(.invalid_argument, 0, "ODBC text contains NUL")
             );
@@ -563,6 +564,36 @@ struct ActiveOdbcWireStmt {
     failed: bool;
 }
 
+/// Lifespan of a prepared statement as reported by the ODBC driver.
+pub enum StatementLifetime: u8 impl Copy {
+    /// The driver may delete the statement at commit or rollback. This includes unknown drivers.
+    transaction,
+    /// The driver preserves the statement across both commit and rollback.
+    connection,
+}
+
+/// Transaction boundary used to decide whether a prepared statement can be reused.
+pub enum TransactionMode: u8 impl Copy {
+    /// Each statement ends its own transaction.
+    autocommit,
+    /// The caller opened a transaction with an explicit commit or rollback.
+    explicit_tx,
+}
+
+fn StatementLifetime.ends_with_transaction(self: &Self): bool {
+    return match *self {
+        .transaction => true,
+        .connection => false,
+    };
+}
+
+fn TransactionMode.is_explicit(self: &Self): bool {
+    return match *self {
+        .autocommit => false,
+        .explicit_tx => true,
+    };
+}
+
 /// Dynamic ODBC 3.8 connection for SQL Server, PostgreSQL, MySQL, and compatible drivers.
 ///
 /// SAFETY(handle): `OdbcConn` holds exclusive ownership of its `SQLHENV`/`SQLHDBC` and cached `SQLHSTMT` handles (`&mut self` on queries/tx).
@@ -572,16 +603,14 @@ pub struct OdbcConn impl WireDriver, ColReader, unsafe Transfer {
     dbc: void*?;
     dialect_val: Dialect;
     connected: bool;
-    /// Autocommit is off: an explicit transaction is open (set by `begin_tx`, cleared after a
-    /// successful `SQLEndTran` + autocommit restore).
-    in_tx: bool;
+    /// Switch back only after successful SQLEndTran and autocommit restoration.
+    transaction_mode: TransactionMode;
     /// Transaction state is unknown or unsafe (failed rollback, failed autocommit restore); pools
     /// must discard the connection instead of reusing it.
     broken: bool;
     /// Prepared handles reused by `exec` / `query_rows` (most recently used last).
     stmt_cache: ArrayList<CachedOdbcStmt>;
-    /// The driver deletes prepared statements at commit / rollback (`SQL_CB_DELETE`).
-    cache_dies_at_tx_end: bool;
+    statement_lifetime: StatementLifetime;
     /// `SQL_ATTR_QUERY_TIMEOUT` set on every statement handle (0 = none).
     query_timeout_secs: usize;
     /// SQL Server: `SQL_ATTR_TXN_ISOLATION` to restore when the transaction ends (0 = none).
@@ -661,9 +690,9 @@ drop fn OdbcConn(self: &mut OdbcConn) {
         if (self.connected && self.dbc != null) {
             // SQLDisconnect refuses (25000) while a transaction is open and the server session
             // would leak with its locks: one rollback attempt first, even on a broken connection.
-            if (self.in_tx) {
+            if (self.transaction_mode.is_explicit()) {
                 (self.api.end_tran)(SQL_HANDLE_DBC, self.dbc, SQL_ROLLBACK);
-                self.in_tx = false;
+                self.transaction_mode = .autocommit;
             }
             (self.api.disconnect)(self.dbc);
             self.connected = false;
@@ -757,10 +786,10 @@ pub fn OdbcConn.connect(conn_str: StringView, dialect: Dialect): OdbcConn fails 
         dbc: dbc,
         dialect_val: dialect,
         connected: true,
-        in_tx: false,
+        transaction_mode: .autocommit,
         broken: false,
         stmt_cache: ArrayList<CachedOdbcStmt>.new(),
-        cache_dies_at_tx_end: true,
+        statement_lifetime: .transaction,
         query_timeout_secs: 0,
         ctl: null,
         restore_isolation: 0,
@@ -775,8 +804,12 @@ pub fn OdbcConn.connect(conn_str: StringView, dialect: Dialect): OdbcConn fails 
         cur_open: false,
     };
     // Keep the statement cache across transactions only when the driver promises to.
-    conn.cache_dies_at_tx_end = conn.info_u16(SQL_CURSOR_COMMIT_BEHAVIOR) == SQL_CB_DELETE ||
-        conn.info_u16(SQL_CURSOR_ROLLBACK_BEHAVIOR) == SQL_CB_DELETE;
+    if (
+        conn.info_u16(SQL_CURSOR_COMMIT_BEHAVIOR) != SQL_CB_DELETE &&
+            conn.info_u16(SQL_CURSOR_ROLLBACK_BEHAVIOR) != SQL_CB_DELETE
+    ) {
+        conn.statement_lifetime = .connection;
+    }
     return ok(conn);
 }
 
@@ -1349,40 +1382,6 @@ fn exec_direct_odbc(conn: &OdbcConn, sql: StringView): u64 fails SqlError {
     return ok(count as u64); // ffi: range checked for C ABI / wire boundary
 }
 
-/// True for statements worth caching: DML and queries. DDL and anything else runs on a fresh
-/// handle and empties the cache, so no cached plan outlives the objects it was prepared against.
-fn is_cacheable_sql(sql: StringView): bool {
-    let b = sql.bytes();
-    var i: usize = 0;
-    while (
-        i < b.len() && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13)
-    ) {
-        i += 1;
-    }
-    let rest = b[i..b.len()];
-    return starts_with_keyword_ci(rest, "select") || starts_with_keyword_ci(rest, "insert") ||
-        starts_with_keyword_ci(rest, "update") || starts_with_keyword_ci(rest, "delete") ||
-        starts_with_keyword_ci(rest, "with");
-}
-
-fn starts_with_keyword_ci(b: Slice<u8>, kw_lower: StringView): bool {
-    let k = kw_lower.bytes();
-    if (b.len() < k.len()) {
-        return false;
-    }
-    for (var i: usize = 0; i < k.len(); i += 1) {
-        if (b[i].to_ascii_lowercase() != k[i]) {
-            return false;
-        }
-    }
-    if (b.len() == k.len()) {
-        return true;
-    }
-    let next = b[k.len()];
-    return !((next >= 97 && next <= 122) || (next >= 65 && next <= 90) ||
-        (next >= 48 && next <= 57) || next == 95);
-}
-
 /// A prepared handle for `sql`: reused from the cache (removed from it while in use) or new.
 fn OdbcConn.take_stmt_for(self: &mut Self, sql: StringView): OdbcStmtGuard fails SqlError {
     var i = self.stmt_cache.len();
@@ -1399,19 +1398,21 @@ fn OdbcConn.take_stmt_for(self: &mut Self, sql: StringView): OdbcStmtGuard fails
     return ok(OdbcStmtGuard { free_handle: self.api.free_handle, handle: raw });
 }
 
-/// Whether a prepared handle may be kept for reuse. A driver that deletes prepared statements at
-/// transaction end (`SQL_CB_DELETE`, also assumed when `SQLGetInfo` fails) ends a transaction
-/// after every statement in autocommit mode, so a cached handle would be dead on its next use;
-/// only inside an explicit transaction does it live until `commit_tx` / `rollback_tx` clear it.
-pub fn stmt_cache_allowed(cache_dies_at_tx_end: bool, in_tx: bool): bool {
-    return !cache_dies_at_tx_end || in_tx;
+/// Reports whether a clean statement may be cached until its next use.
+/// A transaction-scoped statement cannot survive even one autocommit operation.
+/// Inside an explicit transaction it is evicted at commit or rollback.
+/// This pure check does not acquire a handle or query the driver.
+pub fn stmt_cache_allowed(lifetime: StatementLifetime, mode: TransactionMode): bool {
+    return !lifetime.ends_with_transaction() || mode.is_explicit();
 }
 
 /// Returns a handle that finished cleanly to the cache (least recently used evicted first), or
 /// leaves it to the guard to free when caching is not allowed right now.
 fn OdbcConn.store_stmt_for(self: &mut Self, sql: StringView, guard: &mut OdbcStmtGuard) {
     let raw = (*guard).handle;
-    if (raw == null || !stmt_cache_allowed(self.cache_dies_at_tx_end, self.in_tx)) {
+    if (
+        raw == null || !stmt_cache_allowed(self.statement_lifetime, self.transaction_mode)
+    ) {
         return;
     }
     /// SAFETY(ffi): `raw` is a valid `SQLHSTMT` transferred from `guard`, closed and unbound via `SQLFreeStmt` before caching.
@@ -2264,7 +2265,7 @@ fn OdbcRows.fetch_into(self: &mut Self, row: &mut Row): bool fails SqlError {
 
 /// Returns `true` while an explicit transaction is open (autocommit off).
 pub fn OdbcConn.in_transaction(self: &Self): bool {
-    return self.in_tx;
+    return self.transaction_mode.is_explicit();
 }
 
 /// Returns `true` once the connection's transaction state is unknown (a `ROLLBACK` or autocommit
@@ -2369,7 +2370,7 @@ pub fn OdbcConn.begin_tx(self: &mut Self) fails SqlError {
         let e = diag_error(&self.api, SQL_HANDLE_DBC, self.dbc);
         return err(self.note_error(move e));
     }
-    self.in_tx = true;
+    self.transaction_mode = .explicit_tx;
     return ok();
 }
 
@@ -2541,7 +2542,7 @@ pub fn OdbcConn.commit_tx(self: &mut Self) fails SqlError {
             return err(self.note_error(move e));
         }
     }
-    if (self.cache_dies_at_tx_end) {
+    if (self.statement_lifetime.ends_with_transaction()) {
         self.clear_stmt_cache();
     }
     if (!self.set_autocommit(true)) {
@@ -2549,7 +2550,7 @@ pub fn OdbcConn.commit_tx(self: &mut Self) fails SqlError {
         self.mark_broken();
         return err(e);
     }
-    self.in_tx = false;
+    self.transaction_mode = .autocommit;
     self.restore_tx_attrs();
     return ok();
 }
@@ -2572,7 +2573,7 @@ pub fn OdbcConn.rollback_tx(self: &mut Self) fails SqlError {
             return err(e);
         }
     }
-    if (self.cache_dies_at_tx_end) {
+    if (self.statement_lifetime.ends_with_transaction()) {
         self.clear_stmt_cache();
     }
     if (!self.set_autocommit(true)) {
@@ -2580,7 +2581,7 @@ pub fn OdbcConn.rollback_tx(self: &mut Self) fails SqlError {
         self.mark_broken();
         return err(e);
     }
-    self.in_tx = false;
+    self.transaction_mode = .autocommit;
     self.restore_tx_attrs();
     return ok();
 }
@@ -2590,22 +2591,18 @@ pub fn OdbcConn.rollback_tx(self: &mut Self) fails SqlError {
 // ---------------------------------------------------------------------------------------------
 
 fn OdbcConn.find_wire_stmt_idx(self: &Self, id: u32): usize? {
-    var i: usize = 0;
-    while (i < self.wire_stmts.len()) {
+    for (i in 0..self.wire_stmts.len()) {
         if (self.wire_stmts[i].id == id) {
             return i;
         }
-        i += 1;
     }
     return null;
 }
 
 fn odbc_args_to_params(a: Slice<&SqlEncode>): ArrayList<SqlParam> fails SqlError {
     var out = ArrayList<SqlParam>.with_capacity(a.len());
-    var i: usize = 0;
-    while (i < a.len()) {
-        out.push(try a[i].to_sql_param());
-        i += 1;
+    for (arg in a) {
+        out.push(try (*arg).to_sql_param());
     }
     return ok(out);
 }
@@ -2619,205 +2616,6 @@ pub fn OdbcConn.WireDriver.driver_tag(self: &Self): u32 {
 /// Returns this connection's SQL dialect.
 pub fn OdbcConn.WireDriver.dialect(self: &Self): Dialect {
     return self.dialect_val;
-}
-
-// SQLPrepare can scope SET LOCK_TIMEOUT to the prepared batch and lose a savepoint
-// across calls. Recognize only complete, parameterless commands. Send the original
-// SQL unchanged. Ambiguous or executable comments stay on the prepared path.
-fn skip_direct_trivia(b: Slice<u8>, start: usize): usize {
-    var i = start;
-    while (i < b.len()) {
-        if (b[i].is_ascii_whitespace()) {
-            i += 1;
-        } else if (
-            i + 2 < b.len() && b[i] == b'-' && b[i + 1] == b'-' && b[i + 2].is_ascii_whitespace()
-        ) {
-            // MySQL requires whitespace after "--".
-            i += 2;
-            while (i < b.len() && b[i] != b'\n' && b[i] != b'\r') {
-                i += 1;
-            }
-        } else if (i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*') {
-            let open = i;
-            i += 2;
-            if (
-                (i < b.len() && b[i] == b'!') ||
-                    (i + 1 < b.len() && b[i].to_ascii_lowercase() == b'm' && b[i + 1] == b'!')
-            ) {
-                return open;
-            }
-            while (i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/')) {
-                if (b[i] == b'/' && b[i + 1] == b'*') {
-                    return open;
-                }
-                i += 1;
-            }
-            if (i + 1 >= b.len()) {
-                return open;
-            }
-            i += 2;
-        } else {
-            break;
-        }
-    }
-    return i;
-}
-
-fn take_direct_keyword(b: Slice<u8>, pos: &mut usize, word: StringView): bool {
-    if (!starts_with_keyword_ci(b[*pos..], word)) {
-        return false;
-    }
-    let end = *pos + word.byte_len();
-    // starts_with_keyword_ci checks ASCII word boundaries only.
-    if (end < b.len() && (b[end] == b'$' || b[end] >= 128)) {
-        return false;
-    }
-    *pos = skip_direct_trivia(b, end);
-    return true;
-}
-
-// Accept one simple name or one delimited identifier. PostgreSQL uses double quotes,
-// MySQL uses backticks. Doubling the delimiter escapes it in either dialect.
-fn take_savepoint_name(b: Slice<u8>, pos: &mut usize): bool {
-    var i = *pos;
-    if (i == b.len()) {
-        return false;
-    }
-    let first = b[i];
-    if (first == b'"' || first == b'`') {
-        i += 1;
-        while (i < b.len()) {
-            // Preserve the prepared fallback for ambiguous escapes, markers and batches.
-            if (b[i] == b'\\' || b[i] == b'?' || b[i] == b';' || b[i] == 0) {
-                return false;
-            }
-            if (b[i] == first) {
-                if (i + 1 == b.len() || b[i + 1] != first) {
-                    if (i == *pos + 1) {
-                        return false;
-                    }
-                    *pos = i + 1;
-                    return true;
-                }
-                i += 1;
-            }
-            i += 1;
-        }
-        return false;
-    }
-    // Preserve UTF-8 identifiers and internal dollar signs. The server validates the name.
-    if (!(first.is_ascii_alphabetic() || first == b'_' || first >= 128)) {
-        return false;
-    }
-    while (
-        i < b.len() &&
-            (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 128)
-    ) {
-        i += 1;
-    }
-    *pos = i;
-    return true;
-}
-
-fn needs_direct_execution(sql: StringView): bool {
-    let b = sql.bytes();
-    var i = skip_direct_trivia(b, 0);
-    if (take_direct_keyword(b, &mut i, "set")) {
-        if (!take_direct_keyword(b, &mut i, "lock_timeout") || i == b.len()) {
-            return false;
-        }
-        if (i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'1') {
-            i += 2;
-        } else {
-            let start = i;
-            while (i < b.len() && b[i].is_ascii_digit()) {
-                i += 1;
-            }
-            if (i == start) {
-                return false;
-            }
-        }
-    } else {
-        if (take_direct_keyword(b, &mut i, "rollback")) {
-            if (!take_direct_keyword(b, &mut i, "to")) {
-                return false;
-            }
-        } else {
-            take_direct_keyword(b, &mut i, "release");
-        }
-        if (!take_direct_keyword(b, &mut i, "savepoint")) {
-            return false;
-        }
-        if (!take_savepoint_name(b, &mut i)) {
-            return false;
-        }
-    }
-    i = skip_direct_trivia(b, i);
-    if (i < b.len() && b[i] == b';') {
-        i = skip_direct_trivia(b, i + 1);
-    }
-    return i == b.len();
-}
-
-@build::test
-test "ODBC session and savepoint commands bypass server preparation" {
-    assert(needs_direct_execution("SET LOCK_TIMEOUT 300"));
-    assert(needs_direct_execution("SAVEPOINT sp_one"));
-    assert(needs_direct_execution(" rollback to savepoint sp_one; "));
-    assert(needs_direct_execution("RELEASE SAVEPOINT sp_two"));
-    assert(!needs_direct_execution("SAVEPOINT_extra"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT ?"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 300; SELECT 1"));
-    assert(!needs_direct_execution("SELECT 1"));
-}
-
-@build::test
-test "ODBC direct execution accepts whitespace and ordinary SQL comments" {
-    assert(
-        needs_direct_execution(" /* session */ SeT\tLOCK_TIMEOUT\r\n419; -- next request\n")
-    );
-    assert(needs_direct_execution("SET /* gap */ LOCK_TIMEOUT -1"));
-    assert(needs_direct_execution("SET LOCK_TIMEOUT 0; /* ? ; */"));
-    assert(needs_direct_execution("-- save\nSaVePoInT\tsp_1"));
-    assert(needs_direct_execution("SAVEPOINT sp$1"));
-    assert(needs_direct_execution("SAVEPOINT/**/é"));
-    assert(!needs_direct_execution("SAVEPOINTé"));
-    assert(needs_direct_execution("RELEASE SAVEPOINT sp_café"));
-    assert(needs_direct_execution("RELEASE/**/SAVEPOINT _ok; -- done"));
-    assert(needs_direct_execution("SAVEPOINT \"mixed name\""));
-    assert(needs_direct_execution("RELEASE SAVEPOINT \"two\"\"words\";"));
-    assert(needs_direct_execution("ROLLBACK TO SAVEPOINT `name``with gap`"));
-    assert(needs_direct_execution("ROLLBACK /* why */ TO\nSAVEPOINT sp_one"));
-}
-
-@build::test
-test "ODBC direct execution leaves parameters, batches and unrelated text prepared" {
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT /* gap */ ?"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 3; ;"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT -10"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 3; -- next\nSELECT ?"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 3 --not_portable SELECT ?"));
-    assert(!needs_direct_execution("SAVEPOINT ?"));
-    assert(!needs_direct_execution("SAVEPOINT \"\""));
-    assert(!needs_direct_execution("SAVEPOINT \"bad"));
-    assert(!needs_direct_execution("SAVEPOINT \"abc\" extra"));
-    assert(!needs_direct_execution("SAVEPOINT \"abc\"; SELECT ?"));
-    assert(!needs_direct_execution("RELEASE SAVEPOINT `abc` ?"));
-    assert(!needs_direct_execution("SAVEPOINT 'not an identifier'"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 42; /* gap */ SELECT ?"));
-    assert(!needs_direct_execution("SAVEPOINT s; -- next\nSELECT 1"));
-    assert(!needs_direct_execution("SAVEPOINT s; SELECT 1"));
-    assert(!needs_direct_execution("SELECT 'SAVEPOINT cmd; -- ?'"));
-    assert(!needs_direct_execution("/* SAVEPOINT cmd */ SELECT ?"));
-    assert(!needs_direct_execution("SET search_path TO public"));
-    assert(!needs_direct_execution("SAVEPOINT"));
-    assert(!needs_direct_execution("SAVEPOINT s extra"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT 42 + 1"));
-    assert(!needs_direct_execution("SET LOCK_TIMEOUT '/* ? */'"));
-    assert(!needs_direct_execution("ROLLBACK TO SAVEPOINT s /* unterminated"));
-    assert(!needs_direct_execution("SAVEPOINT s /*! SELECT 1 */"));
-    assert(!needs_direct_execution("SAVEPOINT s /*M! SELECT 1 */"));
-    assert(!needs_direct_execution("SAVEPOINT s /* nested /* marker */ text */"));
 }
 
 fn OdbcConn.execute_direct_wire(

@@ -51,6 +51,7 @@ import rhift::Instance;
 import rhift::InstanceDesc;
 import veyl::RendererConfig;
 import veyl::Win32DesktopHost;
+import veyl::Win32HostOptions;
 import veyl::monotonic_ms;
 
 fn run_window(): i32 {
@@ -69,8 +70,7 @@ fn run_window(): i32 {
         "Hello Veyl",
         920,
         580,
-        false,
-        true,
+        Win32HostOptions { visible: false, with_swapchain: true },
         RendererConfig.defaults()
     ) {
         ok(h) => move h,

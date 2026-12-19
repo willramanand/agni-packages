@@ -2,7 +2,7 @@
 module resp;
 
 import std::collection::array_list::ArrayList;
-import std::ops::Eq;
+import std::ops::{Eq, Range};
 import std::slice;
 import std::string::String;
 import std::string::StringView;
@@ -254,7 +254,7 @@ fn utf8_text(bytes: Slice<u8>): StringView? {
     };
 }
 
-/// Extracts UTF-8 text view for `.simple_string`, `.bulk_string`, `.verbatim`, or `.big_number`.
+/// Borrows valid UTF-8 text without allocation for `.simple_string`, `.bulk_string`, `.verbatim`, or `.big_number`.
 pub fn RespValue.as_str(self: &Self): StringView? {
     return match self {
         .simple_string { text } => text.view(),
@@ -265,7 +265,9 @@ pub fn RespValue.as_str(self: &Self): StringView? {
     };
 }
 
-/// Converts scalar string/integer/double/boolean reply to owned `String` (null for `.null_val`).
+/// Copy UTF-8 text or format a signed integer as decimal. A RESP null returns null.
+/// Boolean, double, binary non-UTF-8 and aggregate replies fail with type_mismatch.
+/// Use as_str or as_bytes to borrow a payload without allocating an owned copy.
 pub fn RespValue.to_opt_string(self: &Self): String? fails RedisError {
     if (self.is_null()) {
         return ok(null);
@@ -285,7 +287,7 @@ pub fn RespValue.to_opt_string(self: &Self): String? fails RedisError {
     };
 }
 
-/// Extracts raw bytes for `.bulk_string`, `.simple_string`, or `.verbatim`.
+/// Borrows bytes without validating UTF-8 for `.bulk_string`, `.simple_string`, or `.verbatim`.
 pub fn RespValue.as_bytes(self: &Self): Slice<u8>? {
     return match self {
         .bulk_string { bytes } => bytes.as_slice(),
@@ -689,7 +691,7 @@ pub struct SliceByteSource impl ByteSource {
     max_chunk: usize;
 }
 
-/// Creates a `SliceByteSource` reading up to `max_chunk` bytes per call (`0` = unlimited).
+/// Copies the input so it can be released by the caller. Reads up to `max_chunk` bytes per call (`0` = unlimited).
 pub fn SliceByteSource.new(bytes: Slice<u8>, max_chunk: usize): SliceByteSource {
     var copy = ArrayList<u8>.with_capacity(bytes.len());
     copy.extend_from_slice(bytes);
@@ -932,307 +934,292 @@ fn validate_big_number(bytes: Slice<u8>): bool {
     return true;
 }
 
+// Lengths and integer replies use the same short decimal wire header. Each caller still
+// decides whether -1 is a null, enforces its own limit and owns its payload.
+fn RespReader.read_decimal<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S,
+    invalid: StringView
+): i64 fails RedisError {
+    let line = try self.read_line_bytes(src, 64);
+    if let length = parse_i64_strict(line.as_slice()) {
+        return ok(length);
+    }
+    return err(RedisError.with_detail(.protocol, invalid));
+}
+
+fn RespReader.read_text<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S
+): RespValue fails RedisError {
+    let line = try self.read_line_bytes(src, self.limits.max_bulk_bytes);
+    let sv = match utf8::view(line.as_slice()) {
+        ok(v) => v,
+        err(_) => {
+            return err(RedisError.with_detail(.protocol, "non-UTF-8 RESP simple string"));
+        },
+    };
+    return ok(RespValue.simple_string { text: String.from(sv) });
+}
+
+fn RespReader.read_bulk<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S
+): RespValue fails RedisError {
+    let n = try self.read_decimal(src, "invalid RESP bulk length");
+    if (n == -1) {
+        return ok(RespValue.null_val);
+    }
+    if (n < -1) {
+        return err(RedisError.with_detail(.protocol, "negative RESP bulk length"));
+    }
+    let len = n as usize;
+    if (len > self.limits.max_bulk_bytes) {
+        return err(
+            RedisError.with_detail(.limit_exceeded, "RESP bulk string exceeds max_bulk_bytes")
+        );
+    }
+    let bytes = try self.read_exact_bytes(src, len);
+    return ok(RespValue.bulk_string { bytes: move bytes });
+}
+
+fn RespReader.read_null<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S
+): RespValue fails RedisError {
+    let line = try self.read_line_bytes(src, 8);
+    if (!line.is_empty()) {
+        return err(RedisError.with_detail(.protocol, "malformed RESP3 null frame"));
+    }
+    return ok(RespValue.null_val);
+}
+
+fn RespReader.read_boolean<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S
+): RespValue fails RedisError {
+    let line = try self.read_line_bytes(src, 8);
+    if (line.len() != 1) {
+        return err(RedisError.with_detail(.protocol, "malformed RESP3 boolean frame"));
+    }
+    if (line[0] == b't') {
+        return ok(RespValue.boolean { value: true });
+    }
+    if (line[0] == b'f') {
+        return ok(RespValue.boolean { value: false });
+    }
+    return err(RedisError.with_detail(.protocol, "invalid RESP3 boolean literal"));
+}
+
+fn RespReader.read_double<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S
+): RespValue fails RedisError {
+    let line = try self.read_line_bytes(src, 128);
+    let sv = match utf8::view(line.as_slice()) {
+        ok(v) => v,
+        err(_) => {
+            return err(RedisError.with_detail(.protocol, "non-UTF-8 RESP3 double"));
+        },
+    };
+    if let d = parse_resp_double(sv) {
+        return ok(RespValue.double { value: d });
+    }
+    return err(RedisError.with_detail(.protocol, "invalid RESP3 double literal"));
+}
+
+fn RespReader.read_big_number<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S
+): RespValue fails RedisError {
+    let line = try self.read_line_bytes(src, self.limits.max_bulk_bytes);
+    if (!validate_big_number(line.as_slice())) {
+        return err(RedisError.with_detail(.protocol, "invalid RESP3 big number"));
+    }
+    let sv = match utf8::view(line.as_slice()) {
+        ok(v) => v,
+        err(_) => {
+            return err(RedisError.with_detail(.protocol, "non-UTF-8 RESP3 big number"));
+        },
+    };
+    return ok(RespValue.big_number { digits: String.from(sv) });
+}
+
+fn RespReader.read_blob_error<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S
+): RespValue fails RedisError {
+    let n = try self.read_decimal(src, "invalid RESP3 blob error length");
+    if (n < 0) {
+        return err(RedisError.with_detail(.protocol, "negative RESP3 blob error length"));
+    }
+    let len = n as usize;
+    if (len > self.limits.max_bulk_bytes) {
+        return err(
+            RedisError.with_detail(.limit_exceeded, "RESP3 blob error exceeds max_bulk_bytes")
+        );
+    }
+    let bytes = try self.read_exact_bytes(src, len);
+    let (code, msg) = try split_server_error_bytes(bytes.as_slice());
+    return ok(RespValue.error { code: move code, message: move msg });
+}
+
+fn RespReader.read_verbatim<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S
+): RespValue fails RedisError {
+    let n = try self.read_decimal(src, "invalid RESP3 verbatim length");
+    if (n < 4) {
+        return err(RedisError.with_detail(.protocol, "RESP3 verbatim length must be >= 4"));
+    }
+    let len = n as usize;
+    if (len > self.limits.max_bulk_bytes) {
+        return err(
+            RedisError.with_detail(.limit_exceeded, "RESP3 verbatim exceeds max_bulk_bytes")
+        );
+    }
+    var raw = try self.read_exact_bytes(src, len);
+    if (raw[3] != b':') {
+        return err(
+            RedisError.with_detail(.protocol, "RESP3 verbatim missing ':' format separator")
+        );
+    }
+    let fmt_sv = match utf8::view(raw.as_slice()[0..3]) {
+        ok(v) => v,
+        err(_) => {
+            return err(
+                RedisError.with_detail(.protocol, "non-UTF-8 RESP3 verbatim format")
+            );
+        },
+    };
+    let format = String.from(fmt_sv);
+    // The reader owns the complete payload. Removing the four-byte
+    // prefix compacts it in place and avoids a second payload allocation.
+    raw.drain(Range<usize> { start: 0, end: 4 });
+    return ok(RespValue.verbatim { format: move format, data: move raw });
+}
+
+fn RespReader.read_map_count<ref S: ByteSource>(
+    self: &mut Self,
+    src: &mut S,
+    depth: usize
+): usize fails RedisError {
+    if (depth >= self.limits.max_depth) {
+        return err(
+            RedisError.with_detail(.limit_exceeded, "RESP map nesting exceeded max_depth")
+        );
+    }
+    let n = try self.read_decimal(src, "invalid RESP3 map length");
+    if (n < 0) {
+        return err(RedisError.with_detail(.protocol, "negative RESP3 map length"));
+    }
+    let count = n as usize;
+    if (count > self.limits.max_collection_len) {
+        return err(
+            RedisError.with_detail(.limit_exceeded, "RESP3 map exceeded max_collection_len")
+        );
+    }
+    return ok(count);
+}
+
 fn RespReader.read_value_depth<ref S: ByteSource>(
     self: &mut Self,
     src: &mut S,
     depth: usize
 ): RespValue fails RedisError {
+    // Attributes decorate the next value. Discard them in place before dispatch
+    // so a run of attributes never adds stack frames for the actual response.
+    var prefix = try self.read_byte(src);
     var attr_count: usize = 0;
-    while (true) {
-        let prefix = try self.read_byte(src);
-        if (prefix == b'+') {
-            let line = try self.read_line_bytes(src, self.limits.max_bulk_bytes);
-            let sv = match utf8::view(line.as_slice()) {
-                ok(v) => v,
-                err(_) => {
-                    return err(
-                        RedisError.with_detail(.protocol, "non-UTF-8 RESP simple string")
-                    );
-                },
-            };
-            return ok(RespValue.simple_string { text: String.from(sv) });
+    while (prefix == b'|') {
+        let count = try self.read_map_count(src, depth);
+        if (attr_count >= self.limits.max_depth) {
+            return err(
+                RedisError.with_detail(
+                    .limit_exceeded,
+                    "consecutive RESP3 attributes exceeded max_depth"
+                )
+            );
         }
-        if (prefix == b'-') {
+        attr_count += 1;
+        for (_ in 0..count) {
+            try self.read_value_depth(src, depth + 1);
+            try self.read_value_depth(src, depth + 1);
+        }
+        prefix = try self.read_byte(src);
+    }
+    if (prefix == b'*' || prefix == b'~' || prefix == b'>') {
+        if (depth >= self.limits.max_depth) {
+            return err(
+                RedisError.with_detail(.limit_exceeded, "RESP nesting exceeded max_depth")
+            );
+        }
+        let n = try self.read_decimal(src, "invalid RESP collection length");
+        if (prefix == b'*' && n == -1) {
+            return ok(RespValue.null_val);
+        }
+        if (n < 0) {
+            return err(
+                RedisError.with_detail(.protocol, "negative RESP collection length")
+            );
+        }
+        let count = n as usize;
+        if (count > self.limits.max_collection_len) {
+            return err(
+                RedisError.with_detail(
+                    .limit_exceeded,
+                    "RESP collection exceeded max_collection_len"
+                )
+            );
+        }
+        var items = ArrayList<RespValue>.with_capacity(if (count > 256) { 256 } else { count });
+        for (_ in 0..count) {
+            items.push(try self.read_value_depth(src, depth + 1));
+        }
+        if (prefix == b'*') {
+            return ok(RespValue.array { items: move items });
+        }
+        if (prefix == b'~') {
+            return ok(RespValue.set { items: move items });
+        }
+        return ok(RespValue.push { items: move items });
+    }
+    if (prefix == b'%') {
+        let count = try self.read_map_count(src, depth);
+        var entries = ArrayList<RespPair>.with_capacity(if (count > 256) { 256 } else { count });
+        for (_ in 0..count) {
+            let k = try self.read_value_depth(src, depth + 1);
+            let v = try self.read_value_depth(src, depth + 1);
+            entries.push(RespPair { key: move k, value: move v });
+        }
+        return ok(RespValue.map { entries: move entries });
+    }
+    return match prefix {
+        b'+' => self.read_text(src),
+        b'-' => {
             let line = try self.read_line_bytes(src, self.limits.max_bulk_bytes);
             let (code, msg) = try split_server_error_bytes(line.as_slice());
             return ok(RespValue.error { code: move code, message: move msg });
-        }
-        if (prefix == b':') {
-            let line = try self.read_line_bytes(src, 64);
-            if let v = parse_i64_strict(line.as_slice()) {
-                return ok(RespValue.integer { value: v });
-            }
-            return err(RedisError.with_detail(.protocol, "invalid RESP integer"));
-        }
-        if (prefix == b'$') {
-            let line = try self.read_line_bytes(src, 64);
-            let n = if let v = parse_i64_strict(
-                line.as_slice()
-            ) {
-                v
-            } else {
-                return err(RedisError.with_detail(.protocol, "invalid RESP bulk length"));
-            };
-            if (n == -1) {
-                return ok(RespValue.null_val);
-            }
-            if (n < -1) {
-                return err(RedisError.with_detail(.protocol, "negative RESP bulk length"));
-            }
-            let len = n as usize;
-            if (len > self.limits.max_bulk_bytes) {
-                return err(
-                    RedisError.with_detail(
-                        .limit_exceeded,
-                        "RESP bulk string exceeds max_bulk_bytes"
-                    )
-                );
-            }
-            let bytes = try self.read_exact_bytes(src, len);
-            return ok(RespValue.bulk_string { bytes: move bytes });
-        }
-        if (prefix == b'_') {
-            let line = try self.read_line_bytes(src, 8);
-            if (!line.is_empty()) {
-                return err(RedisError.with_detail(.protocol, "malformed RESP3 null frame"));
-            }
-            return ok(RespValue.null_val);
-        }
-        if (prefix == b'#') {
-            let line = try self.read_line_bytes(src, 8);
-            if (line.len() != 1) {
-                return err(
-                    RedisError.with_detail(.protocol, "malformed RESP3 boolean frame")
-                );
-            }
-            if (line[0] == b't') {
-                return ok(RespValue.boolean { value: true });
-            }
-            if (line[0] == b'f') {
-                return ok(RespValue.boolean { value: false });
-            }
-            return err(RedisError.with_detail(.protocol, "invalid RESP3 boolean literal"));
-        }
-        if (prefix == b',') {
-            let line = try self.read_line_bytes(src, 128);
-            let sv = match utf8::view(line.as_slice()) {
-                ok(v) => v,
-                err(_) => {
-                    return err(RedisError.with_detail(.protocol, "non-UTF-8 RESP3 double"));
-                },
-            };
-            if let d = parse_resp_double(sv) {
-                return ok(RespValue.double { value: d });
-            }
-            return err(RedisError.with_detail(.protocol, "invalid RESP3 double literal"));
-        }
-        if (prefix == b'(') {
-            let line = try self.read_line_bytes(src, self.limits.max_bulk_bytes);
-            if (!validate_big_number(line.as_slice())) {
-                return err(RedisError.with_detail(.protocol, "invalid RESP3 big number"));
-            }
-            let sv = match utf8::view(line.as_slice()) {
-                ok(v) => v,
-                err(_) => {
-                    return err(
-                        RedisError.with_detail(.protocol, "non-UTF-8 RESP3 big number")
-                    );
-                },
-            };
-            return ok(RespValue.big_number { digits: String.from(sv) });
-        }
-        if (prefix == b'!') {
-            let line = try self.read_line_bytes(src, 64);
-            let n = if let v = parse_i64_strict(
-                line.as_slice()
-            ) {
-                v
-            } else {
-                return err(
-                    RedisError.with_detail(.protocol, "invalid RESP3 blob error length")
-                );
-            };
-            if (n < 0) {
-                return err(
-                    RedisError.with_detail(.protocol, "negative RESP3 blob error length")
-                );
-            }
-            let len = n as usize;
-            if (len > self.limits.max_bulk_bytes) {
-                return err(
-                    RedisError.with_detail(
-                        .limit_exceeded,
-                        "RESP3 blob error exceeds max_bulk_bytes"
-                    )
-                );
-            }
-            let bytes = try self.read_exact_bytes(src, len);
-            let (code, msg) = try split_server_error_bytes(bytes.as_slice());
-            return ok(RespValue.error { code: move code, message: move msg });
-        }
-        if (prefix == b'=') {
-            let line = try self.read_line_bytes(src, 64);
-            let n = if let v = parse_i64_strict(
-                line.as_slice()
-            ) {
-                v
-            } else {
-                return err(
-                    RedisError.with_detail(.protocol, "invalid RESP3 verbatim length")
-                );
-            };
-            if (n < 4) {
-                return err(
-                    RedisError.with_detail(.protocol, "RESP3 verbatim length must be >= 4")
-                );
-            }
-            let len = n as usize;
-            if (len > self.limits.max_bulk_bytes) {
-                return err(
-                    RedisError.with_detail(
-                        .limit_exceeded,
-                        "RESP3 verbatim exceeds max_bulk_bytes"
-                    )
-                );
-            }
-            let raw = try self.read_exact_bytes(src, len);
-            if (raw[3] != b':') {
-                return err(
-                    RedisError.with_detail(
-                        .protocol,
-                        "RESP3 verbatim missing ':' format separator"
-                    )
-                );
-            }
-            let fmt_sv = match utf8::view(raw.as_slice()[0..3]) {
-                ok(v) => v,
-                err(_) => {
-                    return err(
-                        RedisError.with_detail(.protocol, "non-UTF-8 RESP3 verbatim format")
-                    );
-                },
-            };
-            var data = ArrayList<u8>.with_capacity(len - 4);
-            data.extend_from_slice(raw.as_slice()[4..len]);
-            return ok(
-                RespValue.verbatim { format: String.from(fmt_sv), data: move data }
-            );
-        }
-        if (prefix == b'*' || prefix == b'~' || prefix == b'>') {
-            if (depth >= self.limits.max_depth) {
-                return err(
-                    RedisError.with_detail(.limit_exceeded, "RESP nesting exceeded max_depth")
-                );
-            }
-            let line = try self.read_line_bytes(src, 64);
-            let n = if let v = parse_i64_strict(
-                line.as_slice()
-            ) {
-                v
-            } else {
-                return err(
-                    RedisError.with_detail(.protocol, "invalid RESP collection length")
-                );
-            };
-            if (prefix == b'*' && n == -1) {
-                return ok(RespValue.null_val);
-            }
-            if (n < 0) {
-                return err(
-                    RedisError.with_detail(.protocol, "negative RESP collection length")
-                );
-            }
-            let count = n as usize;
-            if (count > self.limits.max_collection_len) {
-                return err(
-                    RedisError.with_detail(
-                        .limit_exceeded,
-                        "RESP collection exceeded max_collection_len"
-                    )
-                );
-            }
-            var items = ArrayList<RespValue>.with_capacity(
-                if (count > 256) { 256 } else { count }
-            );
-            var i: usize = 0;
-            while (i < count) {
-                items.push(try self.read_value_depth(src, depth + 1));
-                i += 1;
-            }
-            if (prefix == b'*') {
-                return ok(RespValue.array { items: move items });
-            }
-            if (prefix == b'~') {
-                return ok(RespValue.set { items: move items });
-            }
-            return ok(RespValue.push { items: move items });
-        }
-        if (prefix == b'%' || prefix == b'|') {
-            if (depth >= self.limits.max_depth) {
-                return err(
-                    RedisError.with_detail(
-                        .limit_exceeded,
-                        "RESP map nesting exceeded max_depth"
-                    )
-                );
-            }
-            let line = try self.read_line_bytes(src, 64);
-            let n = if let v = parse_i64_strict(
-                line.as_slice()
-            ) {
-                v
-            } else {
-                return err(RedisError.with_detail(.protocol, "invalid RESP3 map length"));
-            };
-            if (n < 0) {
-                return err(RedisError.with_detail(.protocol, "negative RESP3 map length"));
-            }
-            let count = n as usize;
-            if (count > self.limits.max_collection_len) {
-                return err(
-                    RedisError.with_detail(
-                        .limit_exceeded,
-                        "RESP3 map exceeded max_collection_len"
-                    )
-                );
-            }
-            if (prefix == b'|') {
-                if (attr_count >= self.limits.max_depth) {
-                    return err(
-                        RedisError.with_detail(
-                            .limit_exceeded,
-                            "consecutive RESP3 attributes exceeded max_depth"
-                        )
-                    );
-                }
-                attr_count += 1;
-                // Skip out-of-band RESP3 attributes and continue reading the actual reply frame.
-                var i: usize = 0;
-                while (i < count) {
-                    try self.read_value_depth(src, depth + 1);
-                    try self.read_value_depth(src, depth + 1);
-                    i += 1;
-                }
-                continue;
-            }
-            var entries = ArrayList<RespPair>.with_capacity(
-                if (count > 256) { 256 } else { count }
-            );
-            var i: usize = 0;
-            while (i < count) {
-                let k = try self.read_value_depth(src, depth + 1);
-                let v = try self.read_value_depth(src, depth + 1);
-                entries.push(RespPair { key: move k, value: move v });
-                i += 1;
-            }
-            return ok(RespValue.map { entries: move entries });
-        }
-
-        return err(RedisError.with_detail(.protocol, "unknown RESP frame type prefix"));
-    }
+        },
+        b':' => {
+            let value = try self.read_decimal(src, "invalid RESP integer");
+            return ok(RespValue.integer { value: value });
+        },
+        b'$' => self.read_bulk(src),
+        b'_' => self.read_null(src),
+        b'#' => self.read_boolean(src),
+        b',' => self.read_double(src),
+        b'(' => self.read_big_number(src),
+        b'!' => self.read_blob_error(src),
+        b'=' => self.read_verbatim(src),
+        _ => err(RedisError.with_detail(.protocol, "unknown RESP frame type prefix")),
+    };
 }
 
-/// Decodes one complete RESP2/RESP3 frame from `src`.
+/// Return one owned RESP value, consuming any leading RESP3 attributes.
+/// Bulk payloads and collections are independent of the reader's reusable buffer.
+/// A depth or size limit error can leave a partial frame. Check is_mid_frame
+/// before attempting to reuse the same connection.
 pub fn RespReader.read_value<ref S: ByteSource>(
     self: &mut Self,
     src: &mut S

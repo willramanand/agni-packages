@@ -3,15 +3,15 @@
 Each first-party Agni project keeps `agni-lint.toml` beside its own `agni.toml`. A single file at the repository root cannot govern the independent projects in this checkout. Each file starts with the same setting.
 
 ```toml
-profile = "strict"
+profile = "first-party"
 ```
 
-Strict treats unused explicit imports (`import.unused`), needless discards (`discard.needless`) and redundant return moves (`move.redundant-return`) as errors. The optional direct-recursion and explicit-unsafe-block restrictions are off. The 17 idiom checks inherit the pinned compiler's default levels. The common policy permits no project-specific rule overrides. Mandatory compiler checks always apply.
+The first-party profile inherits strict build and formatting checks. It treats unused explicit imports (`import.unused`), needless discards (`discard.needless`) and redundant return moves (`move.redundant-return`) as errors. The optional direct-recursion and explicit-unsafe-block restrictions are off. Redundant conversions, unused private declarations and unexplained error discards warn. The 17 idiom checks inherit the pinned compiler’s default levels. Literal boolean conditions in if statements and simple identical return branches are errors. The remaining seven first-party checks provide review guidance for scalar locals, borrows, boolean parameters, list reservations and string clones. The common policy permits no project-specific rule overrides. Mandatory compiler checks always apply.
 
 Generated files have one additional setting. The QUIC project declares its vendor binding in `packages/quic/agni-lint.toml`.
 
 ```toml
-profile = "strict"
+profile = "first-party"
 generated = ["src/vendor/ngtcp2.agni"]
 ```
 
@@ -37,10 +37,10 @@ During a local migration, append `--working-tree` to either check to include pen
 The full command performs three checks in order.
 
 1. Run `agni lint --policy --json` inside every project and verify the effective owner, profile, build checks, formatter defaults and rule levels. Inspect each listed generated source by name as well.
-2. Run `agni fmt --check --format json @LIST` on 635 tracked package sources, including test fixtures. Match the reported paths to the requested list. A nested formatter override, missing result or proposed edit fails the check.
+2. Run `agni fmt --check --format json @LIST` on all authored package sources, including test fixtures. Match the reported paths to the requested list. A nested formatter override, missing result or proposed edit fails the check.
 3. Run `agni lint --test --offline --locked --no-daemon -j 1 --format json` inside each project. The Seam notes example intentionally has no committed lock, so the check prepares its lock with `agni fetch --offline` in a disposable copy of the tracked packages. Check the Windows-only Veyl GPU benchmark with `--target windows-x64`. Use the native target elsewhere. Require a successful compiler report for the package and every direct `tests/*.agni` program.
 
-The 50 projects have 197 direct test programs. The check covers the entry graph and its unit-test declarations, plus these programs on the selected target. It does not execute tests, inspect every target branch or treat nested rejection fixtures and standalone helper files as independent lint entry points. The formatter inventory covers all 657 tracked package sources apart from the 22 generated paths. The two SQL runtime benchmark sources under `benchmarks/sql_runtime` have no package manifest and are reported separately.
+The 50 projects have 197 direct test programs. The check covers the entry graph and its unit-test declarations, plus these programs on the selected target. It does not execute tests, inspect every target branch or treat nested rejection fixtures and standalone helper files as independent lint entry points. The formatter inventory covers all tracked package sources apart from the 22 generated paths. The two SQL runtime benchmark sources under `benchmarks/sql_runtime` have no package manifest and are reported separately.
 
 ## Reproduce the Linux resolver check
 
@@ -58,6 +58,18 @@ python -IB scripts/check_package_policy.py --agni "$AGNI_BIN"
 ```
 
 The full check runs on pull requests and pushes even when no release is scheduled. If version selection changes the tree, the resolver builds the SDK and checks that selected tree before preparing publication artifacts. SDK production, checksum, compiler and coverage failures block the job. CI also rejects any tracked modifications or additional unignored package files, including changed generated sources and new lockfiles.
+
+## Source review
+
+Read the [first-party migration guide](first-party-migrations.md) before updating callers of the affected APIs.
+
+Run the pinned compiler checkout’s audit from this repository with the comparison revision set to the base of the change.
+
+```sh
+python -IB ../agni/scripts/audit_first_party.py --scope packages --base "$BASE" --json "quality-packages.json"
+```
+
+CI saves the complete inventory, including earlier gaps and inactive platform code. New undocumented public declarations, missing safety justifications and empty error arms without an explanation block the resolver. A warning about an apparent enum, duplicate or expensive loop needs review of the actual call sites before refactoring. A successful comparison can still contain historical gaps. Keep the effective rule list synchronized with the pinned compiler.
 
 ## Review and release
 

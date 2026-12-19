@@ -17,9 +17,35 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from check_pins_and_locks import LOCKLESS_PROJECTS
 
 STANDALONE = {"benchmarks/sql_runtime/main.agni", "benchmarks/sql_runtime/text.agni"}
-STRICT = {"import.unused": "error", "discard.needless": "error",
-          "move.redundant-return": "error", "recursion.direct": "off",
-          "unsafe.explicit-block": "off"}
+FIRST_PARTY = {
+    "import.unused": "error", "discard.needless": "error",
+    "move.redundant-return": "error", "recursion.direct": "off",
+    "unsafe.explicit-block": "off",
+    "unused_private_declaration": "warn", "redundant_conversion": "warn",
+    "unexplained_error_discard": "warn",
+    "len_zero": "warn",
+    "manual_null_default": "info",
+    "collapsible_if": "info",
+    "needless_bool_return": "info",
+    "duplicate_guard_body": "info",
+    "branch_assignment": "off",
+    "else_after_exit": "info",
+    "manual_try": "info",
+    "redundant_result_rewrap": "off",
+    "manual_ok_or": "off",
+    "nested_success_path": "info",
+    "collapsible_match": "off",
+    "manual_index_loop": "info",
+    "manual_while_range": "info",
+    "manual_iterator_loop": "info",
+    "reserve_after_new": "info",
+    "adjacent_boolean_arguments": "info",
+    "unnecessary_mutability": "warn", "redundant_binding": "warn",
+    "constant_boolean_condition": "error", "identical_branch_bodies": "error",
+    "shadowed_local": "warn", "redundant_borrow": "warn",
+    "ambiguous_boolean_parameters": "warn", "allocation_in_loop": "info",
+    "unnecessary_clone": "warn",
+}
 
 
 @dataclass
@@ -88,7 +114,7 @@ def inventory(root: Path, files: set[str], pending: set[str], working: bool):
         path = folder / "agni-lint.toml"
         require(path.stat().st_size <= 65536, f"oversized policy: {path}")
         policy = tomllib.loads(path.read_text("utf-8"))
-        wanted = {"profile": "strict"}
+        wanted = {"profile": "first-party"}
         if directory in generated:
             names = generated[directory]
             require(isinstance(names, list) and names and names == sorted(set(names)),
@@ -111,7 +137,7 @@ def inventory(root: Path, files: set[str], pending: set[str], working: bool):
         project = Project(directory, pkg["name"], tests, target, "veyl" in manifest,
                           generated.get(directory, []))
         projects.append(project)
-        print(f"PLAN {directory} strict target={target} tests={count} veyl_sdk={project.sdk}")
+        print(f"PLAN {directory} first-party target={target} tests={count} veyl_sdk={project.sdk}")
     formatted = sorted(owners.keys() - excluded)
     total = sum(len(p.tests) for p in projects)
     require(formatted and total, "empty formatter or test program scope")
@@ -134,13 +160,14 @@ def checked_json(agni: str, cwd: Path, *args: str) -> dict:
 
 
 def inspect_policy(report: dict, folder: Path, source: str):
-    require(report["profile"] == "strict" and report["build_checks"] is True
+    require(report["profile"] == "first-party" and report["build_checks"] is True
             and report["formatter"] is None, "effective policy or formatter differs")
     require(Path(report["member"]) == folder and Path(report["root"]) == folder
             and Path(report["file"]) == folder / source
             and report["generated"] is (source != "agni.toml"), f"wrong policy scope for {source}")
     rules = report["rules"]
-    for name, level in STRICT.items():
+    exact("first-party rules", set(FIRST_PARTY), set(rules))
+    for name, level in FIRST_PARTY.items():
         rule = rules[name]
         require(rule["level"] == level and rule["origin"] and rule["locked"] is False,
                 f"unexpected effective rule: {name}")

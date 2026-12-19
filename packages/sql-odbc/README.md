@@ -95,7 +95,7 @@ fn check_helpers(): bool {
 | `sql_odbc::open_pool_auto(conn_str, cfg)` | Opens a `Pool` with automatic dialect detection |
 | `sql_odbc::dialect_from_dbms_name(name)` | Maps `SQL_DBMS_NAME` (e.g. `"PostgreSQL"`, `"Microsoft SQL Server"`, `"MySQL"`, `"MariaDB"`, `"SQLite"`) to `Dialect?` |
 | `sql_odbc::encode_wide(text)` / `decode_wide(units)` | UTF-8 ↔ UTF-16 (`SQLWCHAR`) conversion with NUL and surrogate validation |
-| `sql_odbc::stmt_cache_allowed(dies_at_tx_end, in_tx)` | Reports whether prepared statement caching is safe for the current transaction state |
+| `sql_odbc::stmt_cache_allowed(lifetime, mode)` | Reports whether prepared statement caching is safe for the current transaction state |
 
 ### Native Types
 
@@ -109,3 +109,18 @@ fn check_helpers(): bool {
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Prepared statement cache policy
+
+The two arguments to `stmt_cache_allowed` name separate decisions. Migrate the old
+`dies_at_tx_end` flag to `.transaction` for true or `.connection` for false. Migrate
+`in_tx` to `.explicit_tx` for true or `.autocommit` for false.
+
+```agni
+assert(!sql_odbc::stmt_cache_allowed(.transaction, .autocommit));
+assert(sql_odbc::stmt_cache_allowed(.transaction, .explicit_tx));
+```
+
+A driver that cannot report both commit and rollback behavior is treated as
+transaction-scoped. In that mode, the connection clears cached statements when
+the transaction ends. Failed statements are never reused.
