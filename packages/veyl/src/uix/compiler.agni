@@ -530,6 +530,7 @@ struct Compiler {
     rule_ops: ArrayList<ArrayList<StyleOp>>;
     shared_rules: ArrayList<SharedCssRule>;
     theme_tbl: ThemeTable;
+    action: usize?;
     payload: EventSig?;
     payload_read: bool;
     comp_sigs: ArrayList<CompSig>;
@@ -576,6 +577,7 @@ fn Compiler.new(
         rule_ops: ArrayList<ArrayList<StyleOp>>.new(),
         shared_rules: move shared_rules,
         theme_tbl: move theme_tbl,
+        action: null,
         payload: null,
         payload_read: false,
         comp_sigs: move comp_sigs,
@@ -865,6 +867,7 @@ fn Compiler.imported_record(self: &Compiler, name: StringView): u32? {
 }
 
 fn Compiler.find_each_var(self: &Compiler, name: StringView): usize? {
+    if (self.action != null) { return null; }
     var i = self.each_var_names.len();
     while (i > 0) {
         i -= 1;
@@ -1018,7 +1021,12 @@ fn Compiler.check_value(self: &mut Compiler, eid: u32, reads: &mut ArrayList<u32
         } else { res = ty_opt(TYPE_I64); }
     } else if (ekind == EXPR_IDENT) {
         let name_s = String.from(self.f.exprs[eid as usize].text.view());
-        if let ei = self.find_each_var(name_s.view()) {
+        if let idx = self.parameter_index(name_s.view()) {
+            if let action = self.action {
+                let ty = String.from(self.f.handlers[action].signature.arg_types[idx].view());
+                if let parsed = self.event_type(ty.view()) { res = parsed; }
+            }
+        } else if let ei = self.find_each_var(name_s.view()) {
             res = Ty { base: TYPE_RECORD, ref_idx: self.each_rec_ids[ei], optional: false };
         } else if let si = self.find_slot(name_s.view()) {
             res = if (self.inference.is_empty()) { self.slot_tys[si] } else { self.infer_slot(si) };
@@ -1368,7 +1376,12 @@ fn Compiler.emit_value(self: &mut Compiler, eid: u32, cb: &mut CodeBuilder) {
         cb.op_u32(OP_PUSH_NONE, ty.word(), 0, 1);
     } else if (ekind == EXPR_IDENT) {
         let ident_s = String.from(self.f.exprs[eid as usize].text.view());
-        if let ei = self.find_each_var(ident_s.view()) {
+        if let idx = self.parameter_index(ident_s.view()) {
+            if (idx < (CAP_ARGS_PER_EVENT as usize)) {
+                cb.op_u8(OP_ARG, idx as u8, 0, 1);
+                self.payload_read = true;
+            }
+        } else if let ei = self.find_each_var(ident_s.view()) {
             cb.op_u8(OP_ROW, ei as u8, 0, 1);
         } else if let si = self.find_slot(ident_s.view()) {
             cb.op_u16(OP_SLOT, si as u16, 0, 1);
@@ -3931,6 +3944,111 @@ fn Compiler.check_styles(self: &mut Compiler) {
 
 // ---------- Handler check & lowering ----------
 
+fn Compiler.parameter_index(self: &Compiler, name: StringView): usize? {
+    if let action = self.action {
+        let params = &self.f.handlers[action].signature.arg_names;
+        for (i in 0..params.len()) {
+            if (params[i] == name) { return i; }
+        }
+    }
+    return null;
+}
+
+// Check the body at its declaration, including unused actions. Its only
+// locals are the declared parameters. A subscriber cannot capture a row.
+fn Compiler.check_actions(self: &mut Compiler) {
+    for (i in 0..self.f.handlers.len()) {
+        let action = &self.f.handlers[i];
+        let sig = &action.signature;
+        let name = sig.name.view();
+        for (j in 0..i) {
+            if (self.f.handlers[j].signature.name == name) {
+                self.diags.push_error("UI2001", sig.name_span, "duplicate handler name");
+            }
+        }
+        if (self.find_slot(name) != null || self.find_event(name) != null || name == "event") {
+            self.diags.push_error("UI2001", sig.name_span, "handler name conflicts with an existing declaration");
+        }
+        if (sig.arg_names.len() > (CAP_ARGS_PER_EVENT as usize)) {
+            self.diags.push_error("UI2501", sig.span, "too many handler parameters");
+        }
+        let first = action.first;
+        let count = action.count;
+        let argc = sig.arg_names.len();
+        for (k in 0..argc) {
+            let arg = String.from(self.f.handlers[i].signature.arg_names[k].view());
+            let at = self.f.handlers[i].signature.arg_spans[k];
+            let ty = String.from(self.f.handlers[i].signature.arg_types[k].view());
+            if (arg == "event" || self.find_slot(arg.view()) != null) {
+                self.diags.push_error("UI2001", at, "parameter shadows a component slot or event context");
+            }
+            for (j in 0..k) {
+                if (self.f.handlers[i].signature.arg_names[j] == arg.view()) {
+                    self.diags.push_error("UI2001", at, "duplicate handler parameter");
+                }
+            }
+            if (self.event_type(ty.view()) == null) {
+                self.diags.push_error("UI2103", at, "unknown handler parameter type");
+            }
+        }
+        self.action = i;
+        self.check_stmt_list(first, count);
+        self.action = null;
+    }
+}
+
+// Lower to ordinary handler instructions. No invocation dispatch, captured
+// environment or additional runtime stack frame is necessary.
+fn Compiler.lower_action(self: &mut Compiler, index: usize, cb: &mut CodeBuilder) {
+    let attr = &self.f.attrs[index];
+    if (!attr.named) {
+        let first = attr.stmt_first;
+        let count = attr.stmt_count;
+        self.check_stmt_list(first, count);
+        if (!self.diags.has_errors) { self.emit_stmt_list(first, count, cb); }
+        return;
+    }
+    let name = String.from(attr.str_val.view());
+    let site = attr.span;
+    for (i in 0..self.f.handlers.len()) {
+        if (self.f.handlers[i].signature.name != name.view()) { continue; }
+        let n = self.f.handlers[i].signature.arg_types.len();
+        var matches = n == 0;
+        if let sig = self.payload {
+            let ev = self.w.events[sig.index as usize];
+            matches = n == (ev.arg_count as usize);
+            if (matches) {
+                for (j in 0..n) {
+                    let spelling = String.from(self.f.handlers[i].signature.arg_types[j].view());
+                    let arg = self.w.event_args[(ev.arg_first as usize) + j];
+                    if let ty = self.event_type(spelling.view()) {
+                        if (arg.type_word != ty.word()) { matches = false; }
+                    } else { matches = false; }
+                }
+            }
+        }
+        if (!matches) {
+            let pos = self.diags.items.len();
+            let msg = String.format($"handler '{name}' must match the event parameter count and types in order");
+            self.diags.push_error("UI2114", site, msg.view());
+            if (pos < self.diags.items.len()) {
+                self.diags.items[pos].related_index = self.src_idx as u32;
+                self.diags.items[pos].related_span = self.f.handlers[i].signature.name_span;
+            }
+            return;
+        }
+        if (self.diags.has_errors) { return; }
+        let first = self.f.handlers[i].first;
+        let count = self.f.handlers[i].count;
+        self.action = i;
+        self.emit_stmt_list(first, count, cb);
+        self.action = null;
+        return;
+    }
+    let msg = String.format($"unknown handler '{name}', declare a private @fn or use an inline statement");
+    self.diags.push_error("UI2114", site, msg.view());
+}
+
 fn Compiler.check_stmt_list(self: &mut Compiler, first: u32, count: u32) {
     var dum = ArrayList<u32>.new();
     for (var i: u32 = 0; i < count; i += 1) {
@@ -5615,14 +5733,11 @@ fn Compiler.lower_node(self: &mut Compiler, nid: u32, parent_site: u32) {
         for (var ai: u32 = 0; ai < nattr_count; ai += 1) {
             let aidx = (nattr_first + ai) as usize;
             let akind = self.f.attrs[aidx].kind;
-            let astmt_first = self.f.attrs[aidx].stmt_first;
-            let astmt_count = self.f.attrs[aidx].stmt_count;
             let aspan = self.f.attrs[aidx].span;
             let aname_s = String.from(self.f.attrs[aidx].name.view());
             if (akind == ATTR_EVENT) {
-                self.check_stmt_list(astmt_first, astmt_count);
                 var hcb = CodeBuilder.new();
-                self.emit_stmt_list(astmt_first, astmt_count, &mut hcb);
+                self.lower_action(aidx, &mut hcb);
                 hcb.op0(OP_END, 0, 0);
                 if ((hcb.instrs as usize) > CAP_CODE_INSTRS || (hcb.max_stack as usize) > CAP_STACK) {
                     self.diags.push_error(
@@ -5684,8 +5799,6 @@ fn Compiler.lower_node(self: &mut Compiler, nid: u32, parent_site: u32) {
         for (var ai: u32 = 0; ai < nattr_count; ai += 1) {
             let aidx = (nattr_first + ai) as usize;
             let akind = self.f.attrs[aidx].kind;
-            let astmt_first = self.f.attrs[aidx].stmt_first;
-            let astmt_count = self.f.attrs[aidx].stmt_count;
             let aexpr = self.f.attrs[aidx].expr_id;
             let aspan = self.f.attrs[aidx].span;
             let aname_s = String.from(self.f.attrs[aidx].name.view());
@@ -5705,9 +5818,8 @@ fn Compiler.lower_node(self: &mut Compiler, nid: u32, parent_site: u32) {
                 if (self.payload == null) {
                     self.diags.push_error("UI3201", aspan, "unknown event on child component");
                 }
-                self.check_stmt_list(astmt_first, astmt_count);
                 var hcb = CodeBuilder.new();
-                self.emit_stmt_list(astmt_first, astmt_count, &mut hcb);
+                self.lower_action(aidx, &mut hcb);
                 hcb.op0(OP_END, 0, 0);
                 if ((hcb.instrs as usize) > CAP_CODE_INSTRS || (hcb.max_stack as usize) > CAP_STACK) {
                     self.diags.push_error(
@@ -5940,16 +6052,13 @@ fn Compiler.lower_node(self: &mut Compiler, nid: u32, parent_site: u32) {
     for (var ai: u32 = 0; ai < nattr_count; ai += 1) {
         let aidx = (nattr_first + ai) as usize;
         let akind = self.f.attrs[aidx].kind;
-        let astmt_first = self.f.attrs[aidx].stmt_first;
-        let astmt_count = self.f.attrs[aidx].stmt_count;
         let aexpr = self.f.attrs[aidx].expr_id;
         let aspan = self.f.attrs[aidx].span;
         let aname_s = String.from(self.f.attrs[aidx].name.view());
         let astr_s = String.from(self.f.attrs[aidx].str_val.view());
         if (akind == ATTR_EVENT) {
-            self.check_stmt_list(astmt_first, astmt_count);
             var hcb = CodeBuilder.new();
-            self.emit_stmt_list(astmt_first, astmt_count, &mut hcb);
+            self.lower_action(aidx, &mut hcb);
             hcb.op0(OP_END, 0, 0);
             if ((hcb.instrs as usize) > CAP_CODE_INSTRS || (hcb.max_stack as usize) > CAP_STACK) {
                 self.diags.push_error("UI2501", aspan, "handler exceeds static VM cost limit");
@@ -6384,6 +6493,7 @@ fn compile_one_into_writer(
         );
     }
 
+    c.check_actions();
     c.check_styles();
 
     var sig_slots = ArrayList<CompSlotSig>.new();
