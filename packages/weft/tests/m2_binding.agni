@@ -81,26 +81,31 @@ struct MultipartInput impl binding::BindFromRequest {
     pub form: binding::MultipartForm;
 }
 
-struct DropCounter {
-    pub drops: Atomic<i64>;
-}
+static PARSED: Atomic<u32> = Atomic.new(0);
+static DROPPED: Atomic<u32> = Atomic.new(0);
 
 struct TrackedField impl binding::BindField {
     pub value: String;
-    pub counter: AtomicShared<DropCounter>?;
 }
 
 drop fn TrackedField(self: &mut TrackedField) {
-    if let c = &self.counter {
-        c.get().drops.fetch_add_wrapping_explicit(1, .acq_rel);
-    }
+    DROPPED.fetch_add_wrapping_explicit(1, .acq_rel);
 }
 
 fn TrackedField.parse_single(raw: StringView): Self fails String {
+    PARSED.fetch_add_wrapping_explicit(1, .acq_rel);
     if (raw == "boom") {
         return err(String.from("forced failure"));
     }
-    return ok(TrackedField { value: String.from(raw), counter: null });
+    return ok(TrackedField { value: String.from(raw) });
+}
+
+struct RangeInput impl binding::BindFromRequest {
+    @binding::FromQuery
+    pub count: i64;
+    @binding::FromQuery
+    @validate::Range { min: 1, max: 9 }
+    pub limit: i64;
 }
 
 struct PartialFailInput impl binding::BindFromRequest {
@@ -468,19 +473,57 @@ fn run_bind_v2<T: binding::BindFromRequest>(
     return T.bind_request(ctx, pats);
 }
 
+fn check_binding_failures(url: StringView, mixed: bool) {
+    let req = match Request.new(.get, url) {
+        ok(r) => move r,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var ctx = RequestContext.from_request(move req, 65536);
+    let pats = ArrayList<binding::CompiledFieldPattern>.new();
+    match run_bind_v2<RangeInput>(&mut ctx, pats.as_slice()) {
+        ok(_) => {
+            assert(false, "expected validation failure");
+        },
+        err(e) => {
+            assert(e.status == 422 && e.kind == .validation_failed);
+            assert(e.title == "Validation failed");
+            if (mixed) {
+                assert(e.detail == "One or more request fields failed binding or validation");
+                assert(e.errors.len() == 2);
+                assert(e.errors[0].field == "count" && e.errors[0].code == "parse");
+                assert(e.errors[1].field == "limit");
+            } else {
+                assert(e.detail == "One or more fields failed validation");
+                assert(e.errors.len() == 1 && e.errors[0].field == "limit");
+            }
+        },
+    }
+}
+
 fn test_partial_init_drop_rollback() {
+    check_binding_failures("/x?count=1&limit=0", false);
+    check_binding_failures("/x?count=bad&limit=0", true);
+    PARSED.store_explicit(0, .release);
+    DROPPED.store_explicit(0, .release);
     match Request.new(.get, "/x?first=ok1&second=boom&third=ok3") {
         ok(req) => {
             var ctx = RequestContext.from_request(move req, 65536);
             let empty_pats = ArrayList<binding::CompiledFieldPattern>.new();
-            // PartialFailInput has `first` initialized, `second` failing (`boom`), `third` uninitialized.
-            // Must NOT crash/double-drop `second` or `third`, and MUST cleanly drop `first`!
+            // Errors accumulate. Both initialized fields must be dropped exactly once.
             match run_bind_v2<PartialFailInput>(&mut ctx, empty_pats.as_slice()) {
                 ok(_) => {
                     assert(false, "expected PartialFailInput failure");
                 },
                 err(be) => {
-                    assert(be.status == 400);
+                    assert(be.status == 400 && be.kind == .invalid_field);
+                    assert(be.title == "Invalid request parameters");
+                    assert(be.detail == "One or more request parameters failed binding");
+                    assert(
+                        be.errors[0].code == "parse" && be.errors[0].message == "forced failure"
+                    );
                     assert(be.errors.len() == 1);
                     assert(be.errors[0].field.view() == "second");
                 },
@@ -491,13 +534,34 @@ fn test_partial_init_drop_rollback() {
         },
     }
 
-    // Verify TrackedField Drop ran once for `first` via direct FieldMask semantics & value drop
-    let counter = AtomicShared.new(DropCounter { drops: Atomic.new(0 as i64) });
-    {
-        let tf = TrackedField { value: String.from("v"), counter: counter.clone() };
-        discard move tf;
+    assert(PARSED.load_explicit(.acquire) == 3);
+    assert(DROPPED.load_explicit(.acquire) == 2);
+
+    // Repeated element parsing stops at the first failure, dropping its successful prefix.
+    PARSED.store_explicit(0, .release);
+    DROPPED.store_explicit(0, .release);
+    let req = match Request.new(.get, "/x?q=ok1&q=boom&q=ignored") {
+        ok(r) => move r,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var repeated = RequestContext.from_request(move req, 65536);
+    match binding::Query<ArrayList<TrackedField>>.from_ctx(&repeated, "q") {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.status == 400 && e.kind == .invalid_field);
+            assert(e.errors.len() == 1 && e.errors[0].field == "q");
+            assert(
+                e.errors[0].code == "parse" && e.errors[0].message == "forced failure"
+            );
+        },
     }
-    assert(counter.get().drops.load_explicit(.acquire) == 1);
+    assert(PARSED.load_explicit(.acquire) == 2);
+    assert(DROPPED.load_explicit(.acquire) == 1);
 
     // Field without source annotation bypassed mount validation MUST reject cleanly instead of assume_init() UB
     match Request.new(.get, "/x?first=ok1") {
@@ -632,7 +696,14 @@ fn test_extractors_and_native_defaults() {
                     assert(false, "missing route param should fail");
                     return;
                 },
-                err(_) => {},
+                err(e) => {
+                    assert(e.status == 400 && e.kind == .invalid_field);
+                    assert(e.title == "Invalid request parameters");
+                    assert(e.detail == "One or more request parameters failed binding");
+                    assert(e.errors.len() == 1 && e.errors[0].field == "missing");
+                    assert(e.errors[0].code == "missing");
+                    assert(e.errors[0].message == "missing route parameter");
+                },
             }
 
             let page = match binding::Query<i32>.from_ctx(&ctx, "page") {

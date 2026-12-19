@@ -277,14 +277,10 @@ fn open_odbc_library(): Library fails SqlError {
 /// Returns `true` when an OS ODBC driver manager (`odbc32.dll` / `libodbc.so.2`) can be loaded
 /// and exports the ODBC 3.8 wide-character API. The result is computed once per process.
 pub fn is_odbc_available(): bool {
-    match odbc_api() {
-        ok(_) => {
-            return true;
-        },
-        err(_) => { // fallback: error translated to domain error type
-            return false;
-        },
-    }
+    return match odbc_api() {
+        ok(_) => true,
+        err(_) => false, // Fallback to false. odbc_api retains the lookup error.
+    };
 }
 
 fn load_sym<F>(lib: &Library, name: StringView): F fails SqlError {
@@ -294,7 +290,7 @@ fn load_sym<F>(lib: &Library, name: StringView): F fails SqlError {
             ok(s) => {
                 return ok(s.get());
             },
-            err(_) => { // non-fatal: fall back to unversioned libodbc.so // fallback: error translated to domain error type
+            err(_) => {
                 return err(SqlError.with_detail(.driver_unavailable, 0, name));
             },
         }
@@ -376,20 +372,31 @@ struct OdbcRuntime {
 static ODBC_RUNTIME: Once<OdbcRuntime> = Once.new();
 
 fn load_runtime(): OdbcRuntime {
-    match open_odbc_library() {
-        ok(lib) => {
-            match load_api(&lib) {
-                ok(api) => {
-                    return OdbcRuntime { lib: move lib, api: api, error: null };
-                },
-                err(e) => {
-                    return OdbcRuntime { lib: move lib, api: null, error: move e };
-                },
-            }
-        },
+    let lib = match open_odbc_library() {
+        ok(opened) => move opened,
         err(e) => {
             return OdbcRuntime { lib: null, api: null, error: move e };
         },
+    };
+    // An opened manager remains owned even if a required entry point is missing.
+    return match load_api(&lib) {
+        ok(api) => OdbcRuntime { lib: move lib, api: api, error: null },
+        err(e) => OdbcRuntime { lib: move lib, api: null, error: move e },
+    };
+}
+
+@build::test
+test "ODBC manager retains any loaded library even on incomplete symbol lookup" {
+    let rt = load_runtime();
+    if (rt.api != null) {
+        assert(rt.lib != null && rt.error == null);
+    } else if let e = &rt.error {
+        assert(e.kind == .driver_unavailable);
+        if (rt.lib != null) {
+            assert(e.detail.view().starts_with("SQL"));
+        }
+    } else {
+        assert(false, "failed load must preserve the driver error");
     }
 }
 
@@ -1152,7 +1159,7 @@ fn execute_prepared_handle(
                     } else {
                         SQL_VARBINARY
                     };
-                    col_size = if (bs.len() == 0) { 1 } else { bs.len() };
+                    col_size = if (bs.is_empty()) { 1 } else { bs.len() };
                     buf_len = slots[i].bytes_buf.len() as isize; // ffi: range checked for C ABI / wire boundary
                     val_ptr = memory::transmute<void*?>(
                         slots[i].bytes_buf.as_mut_slice().as_mut_ptr()
@@ -1984,7 +1991,7 @@ drop fn OdbcStmt(self: &mut OdbcStmt) {
         handle: self.handle
     };
     self.handle = null;
-    if (!self.failed && !(*self.conn).broken && self.cache_sql.len() > 0) {
+    if (!self.failed && !(*self.conn).broken && !self.cache_sql.is_empty()) {
         (*self.conn).store_stmt_for(self.cache_sql.view(), &mut guard);
     }
 }
@@ -2888,11 +2895,36 @@ pub fn OdbcConn.WireDriver.close_stmt(self: &mut Self, id: u32) {
                 handle: entry.handle,
             };
             entry.handle = null;
-            if (!entry.failed && !self.broken && entry.cache_sql.len() > 0) {
+            if (!entry.failed && !self.broken && !entry.cache_sql.is_empty()) {
                 self.store_stmt_for(entry.cache_sql.view(), &mut guard);
             }
         }
     }
+}
+
+fn OdbcConn.require_wire_stmt(self: &Self, id: u32): usize fails SqlError {
+    if (self.broken) {
+        return err(broken_error());
+    }
+    if let idx = self.find_wire_stmt_idx(id) {
+        return ok(idx);
+    }
+    return err(SqlError.with_detail(.invalid_argument, 0, "invalid statement handle"));
+}
+
+fn OdbcConn.execute_wire_params(
+    self: &mut Self,
+    idx: usize,
+    handle: void*?,
+    params: Slice<SqlParam>
+): u64 fails SqlError {
+    return match exec_prepared_odbc_raw(&self.api, handle, params) {
+        ok(n) => ok(n),
+        err(e) => {
+            self.wire_stmts[idx].failed = true;
+            return err(self.note_error(move e));
+        },
+    };
 }
 
 /// Executes wire statement `id` with `args`.
@@ -2902,45 +2934,31 @@ pub fn OdbcConn.WireDriver.execute(
     id: u32,
     args: &WireArgs
 ): u64 fails SqlError {
-    if (self.broken) {
-        return err(broken_error());
-    }
-    let idx = if let found = self.find_wire_stmt_idx(
-        id
-    ) {
-        found
-    } else {
-        return err(SqlError.with_detail(.invalid_argument, 0, "invalid statement handle"));
-    };
+    let idx = try self.require_wire_stmt(id);
     let h = self.wire_stmts[idx].handle;
     if (h == null) {
         return self.execute_direct_wire(idx, args);
     }
     match args {
         .params { p } => {
-            match exec_prepared_odbc_raw(&self.api, h, *p) {
-                ok(n) => {
-                    return ok(n);
-                },
-                err(e) => {
-                    self.wire_stmts[idx].failed = true;
-                    return err(self.note_error(move e));
-                },
-            }
+            return self.execute_wire_params(idx, h, *p);
         },
         .args { a } => {
             let owned = try odbc_args_to_params(*a);
-            match exec_prepared_odbc_raw(&self.api, h, owned.as_slice()) {
-                ok(n) => {
-                    return ok(n);
-                },
-                err(e) => {
-                    self.wire_stmts[idx].failed = true;
-                    return err(self.note_error(move e));
-                },
-            }
+            return self.execute_wire_params(idx, h, owned.as_slice());
         },
     }
+}
+
+fn prepared_cursor_error(
+    api: &OdbcApi,
+    handle: void*?,
+    params: Slice<SqlParam>
+): SqlError? {
+    return match execute_prepared_handle(api, handle, params) {
+        ok() => null,
+        err(e) => e,
+    };
 }
 
 /// Executes wire statement `id` and opens its ODBC result cursor.
@@ -2951,43 +2969,24 @@ pub fn OdbcConn.WireDriver.open_cursor(
     args: &WireArgs
 ) fails SqlError {
     self.close_wire_cursor();
-    if (self.broken) {
-        return err(broken_error());
-    }
-    let idx = if let found = self.find_wire_stmt_idx(
-        id
-    ) {
-        found
-    } else {
-        return err(SqlError.with_detail(.invalid_argument, 0, "invalid statement handle"));
-    };
+    let idx = try self.require_wire_stmt(id);
     let h = self.wire_stmts[idx].handle;
     if (h == null) {
         try self.execute_direct_wire(idx, args);
         self.cur_header = RowHeader.new(ArrayList<String>.new());
         return ok();
     }
-    var r: SqlError? = null;
+    var failure: SqlError? = null;
     match args {
         .params { p } => {
-            match execute_prepared_handle(&self.api, h, *p) {
-                ok() => {},
-                err(e) => {
-                    r = move e;
-                },
-            }
+            failure = prepared_cursor_error(&self.api, h, *p);
         },
         .args { a } => {
             let owned = try odbc_args_to_params(*a);
-            match execute_prepared_handle(&self.api, h, owned.as_slice()) {
-                ok() => {},
-                err(e) => {
-                    r = move e;
-                },
-            }
+            failure = prepared_cursor_error(&self.api, h, owned.as_slice());
         },
     }
-    if let e = move r {
+    if let e = move failure {
         self.wire_stmts[idx].failed = true;
         return err(self.note_error(move e));
     }

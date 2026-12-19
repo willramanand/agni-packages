@@ -6,6 +6,9 @@ import std::collection::array_list::ArrayList;
 import std::collection::hash_map::Map;
 import std::context::CancelSource;
 import std::context::Context;
+import std::diag::listener::TraceListener;
+import std::diag::listener::register_trace_listener;
+import std::diag::trace::SpanRecord;
 import std::io::error::IoError;
 import std::io::stream::write_all;
 import std::net::addr::SocketAddr;
@@ -1492,6 +1495,71 @@ fn test_collections_lua_and_scan() fails redis::RedisError {
     return ok();
 }
 
+struct CommandSpans {
+    ok_count: Atomic<u64>;
+    error_count: Atomic<u64>;
+}
+
+struct CommandListener impl TraceListener {
+    counts: AtomicShared<CommandSpans>;
+}
+
+pub fn CommandListener.on_span_end(self: &Self, span: &SpanRecord) {
+    if (span.tracer_name.view() != "redis-command-test") {
+        return;
+    }
+    let counts = self.counts.get();
+    match span.status.code {
+        .ok => {
+            counts.ok_count.fetch_add_wrapping_explicit(1, .relaxed);
+        },
+        .error => {
+            counts.error_count.fetch_add_wrapping_explicit(1, .relaxed);
+        },
+        .unset => {
+            assert(false, "unfinished command status");
+        },
+    }
+}
+
+fn check_command_spans(c: &mut redis::RedisClient) fails redis::RedisError {
+    let counts = AtomicShared.new(
+        CommandSpans {
+            ok_count: Atomic<u64>.new(0),
+            error_count: Atomic<u64>.new(0)
+        }
+    );
+    let guard = register_trace_listener(CommandListener { counts: counts.clone() });
+    let _guard = &guard;
+    let seen = counts.get();
+    try c.ping();
+    assert(seen.ok_count.load_explicit(.relaxed) == 1);
+    assert(seen.error_count.load_explicit(.relaxed) == 0);
+    let bad: StringView[1] = ["NO_SUCH_CMD"];
+    match c.cmd(&bad[..]) {
+        err(e) => {
+            assert(e.kind == .server_error);
+        },
+        ok(_) => {
+            assert(false, "expected server error");
+        },
+    }
+    assert(seen.error_count.load_explicit(.relaxed) == 1);
+    let cancel = CancelSource.new();
+    cancel.cancel();
+    match c.cmd_with_context(&cancel.context(), &bad[..]) {
+        err(e) => {
+            assert(e.kind == .cancelled);
+        },
+        ok(_) => {
+            assert(false, "expected cancellation before write");
+        },
+    }
+    assert(seen.error_count.load_explicit(.relaxed) == 2);
+    assert(seen.ok_count.load_explicit(.relaxed) == 1);
+    return ok();
+}
+
 fn test_pipeline_transactions_and_context() fails redis::RedisError {
     let srv = match MockServer.start(true, null, null) {
         ok(s) => move s,
@@ -1500,9 +1568,13 @@ fn test_pipeline_transactions_and_context() fails redis::RedisError {
         },
     };
 
-    var c = try redis::RedisClient.connect(
+    let connected = try redis::RedisClient.connect(
         redis::RedisConfig.new("127.0.0.1", srv.port)
     );
+    var c = (move connected).with_telemetry(
+        redis::RedisTelemetry.with_name("redis-command-test")
+    );
+    try check_command_spans(&mut c);
 
     // Pipeline with mid-pipeline server error preserves stream sync.
     {
