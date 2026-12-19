@@ -1,0 +1,155 @@
+/// Typed projections for local keyed lists and bounded pages from a host.
+/// All functions run on the host. No predicate or closure enters the UI VM.
+module veyl_views;
+
+import std::collection::{ArrayList, Map};
+import std::ops::Ordering;
+import std::string::{String, StringView};
+import veyl::VeylError;
+
+pub const MAX_LOCAL_ROWS: usize = 4096;
+pub const MAX_PAGE_ROWS: usize = 256;
+pub const MAX_VIEW_BYTES: usize = 16777216;
+
+pub enum Flag impl Copy { all, marked, unmarked, none }
+pub enum Order impl Copy { source, by_key, by_text, marked_first }
+
+/// Use a fresh serial for each query, including page and sort changes.
+pub struct Query {
+    pub serial: u64;
+    pub search: String;
+    pub flag: Flag;
+    pub order: Order;
+    pub first: usize;
+    pub limit: usize;
+}
+
+/// Provide one projection from a typed record. Keys are stable across
+/// sorting and filtering. Text comparisons fold ASCII and preserve UTF-8.
+pub struct Fields {
+    pub key: i64;
+    pub text: String;
+    pub marked: bool;
+}
+
+pub struct Selection {
+    pub indices: ArrayList<usize>;
+    pub total: usize;
+    pub visible: usize;
+    pub marked: usize;
+}
+
+struct Candidate {
+    index: usize;
+    fields: Fields;
+}
+
+fn check_query(q: &Query) fails VeylError {
+    if (q.serial == 0 || q.limit == 0) { return err(.invalid_argument); }
+    if (q.limit > MAX_PAGE_ROWS || q.search.view().byte_len() > 4096) { return err(.budget_exhausted); }
+    return ok();
+}
+
+fn matches(row: &Fields, flag: Flag, term: StringView): bool {
+    let include = match flag {
+        .all => true, .marked => row.marked, .unmarked => !row.marked, .none => false,
+    };
+    return include && (term.is_empty() || row.text.view().find(term) != null);
+}
+
+fn compare_fields(a: &Fields, b: &Fields, order: Order): Ordering {
+    match order {
+        .source => {},
+        .by_key => {
+            if (a.key < b.key) { return .less; }
+            if (a.key > b.key) { return .greater; }
+        },
+        .by_text => { return a.text.compare(&b.text); },
+        .marked_first => {
+            if (a.marked != b.marked) { return if (a.marked) { .less } else { .greater }; }
+        },
+    }
+    return .equal;
+}
+
+fn normalize(row: &mut Fields, seen: &mut Map<i64, bool>, bytes: &mut usize) fails VeylError {
+    if (seen.insert(row.key, true) != null) { return err(.duplicate_key); }
+    let n = row.text.view().byte_len();
+    if (n > MAX_VIEW_BYTES - *bytes) { return err(.budget_exhausted); }
+    *bytes += n;
+    row.text.make_ascii_lowercase();
+    return ok();
+}
+
+/// Result indices refer to this exact input generation. Send stable keys to
+/// the UI. Counts are over the full input, with visible measured before paging.
+pub fn select_local<T>(rows: Slice<T>, q: &Query, project: &Fn(&T): Fields): Selection fails VeylError {
+    try check_query(q);
+    if (rows.len() > MAX_LOCAL_ROWS) { return err(.budget_exhausted); }
+    let term = q.search.view().to_ascii_lowercase();
+    var seen = Map<i64, bool>.new();
+    var found = ArrayList<Candidate>.new();
+    var bytes: usize = 0;
+    var marked: usize = 0;
+    for (i in 0..rows.len()) {
+        var f = project(&rows[i]);
+        try normalize(&mut f, &mut seen, &mut bytes);
+        if (f.marked) { marked += 1; }
+        if (matches(&f, q.flag, term.view())) {
+            found.push(Candidate { index: i, fields: move f });
+        }
+    }
+    let order = q.order;
+    if (!match order { .source => true, _ => false, }) {
+        found.sort_by(fn(a: &Candidate, b: &Candidate): Ordering {
+            let result = compare_fields(&a.fields, &b.fields, order);
+            if (result != .equal) { return result; }
+            if (a.index < b.index) { return .less; }
+            if (a.index > b.index) { return .greater; }
+            return .equal;
+        });
+    }
+    var indices = ArrayList<usize>.new();
+    var i = q.first;
+    while (i < found.len() && indices.len() < q.limit) {
+        indices.push(found[i].index);
+        i += 1;
+    }
+    return ok(Selection { indices: move indices, total: rows.len(), visible: found.len(), marked: marked });
+}
+
+/// The host supplies only the requested slice. Totals may far exceed
+/// MAX_LOCAL_ROWS. A provider owns cross-page ordering and key uniqueness.
+pub struct Page<T> {
+    pub serial: u64;
+    pub first: usize;
+    pub total: usize;
+    pub visible: usize;
+    pub rows: ArrayList<T>;
+}
+
+/// Validate before publishing. A stale reply never replaces the current
+/// page. Validation visits at most MAX_PAGE_ROWS and never scans the model.
+pub fn accept_page<T>(q: &Query, page: Page<T>, project: &Fn(&T): Fields): Page<T> fails VeylError {
+    try check_query(q);
+    if (page.serial != q.serial || page.first != q.first || page.visible > page.total) {
+        return err(.model_inconsistent);
+    }
+    var expected = if (q.first < page.visible) { page.visible - q.first } else { 0 };
+    if (expected > q.limit) { expected = q.limit; }
+    if (page.rows.len() != expected) { return err(.model_inconsistent); }
+    let term = q.search.view().to_ascii_lowercase();
+    var seen = Map<i64, bool>.new();
+    var previous: Fields? = null;
+    var bytes: usize = 0;
+    for (i in 0..page.rows.len()) {
+        var row = project(&page.rows[i]);
+        try normalize(&mut row, &mut seen, &mut bytes);
+        if (!matches(&row, q.flag, term.view())) { return err(.model_inconsistent); }
+        if let prior = &previous {
+            if (compare_fields(prior, &row, q.order) == .greater) { return err(.model_inconsistent); }
+        }
+        previous = move row;
+    }
+    return ok(move page);
+}

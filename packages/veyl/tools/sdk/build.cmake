@@ -67,7 +67,7 @@ foreach(header IN ITEMS veyl.h veyl_framework.h veyl.abi.json veyl_framework.abi
     file(COPY "${root}/include/veyl/${header}" DESTINATION "${sdk}/include/veyl")
 endforeach()
 file(COPY "${root}/bindings/cpp/veyl.hpp" DESTINATION "${sdk}/include")
-file(COPY "${root}/bindings/agni/veyl.agni" DESTINATION "${sdk}/bindings/agni")
+file(COPY "${root}/bindings/agni/veyl.agni" "${root}/bindings/agni/veyl_views.agni" DESTINATION "${sdk}/bindings/agni")
 file(COPY "${root}/bindings/csharp/Veyl.cs" DESTINATION "${sdk}/bindings/csharp")
 file(COPY "${CMAKE_CURRENT_LIST_DIR}/VeylConfig.cmake" DESTINATION "${sdk}/lib/cmake/Veyl")
 file(COPY "${root}/docs/reference/component-metadata.md" DESTINATION "${sdk}/docs/reference")
