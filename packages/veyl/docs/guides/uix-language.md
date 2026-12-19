@@ -6,7 +6,29 @@
 
 ## 1. File Structure & Directives
 
-Every `.uix` file begins with `@ui 1` and `@component`:
+The file header selects its grammar. An explicit `@ui 1` or `@ui 2` takes precedence over the project edition. Without either, the compiler uses edition 1. Place a single header before declarations. The grammar version is independent of the runtime ABI.
+
+### Edition 2
+
+```uix
+@ui 2
+@component demo.Counter
+@state count = 0
+@derived ready = count > 0
+@event changed(value: i64)
+<column>
+    <button on:click={count += 1; emit changed(count)}>Add</button>
+    @if (ready) { <text>Count {count}</text> }
+</column>
+```
+
+Give public props and event parameters explicit types, as in `@prop title: string`. Use a literal to initialize local state. A null value requires an annotation such as `@state caption: string? = null`. A derived value takes its type from its expression. Put expressions and handlers in braces and use `bind:value={name}` for native input. Text accepts email addresses directly. Double braces produce literal braces. An unescaped closing brace at the top level of a control-flow body ends that body.
+
+Compare [edition 1](../../tests/data/events/fixed/Parent.uix) and [edition 2](../../tests/data/events/modern/Parent.uix) for the same imported event. The field name is part of the contract.
+
+### Edition 1
+
+Keep the header for clarity when mixing files from different projects.
 
 ```uix
 @ui 1

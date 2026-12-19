@@ -167,7 +167,7 @@ int main(int argc, char** argv) try {
     std::vector<uint8_t> uib(std::istreambuf_iterator<char>(file), {});
     REQUIRE(!uib.empty());
     const auto hash = std::stoull(argv[2], nullptr, 16);
-    REQUIRE(std::string(argv[3]) == "keyed" || std::string(argv[3]) == "fixed");
+    REQUIRE(std::string(argv[3]) == "keyed" || std::string(argv[3]) == "fixed" || std::string(argv[3]) == "modern");
     exercise(debug, data, uib, hash, std::string(argv[3]) == "keyed");
     uint64_t live = 1;
     REQUIRE(debug.live_handle_count(&live) == VEYL_OK && live == 0);

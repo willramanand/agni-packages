@@ -101,6 +101,9 @@ class EventHostTest(unittest.TestCase):
     def test_child_selection_after_commit(self):
         self.exercise("fixed", 42)
 
+    def test_modern_child_selection_after_commit(self):
+        self.exercise("modern", 42)
+
     def test_seventh_selection_after_reorder(self):
         self.exercise("keyed", 701)
 

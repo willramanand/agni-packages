@@ -359,7 +359,8 @@ import uix::diag::push_usize;
 import uix::diag::sv_eq;
 import uix::diag::sv_slice;
 import uix::parser::parse_f64_lit;
-import uix::parser::parse_uix;
+import uix::parser::{parse_uix, parse_uix_edition};
+import uix::ast::ImportDecl;
 
 pub struct CompileOutput {
     pub uib: ArrayList<u8>;
@@ -367,6 +368,21 @@ pub struct CompileOutput {
     pub interface_hash: u64;
     pub diags: DiagBag;
     pub ok: bool;
+}
+
+pub struct NamespaceImport {
+    pub alias: String;
+    pub qualified: String;
+    pub path: String;
+}
+
+/// The host resolves files and package boundaries. Embedded callers may
+/// supply the same decisions without installing a filesystem or CLI.
+pub struct SourceConfig {
+    pub edition: u32;
+    pub inferred_name: String;
+    pub resolved_imports: ArrayList<String>;
+    pub namespace_imports: ArrayList<NamespaceImport>;
 }
 
 pub struct UixSource {
@@ -538,6 +554,7 @@ struct CompSlotSig {
 // Borrow the ordered, resolved parameter types and names from the shared
 // bundle writer. Indices remain stable while later components are appended.
 struct EventSig {
+    source: u32;
     index: u32;
     span: Span;
 }
@@ -554,6 +571,7 @@ struct CompSig {
 
 struct CompImportBinding {
     alias: String;
+    selected: bool;
     sig_idx: usize;
 }
 
@@ -598,6 +616,8 @@ struct Compiler {
     site_first: u32;
     slot_tys: ArrayList<Ty>;
     slot_derived_reads: ArrayList<ArrayList<u32>>;
+    inference: ArrayList<u8>;
+    inference_depth: usize;
     expr_tys: ArrayList<Ty>;
     expr_field_idx: ArrayList<u32>;
     rec_global_ids: ArrayList<u32>;
@@ -642,6 +662,8 @@ fn Compiler.new(
         site_first: sf,
         slot_tys: ArrayList<Ty>.new(),
         slot_derived_reads: ArrayList<ArrayList<u32>>.new(),
+        inference: ArrayList<u8>.new(),
+        inference_depth: 0,
         expr_tys: move etys,
         expr_field_idx: move efld,
         rec_global_ids: ArrayList<u32>.new(),
@@ -820,9 +842,14 @@ fn Compiler.imported_record(self: &Compiler, name: StringView): u32? {
         let sig = &self.comp_sigs[binding.sig_idx];
         if (sig.module_records == NONE_U32) { continue; }
         let alias = binding.alias.view();
-        if (!name.starts_with(alias) || name.byte_len() <= alias.byte_len() + 1 ||
-            name.bytes()[alias.byte_len()] != 46) { continue; }
-        let field = sv_slice(name, alias.byte_len() + 1, name.byte_len());
+        var field = name;
+        if (binding.selected) {
+            if (name != alias) { continue; }
+        } else {
+            if (!name.starts_with(alias) || name.byte_len() <= alias.byte_len() + 1 ||
+                name.bytes()[alias.byte_len()] != 46) { continue; }
+            field = sv_slice(name, alias.byte_len() + 1, name.byte_len());
+        }
         let expected = String.format($"{sig.qname}.{field}");
         for (var j: u32 = 0; j < sig.record_count; j += 1) {
             let rid = sig.module_records + j;
@@ -864,6 +891,33 @@ fn Compiler.find_event(self: &Compiler, name: StringView): usize? {
 
 // ---------- Expression typechecking ----------
 
+// Only unannotated local declarations enter this pass. A single pass
+// over declaration references supports forward reads and detects cycles.
+fn Compiler.infer_slot(self: &mut Compiler, i: usize): Ty {
+    let phase = self.inference[i];
+    if (phase == 0) { return self.slot_tys[i]; }
+    let span = self.f.slots[i].span;
+    if (phase == 2 || self.inference_depth >= 128) {
+        self.diags.push_error("UI2020", span, "cyclic or deeply nested inferred values");
+        return ty_err();
+    }
+    let id = self.f.slots[i].default_expr;
+    self.inference[i] = 2;
+    self.inference_depth += 1;
+    var result = ty_err();
+    if (id != NONE_U32 && self.f.exprs[id as usize].kind != EXPR_NONE) {
+        var reads = ArrayList<u32>.new();
+        result = self.check_expr(id, &mut reads);
+    }
+    self.inference_depth -= 1;
+    self.inference[i] = 0;
+    if (result.is_err()) {
+        self.diags.push_error("UI2103", span, "cannot infer a local type, supply an explicit annotation");
+    }
+    self.slot_tys[i] = result;
+    return result;
+}
+
 fn Compiler.check_expr(self: &mut Compiler, eid: u32, reads: &mut ArrayList<u32>): Ty {
     if ((eid as usize) >= self.f.exprs.len()) {
         return ty_err();
@@ -891,7 +945,7 @@ fn Compiler.check_expr(self: &mut Compiler, eid: u32, reads: &mut ArrayList<u32>
         if let ei = self.find_each_var(name_s.view()) {
             res = Ty { base: TYPE_RECORD, ref_idx: self.each_rec_ids[ei], optional: false };
         } else if let si = self.find_slot(name_s.view()) {
-            res = self.slot_tys[si];
+            res = if (self.inference.is_empty()) { self.slot_tys[si] } else { self.infer_slot(si) };
             var found = false;
             for (var ri: usize = 0; ri < reads.len(); ri += 1) {
                 if ((*reads)[ri] == (si as u32)) {
@@ -923,7 +977,12 @@ fn Compiler.check_expr(self: &mut Compiler, eid: u32, reads: &mut ArrayList<u32>
                 }
                 let decl = self.w.strings[ev.name as usize].view();
                 let msg = String.format($"invalid payload field event.{name} for {decl} declared at {sig.span.line}:{sig.span.col}");
+                let n = self.diags.items.len();
                 self.diags.push_error("UI2102", espan, msg.view());
+                if (n < self.diags.items.len()) {
+                    self.diags.items[n].related_index = sig.source;
+                    self.diags.items[n].related_span = sig.span;
+                }
                 return res;
             }
         }
@@ -5616,6 +5675,8 @@ fn Compiler.lower_node(self: &mut Compiler, nid: u32, parent_site: u32) {
                     } else {
                         if (want_ty.base == TYPE_LIST || want_ty.base == TYPE_MODEL) {
                             self.diags.push_error("UI2101", aspan, "collection props require a slot expression");
+                        } else if (self.f.version == 2 && want_ty.base != TYPE_STRING) {
+                            self.diags.push_error("UI2101", aspan, "quoted prop is a string, use braces for typed values");
                         } else if (want_ty.base == TYPE_BOOL) {
                             var bv: u8 = 0;
                             if (astr_s == "true") {
@@ -6098,7 +6159,11 @@ fn compile_one_into_writer(
         let st_base_s = String.from(c.f.slots[i].type_name.view());
         let st_inner_s = String.from(c.f.slots[i].inner_type.view());
         let st_opt = c.f.slots[i].optional;
-        if let parsed_ty = c.parse_type_name(st_base_s.view(), st_inner_s.view(), st_opt) {
+        let infer = c.f.version == 2 && st_base_s.is_empty() && c.f.slots[i].kind != SLOT_PROP;
+        if (c.f.version == 2) { c.inference.push(if (infer) { 1 } else { 0 }); }
+        if (infer) {
+            // Resolve after every explicit type has been registered.
+        } else if let parsed_ty = c.parse_type_name(st_base_s.view(), st_inner_s.view(), st_opt) {
             ty = parsed_ty;
         } else {
             c.diags.push_error(
@@ -6110,6 +6175,11 @@ fn compile_one_into_writer(
         c.slot_tys.push(ty);
         c.slot_derived_reads.push(ArrayList<u32>.new());
     }
+
+    for (var i: usize = 0; i < c.inference.len(); i += 1) {
+        if (c.inference[i] == 1) { discard c.infer_slot(i); }
+    }
+    c.inference.clear();
 
     // Pass 2: typecheck derived expressions + default values + cycle detection
     for (var i: usize = 0; i < c.f.slots.len(); i += 1) {
@@ -6129,8 +6199,14 @@ fn compile_one_into_writer(
             }
         } else if (s_def != NONE_U32) {
             var dum = ArrayList<u32>.new();
-            let dt = c.check_expr(s_def, &mut dum);
+            var dt = c.check_expr(s_def, &mut dum);
             let want = c.slot_tys[i];
+            let kind = c.f.exprs[s_def as usize].kind;
+            if (kind == EXPR_NONE && want.optional) { dt = want; }
+            if (c.f.version == 2 && kind != EXPR_BOOL && kind != EXPR_STR && kind != EXPR_NONE &&
+                kind != EXPR_I64 && kind != EXPR_F64) {
+                c.diags.push_error("UI2101", s_span, "use a literal initializer or declare a derived value");
+            }
             if (!dt.is_err() && !want.is_err() && !dt.eq(&want)) {
                 c.diags.push_error(
                     "UI2101",
@@ -6312,7 +6388,7 @@ fn compile_one_into_writer(
         c.w.comps.push(
             CompRec {
                 qname: qname_id,
-                lang_major: 1,
+                lang_major: c.f.version as u16,
                 lang_minor: 0,
                 interface_hash: 0,
                 slot_first: slot_first,
@@ -6333,7 +6409,7 @@ fn compile_one_into_writer(
 
     var sig_events = ArrayList<EventSig>.new();
     for (var ei: usize = 0; ei < c.f.events.len(); ei += 1) {
-        sig_events.push(EventSig { index: event_first + (ei as u32), span: c.f.events[ei].span });
+        sig_events.push(EventSig { source: c.src_idx as u32, index: event_first + (ei as u32), span: c.f.events[ei].span });
     }
     var ev_out = ArrayList<EventDecl>.new();
     c.f.events.as_mut_slice().reverse();
@@ -6485,17 +6561,23 @@ fn import_path_matches(imp: StringView, cand: StringView): bool {
     return false;
 }
 
-fn merge_diags(dst: &mut DiagBag, src: &DiagBag) {
+fn merge_diags(dst: &mut DiagBag, src: &DiagBag, source: usize) {
     for (var i: usize = 0; i < src.items.len(); i += 1) {
         let d = &(*src).items[i];
         let is_err = match &d.severity {
             .error => true,
             .warning => false,
         };
+        let n = dst.items.len();
         if (is_err) {
             dst.push_error(d.code.view(), d.span, d.message.view());
         } else {
             dst.push_warning(d.code.view(), d.span, d.message.view());
+        }
+        if (n < dst.items.len()) {
+            dst.items[n].source_index = source as u32;
+            dst.items[n].related_index = d.related_index;
+            dst.items[n].related_span = d.related_span;
         }
     }
 }
@@ -6600,12 +6682,56 @@ fn dfs_import_order(
 
 /// Compiles multiple `.uix` source files into a single validated multi-component `.uib` bundle + per-component `.meta.json`.
 pub fn compile_uix_project(sources: Slice<UixSource>): ProjectCompileOutput {
+    let configs = ArrayList<SourceConfig>.new();
+    return compile_uix_project_with(sources, configs.as_slice());
+}
+
+fn configure_source(f: &mut UixFile, cfg: &SourceConfig, diags: &mut DiagBag) {
+    if (f.version == 2 && !f.is_module && f.component.is_empty() && !cfg.inferred_name.is_empty()) {
+        f.component = String.from(cfg.inferred_name.view());
+    }
+    var imports = ArrayList<ImportDecl>.new();
+    f.imports.as_mut_slice().reverse();
+    var k: usize = 0;
+    while let imp = f.imports.pop() {
+        if (imp.is_plugin) { imports.push(move imp); continue; }
+        if (k >= cfg.resolved_imports.len()) {
+            diags.push_error("UI1020", imp.span, "missing resolved import path");
+            continue;
+        }
+        let target = &cfg.resolved_imports[k];
+        k += 1;
+        if (!target.is_empty()) {
+            imports.push(ImportDecl {
+                path: String.from(target.view()), alias: move imp.alias, symbol: move imp.symbol,
+                is_plugin: false, plugin_hash: 0, span: imp.span,
+            });
+        } else {
+            let before = imports.len();
+            for (var n: usize = 0; n < cfg.namespace_imports.len(); n += 1) {
+                let entry = &cfg.namespace_imports[n];
+                if (entry.alias == imp.alias.view()) {
+                    imports.push(ImportDecl {
+                        path: String.from(entry.path.view()), alias: String.from(entry.qualified.view()),
+                        symbol: String.new(), is_plugin: false, plugin_hash: 0, span: imp.span,
+                    });
+                }
+            }
+            if (before == imports.len()) { diags.push_error("UI1020", imp.span, "empty namespace import"); }
+        }
+    }
+    if (k != cfg.resolved_imports.len()) { diags.push_error("UI1020", f.component_span, "extra resolved import paths"); }
+    f.imports = move imports;
+}
+
+pub fn compile_uix_project_with(sources: Slice<UixSource>, configs: Slice<SourceConfig>): ProjectCompileOutput {
     var all_diags = DiagBag.new();
     var files = ArrayList<UixFile>.new();
     var per_diags = ArrayList<DiagBag>.new();
     let n = sources.len();
-    if (n == 0) {
-        all_diags.push_error("UI1000", empty_span(), "empty .uix project");
+    let configured = !configs.is_empty();
+    if (n == 0 || (configured && configs.len() != n)) {
+        all_diags.push_error("UI1000", empty_span(), "expected a nonempty project and one configuration per source");
         return {
             ok: false,
             diags: move all_diags,
@@ -6616,7 +6742,9 @@ pub fn compile_uix_project(sources: Slice<UixSource>): ProjectCompileOutput {
     }
 
     for (var i: usize = 0; i < n; i += 1) {
-        let p = parse_uix(sources[i].src.view());
+        let edition = if (configured) { configs[i].edition } else { 1 as u32 };
+        var p = parse_uix_edition(sources[i].src.view(), edition);
+        if (configured) { configure_source(&mut p.file, &configs[i], &mut p.diags); }
         files.push(move p.file);
         per_diags.push(move p.diags);
     }
@@ -6654,10 +6782,14 @@ pub fn compile_uix_project(sources: Slice<UixSource>): ProjectCompileOutput {
             var matched_idx: usize = 0;
             var found = false;
             for (var k: usize = 0; k < n; k += 1) {
-                if (import_path_matches(ipath, sources[k].path.view())) {
+                let exact = sources[k].path == ipath;
+                if (exact || (!configured && import_path_matches(ipath, sources[k].path.view()))) {
+                    if (found) {
+                        all_diags.push_error("UI1020", files[i].imports[ii].span, "ambiguous import path");
+                        break;
+                    }
                     matched_idx = k;
                     found = true;
-                    break;
                 }
             }
             if (!found) {
@@ -6690,7 +6822,7 @@ pub fn compile_uix_project(sources: Slice<UixSource>): ProjectCompileOutput {
 
     if (all_diags.has_errors) {
         for (var i: usize = 0; i < n; i += 1) {
-            merge_diags(&mut all_diags, &per_diags[i]);
+            merge_diags(&mut all_diags, &per_diags[i], i);
         }
         return {
             ok: false,
@@ -6810,8 +6942,9 @@ pub fn compile_uix_project(sources: Slice<UixSource>): ProjectCompileOutput {
                     d_take.push_error("UI2002", f_take.imports[ii].span, "duplicate import alias");
                 }
             }
+            let selected = !f_take.imports[ii].symbol.is_empty();
             bindings.push(
-                CompImportBinding { alias: move alias, sig_idx: src_to_sig[target_src] }
+                CompImportBinding { alias: move alias, selected: selected, sig_idx: src_to_sig[target_src] }
             );
         }
 
@@ -6859,7 +6992,7 @@ pub fn compile_uix_project(sources: Slice<UixSource>): ProjectCompileOutput {
             site_key_seq + 0x1000,
         );
         w = move r.w;
-        merge_diags(&mut all_diags, &r.diags);
+        merge_diags(&mut all_diags, &r.diags, src_i);
         src_to_sig[src_i] = sigs.len();
         sigs.push(move r.sig);
         if (module_only) { continue; }
