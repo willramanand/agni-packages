@@ -115,3 +115,10 @@ rhift = { path = "../../../../rhift", version = "0.2.0" }
 - All UI handles (`VeylApp`, `VeylWindow`, `VeylInstance`, etc.) are **main-thread-affined**. Calling API functions from another thread returns `VEYL_WRONG_THREAD` (never aborts).
 - Use `engine->poster_create(app, &poster)` + `engine->post(poster, fn, ud1, ud2, drop)` to marshal work safely from background threads onto the UI loop.
 - Generated veneers also guard `interface_hash` mismatches (`VEYL_SCHEMA_MISMATCH`) and support `bundle_reload` for state-preserving hot reload.
+
+
+### Local references and dialog focus
+
+Use an element id in the owning component to obtain a local `ComponentRef` through `scene.reference("field")`. Missing, hidden, disabled and ambiguous targets fail lookup. A component can also issue a reference for a live node using `scene.comp.reference(node, &scene.store)`. References belong to one instance and mount generation. Resolve again after a successful reload, removal or unmount.
+
+`scene.focus_ref(target)` requires a focusable control in the active scope. `scene.select_ref(target)` selects text in a text input or textarea. `scene.scroll_ref(target)` scrolls the live target into view. Each returns false for a stale or unsupported operation. A visible top-layer element with its own dismiss handler opens a trapped scope. Tab cycles through the scope, Escape runs the dismiss handler, and closing restores the previous live trigger. The [Settings program](../../tests/uix_settings.agni) exercises the Fluent dialog without a window.

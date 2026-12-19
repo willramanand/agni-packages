@@ -14,6 +14,9 @@ import behavior::scroll::RectF;
 import bundle::format::Bundle;
 import bundle::format::LoadDiag;
 import framework::store::ReloadSummary;
+import framework::store::ComponentRef;
+import bundle::format::ELEM_TEXT_INPUT;
+import bundle::format::ELEM_TEXTAREA;
 import bundle::format::ELEM_SLIDER;
 import bundle::format::SLOT_STATE;
 import bundle::format::empty_bundle;
@@ -178,6 +181,8 @@ pub struct SceneHost {
     edit_bound_node: NodeId;
     pub active_slider_node: NodeId;
     pub last_escape_dismissed: bool;
+    modal: NodeId;
+    dismiss_sites: ArrayList<u32>;
     pub pending_click_caret_x: f32?;
     pub pending_click_caret_y: f32?;
     pub pending_drag_caret_x: f32?;
@@ -267,6 +272,8 @@ pub fn SceneHost.new(width: u32, height: u32, max_nodes: u32): SceneHost {
         edit_bound_node: NodeId.invalid(),
         active_slider_node: NodeId.invalid(),
         last_escape_dismissed: false,
+        modal: NodeId.invalid(),
+        dismiss_sites: ArrayList<u32>.new(),
         pending_click_caret_x: null,
         pending_click_caret_y: null,
         pending_drag_caret_x: null,
@@ -604,7 +611,13 @@ pub fn SceneHost.mount_component(self: &mut SceneHost, comp: ComponentInstance) 
 }
 
 fn SceneHost.reset_after_mount(self: &mut SceneHost) {
-    self.focus.blur();
+    self.focus = FocusManager.new();
+    self.modal = NodeId.invalid();
+    self.dismiss_sites.clear();
+    for (i in 0..self.comp.bundle.onevs.len()) {
+        let ov = self.comp.bundle.onevs[i];
+        if (self.comp.bundle.str_at(ov.event) == "dismiss") { self.dismiss_sites.push(ov.site); }
+    }
     if (self.comp_scope.is_valid()) {
         self.scheduler.dispose_scope(self.comp_scope);
     }
@@ -638,6 +651,7 @@ fn SceneHost.reset_after_mount(self: &mut SceneHost) {
     self.a11y_dirty = false;
     self.uia_dirty = true;
     self.a11y.publish(&self.store, self.root, self.focus.focused);
+    self.sync_modal();
 }
 
 pub fn SceneHost.mount_bundle_component(
@@ -1023,6 +1037,7 @@ fn SceneHost.commit_updates(self: &mut SceneHost, txn: BatchTxn, edits: EditChan
     }
     self.timestamp_ms += 8;
     self.drain_comp_transitions();
+    self.sync_modal();
     self.needs_layout = true;
     self.needs_paint = true;
     return ok(true);
@@ -1643,7 +1658,7 @@ fn SceneHost.record_root_effects(self: &mut SceneHost, effects: ArrayList<Handle
 fn SceneHost.dispatch_target_event(
     self: &mut SceneHost, start: NodeId, name: StringView,
 ): bool {
-    if (!self.has_comp) { return false; }
+    if (!self.has_comp || !self.focus.in_scope(&self.store, start)) { return false; }
     if let target = self.comp.event_target(start, name, &self.store) {
         let nid = target.0;
         let now = self.timestamp_ms + 16;
@@ -1652,6 +1667,7 @@ fn SceneHost.dispatch_target_event(
                 self.timestamp_ms = now;
                 let first = self.pending_events.len();
                 self.record_root_effects(move effects);
+                self.sync_modal();
                 if (target.1) {
                     for (i in first..self.pending_events.len()) { self.pending_row_sources.push((i, nid)); }
                 }
@@ -1882,6 +1898,110 @@ fn SceneHost.dispatch_focus_change(
     self.drain_comp_transitions();
 }
 
+/// Resolve an authored id in the caller's own component. A child with a
+/// private id of the same spelling cannot take over the reference.
+pub fn SceneHost.reference(self: &Self, id: StringView): ComponentRef? {
+    if (!self.has_comp || id.is_empty()) { return null; }
+    var result = NodeId.invalid();
+    for (i in 0..self.comp.site_nodes.len()) {
+        let nid = self.comp.site_nodes[i];
+        if (!self.store.is_alive(nid)) { continue; }
+        if let paint = self.store.paint_ext_at(nid.index()) {
+            if (paint.element_id != id) { continue; }
+            if (result.is_valid()) { return null; }
+            result = nid;
+        }
+    }
+    return self.comp.reference(result, &self.store);
+}
+
+pub fn SceneHost.focus_ref(self: &mut Self, target: ComponentRef): bool {
+    let node = self.comp.resolve(target, &self.store) ?? NodeId.invalid();
+    let prev = self.focus.focused;
+    if (!self.has_comp || !self.focus.focus(&self.store, node, true)) { return false; }
+    self.dispatch_focus_change(prev, node);
+    if (!self.store.is_alive(node)) { return false; }
+    self.focus_visible = true;
+    self.scroll_node_into_view(node);
+    self.sync_interactive_states();
+    self.a11y_dirty = true;
+    self.uia_dirty = true;
+    self.needs_paint = true;
+    return true;
+}
+
+pub fn SceneHost.select_ref(self: &mut Self, target: ComponentRef): bool {
+    let node = self.comp.resolve(target, &self.store) ?? NodeId.invalid();
+    if (!self.has_comp || !node.is_valid()) { return false; }
+    let kind = self.comp.elem_for_node(node);
+    if (kind != ELEM_TEXT_INPUT && kind != ELEM_TEXTAREA) { return false; }
+    if (!self.focus_ref(target)) { return false; }
+    discard self.a11y.publish(&self.store, self.root, self.focus.focused);
+    if (self.uses_comp_edit()) { self.comp.edit_ctrl.select_all(); }
+    else { self.ensure_edit_bound(); self.edit.select_all(); }
+    return true;
+}
+
+pub fn SceneHost.scroll_ref(self: &mut Self, target: ComponentRef): bool {
+    let node = self.comp.resolve(target, &self.store) ?? NodeId.invalid();
+    if (!self.has_comp || !node.is_valid() || !self.focus.in_scope(&self.store, node)) { return false; }
+    self.scroll_node_into_view(node);
+    return true;
+}
+
+fn SceneHost.modal_for(self: &Self, site: u32, component: usize, nodes: &ArrayList<NodeId>): NodeId? {
+    let c = self.comp.bundle.comps[component];
+    if (site < c.site_first || site >= c.site_first + c.site_count) { return null; }
+    let index = (site - c.site_first) as usize;
+    if (index >= nodes.len()) { return null; }
+    let node = nodes[index];
+    if (!self.store.is_alive(node)) { return null; }
+    if let paint = self.store.paint_ext_at(node.index()) {
+        if (paint.top_layer && self.comp.can_activate(node, &self.store)) { return node; }
+    }
+    return null;
+}
+
+fn SceneHost.active_modal(self: &Self): NodeId {
+    var i = self.dismiss_sites.len();
+    while (i > 0) {
+        i -= 1;
+        let site = self.dismiss_sites[i];
+        var k = self.comp.children.len();
+        while (k > 0) {
+            k -= 1;
+            let child = &self.comp.children[k];
+            if (child.parent_child_idx == -2) { continue; }
+            if let node = self.modal_for(site, child.comp_idx, &child.site_nodes) { return node; }
+        }
+        if let node = self.modal_for(site, self.comp.comp_idx, &self.comp.site_nodes) { return node; }
+    }
+    return NodeId.invalid();
+}
+
+fn SceneHost.sync_modal(self: &mut Self) {
+    if (self.dismiss_sites.is_empty()) { return; }
+    let next = self.active_modal();
+    if (next.eq(self.modal)) { return; }
+    let before = self.focus.focused;
+    if (self.modal.is_valid()) {
+        self.focus.blur();
+        self.focus.pop_scope(&self.store);
+    }
+    self.modal = next;
+    if (next.is_valid()) {
+        self.focus.push_scope(next, true);
+        discard self.focus.tab_move(&self.store, next, false);
+    }
+    let after = self.focus.focused;
+    self.dispatch_focus_change(before, after);
+    self.focus_visible = true;
+    self.sync_interactive_states();
+    discard self.a11y.publish(&self.store, self.root, after);
+    self.uia_dirty = true;
+    self.needs_paint = true;
+}
+
 struct PendingDismiss {
     local_site: u32;
     event_id: u32;
@@ -1978,9 +2098,8 @@ fn SceneHost.dismiss_overlays_outside(self: &mut SceneHost, hit: NodeId) {
 }
 
 fn SceneHost.dismiss_top_overlay_escape(self: &mut SceneHost): bool {
-    if (!self.has_comp || !self.store.is_alive(self.root)) {
-        return false;
-    }
+    if (!self.has_comp || !self.store.is_alive(self.root)) { return false; }
+    if (self.modal.is_valid()) { return self.dispatch_target_event(self.modal, "dismiss"); }
     let comp = self.comp.bundle.comps[self.comp.comp_idx];
     let sf = comp.site_first;
     var ls = self.comp.site_nodes.len();
@@ -2604,6 +2723,8 @@ pub fn SceneHost.dispatch_ime_preedit(
     if (!self.focused_is_text_input()) {
         return;
     }
+    if (!self.store.is_alive(self.focus.focused) ||
+        (self.store.link_at(self.focus.focused.index()).flags & FLAG_DISABLED) != 0) { return; }
     if (self.uses_comp_edit()) {
         self.comp.edit_ctrl.ime_update(preview, cursor);
     } else if (self.store.is_alive(self.focus.focused)) {
@@ -2760,6 +2881,8 @@ fn SceneHost.apply_edit_key(self: &mut SceneHost, key: u32, mods: u8): bool {
     let command = edit_command(key, ctrl, self.focused_is_multiline());
     if (command == null) { return false; }
     let cmd = command ?? EditKey.copy;
+    if (self.store.is_alive(self.focus.focused) &&
+        (self.store.link_at(self.focus.focused.index()).flags & FLAG_DISABLED) != 0) { return false; }
     let comp_mode = self.uses_comp_edit();
     if (!comp_mode && !(self.focused_is_text_input() && self.store.is_alive(self.focus.focused))) {
         return false;
@@ -2944,7 +3067,8 @@ pub fn SceneHost.dispatch_key_down(self: &mut SceneHost, key: u32, mods: u8) {
         self.needs_paint = true;
         return;
     }
-    if (self.focused_is_slider() && self.has_comp && self.store.is_alive(self.focus.focused)) {
+    if (self.focused_is_slider() && self.has_comp && self.store.is_alive(self.focus.focused) &&
+        (self.store.link_at(self.focus.focused.index()).flags & FLAG_DISABLED) == 0) {
         let sl_left = key == 0x25 || key == 0xFF51;
         let sl_right = key == 0x27 || key == 0xFF53;
         if (sl_left || sl_right) {
@@ -3275,4 +3399,36 @@ test "scene_host_native_property_bindings" {
     assert(scene.focus.focus(&scene.store, button, true));
     scene.dispatch_key_down(13, 0);
     assert(scene.drain_events().len() == 1);
+}
+
+@build::test
+test "scene_host_component_ref_capabilities_and_focus_scope" {
+    var sources = ArrayList<UixSource>.new();
+    sources.push(UixSource { path: String.from("Parent.uix"), src: String.from(
+        "@ui 2\n@component demo.Parent\n@state shown = false\n@state title = \"text\"\n"
+        + "<column><button id=\"trigger\" aria-label=\"Open\" on:click={shown = true}>Open</button>"
+        + "@if (shown) {<column top-layer=\"true\" on:dismiss={shown = false}>"
+        + "<text-input id=\"field\" aria-label=\"Field\" bind:value={title}/>"
+        + "<button aria-label=\"Close\" on:click={shown = false}>Close</button></column>}</column>") });
+    var scene = event_scene(&sources);
+    var other = event_scene(&sources);
+    let trigger = scene.reference("trigger").expect("trigger");
+    assert(!other.focus_ref(trigger), "a reference cannot cross instances");
+    assert(!scene.select_ref(trigger) && scene.focus_ref(trigger));
+    let before = scene.focus.focused;
+    scene.dispatch_key_down(13, 0);
+    let field = scene.reference("field").expect("mounted field");
+    assert(scene.focus.has_trap() && scene.focused_is_text_input(), "focus first input");
+    assert(!scene.focus_ref(trigger) && scene.select_ref(field));
+    assert(scene.scroll_ref(field));
+    scene.dispatch_text_str("replace");
+    assert(scene.get_state("title").expect("title").as_str_view() == "replace");
+    scene.dispatch_key_down(27, 0);
+    assert(scene.take_escape_dismissed() && scene.focus.focused.eq(before) && !scene.focus.has_trap());
+    assert(!scene.focus_ref(field) && !scene.scroll_ref(field));
+    scene.dispatch_key_down(13, 0);
+    assert(!scene.select_ref(field), "reopening cannot revive a stale field");
+    scene.comp.unmount(&mut scene.store, &mut scene.a11y);
+    assert(!scene.focus_ref(trigger) && !scene.scroll_ref(trigger));
+    other.comp.unmount(&mut other.store, &mut other.a11y);
 }
