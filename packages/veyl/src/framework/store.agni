@@ -19,6 +19,7 @@ import behavior::plugin::PluginEvent;
 import behavior::plugin::PluginOutcome;
 import bundle::format::BIND_A11Y;
 import bundle::format::BIND_CHILD_PROP;
+import bundle::format::read_u16_le;
 import bundle::format::BIND_CLASS_TOGGLE;
 import bundle::format::BIND_DERIVED;
 import bundle::format::BIND_IF_COND;
@@ -621,7 +622,7 @@ fn ComponentInstance.check_owner_slot(
         return err(.invalid_slot);
     }
     let srec = &self.bundle.slots[(comp.slot_first + (slot as u32)) as usize];
-    if (srec.kind != SLOT_STATE && !(allow_prop && srec.kind == SLOT_PROP)) {
+    if (!srec.writable() && !(allow_prop && srec.kind == SLOT_PROP)) {
         return err(.read_only);
     }
     let tb = type_base(srec.type_word);
@@ -3101,7 +3102,7 @@ fn ComponentInstance.apply_binding_value_for(
             a11y.set_spec(nid, move spec);
             discard store.mark_dirty(nid, DIRTY_OWN_LAYOUT | DIRTY_OWN_PAINT | DIRTY_OWN_A11Y);
         }
-    } else if (br.target_kind == BIND_TWO_WAY_VALUE && owner < 0) {
+    } else if (br.target_kind == BIND_TWO_WAY_VALUE) {
         let sr_elem = self.bundle.sites[(c.site_first + local_s) as usize].elem;
         let nid = self.owner_site_node(owner, local_s);
         if (sr_elem == ELEM_SLIDER) {
@@ -3146,12 +3147,13 @@ fn ComponentInstance.apply_binding_value_for(
             }
         } else {
             let txt_sv = val.as_str_view();
-            if (local_s == self.edit_site) {
-                self.edit_ctrl.host_set_value(txt_sv);
+            if (owner < 0 && local_s == self.edit_site && !self.edit_ctrl.equals_str(txt_sv)) {
+                discard self.edit_ctrl.end_edit_and_flush();
+                discard self.edit_ctrl.host_set_value(txt_sv);
             }
             if (nid.is_valid()) {
                 var disp = txt_sv;
-                if (local_s == self.edit_site) {
+                if (owner < 0 && local_s == self.edit_site) {
                     disp = self.edit_ctrl.value();
                 }
                 discard store.set_node_text(nid, disp);
@@ -4453,7 +4455,7 @@ fn ComponentInstance.patch_slot(
     let comp = &self.bundle.comps[self.comp_idx];
     if ((slot as u32) >= comp.slot_count) { return err(.invalid_slot); }
     let srec = &self.bundle.slots[(comp.slot_first + (slot as u32)) as usize];
-    if (srec.kind != SLOT_STATE && !(allow_prop && srec.kind == SLOT_PROP)) { return err(.read_only); }
+    if (!srec.writable() && !(allow_prop && srec.kind == SLOT_PROP)) { return err(.read_only); }
     let tb = type_base(srec.type_word);
     if (tb != TYPE_LIST && tb != TYPE_MODEL) { return err(.type_mismatch); }
 
@@ -5692,9 +5694,36 @@ fn Interaction.stage(self: &mut Interaction, owner: i32, count: usize): usize {
     return index;
 }
 
+// A bindable with a supplied input resolves to one validated OP_SLOT,
+// OP_RET pair. The child retains the local default when the input is absent.
+fn ComponentInstance.binding_parent(self: &Self, owner: i32, slot: u16): (i32, u16)? {
+    if (owner < 0) { return null; }
+    let child = &self.children[owner as usize];
+    let component = self.bundle.comps[child.comp_idx];
+    if ((slot as u32) >= component.slot_count ||
+        !self.bundle.slots[(component.slot_first + (slot as u32)) as usize].bindable()) { return null; }
+    let parent = child.parent_child_idx;
+    if (parent < -1 || parent >= owner) { return null; }
+    let site = self.bundle.comps[self.owner_comp_idx(parent)].site_first + child.parent_local_site;
+    for (i in 0..self.bundle.binds.len()) {
+        let br = self.bundle.binds[i];
+        if (br.site != site || br.target_kind != BIND_CHILD_PROP || br.prop != slot) { continue; }
+        let code = self.bundle.code_descs[br.code as usize];
+        return (parent, read_u16_le(self.bundle.code_bytes.as_slice(), (code.off as usize) + 1));
+    }
+    return null;
+}
+
 fn ComponentInstance.stage_write(
     self: &mut ComponentInstance, action: &mut Interaction, owner: i32, slot: u16, value: Value, prop: bool,
 ) fails StoreError {
+    // Only a local action can originate a write. A parent-to-child refresh
+    // never writes back or emits a second event. Ascending owners bound depth.
+    if (!prop && owner >= 0) {
+        if let upstream = self.binding_parent(owner, slot) {
+            try self.stage_write(action, upstream.0, upstream.1, value.clone(), false);
+        }
+    }
     try self.check_owner_slot(owner, slot, &value, prop);
     let count = self.bundle.comps[self.owner_comp_idx(owner)].slot_count as usize;
     let index = action.stage(owner, count);
@@ -6199,6 +6228,15 @@ pub fn ComponentInstance.elem_for_node(self: &ComponentInstance, nid: NodeId): u
             return self.bundle.sites[(sf as usize) + i].elem;
         }
     }
+    for (i in 0..self.children.len()) {
+        let child = &self.children[i];
+        if (child.parent_child_idx == -2) { continue; }
+        for (k in 0..child.site_nodes.len()) {
+            if (child.site_nodes[k].eq(nid)) {
+                return self.bundle.sites[(self.bundle.comps[child.comp_idx].site_first as usize) + k].elem;
+            }
+        }
+    }
     return 0;
 }
 
@@ -6388,74 +6426,93 @@ pub fn ComponentInstance.dispatch_node_event_effects(
     };
 }
 
-pub fn ComponentInstance.set_two_way_str_for_node(
-    self: &mut ComponentInstance,
-    nid: NodeId,
-    text: StringView,
-    store: &mut NodeStore,
-    a11y: &mut A11yRegistry,
-    now_ms: u64,
-): bool {
-    if (!nid.is_valid()) {
-        return false;
-    }
-    var target_slot: u16? = null;
-    for (var i: usize = 0; i < self.two_way_binds.len(); i += 1) {
+pub(pkg) fn ComponentInstance.input_slot(self: &Self, nid: NodeId): (i32, u16)? {
+    if (!nid.is_valid() || self.generation == 0) { return null; }
+    for (i in 0..self.two_way_binds.len()) {
         let tb = self.two_way_binds[i];
-        if ((tb.local_site as usize) < self.site_nodes.len() && self.site_nodes[tb.local_site as usize].eq(
-            nid
-        )) {
-            target_slot = tb.slot;
-            break;
+        if ((tb.local_site as usize) < self.site_nodes.len() &&
+            self.site_nodes[tb.local_site as usize].eq(nid)) { return (-1, tb.slot); }
+    }
+    for (i in 0..self.children.len()) {
+        let child = &self.children[i];
+        if (child.parent_child_idx == -2) { continue; }
+        let comp = self.bundle.comps[child.comp_idx];
+        for (k in 0..child.site_nodes.len()) {
+            if (!child.site_nodes[k].eq(nid)) { continue; }
+            for (j in 0..self.bundle.binds.len()) {
+                let br = self.bundle.binds[j];
+                if (br.target_kind == BIND_TWO_WAY_VALUE && br.site == comp.site_first + (k as u32)) {
+                    return (i as i32, br.extra as u16);
+                }
+            }
         }
     }
-    if let sl = target_slot {
+    return null;
+}
+
+pub(pkg) fn ComponentInstance.input_root_slot(self: &Self, nid: NodeId): u16? {
+    if let target = self.input_slot(nid) {
+        var owner = target.0;
+        var slot = target.1;
+        while (owner >= 0) {
+            if let parent = self.binding_parent(owner, slot) {
+                owner = parent.0;
+                slot = parent.1;
+            } else { return null; }
+        }
+        return slot;
+    }
+    return null;
+}
+
+fn ComponentInstance.input_write(
+    self: &mut Self, owner: i32, slot: u16, val: Value,
+    store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64,
+): bool {
+    if (owner < 0) {
         var txn = self.begin_txn();
-        txn.set_value(&*self, sl, .str_val { v: String.from(text) });
-        discard self.commit_txn(move txn, store, a11y, now_ms);
-        return true;
+        txn.set_value(&*self, slot, move val);
+        match self.commit_txn(move txn, store, a11y, now_ms) {
+            ok() => { return true; }, err(_) => { return false; },
+        }
+    }
+    var action = Interaction { stages: ArrayList<EventStage>.new(), emitted: ArrayList<HandlerEffect>.new(),
+                               budget: EvalBudget.default() };
+    match self.stage_write(&mut action, owner, slot, move val, false) {
+        err(_) => { self.undo_interaction(&mut action); return false; },
+        ok() => {},
+    }
+    match self.publish_interaction(&mut action, store, a11y, now_ms) {
+        err(_) => { self.undo_interaction(&mut action); return false; },
+        ok() => { return true; },
+    }
+}
+
+pub fn ComponentInstance.set_two_way_str_for_node(
+    self: &mut ComponentInstance, nid: NodeId, text: StringView,
+    store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64,
+): bool {
+    if (!store.is_alive(nid)) { return false; }
+    if let target = self.input_slot(nid) {
+        return self.input_write(target.0, target.1, .str_val { v: String.from(text) }, store, a11y, now_ms);
     }
     return false;
 }
 
 pub fn ComponentInstance.set_two_way_f64_for_node(
-    self: &mut ComponentInstance,
-    nid: NodeId,
-    v: f64,
-    store: &mut NodeStore,
-    a11y: &mut A11yRegistry,
-    now_ms: u64,
+    self: &mut ComponentInstance, nid: NodeId, v: f64,
+    store: &mut NodeStore, a11y: &mut A11yRegistry, now_ms: u64,
 ): bool {
-    if (!nid.is_valid()) {
-        return false;
-    }
-    var target_slot: u16? = null;
-    var target_ty: u32 = TYPE_F64;
-    for (var i: usize = 0; i < self.two_way_binds.len(); i += 1) {
-        let tb = self.two_way_binds[i];
-        if ((tb.local_site as usize) < self.site_nodes.len() && self.site_nodes[tb.local_site as usize].eq(
-            nid
-        )) {
-            target_slot = tb.slot;
-            target_ty = tb.slot_type;
-            break;
+    if (!store.is_alive(nid) || !is_finite_f64(v)) { return false; }
+    if let target = self.input_slot(nid) {
+        let comp = self.bundle.comps[self.owner_comp_idx(target.0)];
+        let ty = type_base(self.bundle.slots[(comp.slot_first + (target.1 as u32)) as usize].type_word);
+        if (ty == TYPE_I64) {
+            let rounded = if (v >= 0.0) { v + 0.5 } else { v - 0.5 };
+            if (rounded < -9223372036854775808.0 || rounded >= 9223372036854775808.0) { return false; }
+            return self.input_write(target.0, target.1, .i64_val { v: rounded as i64 }, store, a11y, now_ms);
         }
-    }
-    if let sl = target_slot {
-        var txn = self.begin_txn();
-        if (target_ty == TYPE_I64) {
-            var rv = v;
-            if (rv >= 0.0) {
-                rv += 0.5;
-            } else {
-                rv -= 0.5;
-            }
-            txn.set_value(&*self, sl, .i64_val { v: rv as i64 }); // truncate after nearest-integer rounding
-        } else {
-            txn.set_value(&*self, sl, .f64_val { v: v });
-        }
-        discard self.commit_txn(move txn, store, a11y, now_ms);
-        return true;
+        return self.input_write(target.0, target.1, .f64_val { v: v }, store, a11y, now_ms);
     }
     return false;
 }

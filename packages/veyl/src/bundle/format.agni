@@ -8,7 +8,7 @@ import std::string::StringView;
 import std::string::utf8;
 
 pub const FORMAT_MAJOR: u16 = 1;
-pub const FORMAT_MINOR: u16 = 1;
+pub const FORMAT_MINOR: u16 = 2;
 pub const ISA_MAJOR: u16 = 1;
 pub const ISA_MINOR: u16 = 1;
 pub const KIND_APP: u32 = 1;
@@ -663,6 +663,12 @@ pub struct SlotRec impl Copy {
     pub derived_code: u32;
 }
 
+// Slot mode is a pair of independent bits in format 1.2. Format 1.1
+// carries only requiredness, and format 1.0 wrote zero.
+pub fn SlotRec.required(self: &Self): bool => (self.mode & 1) != 0;
+pub fn SlotRec.bindable(self: &Self): bool => (self.mode & 2) != 0;
+pub fn SlotRec.writable(self: &Self): bool => self.kind == SLOT_STATE || self.bindable();
+
 pub struct EventRec impl Copy {
     pub name: u32;
     pub arg_first: u32;
@@ -926,7 +932,9 @@ fn hash_type(h0: u64, tw: u32, strings: &ArrayList<String>,
 // Local table offsets are generation-specific. Reload must compare type
 // identities, signed tags, record layouts and the declared key instead.
 pub fn Bundle.state_contract(self: &Bundle, slot: &SlotRec): u64 {
-    let h = hash_name(14695981039346656037, &self.strings, slot.key_field);
+    var h = hash_name(14695981039346656037, &self.strings, slot.key_field);
+    h = fnv1a_64_u8(h, slot.mode);
+    h = fnv1a_64_u8(h, slot.bind_policy);
     return hash_type(h, slot.type_word, &self.strings, &self.type_recs, &self.type_fields,
                      &self.enums, &self.members);
 }
@@ -2670,7 +2678,7 @@ fn verify_one_code(
                 );
             }
             let srec = &b.slots[(comp.slot_first + (sl as u32)) as usize];
-            if (srec.kind != SLOT_STATE) {
+            if (!srec.writable()) {
                 return err(
                     fail_diag(
                         .bundle_invalid,
@@ -2679,7 +2687,7 @@ fn verify_one_code(
                         2,
                         desc_idx as u32,
                         (start + ipc) as u32,
-                        "STORE target not @state"
+                        "STORE requires a writable state or bindable slot"
                     )
                 );
             }
@@ -4145,8 +4153,11 @@ pub fn Bundle.load(src: Slice<u8>): Bundle fails LoadDiag {
                 c.slot_first + si,
                 8
             );
-            if (fmt_minor >= 1 && (sr.mode > 1 || (sr.mode == 1 && (sr.kind != SLOT_PROP || type_is_opt(sr.type_word))) ||
-                sr.bind_policy > BIND_POLICY_REJECT)) {
+            if ((fmt_minor < 2 && sr.bindable()) || sr.mode > 3 ||
+                (sr.mode != 0 && sr.kind != SLOT_PROP) ||
+                (sr.required() && !sr.bindable() && type_is_opt(sr.type_word)) ||
+                (sr.bindable() && type_base(sr.type_word) >= TYPE_HANDLE) ||
+                sr.bind_policy > BIND_POLICY_REJECT) {
                 return err(fail_diag(.bundle_invalid, 5115, SEC_SLOT, 1, c.slot_first + si, 0, "invalid slot policy"));
             }
             if (type_base(sr.type_word) == TYPE_I64 && type_ref(sr.type_word) != 0 &&
@@ -4496,6 +4507,19 @@ pub fn Bundle.load(src: Slice<u8>): Bundle fails LoadDiag {
         }
     }
 
+    // Count required inputs once per definition. Do not rescan every
+    // child's slot table at every call site.
+    var mandatory = ArrayList<u32>.with_capacity(out.comps.len());
+    for (i in 0..out.comps.len()) {
+        let c = out.comps[i];
+        var count: u32 = 0;
+        for (k in 0..c.slot_count) {
+            if (out.slots[(c.slot_first + k) as usize].required()) { count += 1; }
+        }
+        mandatory.push(count);
+    }
+    var supplied = Map<u64, bool>.new();
+    var required_inputs = Map<u32, u32>.new();
     // 14. Verify BIND codes (S-b single owner)
     for (var bi: usize = 0; bi < out.binds.len(); bi += 1) {
         let br = &out.binds[bi];
@@ -4543,23 +4567,50 @@ pub fn Bundle.load(src: Slice<u8>): Bundle fails LoadDiag {
             if (prop.kind != SLOT_PROP || prop.type_word != desc.result_type) {
                 return err(fail_diag(.bundle_invalid, 5149, SEC_BIND, 1, bi as u32, 4, "incompatible child prop"));
             }
+            let target = ((br.site as u64) << 32) | (br.prop as u64);
+            if (supplied.contains_key(&target)) {
+                return err(fail_diag(.bundle_invalid, 5149, SEC_BIND, 1, bi as u32, 4, "duplicate component input"));
+            }
+            supplied.insert(target, true);
+            if (prop.required()) {
+                if let count = required_inputs.get_mut(&br.site) { *count += 1; }
+                else { required_inputs.insert(br.site, 1); }
+            }
             want_res = prop.type_word;
-            if (type_base(want_res) == TYPE_LIST || type_base(want_res) == TYPE_MODEL) {
+            if (prop.bindable() || type_base(want_res) == TYPE_LIST || type_base(want_res) == TYPE_MODEL) {
                 let off = desc.off as usize;
                 if (desc.bytes != 4 || off + 4 > out.code_bytes.len() || out.code_bytes[off] != OP_SLOT ||
                     out.code_bytes[off + 3] != OP_RET) {
-                    return err(fail_diag(.bundle_invalid, 5144, SEC_BIND, 1, bi as u32, 4, "expected collection slot"));
+                    return err(fail_diag(.bundle_invalid, 5144, SEC_BIND, 1, bi as u32, 4, "expected a direct parent slot"));
                 }
                 let idx = read_u16_le(out.code_bytes.as_slice(), off + 1) as u32;
-                if (idx >= parent.slot_count || (prop.key_field != 0 &&
+                if (idx >= parent.slot_count || (prop.bindable() && !out.slots[(parent.slot_first + idx) as usize].writable()) ||
+                    (prop.key_field != 0 &&
                     out.slots[(parent.slot_first + idx) as usize].key_field != prop.key_field)) {
-                    return err(fail_diag(.bundle_invalid, 5149, SEC_BIND, 1, bi as u32, 4, "collection key mismatch"));
+                    return err(fail_diag(.bundle_invalid, 5149, SEC_BIND, 1, bi as u32, 4, "parent slot is incompatible with child input"));
                 }
             }
         } else if (br.target_kind == BIND_STYLE_NUM) {
             want_res = desc.result_type;
         } else if (br.target_kind == BIND_TWO_WAY_VALUE) {
             let sr = &out.sites[br.site as usize];
+            if ((desc.comp as usize) >= out.comps.len()) {
+                return err(fail_diag(.bundle_invalid, 5149, SEC_BIND, 1, bi as u32, 4, "unknown binding owner"));
+            }
+            let input_key = ((br.site as u64) << 32) | 0xFFFF_FFFF;
+            if (supplied.contains_key(&input_key) || type_is_opt(desc.result_type) ||
+                type_ref(desc.result_type) != 0 || (sr.elem != ELEM_SLIDER && sr.elem != ELEM_TEXT_INPUT && sr.elem != ELEM_TEXTAREA)) {
+                return err(fail_diag(.bundle_invalid, 5149, SEC_BIND, 1, bi as u32, 4, "invalid or duplicate native input"));
+            }
+            supplied.insert(input_key, true);
+            let owner = out.comps[desc.comp as usize];
+            let offset = desc.off as usize;
+            if (br.site < owner.site_first || br.site >= owner.site_first + owner.site_count ||
+                br.extra >= owner.slot_count || !out.slots[(owner.slot_first + br.extra) as usize].writable() ||
+                desc.bytes != 4 || offset + 4 > out.code_bytes.len() || out.code_bytes[offset] != OP_SLOT ||
+                (read_u16_le(out.code_bytes.as_slice(), offset + 1) as u32) != br.extra || out.code_bytes[offset + 3] != OP_RET) {
+                return err(fail_diag(.bundle_invalid, 5149, SEC_BIND, 1, bi as u32, 4, "invalid writable slot for input binding"));
+            }
             if (sr.elem == ELEM_SLIDER) {
                 if (type_base(desc.result_type) == TYPE_I64 || type_base(desc.result_type) == TYPE_F64) {
                     want_res = desc.result_type;
@@ -4591,6 +4642,19 @@ pub fn Bundle.load(src: Slice<u8>): Bundle fails LoadDiag {
             &mut reads
         );
         out.code_read_slots[br.code as usize] = move reads;
+    }
+
+    for (i in 0..out.sites.len()) {
+        let site = out.sites[i];
+        if (site.kind != SITE_CHILD) { continue; }
+        if ((site.ref_idx as usize) >= mandatory.len()) {
+            return err(fail_diag(.bundle_invalid, 5115, SEC_BIND, 1, i as u32, 4, "invalid child definition"));
+        }
+        let expected = mandatory[site.ref_idx as usize];
+        if (expected == 0) { continue; }
+        let key = i as u32;
+        if let count = required_inputs.get(&key) { if (*count == expected) { continue; } }
+        return err(fail_diag(.bundle_invalid, 5149, SEC_BIND, 1, key, 4, "required child input missing"));
     }
 
     // 15. Verify ONEV handlers

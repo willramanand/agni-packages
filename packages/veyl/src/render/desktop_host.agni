@@ -58,6 +58,8 @@ import std::string::String;
 import std::string::StringView;
 import text::atlas::GlyphAtlas;
 import text::edit::EditController;
+import std::ops;
+import bundle::format::BIND_POLICY_REJECT;
 import tree::node_store::DIRTY_ALL_OWN;
 import tree::node_store::DISPLAY_NONE;
 import tree::node_store::FLAG_CLIP;
@@ -171,7 +173,7 @@ pub struct SceneHost {
     pub text_scroll_y: f32;
     pub text_selecting: bool;
     pub held_mods: u8;
-    pub edit_bound_slot: u32;
+    edit_bound_node: NodeId;
     pub active_slider_node: NodeId;
     pub last_escape_dismissed: bool;
     pub pending_click_caret_x: f32?;
@@ -260,7 +262,7 @@ pub fn SceneHost.new(width: u32, height: u32, max_nodes: u32): SceneHost {
         text_scroll_y: 0.0,
         text_selecting: false,
         held_mods: 0,
-        edit_bound_slot: NONE_SLOT,
+        edit_bound_node: NodeId.invalid(),
         active_slider_node: NodeId.invalid(),
         last_escape_dismissed: false,
         pending_click_caret_x: null,
@@ -607,7 +609,7 @@ fn SceneHost.reset_after_mount(self: &mut SceneHost) {
     self.comp_scope = self.scheduler.create_scope();
     self.focus_visible = false;
     self.edit = EditController.new();
-    self.edit_bound_slot = NONE_SLOT;
+    self.edit_bound_node = NodeId.invalid();
     self.active_slider_node = NodeId.invalid();
     self.last_escape_dismissed = false;
     self.caret_blink_anchor_ms = self.timestamp_ms;
@@ -864,15 +866,7 @@ fn SceneHost.focused_secondary_edit_slot(self: &SceneHost): u16? {
     )) {
         return null;
     }
-    for (var i: usize = 0; i < self.comp.two_way_binds.len(); i += 1) {
-        let tb = self.comp.two_way_binds[i];
-        if ((tb.local_site as usize) < self.comp.site_nodes.len() && self.comp.site_nodes[tb.local_site as usize].eq(
-            self.focus.focused
-        )) {
-            return tb.slot;
-        }
-    }
-    return null;
+    return self.comp.input_root_slot(self.focus.focused);
 }
 
 fn SceneHost.live_slot_value(self: &SceneHost, slot: u16): Value {
@@ -881,7 +875,7 @@ fn SceneHost.live_slot_value(self: &SceneHost, slot: u16): Value {
             return .str_val { v: String.from(self.comp.edit_ctrl.value()) };
         }
         if let sec_slot = self.focused_secondary_edit_slot() {
-            if (slot == sec_slot) {
+            if (slot == sec_slot && self.edit_bound_node.eq(self.focus.focused)) {
                 return .str_val { v: String.from(self.edit.value()) };
             }
         }
@@ -978,6 +972,30 @@ fn SceneHost.changed(self: &SceneHost, slot: u16, value: &Value, edits: &mut Edi
     return !value.eq(&self.comp.slot_values[slot as usize]);
 }
 
+// A host write that competes with composition waits for the edit boundary.
+// A mixed batch must succeed or fail as a unit, never queue just one field.
+fn SceneHost.defer_write(self: &mut Self, edits: &EditChanges, index: usize, name: StringView,
+                         value: &Value, single: bool): bool fails StateError {
+    if (edits.primary && self.comp.edit_ctrl.is_composing()) {
+        if (single) {
+            match self.comp.edit_ctrl.host_set_value(value.as_str_view()) {
+                .queued => { return ok(true); }, _ => {},
+            }
+        }
+        return err(state_failure(.edit_active, index, name));
+    }
+    if (edits.secondary != null && self.edit_bound_node.eq(self.focus.focused) &&
+        (self.edit.is_composing() || self.edit.editing_active)) {
+        if (single) {
+            match self.edit.host_set_value(value.as_str_view()) {
+                .queued => { return ok(true); }, _ => {},
+            }
+        }
+        return err(state_failure(.edit_active, index, name));
+    }
+    return ok(false);
+}
+
 fn SceneHost.commit_updates(self: &mut SceneHost, txn: BatchTxn, edits: EditChanges): bool fails StateError {
     var saved: EditController? = null;
     if (edits.primary) {
@@ -1009,6 +1027,7 @@ pub fn SceneHost.apply_state_batch(self: &mut SceneHost, patches: Slice<UiStateP
         return err(StateError { cause: .unmounted, index: null, field: String.new() });
     }
     if (patches.len() == 0) { return ok(false); }
+    if (patches.len() == 1) { return self.set_state(patches[0].name.view(), patches[0].value.clone()); }
     var slots = ArrayList<u16>.with_capacity(patches.len());
     var last = Map<u16, usize>.new();
     for (i in 0..patches.len()) {
@@ -1024,6 +1043,10 @@ pub fn SceneHost.apply_state_batch(self: &mut SceneHost, patches: Slice<UiStateP
         if let pos = last.get(&slot) { if (*pos != i) { continue; } }
         let value = &patches[i].value;
         if (self.changed(slot, value, &mut edits)) {
+            match self.defer_write(&edits, i, patches[i].name.view(), value, false) {
+                err(e) => { self.comp.abort_txn(move txn); return err(move e); },
+                ok(_) => {},
+            }
             txn.set_value(&self.comp, slot, value.clone());
             changed = true;
         }
@@ -1040,6 +1063,7 @@ pub fn SceneHost.set_state(self: &mut SceneHost, name: StringView, val: Value): 
     let slot = try self.checked_slot(0, name, &val);
     var edits = EditChanges { primary: false, secondary: null };
     if (!self.changed(slot, &val, &mut edits)) { return ok(false); }
+    if (try self.defer_write(&edits, 0, name, &val, true)) { return ok(false); }
     var txn = self.comp.begin_txn();
     txn.set_value(&self.comp, slot, move val);
     return self.commit_updates(move txn, move edits);
@@ -1578,6 +1602,17 @@ fn SceneHost.record_root_effects(self: &mut SceneHost, effects: ArrayList<Handle
     if (!self.has_comp || self.comp.comp_idx >= self.comp.bundle.comps.len()) {
         return;
     }
+    // A handler can assign the same owner as the focused field (e.g.
+    // Reset). Synchronize the controller after commit, without a user echo.
+    if (self.edit_bound_node.eq(self.focus.focused) && self.store.is_alive(self.edit_bound_node) &&
+        self.comp.input_slot(self.edit_bound_node) != null) {
+        if let text = self.store.text_ext_at(self.edit_bound_node.index()) {
+            if (!self.edit.equals_str(text.text.view())) {
+                discard self.edit.end_edit_and_flush();
+                discard self.edit.host_set_value(text.text.view());
+            }
+        }
+    }
     let comp = &self.comp.bundle.comps[self.comp.comp_idx];
     var rem = move effects;
     rem.as_mut_slice().reverse();
@@ -1809,16 +1844,13 @@ fn SceneHost.dispatch_focus_change(
     if (prev_focus.eq(new_focus)) {
         return;
     }
-    self.edit_bound_slot = NONE_SLOT;
+    self.finish_input(prev_focus);
+    self.edit_bound_node = NodeId.invalid();
     self.text_scroll_x = 0.0;
     self.text_scroll_y = 0.0;
     self.text_selecting = false;
     self.has_ime_caret = false;
-    self.edit.end_edit_and_flush();
-    if (!self.has_comp) {
-        return;
-    }
-    self.comp.edit_ctrl.end_edit_and_flush();
+    if (!self.has_comp) { return; }
     if (prev_focus.is_valid()) {
         let blur_efs = self.comp.dispatch_node_event_effects(
             prev_focus,
@@ -2285,19 +2317,55 @@ pub fn SceneHost.dispatch_pointer_up(self: &mut SceneHost, x: f32, y: f32, butto
     self.sync_interactive_states();
 }
 
-fn SceneHost.sync_comp_edit_state(self: &mut SceneHost) {
-    var txn = self.comp.begin_txn();
-    txn.set_value(
-        &self.comp,
-        self.comp.two_way_slot,
-        .str_val { v: String.from(self.comp.edit_ctrl.value()) }
-    );
-    discard self.comp.commit_txn(
-        move txn,
-        &mut self.store,
-        &mut self.a11y,
-        self.timestamp_ms
-    );
+fn SceneHost.publish_input(self: &mut Self, nid: NodeId, primary: bool): bool {
+    if (primary) {
+        var txn = self.comp.begin_txn();
+        txn.set_value(&self.comp, self.comp.two_way_slot, .str_val { v: String.from(self.comp.edit_ctrl.value()) });
+        match self.comp.commit_txn(move txn, &mut self.store, &mut self.a11y, self.timestamp_ms) {
+            ok() => { return true; }, err(_) => { return false; },
+        }
+    }
+    if (!self.store.is_alive(nid)) { return false; }
+    if (self.has_comp && self.comp.input_slot(nid) != null) {
+        return self.comp.set_two_way_str_for_node(nid, self.edit.value(), &mut self.store, &mut self.a11y, self.timestamp_ms);
+    }
+    discard self.store.set_node_text(nid, self.edit.value());
+    return true;
+}
+
+fn SceneHost.apply_input(self: &mut Self, primary: bool, saved: EditController, replay: bool): bool {
+    if (!self.publish_input(self.focus.focused, primary)) {
+        if (primary) { self.comp.edit_ctrl = move saved; } else { self.edit = move saved; }
+        return false;
+    }
+    if (primary) { self.comp.edit_ctrl.accept_change(move saved, replay); }
+    else { self.edit.accept_change(move saved, replay); }
+    self.needs_layout = true;
+    self.needs_paint = true;
+    self.a11y_dirty = true;
+    self.uia_dirty = true;
+    return true;
+}
+
+fn SceneHost.finish_input(self: &mut Self, nid: NodeId) {
+    if (!self.store.is_alive(nid)) { return; }
+    let primary = self.has_comp && self.comp.has_two_way &&
+        (self.comp.edit_site as usize) < self.comp.site_nodes.len() &&
+        self.comp.site_nodes[self.comp.edit_site as usize].eq(nid);
+    if (!primary && !self.edit_bound_node.eq(nid)) { return; }
+    if (primary) {
+        if (!self.comp.edit_ctrl.has_pending_host()) { discard self.comp.edit_ctrl.end_edit_and_flush(); return; }
+        let old = self.comp.edit_ctrl.checkpoint();
+        if (!self.comp.edit_ctrl.end_edit_and_flush()) { return; }
+        if (!self.publish_input(nid, true)) { self.comp.edit_ctrl = move old; return; }
+    } else {
+        if (!self.edit.has_pending_host()) { discard self.edit.end_edit_and_flush(); return; }
+        let old = self.edit.checkpoint();
+        if (!self.edit.end_edit_and_flush()) { return; }
+        if (!self.publish_input(nid, false)) { self.edit = move old; return; }
+    }
+    self.needs_layout = true;
+    self.needs_paint = true;
 }
 
 pub fn SceneHost.focused_is_multiline(self: &SceneHost): bool {
@@ -2366,10 +2434,16 @@ pub fn SceneHost.ensure_edit_bound(self: &mut SceneHost) {
         return;
     }
     let fslot = self.focus.focused.index();
-    if (self.edit_bound_slot != fslot) {
-        self.edit_bound_slot = fslot;
+    if (!self.edit_bound_node.eq(self.focus.focused)) {
+        self.edit_bound_node = self.focus.focused;
         self.text_scroll_x = 0.0;
         self.edit = EditController.new();
+        if let slot = self.focused_secondary_edit_slot() {
+            let rec = self.comp.bundle.comps[self.comp.comp_idx];
+            if (self.comp.bundle.slots[(rec.slot_first + (slot as u32)) as usize].bind_policy == BIND_POLICY_REJECT) {
+                self.edit.bind_policy = .reject;
+            }
+        }
         if let te = self.store.text_ext_at(fslot) {
             self.edit.host_set_value(te.text.view());
             self.edit.move_end(false);
@@ -2407,29 +2481,24 @@ pub fn SceneHost.dispatch_text_str(self: &mut SceneHost, text: StringView) {
     self.timestamp_ms += 8;
     self.caret_blink_anchor_ms = self.timestamp_ms;
     self.caret_visible = true;
+    discard self.insert_input(text, false);
+}
+
+fn SceneHost.insert_input(self: &mut Self, text: StringView, ime: bool): bool {
     if (self.uses_comp_edit()) {
-        self.comp.edit_ctrl.insert_text(text, self.timestamp_ms);
-        self.sync_comp_edit_state();
-        self.needs_layout = true;
-        self.needs_paint = true;
-        return;
+        let old = self.comp.edit_ctrl.before_change(false);
+        let changed = if (ime) { self.comp.edit_ctrl.ime_commit(text, self.timestamp_ms) }
+                      else { self.comp.edit_ctrl.insert_text(text, self.timestamp_ms) };
+        if (!changed) { self.comp.edit_ctrl = move old; return false; }
+        return self.apply_input(true, move old, false);
     }
-    if (self.focused_is_text_input() && self.store.is_alive(self.focus.focused)) {
-        self.ensure_edit_bound();
-        self.edit.insert_text(text, self.timestamp_ms);
-        discard self.store.set_node_text(self.focus.focused, self.edit.value());
-        if (self.has_comp) {
-            self.comp.set_two_way_str_for_node(
-                self.focus.focused,
-                self.edit.value(),
-                &mut self.store,
-                &mut self.a11y,
-                self.timestamp_ms
-            );
-        }
-        self.needs_layout = true;
-        self.needs_paint = true;
-    }
+    if (!self.focused_is_text_input() || !self.store.is_alive(self.focus.focused)) { return false; }
+    self.ensure_edit_bound();
+    let old = self.edit.before_change(false);
+    let changed = if (ime) { self.edit.ime_commit(text, self.timestamp_ms) }
+                  else { self.edit.insert_text(text, self.timestamp_ms) };
+    if (!changed) { self.edit = move old; return false; }
+    return self.apply_input(false, move old, false);
 }
 
 pub fn SceneHost.copy_focused_selection(self: &mut SceneHost): String? {
@@ -2458,29 +2527,16 @@ pub fn SceneHost.cut_focused_selection(self: &mut SceneHost): String? {
     self.timestamp_ms += 8;
     var out = String.new();
     if (self.uses_comp_edit()) {
+        let old = self.comp.edit_ctrl.before_change(false);
         out = self.comp.edit_ctrl.cut(self.timestamp_ms);
-        if (!out.is_empty()) {
-            self.sync_comp_edit_state();
-            self.needs_layout = true;
-            self.needs_paint = true;
-        }
+        if (out.is_empty()) { self.comp.edit_ctrl = move old; return null; }
+        if (!self.apply_input(true, move old, false)) { return null; }
     } else if (self.store.is_alive(self.focus.focused)) {
         self.ensure_edit_bound();
+        let old = self.edit.before_change(false);
         out = self.edit.cut(self.timestamp_ms);
-        if (!out.is_empty()) {
-            discard self.store.set_node_text(self.focus.focused, self.edit.value());
-            if (self.has_comp) {
-                self.comp.set_two_way_str_for_node(
-                    self.focus.focused,
-                    self.edit.value(),
-                    &mut self.store,
-                    &mut self.a11y,
-                    self.timestamp_ms
-                );
-            }
-            self.needs_layout = true;
-            self.needs_paint = true;
-        }
+        if (out.is_empty()) { self.edit = move old; return null; }
+        if (!self.apply_input(false, move old, false)) { return null; }
     }
     if (out.is_empty()) {
         return null;
@@ -2497,34 +2553,7 @@ pub fn SceneHost.paste_text(self: &mut SceneHost, text: StringView): bool {
     self.timestamp_ms += 8;
     self.caret_blink_anchor_ms = self.timestamp_ms;
     self.caret_visible = true;
-    if (self.uses_comp_edit()) {
-        if (self.comp.edit_ctrl.insert_text(text, self.timestamp_ms)) {
-            self.sync_comp_edit_state();
-            self.needs_layout = true;
-            self.needs_paint = true;
-            return true;
-        }
-        return false;
-    }
-    if (self.store.is_alive(self.focus.focused)) {
-        self.ensure_edit_bound();
-        if (self.edit.insert_text(text, self.timestamp_ms)) {
-            discard self.store.set_node_text(self.focus.focused, self.edit.value());
-            if (self.has_comp) {
-                self.comp.set_two_way_str_for_node(
-                    self.focus.focused,
-                    self.edit.value(),
-                    &mut self.store,
-                    &mut self.a11y,
-                    self.timestamp_ms
-                );
-            }
-            self.needs_layout = true;
-            self.needs_paint = true;
-            return true;
-        }
-    }
-    return false;
+    return self.insert_input(text, false);
 }
 
 pub fn SceneHost.paste_internal_clipboard(self: &mut SceneHost): bool {
@@ -2579,29 +2608,7 @@ pub fn SceneHost.dispatch_ime_commit(self: &mut SceneHost, committed: StringView
     self.timestamp_ms += 8;
     self.caret_blink_anchor_ms = self.timestamp_ms;
     self.caret_visible = true;
-    if (self.uses_comp_edit()) {
-        self.comp.edit_ctrl.ime_commit(committed, self.timestamp_ms);
-        self.sync_comp_edit_state();
-        self.needs_layout = true;
-        self.needs_paint = true;
-        return;
-    }
-    if (self.store.is_alive(self.focus.focused)) {
-        self.ensure_edit_bound();
-        self.edit.ime_commit(committed, self.timestamp_ms);
-        discard self.store.set_node_text(self.focus.focused, self.edit.value());
-        if (self.has_comp) {
-            self.comp.set_two_way_str_for_node(
-                self.focus.focused,
-                self.edit.value(),
-                &mut self.store,
-                &mut self.a11y,
-                self.timestamp_ms
-            );
-        }
-        self.needs_layout = true;
-        self.needs_paint = true;
-    }
+    if (self.insert_input(committed, true)) { self.finish_input(self.focus.focused); }
 }
 
 pub fn SceneHost.dispatch_ime_end(self: &mut SceneHost) {
@@ -2610,6 +2617,7 @@ pub fn SceneHost.dispatch_ime_end(self: &mut SceneHost) {
     } else {
         self.edit.ime_cancel();
     }
+    self.finish_input(self.focus.focused);
     self.needs_paint = true;
 }
 
@@ -2688,29 +2696,57 @@ pub fn SceneHost.dispatch_key_up(self: &mut SceneHost, key: u32) {
     }
 }
 
+enum EditKey: u8 impl ops::Eq {
+    backspace = 1, delete_forward = 2, newline = 3, up = 4, down = 5,
+    left = 6, right = 7, home = 8, end = 9, select_all = 10,
+    undo = 11, redo = 12, copy = 13, cut = 14, paste = 15,
+}
+
+fn edit_command(key: u32, ctrl: bool, multiline: bool): EditKey? {
+    if (key == 8 || key == 0xFF08) { return EditKey.backspace; }
+    if (key == 0x2E || key == 0xFFFF) { return EditKey.delete_forward; }
+    if (key == 0x25 || key == 0xFF51) { return EditKey.left; }
+    if (key == 0x27 || key == 0xFF53) { return EditKey.right; }
+    if (multiline && (key == 0x26 || key == 0xFF52)) { return EditKey.up; }
+    if (multiline && (key == 0x28 || key == 0xFF54)) { return EditKey.down; }
+    if (multiline && (key == 13 || key == 0xFF0D)) { return EditKey.newline; }
+    if (key == 0x24 || key == 0xFF50) { return EditKey.home; }
+    if (key == 0x23 || key == 0xFF57) { return EditKey.end; }
+    if (!ctrl) { return null; }
+    if (key == 65 || key == 97) { return EditKey.select_all; }
+    if (key == 67 || key == 99) { return EditKey.copy; }
+    if (key == 88 || key == 120) { return EditKey.cut; }
+    if (key == 86 || key == 118) { return EditKey.paste; }
+    if (key == 90 || key == 122) { return EditKey.undo; }
+    if (key == 89 || key == 121) { return EditKey.redo; }
+    return null;
+}
+
+fn edit_key(ed: &mut EditController, now: u64, cmd: EditKey, shift: bool, ctrl: bool): bool {
+    match cmd {
+        .backspace => { return ed.backspace(now); },
+        .delete_forward => { return ed.delete_forward(now); },
+        .newline => { return ed.insert_text("\n", now); },
+        .up => { ed.move_up(shift); },
+        .down => { ed.move_down(shift); },
+        .left => { if (ctrl) { ed.move_word_left(shift); } else { ed.move_left(shift); } },
+        .right => { if (ctrl) { ed.move_word_right(shift); } else { ed.move_right(shift); } },
+        .home => { ed.move_home(shift); },
+        .end => { ed.move_end(shift); },
+        .select_all => { ed.select_all(); },
+        .undo => { return ed.undo(); },
+        .redo => { return ed.redo(); },
+        _ => {},
+    }
+    return false;
+}
+
 fn SceneHost.apply_edit_key(self: &mut SceneHost, key: u32, mods: u8): bool {
     let shift = (mods & MOD_SHIFT) != 0;
     let ctrl = (mods & MOD_CTRL) != 0;
-    let is_ml = self.focused_is_multiline();
-    let is_bs = key == 8 || key == 0xFF08;
-    let is_del = key == 0x2E || key == 0xFFFF;
-    let is_left = key == 0x25 || key == 0xFF51;
-    let is_right = key == 0x27 || key == 0xFF53;
-    let is_up = is_ml && (key == 0x26 || key == 0xFF52);
-    let is_down = is_ml && (key == 0x28 || key == 0xFF54);
-    let is_enter = is_ml && (key == 13 || key == 0xFF0D);
-    let is_home = key == 0x24 || key == 0xFF50;
-    let is_end = key == 0x23 || key == 0xFF57;
-    let is_ctrl_a = ctrl && (key == 65 || key == 97);
-    let is_ctrl_c = ctrl && (key == 67 || key == 99);
-    let is_ctrl_x = ctrl && (key == 88 || key == 120);
-    let is_ctrl_v = ctrl && (key == 86 || key == 118);
-    let is_ctrl_z = ctrl && (key == 90 || key == 122);
-    let is_ctrl_y = ctrl && (key == 89 || key == 121);
-    if (!is_bs && !is_del && !is_left && !is_right && !is_up && !is_down && !is_enter && !is_home && !is_end && !is_ctrl_a && !is_ctrl_c && !is_ctrl_x && !is_ctrl_v && !is_ctrl_z && !is_ctrl_y) {
-        return false;
-    }
-
+    let command = edit_command(key, ctrl, self.focused_is_multiline());
+    if (command == null) { return false; }
+    let cmd = command ?? EditKey.copy;
     let comp_mode = self.uses_comp_edit();
     if (!comp_mode && !(self.focused_is_text_input() && self.store.is_alive(self.focus.focused))) {
         return false;
@@ -2719,15 +2755,15 @@ fn SceneHost.apply_edit_key(self: &mut SceneHost, key: u32, mods: u8): bool {
         self.ensure_edit_bound();
     }
 
-    if (is_ctrl_c) {
+    if (cmd == EditKey.copy) {
         self.copy_focused_selection();
         return true;
     }
-    if (is_ctrl_x) {
+    if (cmd == EditKey.cut) {
         self.cut_focused_selection();
         return true;
     }
-    if (is_ctrl_v) {
+    if (cmd == EditKey.paste) {
         self.paste_pending = true;
         return true;
     }
@@ -2735,93 +2771,22 @@ fn SceneHost.apply_edit_key(self: &mut SceneHost, key: u32, mods: u8): bool {
     self.timestamp_ms += 8;
     self.caret_blink_anchor_ms = self.timestamp_ms;
     self.caret_visible = true;
-    var text_mutated = false;
-
-    if (comp_mode) {
-        if (is_bs) {
-            text_mutated = self.comp.edit_ctrl.backspace(self.timestamp_ms);
-        } else if (is_del) {
-            text_mutated = self.comp.edit_ctrl.delete_forward(self.timestamp_ms);
-        } else if (is_enter) {
-            text_mutated = self.comp.edit_ctrl.insert_text("\n", self.timestamp_ms);
-        } else if (is_up) {
-            self.comp.edit_ctrl.move_up(shift);
-        } else if (is_down) {
-            self.comp.edit_ctrl.move_down(shift);
-        } else if (is_left) {
-            if (ctrl) {
-                self.comp.edit_ctrl.move_word_left(shift);
-            } else {
-                self.comp.edit_ctrl.move_left(shift);
-            }
-        } else if (is_right) {
-            if (ctrl) {
-                self.comp.edit_ctrl.move_word_right(shift);
-            } else {
-                self.comp.edit_ctrl.move_right(shift);
-            }
-        } else if (is_home) {
-            self.comp.edit_ctrl.move_home(shift);
-        } else if (is_end) {
-            self.comp.edit_ctrl.move_end(shift);
-        } else if (is_ctrl_a) {
-            self.comp.edit_ctrl.select_all();
-        } else if (is_ctrl_z) {
-            text_mutated = self.comp.edit_ctrl.undo();
-        } else if (is_ctrl_y) {
-            text_mutated = self.comp.edit_ctrl.redo();
-        }
-        if (text_mutated) {
-            self.sync_comp_edit_state();
-            self.needs_layout = true;
-        }
+    let replay = cmd == EditKey.undo || cmd == EditKey.redo;
+    let mutating = replay || cmd == EditKey.backspace || cmd == EditKey.delete_forward || cmd == EditKey.newline;
+    var saved: EditController? = null;
+    if (mutating) {
+        if (comp_mode) { saved = self.comp.edit_ctrl.before_change(replay); }
+        else { saved = self.edit.before_change(replay); }
+    }
+    let mutated = if (comp_mode) {
+        edit_key(&mut self.comp.edit_ctrl, self.timestamp_ms, cmd, shift, ctrl)
     } else {
-        if (is_bs) {
-            text_mutated = self.edit.backspace(self.timestamp_ms);
-        } else if (is_del) {
-            text_mutated = self.edit.delete_forward(self.timestamp_ms);
-        } else if (is_enter) {
-            text_mutated = self.edit.insert_text("\n", self.timestamp_ms);
-        } else if (is_up) {
-            self.edit.move_up(shift);
-        } else if (is_down) {
-            self.edit.move_down(shift);
-        } else if (is_left) {
-            if (ctrl) {
-                self.edit.move_word_left(shift);
-            } else {
-                self.edit.move_left(shift);
-            }
-        } else if (is_right) {
-            if (ctrl) {
-                self.edit.move_word_right(shift);
-            } else {
-                self.edit.move_right(shift);
-            }
-        } else if (is_home) {
-            self.edit.move_home(shift);
-        } else if (is_end) {
-            self.edit.move_end(shift);
-        } else if (is_ctrl_a) {
-            self.edit.select_all();
-        } else if (is_ctrl_z) {
-            text_mutated = self.edit.undo();
-        } else if (is_ctrl_y) {
-            text_mutated = self.edit.redo();
-        }
-        if (text_mutated) {
-            discard self.store.set_node_text(self.focus.focused, self.edit.value());
-            if (self.has_comp) {
-                self.comp.set_two_way_str_for_node(
-                    self.focus.focused,
-                    self.edit.value(),
-                    &mut self.store,
-                    &mut self.a11y,
-                    self.timestamp_ms
-                );
-            }
-            self.needs_layout = true;
-        }
+        edit_key(&mut self.edit, self.timestamp_ms, cmd, shift, ctrl)
+    };
+    if let old = move saved {
+        if (mutated) { discard self.apply_input(comp_mode, move old, replay); }
+        else if (comp_mode) { self.comp.edit_ctrl = move old; }
+        else { self.edit = move old; }
     }
     self.needs_paint = true;
     return true;
@@ -3157,4 +3122,109 @@ test "scene_host_keyed_child_activation_reorder_and_removal" {
         err(e) => { assert(match e { .invalid_index => true, _ => false, }); },
     }
     assert(scene.drain_events().is_empty());
+}
+
+@build::test
+fn forwarded_scene(reject: bool): SceneHost {
+    var sources = ArrayList<UixSource>.new();
+    sources.push(UixSource { path: String.from("Field.uix"), src: String.from("@ui 2\n@component demo.Field\n@bindable value: string\n@event edited(value: string)\n\n<column>\n    <text-input aria-label=\"Title\" bind:value={value} />\n    <button aria-label=\"Reset\" on:click={value = \"changed\"; emit edited(value)}>Reset</button>\n</column>\n") });
+    sources.push(UixSource { path: String.from("Layer.uix"), src: String.from("@ui 2\n@component demo.Layer\n@import \"./Field.uix\" as Field\n@bindable value: string\n@event edited(value: string)\n\n<Field bind:value={value} on:edited={emit edited(event.value)} />\n") });
+    sources.push(UixSource { path: String.from("Outer.uix"), src: String.from("@ui 2\n@component demo.Outer\n@import \"./Layer.uix\" as Layer\n@bindable value: string\n@event edited(value: string)\n\n<Layer bind:value={value} on:edited={emit edited(event.value)} />\n") });
+    sources.push(UixSource { path: String.from("Parent.uix"), src: String.from(if (reject) { "@ui 2\n@component demo.Parent\n@import \"./Outer.uix\" as Outer\n@state title = \"start\" bind(reject)\n@derived twice = title + title\n@event edited(value: string)\n\n<column>\n    <Outer bind:value={title} on:edited={emit edited(title)} />\n    <text>{twice}</text>\n</column>\n" } else { "@ui 2\n@component demo.Parent\n@import \"./Outer.uix\" as Outer\n@state title = \"start\"\n@derived twice = title + title\n@event edited(value: string)\n\n<column>\n    <Outer bind:value={title} on:edited={emit edited(title)} />\n    <text>{twice}</text>\n</column>\n" }) });
+    var scene = event_scene(&sources);
+    assert(scene.comp.children.len() == 3);
+    let input = scene.comp.children[2].site_nodes[1];
+    assert(scene.focus.focus(&scene.store, input, false));
+    scene.ensure_edit_bound();
+    assert(scene.is_text_input_focused() && scene.edit.equals_str("start"), "initial forwarded value");
+    return scene;
+}
+
+@build::test
+fn check_forwarding(scene: &SceneHost, value: StringView) {
+    assert(scene.comp.slot_values[0].as_str_view() == value, "owner value");
+    for (i in 0..3) { assert(scene.comp.children[i].slot_values[0].as_str_view() == value, "forwarded value"); }
+    if let t = scene.store.text_ext_at(scene.focus.focused.index()) {
+        assert(t.text == value, "rendered value");
+    } else { assert(false); }
+}
+
+@build::test
+test "forwarded_binding_three_layers_commit_and_rollback" {
+    var scene = forwarded_scene(false);
+    let input = scene.focus.focused;
+    let revision = scene.edit.revision;
+    scene.edit.move_left(false);
+    scene.dispatch_ime_preedit("x", 1);
+    assert(scene.is_ime_composing());
+    check_forwarding(&scene, "start");
+    scene.dispatch_ime_commit("X");
+    check_forwarding(&scene, "starXt");
+    assert(scene.comp.site_texts[2] == "starXtstarXt" && scene.edit.caret() == 5);
+    assert(scene.edit.revision == revision + 1 && scene.focus.focused.eq(input));
+    assert(!scene.set_state("title", .str_val { v: String.from("starXt") }).ok().expect("unchanged"));
+    assert(scene.edit.caret() == 5 && scene.edit.revision == revision + 1);
+    let big = "x".repeat(524289);
+    assert(!scene.comp.set_two_way_str_for_node(input, big.view(), &mut scene.store, &mut scene.a11y, 5));
+    check_forwarding(&scene, "starXt");
+    assert(scene.drain_events().is_empty() && scene.focus.focused.eq(input));
+    let reset = scene.comp.children[2].site_nodes[2];
+    assert(scene.dispatch_target_event(reset, "click"));
+    check_forwarding(&scene, "changed");
+    assert(scene.edit.equals_str("changed"));
+    assert(scene.get_state("title").expect("missing owner").as_str_view() == "changed");
+    let events = scene.drain_events();
+    assert(events.len() == 1 && events[0].args[0].as_str_view() == "changed");
+}
+
+@build::test
+test "forwarded_binding_competing_writes_and_cancellation" {
+    var scene = forwarded_scene(false);
+    scene.edit.select_all();
+    let rev = scene.edit.revision;
+    scene.dispatch_ime_preedit("draft", 3);
+    assert(scene.edit.displayed_text() == "draft" && scene.edit.equals_str("start"));
+    scene.dispatch_ime_end();
+    assert(scene.edit.has_selection() && scene.edit.equals_str("start"));
+    scene.dispatch_ime_preedit("draft", 3);
+    assert(!scene.set_state_str("title", "old").ok().expect("queued"));
+    assert(!scene.set_state_str("title", "host").ok().expect("latest queued"));
+    assert(scene.is_ime_composing() && scene.edit.revision == rev);
+    check_forwarding(&scene, "start");
+    scene.dispatch_ime_commit("x");
+    check_forwarding(&scene, "host");
+    assert(scene.edit.equals_str("host") && scene.edit.caret() == 1 && scene.edit.revision == rev + 2);
+    assert(scene.drain_events().is_empty());
+
+    var blocked = forwarded_scene(true);
+    blocked.dispatch_ime_preedit("x", 1);
+    match blocked.set_state_str("title", "host") {
+        err(e) => { assert(match e.cause { .edit_active => true, _ => false, }); },
+        ok(_) => { assert(false, "reject policy was ignored"); },
+    }
+    assert(blocked.is_ime_composing());
+    blocked.dispatch_ime_commit("x");
+    check_forwarding(&blocked, "startx");
+    assert(blocked.edit.caret() == 6 && blocked.drain_events().is_empty());
+}
+
+@build::test
+test "forwarded_binding_failed_paste_restores_selection_and_history" {
+    var scene = forwarded_scene(false);
+    scene.dispatch_text_str("z");
+    scene.edit.select_all();
+    let rev = scene.edit.revision;
+    let big = "x".repeat(524289);
+    assert(!scene.paste_text(big.view()));
+    check_forwarding(&scene, "startz");
+    assert(scene.edit.has_selection() && scene.edit.revision == rev && scene.edit.equals_str("startz"));
+    scene.dispatch_key_down(90, MOD_CTRL);
+    check_forwarding(&scene, "start");
+    scene.dispatch_key_down(89, MOD_CTRL);
+    check_forwarding(&scene, "startz");
+    let id = scene.focus.focused;
+    assert(!scene.set_state_str("title", "after blur").ok().expect("queue"));
+    scene.focus.blur();
+    scene.dispatch_focus_change(id, NodeId.invalid());
+    assert(scene.comp.slot_values[0].as_str_view() == "after blur");
 }
