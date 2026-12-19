@@ -837,8 +837,9 @@ pub fn Bundle.find_component(self: &Bundle, qname: StringView): usize? {
     return null;
 }
 
-/// Shared canonical interface hash (B12) over component name, slots, events, and records.
-pub fn compute_comp_interface_hash(
+// Format 1.0 hashed global type indices and all records. Preserve the exact
+// byte stream so a previous generation can still be loaded and inspected.
+fn legacy_interface_hash(
     strings: &ArrayList<String>,
     comp: &CompRec,
     slots: &ArrayList<SlotRec>,
@@ -881,6 +882,79 @@ pub fn compute_comp_interface_hash(
         }
     }
     return h;
+}
+
+fn hash_name(h: u64, strings: &ArrayList<String>, id: u32): u64 {
+    let bytes = strings[id as usize].view().bytes();
+    return fnv1a_64_step(fnv1a_64_u32(h, bytes.len() as u32), bytes);
+}
+
+// An enum's signed tag, not its position in the table, identifies a member.
+// The writer orders members by tag. The loader checks this ordering.
+fn hash_scalar(h0: u64, tw: u32, strings: &ArrayList<String>,
+    enums: &ArrayList<EnumRec>, members: &ArrayList<EnumMember>): u64 {
+    var h = fnv1a_64_u32(h0, tw & 255);
+    let id = type_ref(tw);
+    if (type_base(tw) == TYPE_HANDLE) { return hash_name(h, strings, id); }
+    if (type_base(tw) != TYPE_I64 || id == 0) { return fnv1a_64_u32(h, 0); }
+    let def = enums[(id - 1) as usize];
+    h = hash_name(h, strings, def.name);
+    h = fnv1a_64_u32(h, def.count);
+    for (var i: u32 = 0; i < def.count; i += 1) {
+        let member = members[(def.first + i) as usize];
+        h = hash_name(h, strings, member.name);
+        h = fnv1a_64_u32(h, memory::bitcast<u32>(member.tag));
+    }
+    return h;
+}
+
+fn hash_type(h0: u64, tw: u32, strings: &ArrayList<String>,
+    records: &ArrayList<TypeRec>, fields: &ArrayList<TypeField>,
+    enums: &ArrayList<EnumRec>, members: &ArrayList<EnumMember>): u64 {
+    if (type_base(tw) < TYPE_RECORD) { return hash_scalar(h0, tw, strings, enums, members); }
+    let rec = records[type_ref(tw) as usize];
+    var h = hash_name(fnv1a_64_u32(h0, tw & 255), strings, rec.name);
+    h = fnv1a_64_u32(h, rec.fld_count);
+    for (var i: u32 = 0; i < rec.fld_count; i += 1) {
+        let field = fields[(rec.fld_first + i) as usize];
+        h = hash_name(h, strings, field.name);
+        h = hash_scalar(h, field.type_word, strings, enums, members);
+    }
+    return h;
+}
+
+/// Format 1.1 hashes only reachable types, using local IDs and qualified
+/// identities. Styles, bytecode, source locations and table offsets stay out.
+pub fn compute_comp_interface_hash(
+    strings: &ArrayList<String>, comp: &CompRec, slots: &ArrayList<SlotRec>,
+    events: &ArrayList<EventRec>, args: &ArrayList<EventArg>,
+    records: &ArrayList<TypeRec>, fields: &ArrayList<TypeField>,
+    enums: &ArrayList<EnumRec>, members: &ArrayList<EnumMember>, current: bool,
+): u64 {
+    if (!current) { return legacy_interface_hash(strings, comp, slots, events, args, records, fields); }
+    var h = hash_name(fnv1a_64_u32(14695981039346656037, 2), strings, comp.qname);
+    h = fnv1a_64_u32(h, comp.slot_count);
+    for (var i: u32 = 0; i < comp.slot_count; i += 1) {
+        let s = slots[(comp.slot_first + i) as usize];
+        h = hash_name(fnv1a_64_u32(h, i), strings, s.name);
+        h = fnv1a_64_u8(h, s.kind);
+        h = fnv1a_64_u8(h, s.bind_policy);
+        h = fnv1a_64_u8(h, s.mode);
+        h = hash_name(h, strings, s.key_field);
+        h = hash_type(h, s.type_word, strings, records, fields, enums, members);
+    }
+    h = fnv1a_64_u32(h, comp.event_count);
+    for (var i: u32 = 0; i < comp.event_count; i += 1) {
+        let event = events[(comp.event_first + i) as usize];
+        h = hash_name(fnv1a_64_u32(h, i), strings, event.name);
+        h = fnv1a_64_u32(h, event.arg_count);
+        for (var j: u32 = 0; j < event.arg_count; j += 1) {
+            let arg = args[(event.arg_first + j) as usize];
+            h = hash_name(h, strings, arg.name);
+            h = hash_type(h, arg.type_word, strings, records, fields, enums, members);
+        }
+    }
+    return fnv1a_64_u32(h, comp.cslt_count);
 }
 
 struct SecSlice {
@@ -3262,6 +3336,9 @@ pub fn Bundle.load(src: Slice<u8>): Bundle fails LoadDiag {
                     let pos = members.offset + ((first + j) as usize) * members.rec_size;
                     let key = read_u32_le(buf, pos);
                     let tag = memory::bitcast<i32>(read_u32_le(buf, pos + 4));
+                    if (j > 0 && tag <= out.members[out.members.len() - 1].tag) {
+                        return err(fail_diag(.bundle_invalid, 5120, SEC_TYPE, 4, first + j, 0, "unordered enum tags"));
+                    }
                     if (key == 0 || (key as usize) >= out.strings.len()) {
                         return err(fail_diag(.bundle_invalid, 5120, SEC_TYPE, 4, first + j, 0, "invalid member name"));
                     }
@@ -4060,6 +4137,10 @@ pub fn Bundle.load(src: Slice<u8>): Bundle fails LoadDiag {
                 c.slot_first + si,
                 8
             );
+            if (fmt_minor >= 1 && (sr.mode > 1 || (sr.mode == 1 && (sr.kind != SLOT_PROP || type_is_opt(sr.type_word))) ||
+                sr.bind_policy > BIND_POLICY_REJECT)) {
+                return err(fail_diag(.bundle_invalid, 5115, SEC_SLOT, 1, c.slot_first + si, 0, "invalid slot policy"));
+            }
             if (type_base(sr.type_word) == TYPE_I64 && type_ref(sr.type_word) != 0 &&
                 sr.kind != SLOT_DERIVED && !(type_is_opt(sr.type_word) && sr.default_ref == NONE_U32)) {
                 let id = sr.default_ref as usize;
@@ -4388,6 +4469,9 @@ pub fn Bundle.load(src: Slice<u8>): Bundle fails LoadDiag {
             &out.event_args,
             &out.type_recs,
             &out.type_fields,
+            &out.enums,
+            &out.members,
+            fmt_minor >= 1,
         );
         if (computed_ih != c.interface_hash) {
             return err(
