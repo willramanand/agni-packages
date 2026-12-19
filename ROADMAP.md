@@ -2,6 +2,15 @@
 
 The [Agni API implementation roadmap](https://github.com/willramanand/agni/blob/main/docs/architecture/agni-api-cleanup-roadmap.md) coordinates library and first-party package changes. Use its work IDs for regressions, migrations and verification.
 
+## Project policy and formatting
+
+- [x] P1. Inventory all 50 tracked first-party manifests, including examples, tools and native bindings. Require the same strict profile beside each manifest. Review generated formatter inputs by exact path.
+- [x] P2. Check the inventory in package CI. Keep local lint settings out of registry archives and release decisions. Verify that adding policy files alone preserves archive bytes.
+- [x] P3. Provide a [full local check](docs/package-policy.md) with a policy-aware Agni binary. Verify the effective settings, check formatting without rewriting files and lint every project with its tests.
+- [x] P4. Build a matching Linux Veyl SDK from the selected package sources. Require the full check in the resolver job before publishing. Keep the existing lock and platform checks.
+- [x] P5. Pin the policy-aware compiler for the native Linux SDK and full resolver check.
+- [ ] P6. Verify the selected release tree on Linux before publishing.
+
 Gap scan 2026-12-08 against Go / .NET standard libraries plus ecosystem. Rule: **std** gets unopinionated building blocks
 (batteries included, no forced route); **packages** get app-shaping frameworks, big protocol clients, codegen stacks.
 Per-package detail lives in `packages/<name>/ROADMAP.md`. Each item needs a design doc before it is built.
