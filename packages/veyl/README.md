@@ -107,6 +107,33 @@ fn run_window(): i32 {
 }
 ```
 
+### Window visibility and presentation
+
+Pass `LinuxHostOptions { visible: false, with_swapchain: true }` to
+`LinuxDesktopHost.open` after the width and height to prepare a hidden XCB window for
+presentation. This replaces the two adjacent flags. Use `Win32HostOptions` in the same
+position for `Win32DesktopHost.open`. Set `with_swapchain` to `false` for offscreen rendering
+without a presentation surface.
+
+### Drawing SVG arcs
+
+`PathBuilder.arc_to` takes an `ArcFlags` value in place of the two positional flags.
+Keep the SVG order of radii, rotation in degrees, flags and endpoint. For example,
+the path `M0 0 A10 10 0 0 1 10 0` takes the short clockwise arc.
+
+```agni
+import veyl::ArcFlags;
+import veyl::PathBuilder;
+import veyl::PathError;
+
+fn append_arc(path: &mut PathBuilder) fails PathError {
+    path.move_to(0.0, 0.0);
+    let flags = ArcFlags { large_arc: false, sweep: true };
+    try path.arc_to(10.0, 10.0, 0.0, flags, 10.0, 0.0);
+    return ok();
+}
+```
+
 ### Build & Verify
 
 Select the executable with `AGNI_BIN`, `AGNI` or `agni` on `PATH`, in that order.
@@ -206,7 +233,14 @@ Create scope IDs on the scheduler that will use them. `cancel_scope` cancels pen
 
 Run `python tools/check_perf_gate.py` from `packages/veyl` on a quiet Windows host with D3D12 and Vulkan. Set `AGNI_BIN` to the installed Agni executable or put `agni` on `PATH`. The P4.3 gate measures CPU and GPU workloads and checks release binary sizes against `docs/perf-baselines-p4.json`.
 
-The GPU benchmark uses Win32, DirectWrite and the Windows performance counter. On another host, you can type-check the Windows target with `agni check --manifest-path tools/veyl-gpu-bench/agni.toml --locked --offline --target windows-x64`. This checks compilation only. GPU measurements require the Windows host.
+Both benchmark tools run on Windows. The CPU and memory benchmark uses Win32 performance
+counters and process memory statistics. The GPU benchmark also uses DirectWrite.
+From another host, check both Windows targets without running measurements.
+
+```sh
+agni check tools/veyl-bench/main.agni --module-root src --target windows-x64
+agni check --manifest-path tools/veyl-gpu-bench/agni.toml --locked --offline --target windows-x64
+```
 
 ## License
 

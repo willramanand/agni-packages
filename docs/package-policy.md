@@ -74,7 +74,7 @@ python -IB ../agni/scripts/audit_first_party.py --scope packages --enforce --jso
 
 CI saves the complete inventory, including inactive platform code. Any undocumented public declaration, missing safety justification or unexplained empty error arm detected by the source scanner blocks the resolver. Review apparent enums, duplicates and expensive loops at their call sites before refactoring. Keep the effective rule list synchronized with the pinned compiler.
 
-The resolver renders all public documentation and checks relative links, anchors and page identity. Pass `--warnings PATH` to `scripts/check_package_docs.py` to save the package compiler warnings. The `package-doc-warnings` artifact counts each source location and message once, including field documentation and `@fails` coverage. These warnings remain visible separately from the blocking source audit.
+The resolver renders all public documentation and checks relative links, anchors and page identity. Pass `--warnings PATH` to `scripts/check_package_docs.py` to save the package compiler warnings. The `package-doc-warnings` artifact counts each source location and message once, including field documentation and `@fails` coverage. Any package documentation warning fails the resolver after the report is written. The source audit runs independently.
 
 ## Review and release
 

@@ -78,6 +78,16 @@ def doc_warnings(output: bytes, root: Path) -> set[str]:
     return warnings
 
 
+def check_warnings(warnings: set[str], destination: Path | None):
+    if destination:
+        destination.write_text("".join(w + "\n" for w in sorted(warnings)), encoding="utf8")
+    counts = Counter(w.split(": warning ", 1)[1].split(":", 1)[0] for w in warnings)
+    print(f"Documentation warnings in packages: {dict(sorted(counts.items()))}")
+    if warnings:
+        raise ValueError("Resolve package documentation warnings before publication\n" +
+                         "\n".join(sorted(warnings)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agni", required=True, type=Path)
@@ -108,10 +118,7 @@ def main():
                 raise ValueError(f"{project.name}: {exc}") from exc
             total += count
             print(f"{project.name}: {count} HTML pages", flush=True)
-    if args.warnings:
-        args.warnings.write_text("".join(w + "\n" for w in sorted(warnings)), encoding="utf8")
-    counts = Counter(w.split(": warning ", 1)[1].split(":", 1)[0] for w in warnings)
-    print(f"Documentation warnings in packages: {dict(sorted(counts.items()))}")
+    check_warnings(warnings, args.warnings)
     print(f"Checked {total} HTML pages across {len(projects)} packages")
 
 

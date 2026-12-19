@@ -49,6 +49,20 @@ Replace the nine `KEY_*` imports with `NamedKey`. The seven navigation keys and 
 
 `stmt_cache_allowed` takes a `StatementLifetime` followed by a `TransactionMode`. The first argument changes from `true` to `.transaction` and from `false` to `.connection`. The second changes from `true` to `.explicit_tx` and from `false` to `.autocommit`. For example, `stmt_cache_allowed(.transaction, .autocommit)` rejects reuse. This is also the conservative behavior for a driver with unknown statement lifetime.
 
-## Cases kept explicit
+## SQL Wire
 
-SVG arc flags retain the order defined by the format. The MySQL wire switches continue to model independent advertised capabilities. Public HTTP signatures remain compatible with existing callers. A list or byte buffer returned from a loop iteration can remain live during subsequent iterations. Reuse scratch space only when no caller can retain a view or ownership of its previous contents.
+Call `proto::negotiate_capabilities(server_caps, proto::CapabilityOptions { has_db: db, found_rows: matched, use_ssl: tls, compression: mode })` for both compressed and uncompressed connections. Omitted switches default to `false`. The `MySqlCompressMode` enum selects exactly one of `.off`, `.zlib` and `.zstd`. Use `.zstd` when migrating a call that requested both codecs, preserving the old priority. A missing server capability still means uncompressed framing.
+
+For `ScramClient.start`, replace the two positional switches with `auth::ScramOptions { use_plus: plus, tls_active: send_cb_y }`. Pass the existing binding bytes as the final argument.
+
+## Veyl
+
+In `PathBuilder.arc_to`, replace the two SVG flags with `ArcFlags { large_arc: large, sweep: clockwise }`. Preserve both values independently.
+
+## Weft and HTTP
+
+Pass `message::ResponseWriteOptions { keep_alive: reuse, is_head: head }` to `Response.write_to` after the writer. Low-level head encoders take `h1::HeadOptions { content_len: length, chunked: chunks, keep_alive: reuse }`.
+
+## Ownership
+
+A list or byte buffer returned from a loop iteration can remain live during subsequent iterations. Reuse scratch space only when no caller can retain a view or ownership of its previous contents.

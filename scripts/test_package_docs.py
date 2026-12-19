@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_package_docs import check_site, doc_warnings
+from check_package_docs import check_site, check_warnings, doc_warnings
 
 
 class SiteTests(unittest.TestCase):
@@ -25,6 +25,17 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(check_site(self.site), 3)
         self.index.write_text('<a href="https://example.invalid/a#b">external</a>')
         self.assertEqual(check_site(self.site), 3)
+
+    def test_warnings_block_publication_and_preserve_report(self):
+        output = self.site / "warnings.txt"
+        check_warnings(set(), output)
+        self.assertEqual(output.read_text(), "")
+        warning = "example/src/lib.agni:1:1: warning W0706: missing failure case"
+        with self.assertRaisesRegex(ValueError, "W0706"):
+            check_warnings({warning}, output)
+        self.assertEqual(output.read_text(), warning + "\n")
+        with self.assertRaisesRegex(ValueError, "W0706"):
+            check_warnings({warning}, None)
 
     def test_dangling(self):
         for path in ("#missing", "t/Key.html#eq", "t/Other.html", "../all.html"):
