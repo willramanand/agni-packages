@@ -55,7 +55,10 @@ cmake -DAGNI="$AGNI_BIN" -DOUTPUT="$work/sdk" -P packages/veyl/tools/sdk/build.c
 export AGNI_VEYL_SDK="$work/sdk/work/veyl-sdk"
 (cd "$AGNI_VEYL_SDK" && sha256sum --check --strict --quiet SHA256SUMS)
 python -IB scripts/check_package_policy.py --agni "$AGNI_BIN"
+python -IB scripts/check_package_docs.py --agni "$AGNI_BIN"
 ```
+
+The documentation check builds a temporary site for every public package, including both Rhift bindings. It requires the landing page, item index and search data, checks unique HTML IDs and follows local links to their destination pages and anchors. It makes no external requests.
 
 The full check runs on pull requests and pushes even when no release is scheduled. If version selection changes the tree, the resolver builds the SDK and checks that selected tree before preparing publication artifacts. SDK production, checksum, compiler and coverage failures block the job. CI also rejects any tracked modifications or additional unignored package files, including changed generated sources and new lockfiles.
 
@@ -63,13 +66,15 @@ The full check runs on pull requests and pushes even when no release is schedule
 
 Read the [first-party migration guide](first-party-migrations.md) before updating callers of the affected APIs.
 
-Run the pinned compiler checkout’s audit from this repository with the comparison revision set to the base of the change.
+Run the pinned compiler checkout’s audit from this repository. Stage new sources first so the Git inventory includes them.
 
 ```sh
-python -IB ../agni/scripts/audit_first_party.py --scope packages --base "$BASE" --json "quality-packages.json"
+python -IB ../agni/scripts/audit_first_party.py --scope packages --enforce --json "quality-packages.json"
 ```
 
-CI saves the complete inventory, including earlier gaps and inactive platform code. New undocumented public declarations, missing safety justifications and empty error arms without an explanation block the resolver. A warning about an apparent enum, duplicate or expensive loop needs review of the actual call sites before refactoring. A successful comparison can still contain historical gaps. Keep the effective rule list synchronized with the pinned compiler.
+CI saves the complete inventory, including inactive platform code. Any undocumented public declaration, missing safety justification or unexplained empty error arm detected by the source scanner blocks the resolver. Review apparent enums, duplicates and expensive loops at their call sites before refactoring. Keep the effective rule list synchronized with the pinned compiler.
+
+The resolver renders all public documentation and checks relative links, anchors and page identity. Pass `--warnings PATH` to `scripts/check_package_docs.py` to save the package compiler warnings. The `package-doc-warnings` artifact counts each source location and message once, including field documentation and `@fails` coverage. These warnings remain visible separately from the blocking source audit.
 
 ## Review and release
 
