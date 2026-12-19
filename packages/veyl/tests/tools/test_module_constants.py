@@ -126,6 +126,54 @@ class ModuleConstantsTest(unittest.TestCase):
         self.file("Main.uix", "@component app.Main\n@const x: i64 = 1\n<text>Test</text>\n")
         self.reject("UI1002")
 
+    def test_dotted_namespace_and_declared_module_path(self):
+        manifest = self.root / "veyl.json"
+        manifest.write_text(json.dumps({
+            "uiVersion": 2, "namespace": "org.app", "sourceRoot": "src",
+            "components": ["src/Main.uix", "src/Definitions.uix"],
+        }), encoding="utf-8")
+        self.file("Definitions.uix", "@module org.app.types\n@const size: i64 = 6\n")
+        self.file("Main.uix", "@component app.Main\n@import org::app::types::{size}\n<text>{size}</text>\n")
+        self.build()
+        self.file("Definitions.uix", "@module org.other\n@const size: i64 = 6\n")
+        self.reject("UI1020")
+
+    def test_explicit_dependency_manifest_and_public_boundary(self):
+        package = self.root / "lib"
+        package.mkdir()
+        (package / "defs.uix").write_text(
+            "@module company.widgets.types\n@const size: i64 = 42\n", encoding="utf-8")
+        manifest = {"uiVersion": 2, "namespace": "company.widgets", "exports": {"types": "defs.uix"}}
+        (package / "sdk.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (self.root / "veyl.json").write_text(json.dumps({
+            "uiVersion": 2, "namespace": "app", "sourceRoot": "src",
+            "packages": {"controls": "lib/sdk.json"}, "components": ["src/Main.uix"],
+        }), encoding="utf-8")
+        self.file("Main.uix", "@component app.Main\n@import controls::types::{size}\n<text>{size}</text>\n")
+        first = self.build()
+        self.file("Main.uix", '@component app.Main\n@import "../lib/defs.uix" as t\n<text>{t.size}</text>\n')
+        self.assertEqual(first, self.build())
+        manifest["exports"] = {}
+        (package / "sdk.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.reject("UI1020")
+
+    def test_qualified_field_and_import_edge_locations(self):
+        self.file("types.uix", "@module app.types\n@const size: i64 = 6\n")
+        self.file("Main.uix", '@component app.Main\n@import "./types.uix" as t\n'
+                  '@state n = t.missing\n<text>{n}</text>\n')
+        diag = self.reject("UI1020")
+        self.assertEqual(diag["line"], 3)
+        self.assertIn("app.types", diag["message"])
+        self.assertIn("missing", diag["message"])
+        self.assertTrue(diag["related"]["path"].endswith("types.uix"))
+        self.file("Main.uix", '@component app.Main\n@import "./Cycle.uix" as C\n'
+                  '@import "./types.uix" as t\n<text>{t.size}</text>\n')
+        self.file("Cycle.uix", '@component app.Cycle\n@import "./Main.uix" as Main\n'
+                  '@import "./types.uix" as t\n<text>{t.size}</text>\n')
+        error = self.reject("UI2020")
+        self.assertEqual(error["line"], 2)
+        self.assertIn("Cycle.uix", error["message"])
+
     def test_extreme_values(self):
         self.file("types.uix", "@module app.types\n@const min_value: i64 = -9223372036854775808\n"
                   "@const max_value: i64 = 0x7FFF_FFFF_FFFF_FFFF\n@const exact: f64 = -1.25e2\n")

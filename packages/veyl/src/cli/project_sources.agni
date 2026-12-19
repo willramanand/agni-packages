@@ -3,7 +3,7 @@
 module cli::project_sources;
 
 import cli::source_manifest as manifests;
-import cli::source_manifest::Manifest;
+import cli::source_manifest::{Manifest, Mapping};
 import cli::source_paths as paths;
 import std::collection::ArrayList;
 import std::ops::Ordering;
@@ -46,6 +46,7 @@ struct Export {
 struct Package {
     manifest: Manifest;
     roots: ArrayList<String>;
+    local_modules: ArrayList<Mapping>;
     indexed: bool;
     exports: ArrayList<Export>;
 }
@@ -53,6 +54,7 @@ struct Package {
 struct Graph {
     project: Project;
     entry_manifest: String;
+    anchors: ArrayList<String>;
     packages: ArrayList<Package>;
     stack: ArrayList<String>;
     span: Span;
@@ -97,19 +99,44 @@ fn Graph.package(self: &mut Graph, path: StringView, watched: &mut ArrayList<Str
     return self.add_package(path, body.view(), watched);
 }
 
+// An explicit manifest path owns its own directory even when the filename
+// differs from veyl.json. A closer nested package still has precedence.
+fn Graph.anchor(self: &mut Graph, path: StringView) fails String {
+    for (i in 0..self.anchors.len()) {
+        let known = self.anchors[i].view();
+        if (known == path) { return ok(); }
+        if (paths::parent(known) == paths::parent(path)) {
+            return err(String.format($"UI2002 conflicting package manifests '{known}' and '{path}'"));
+        }
+    }
+    self.anchors.push(String.from(path));
+    return ok();
+}
+
 fn Graph.add_package(
     self: &mut Graph, path: StringView, body: StringView, watched: &mut ArrayList<String>,
 ): usize fails String {
     let mf = try manifests::parse(path, body, watched);
+    try self.anchor(path);
+    for (i in 0..mf.packages.len()) { try self.anchor(mf.packages[i].path.view()); }
     self.packages.push(Package {
-        manifest: move mf, roots: ArrayList<String>.new(),
+        manifest: move mf, roots: ArrayList<String>.new(), local_modules: ArrayList<Mapping>.new(),
         indexed: false, exports: ArrayList<Export>.new(),
     });
     return ok(self.packages.len() - 1);
 }
 
 fn Graph.owner(self: &mut Graph, file: StringView, watched: &mut ArrayList<String>): usize fails String {
-    let path = try manifests::nearest(file, self.entry_manifest.view(), watched);
+    let full = PathView.from_bytes(file.bytes());
+    var anchor: StringView = "";
+    for (i in 0..self.anchors.len()) {
+        let candidate = self.anchors[i].view();
+        let dir = paths::parent(candidate);
+        if (dir.byte_len() > paths::parent(anchor).byte_len() && full.starts_with(dir)) {
+            anchor = candidate;
+        }
+    }
+    let path = try manifests::nearest(file, anchor, watched);
     return self.package(path.view(), watched);
 }
 
@@ -187,6 +214,36 @@ fn Package.discover(self: &mut Package, watched: &mut ArrayList<String>) fails S
     return ok();
 }
 
+// Only needed when a module declaration and its relative path differ.
+// Index once even for multiple selectors or imports from several consumers.
+fn Package.local_module(
+    self: &mut Package, qualified: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
+): String fails String {
+    if (self.local_modules.is_empty()) {
+        try self.discover(watched);
+        for (i in 0..self.roots.len()) {
+            let candidate = self.roots[i].view();
+            let owner = try manifests::nearest(candidate, self.manifest.path.view(), watched);
+            if (owner != self.manifest.path.view()) { continue; }
+            let body = try source(candidate, buffers);
+            let parsed = parse_uix_edition(body.view(), self.manifest.edition);
+            if (parsed.file.is_module) {
+                self.local_modules.push(Mapping { name: parsed.file.component.clone(), path: String.from(candidate) });
+            }
+        }
+    }
+    var found = String.new();
+    for (i in 0..self.local_modules.len()) {
+        let item = &self.local_modules[i];
+        if (item.name != qualified) { continue; }
+        if (!found.is_empty()) {
+            return err(String.format($"UI2002 ambiguous module '{qualified}' in '{found}' and '{item.path}'"));
+        }
+        found = item.path.clone();
+    }
+    return ok(move found);
+}
+
 fn Package.exported(self: &mut Package, file: StringView, watched: &mut ArrayList<String>): bool {
     if (self.manifest.explicit_exports) {
         for (i in 0..self.manifest.exports.len()) {
@@ -257,6 +314,22 @@ fn Graph.path_import(
     return ok(move target);
 }
 
+// Package aliases are single identifiers. Match a multi-part local
+// namespace as a whole before interpreting the first segment as an alias.
+fn Graph.module_parts(self: &Graph, owner: usize, path: StringView): (String, String) {
+    if (owner != NONE) {
+        let ns = self.packages[owner].manifest.ns.view();
+        if (ns.contains(".")) {
+            let key = ns.replace(".", "::");
+            if (path == key.view()) { return (String.from(ns), String.new()); }
+            let prefix = String.format($"{key}::");
+            if let tail = path.strip_prefix(prefix.view()) { return (String.from(ns), String.from(tail)); }
+        }
+    }
+    let (alias, part) = path.split_once("::") ?? (path, "");
+    return (String.from(alias), String.from(part));
+}
+
 fn Graph.resolve(
     self: &mut Graph, owner: usize, edition: u32, file: StringView, imp: &ImportDecl,
     cfg: &mut SourceConfig, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
@@ -266,7 +339,9 @@ fn Graph.resolve(
         cfg.resolved_imports.push(try self.path_import(owner, edition, file, path, buffers, watched));
         return ok();
     }
-    let (alias, module_path) = path.split_once("::") ?? (path, "");
+    let (prefix, tail) = self.module_parts(owner, path);
+    let alias = prefix.view();
+    let module_path = tail.view();
     let id = try self.dependency(owner, alias, watched);
     let key = if (module_path.is_empty()) { imp.symbol.clone() } else { module_path.replace("::", ".") };
     if (id == owner && !module_path.is_empty()) {
@@ -282,7 +357,20 @@ fn Graph.resolve(
         if (!root.is_empty()) {
             let relative = module_path.replace("::", "/");
             let leaf = String.format($"{relative}.uix");
-            let file_path = try paths::join(root, leaf.view());
+            var file_path = try paths::join(root, leaf.view());
+            paths::unique(watched, file_path.view());
+            // A declared module can live in a non-conventional filename.
+            // Consult the declared index if the conventional file is absent.
+            match physical(file_path.view(), buffers) {
+                ok(_) => {},
+                err(e) => {
+                    if (mf.entries.is_empty()) { return err(move e); }
+                    let qualified = String.format($"{alias}.{key}");
+                    let found = try self.packages[id].local_module(qualified.view(), buffers, watched);
+                    if (found.is_empty()) { return err(move e); }
+                    file_path = move found;
+                },
+            }
             let target = try self.path_import(owner, edition, file, file_path.view(), buffers, watched);
             cfg.resolved_imports.push(move target);
             return ok();
@@ -328,8 +416,10 @@ fn Graph.check_modules(
         let target = cfg.resolved_imports[next].view();
         next += 1;
         if (imp.path.view().ends_with(".uix")) { continue; }
-        if let pair = imp.path.view().split_once("::") {
-            let (alias, tail) = pair;
+        let (prefix_name, part_name) = self.module_parts(owner, imp.path.view());
+        if (!part_name.is_empty()) {
+            let alias = prefix_name.view();
+            let tail = part_name.view();
             self.span = imp.span;
             let id = try self.dependency(owner, alias, watched);
             let ns = self.packages[id].manifest.ns.view();
@@ -348,6 +438,18 @@ fn Graph.check_modules(
     }
     return ok();
 }
+
+struct Edge {
+    path: String;
+    span: Span;
+}
+
+fn add_edge(edges: &mut ArrayList<Edge>, path: StringView, span: Span) {
+    for (i in 0..edges.len()) { if (edges[i].path == path) { return; } }
+    edges.push(Edge { path: String.from(path), span: span });
+}
+
+fn edge_order(a: &Edge, b: &Edge): Ordering { return a.path.compare(&b.path); }
 
 fn Graph.visit(
     self: &mut Graph, file: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
@@ -380,6 +482,7 @@ fn Graph.visit(
     let infer = f.version == 2 && !f.is_module && f.component.is_empty() && !cfg.inferred_name.is_empty();
     let name = if (infer) { cfg.inferred_name.clone() } else { f.component.clone() };
     if (owner != NONE || f.version != 1 || !f.imports.is_empty()) { self.project.single = false; }
+    var deps = ArrayList<Edge>.new();
     for (i in 0..f.imports.len()) {
         let imp = &f.imports[i];
         self.span = imp.span;
@@ -391,20 +494,21 @@ fn Graph.visit(
             }
         }
         if (!imp.is_plugin) {
+            let start = cfg.namespace_imports.len();
             try self.resolve(owner, f.version, file, imp, &mut cfg, buffers, watched);
+            let path = cfg.resolved_imports[cfg.resolved_imports.len() - 1].view();
+            if (!path.is_empty()) { add_edge(&mut deps, path, imp.span); }
+            for (j in start..cfg.namespace_imports.len()) {
+                add_edge(&mut deps, cfg.namespace_imports[j].path.view(), imp.span);
+            }
         }
     }
-    // Visit in stable order, keeping the compiler's import-to-path array in
-    // source order. Namespace entries and repeated selectors share nodes.
-    var deps = ArrayList<String>.new();
-    for (i in 0..cfg.resolved_imports.len()) {
-        let path = cfg.resolved_imports[i].view();
-        if (!path.is_empty()) { paths::unique(&mut deps, path); }
-    }
-    for (i in 0..cfg.namespace_imports.len()) { paths::unique(&mut deps, cfg.namespace_imports[i].path.view()); }
-    if (f.version == 2) { deps.as_mut_slice().sort_unstable(); }
+    // Visit in stable order while retaining the exact span for each edge.
+    // The compiler's import-to-path array stays in source order.
+    if (f.version == 2) { deps.as_mut_slice().sort_unstable_by(edge_order); }
     for (i in 0..deps.len()) {
-        try self.visit(deps[i].view(), buffers, watched);
+        self.span = deps[i].span;
+        try self.visit(deps[i].path.view(), buffers, watched);
     }
     try self.check_modules(owner, f.imports.as_slice(), &cfg, watched);
     self.span = f.component_span;
@@ -470,7 +574,7 @@ pub fn load_overlays(
             sources: ArrayList<UixSource>.new(), configs: ArrayList<SourceConfig>.new(),
             names: ArrayList<String>.new(), owned: ArrayList<bool>.new(), single: true, warnings: DiagBag.new(),
         },
-        entry_manifest: String.new(), packages: ArrayList<Package>.new(),
+        entry_manifest: String.new(), anchors: ArrayList<String>.new(), packages: ArrayList<Package>.new(),
         stack: ArrayList<String>.new(), span: empty_span(), parse_errors: DiagBag.new(), modules: ArrayList<bool>.new(),
     };
     match graph.collect(input, buffers, watched) {
