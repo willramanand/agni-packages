@@ -134,8 +134,22 @@ class MigrationTest(unittest.TestCase):
                 changes = self.migrate("--write")["changes"]
                 self.assertEqual(len(changes), count)
                 self.cli("build", "veyl.json", "-o", after.with_suffix(".uib"), "--meta-dir", after)
-                self.assertTrue(snapshot(before))
-                self.assertEqual(snapshot(before), snapshot(after))
+                prior, current = snapshot(before), snapshot(after)
+                self.assertTrue(prior)
+                self.assertEqual(prior.keys(), current.keys())
+                for path in prior:
+                    if not path.name.endswith(".meta.json"):
+                        self.assertEqual(prior[path], current[path])
+                        continue
+                    left, right = json.loads(prior[path]), json.loads(current[path])
+                    if left["format"] == 2:
+                        old_locations = left.pop("source")
+                        new_locations = right.pop("source")
+                        self.assertEqual(
+                            [(d["kind"], d["name"], d["unit"]) for d in old_locations["declarations"]],
+                            [(d["kind"], d["name"], d["unit"]) for d in new_locations["declarations"]],
+                        )
+                    self.assertEqual(left, right)
                 if count:
                     self.migrate("--rollback")
                 self.assertEqual(snapshot(case), original)

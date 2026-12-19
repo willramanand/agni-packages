@@ -55,7 +55,7 @@ class ModuleConstantsTest(unittest.TestCase):
                   "@derived label = empty ?? (fallback ?? \"\")\n<text>{label}</text>\n")
         first = self.build()
         meta = self.root / "meta/app_main.meta.json"
-        contract = meta.read_bytes()
+        contract = json.loads(meta.read_bytes())
         main = self.root / "src/Main.uix"
         self.file("Main.uix", main.read_text(encoding="utf-8").replace(
             "limit, Role, initial, empty, fallback", "fallback, empty, initial, Role, limit"))
@@ -71,7 +71,9 @@ class ModuleConstantsTest(unittest.TestCase):
                   "@const fallback: string? = \"Mañana\"\n@const initial: Role = Role.owner\n"
                   "@enum Role { viewer = -10, owner = 8 }\n@const limit: i64 = 50\n")
         self.assertEqual(first, self.build())
-        self.assertEqual(contract, meta.read_bytes())
+        current = json.loads(meta.read_bytes())
+        self.assertNotEqual(current.pop("source"), contract.pop("source"))
+        self.assertEqual(contract, current)
 
     def test_imported_nominal_type_and_shadowing(self):
         self.file("roles.uix", "@module app.roles\n@enum Role { user = -1, admin = 4 }\n")
