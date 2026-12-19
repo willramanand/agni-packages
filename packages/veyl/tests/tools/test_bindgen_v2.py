@@ -199,12 +199,12 @@ class V2(unittest.TestCase):
 
     def test_generated_cpp_live(self):
         """Compile each incompatible demo.Parent independently and mount it through the real ABI."""
-        from test_event_host import runtime, command
+        from test_event_host import command, import_library, runtime
         dll = runtime(self.out)
         if os.name == "nt":
             tool, build_env = CLANGXX, _vcvars64_env()
             host_env = dict(os.environ, PATH=os.path.join(os.environ["SystemRoot"], "System32"))
-            link = [dll.with_suffix(".lib").name]
+            link = [import_library(dll).name]
         else:
             tool, build_env = os.environ.get("CXX", "c++"), None
             host_env = dict(os.environ, PATH="", LD_LIBRARY_PATH="")
@@ -218,7 +218,7 @@ class V2(unittest.TestCase):
                 shutil.copytree(REPO_ROOT / "include", stage / "include")
                 shutil.copy2(dll, stage)
                 if os.name == "nt":
-                    shutil.copy2(dll.with_suffix(".lib"), stage)
+                    shutil.copy2(import_library(dll), stage)
                 command([self.cli, "build", "veyl.json", "-o", "parent.uib", "--meta-dir", "meta"], stage)
                 command([self.cli, "bindgen", "--meta", "meta/demo_parent.meta.json",
                          "--lang", "cpp", "--out", "parent.hpp"], stage)

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from test_bindgen import CLANG, REPO_ROOT, _vcvars64_env
-from test_event_host import command, compiler, runtime
+from test_event_host import command, compiler, import_library, runtime
 
 
 class DataCHostTest(unittest.TestCase):
@@ -26,7 +26,7 @@ class DataCHostTest(unittest.TestCase):
         shutil.copy2(REPO_ROOT / "tests/abi/host_data.c", stage)
         cls.exe = stage / ("data.exe" if os.name == "nt" else "data")
         if os.name == "nt":
-            lib = library.with_suffix(".lib")
+            lib = import_library(library)
             shutil.copy2(lib, stage)
             link = [lib.name]
             cc, env = CLANG, _vcvars64_env()

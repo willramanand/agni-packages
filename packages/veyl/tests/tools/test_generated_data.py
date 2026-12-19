@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_bindgen import CLANG, CLANGXX, REPO_ROOT, _vcvars64_env, agni_executable
-from test_event_host import command, compiler, runtime
+from test_event_host import command, compiler, import_library, runtime
 
 
 class GeneratedDataTest(unittest.TestCase):
@@ -44,7 +44,7 @@ class GeneratedDataTest(unittest.TestCase):
         if cpp:
             shutil.copy2(REPO_ROOT / "bindings/cpp/veyl.hpp", stage)
         if os.name == "nt":
-            lib = self.dll.with_suffix(".lib")
+            lib = import_library(self.dll)
             shutil.copy2(lib, stage)
             link = [lib.name]
             tool, build_env = (CLANGXX if cpp else CLANG), _vcvars64_env()

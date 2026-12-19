@@ -43,6 +43,15 @@ def runtime(directory: Path) -> Path:
     return package / ".agni/build/release" / ("veyl.dll" if os.name == "nt" else "libveyl.so")
 
 
+def import_library(dll: Path) -> Path:
+    """Resolve a packaged SDK or the sibling import library of a local build."""
+    if dll.parent.name == "bin":
+        installed = dll.parent.parent / "lib" / dll.with_suffix(".lib").name
+        if installed.is_file():
+            return installed
+    return dll.with_suffix(".lib").resolve(strict=True)
+
+
 def compiler(directory: Path) -> Path:
     if os.environ.get("VEYL_CLI"):
         return Path(os.environ["VEYL_CLI"]).resolve(strict=True)
@@ -69,7 +78,7 @@ class EventHostTest(unittest.TestCase):
         shutil.copy2(REPO_ROOT / "tests/abi/host_cpp_events.cpp", cls.stage)
         cls.exe = cls.stage / ("events.exe" if os.name == "nt" else "events")
         if os.name == "nt":
-            lib = dll.with_suffix(".lib")
+            lib = import_library(dll)
             shutil.copy2(lib, cls.stage)
             linker = [lib.name]
             cls.host_env = dict(os.environ, PATH=os.path.join(os.environ["SystemRoot"], "System32"))
