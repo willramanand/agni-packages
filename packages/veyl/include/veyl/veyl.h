@@ -23,6 +23,10 @@ extern "C" {
 #define VEYL_API_ENGINE 1u
 #define VEYL_API_FRAMEWORK 2u
 #define VEYL_API_DEBUG 3u
+#define VEYL_API_DATA 4u
+
+#define VEYL_DEBUG_ABI_MAJOR 1u
+#define VEYL_DEBUG_ABI_MINOR 1u
 
 #define VEYL_ENGINE_ABI_MAJOR 1u
 #define VEYL_ENGINE_ABI_MINOR 0u
@@ -190,6 +194,9 @@ typedef struct VeylDebugApi {
     VeylApiHeader header;
     VeylStatus (*live_handle_count)(uint64_t* out_count);
     VeylStatus (*diag_count)(uint64_t* out_count);
+    /* Debug 1.1. Activate the unique enabled control with this visible UTF-8
+       label. Events become visible on the next pump after a successful commit. */
+    VeylStatus (*activate)(VeylInstance instance, VeylStr label);
 } VeylDebugApi;
 
 VEYL_EXPORT VeylStatus veyl_get_api(uint32_t api, uint32_t major, uint32_t caller_size, const void** out);

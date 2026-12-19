@@ -34,7 +34,11 @@ class MultiHostGateTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._agni = agni_executable()
-        runtime = pathlib.Path(cls._agni).resolve().parent / "generated" / "runtime"
+        # An installed Agni binary may use development runtime artifacts
+        # from a separate, matching toolchain build.
+        runtime = pathlib.Path(os.environ.get(
+            "VEYL_TEST_AGNI_RUNTIME", pathlib.Path(cls._agni).resolve().parent / "generated" / "runtime"
+        ))
         cls._panic_obj = str(runtime / "panic-O0.o")
         cls._builtins = str(runtime / "builtins.a")
         for artifact in (cls._panic_obj, cls._builtins):

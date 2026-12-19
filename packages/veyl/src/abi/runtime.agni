@@ -11,6 +11,9 @@ import abi::handles::handle_index;
 import abi::handles::handle_kind;
 import abi::handles::pack_handle;
 import abi::types::VEYL_API_DEBUG;
+import abi::types::VEYL_API_DATA;
+import abi::types::VeylListDesc;
+import abi::types::VeylDataApi;
 import abi::types::VEYL_API_ENGINE;
 import abi::types::VEYL_API_FRAMEWORK;
 import abi::types::VEYL_APP_CLOSED;
@@ -45,6 +48,7 @@ import abi::types::VEYL_NON_FINITE;
 import abi::types::VEYL_NOT_FOUND;
 import abi::types::VEYL_OK;
 import abi::types::VEYL_ORIGIN_HOST;
+import abi::types::VEYL_ORIGIN_USER;
 import abi::types::VEYL_OUT_OF_MEMORY;
 import abi::types::VEYL_QUEUED;
 import abi::types::VEYL_READ_ONLY;
@@ -80,12 +84,24 @@ import abi::types::VeylReloadReport;
 import abi::types::VeylStatus;
 import abi::types::VeylStr;
 import abi::types::VeylValue;
+import abi::types::VeylValueAs;
+import abi::types::VEYL_VALUE_NONE;
+import abi::types::VEYL_VALUE_BOOL;
+import abi::types::VEYL_VALUE_I64;
+import abi::types::VEYL_VALUE_F64;
+import abi::types::VEYL_VALUE_STRING;
+
 import abi::types::VeylWaitSource;
 import abi::types::VeylWindowDesc;
 import abi::types::validate_in_struct;
 import bundle::format::Bundle;
 import bundle::format::CAP_BUNDLE_BYTES;
 import bundle::format::CAP_ONE_STRING;
+import bundle::format::CAP_STRING_BYTES;
+import bundle::format::TYPE_LIST;
+import bundle::format::type_ref;
+import bundle::format::type_is_opt;
+import bundle::format::SITE_EACH;
 import bundle::format::NONE_U32;
 import bundle::format::LoadDiag;
 import bundle::format::SLOT_STATE;
@@ -104,6 +120,8 @@ import core::timers::FiredTimer;
 import framework::store::CommitCheckpoint;
 import framework::store::ComponentInstance;
 import framework::vm::Value;
+import framework::vm::UiList;
+import framework::vm::UiRecord;
 import std::atomic::Atomic;
 import std::collection::ArrayList;
 import std::collection::Map;
@@ -118,10 +136,11 @@ import tree::node_store::NodeId;
 const POST_QUEUE_CAP: usize = 4096;
 const ENGINE_API_SIZE: u32 = 136;
 const FRAMEWORK_API_SIZE: u32 = 192;
-const DEBUG_API_SIZE: u32 = 40;
+const DATA_API_SIZE: u32 = 32;
+const DEBUG_API_SIZE: u32 = 48;
 static_assert(memory::size_of<VeylEngineApi>() == 136, "ENGINE_API_SIZE == 136");
 static_assert(memory::size_of<VeylFrameworkApi>() == 192, "FRAMEWORK_API_SIZE == 192");
-static_assert(memory::size_of<VeylDebugApi>() == 40, "DEBUG_API_SIZE == 40");
+static_assert(memory::size_of<VeylDebugApi>() == 48, "DEBUG_API_SIZE == 48");
 
 struct QueuedPost {
     fn_ptr: extern C fn(void*?, void*?);
@@ -184,6 +203,9 @@ struct PendingEvent {
     target_id: u32;
     origin: u32;
     revision: u64;
+    args: ArrayList<Value>;
+    source: NodeId;
+    sub_limit: usize;
 }
 
 struct InstanceEntry {
@@ -191,6 +213,7 @@ struct InstanceEntry {
     win_obj: u32;
     inst: ComponentInstance;
     slot_revs: ArrayList<u64>;
+    interaction_rev: u64;
     pending_unmount: bool;
     ref_count: u32;
 }
@@ -246,6 +269,7 @@ static POST_PTR: Atomic<usize> = Atomic.new(0);
 
 static ENGINE_API_PTR: Atomic<usize> = Atomic.new(0);
 static FRAMEWORK_API_PTR: Atomic<usize> = Atomic.new(0);
+static DATA_API_PTR: Atomic<usize> = Atomic.new(0);
 static DEBUG_API_PTR: Atomic<usize> = Atomic.new(0);
 
 unsafe fn alloc_zero_state(): AbiState* {
@@ -750,6 +774,128 @@ extern C fn c_app_create(desc: (const VeylAppDesc*)?, out_app: (VeylHandle*)?): 
     return VEYL_OK;
 }
 
+// The argument list remains owned by the detached pending event throughout
+// the pump. Only borrow its UTF-8 bytes for the synchronous C callback.
+fn scalar_arg(val: &Value): VeylValue? {
+    return match val {
+        .none_val => VeylValue { vtype: VEYL_VALUE_NONE, reserved: 0, payload: VeylValueAs { h: 0 } },
+        .bool_val { v } => VeylValue { vtype: VEYL_VALUE_BOOL, reserved: 0, payload: VeylValueAs { b: if (*v) { 1 } else { 0 } } },
+        .i64_val { v } => VeylValue { vtype: VEYL_VALUE_I64, reserved: 0, payload: VeylValueAs { i: *v } },
+        .f64_val { v } => VeylValue { vtype: VEYL_VALUE_F64, reserved: 0, payload: VeylValueAs { f: *v } },
+        .str_val { v } => {
+            let text = v.as_bytes();
+            return VeylValue { vtype: VEYL_VALUE_STRING, reserved: 0, payload: VeylValueAs {
+                s: VeylStr { ptr: text.as_ptr().cast<c_char>(), len: text.len() },
+            } };
+        },
+        // Non-scalar root events are rejected before invoking a handler.
+        _ => null,
+    };
+}
+
+fn AbiState.activate(self: &mut AbiState, handle: VeylHandle, label: StringView): VeylStatus {
+    if (self.in_dispatch != 0 || self.batch_active) { return VEYL_REENTRANT; }
+    let id = self.handles.resolve_kind(handle, VEYL_KIND_INSTANCE) ?? NONE_U32;
+    if ((id as usize) >= self.instances.len()) { return VEYL_STALE_HANDLE; }
+    let ie = &mut self.instances[id as usize];
+    let w = ie.win_obj as usize;
+    if (!ie.alive || ie.pending_unmount || w >= self.windows.len() || !self.windows[w].alive) {
+        return VEYL_STALE_HANDLE;
+    }
+    let comp = ie.inst.bundle.comps[ie.inst.comp_idx];
+    for (i in 0..comp.event_count) {
+        let event = ie.inst.bundle.events[(comp.event_first + i) as usize];
+        for (j in 0..event.arg_count) {
+            if (type_base(ie.inst.bundle.event_args[(event.arg_first + j) as usize].type_word) > TYPE_STRING) {
+                return VEYL_UNSUPPORTED;
+            }
+        }
+    }
+    let now = self.app.now().as_ns() / 1_000_000;
+    match self.app.window_mut(self.windows[w].wid) {
+        err(_) => { return VEYL_STALE_HANDLE; },
+        ok(win) => {
+            let node = ie.inst.find_activation_target(label, &win.nodes) ?? NodeId.invalid();
+            if (!node.is_valid()) { return VEYL_NOT_FOUND; }
+            // Track only scalar ABI slots, never copy a model or keyed list.
+            var prior = ArrayList<Value>.new();
+            for (i in 0..ie.inst.slot_values.len()) {
+                let ty = ie.inst.bundle.slots[(comp.slot_first as usize) + i].type_word;
+                if (type_base(ty) <= TYPE_STRING) { prior.push(ie.inst.slot_values[i].clone()); }
+                else { prior.push(.none_val); }
+            }
+            let result = ie.inst.dispatch_node_event_checked(node, "click", &mut win.nodes, &mut self.windows[w].a11y, now);
+            var effects = match move result {
+                err(_) => { return VEYL_VM_FAILED; },
+                ok(values) => move values,
+            };
+            // Checked dispatch publishes only when the complete interaction
+            // succeeded. Publish change notifications before the ordered emits.
+            ie.interaction_rev += 1;
+            for (i in 0..prior.len()) {
+                let ty = ie.inst.bundle.slots[(comp.slot_first as usize) + i].type_word;
+                if (type_base(ty) <= TYPE_STRING && !prior[i].eq(&ie.inst.slot_values[i])) {
+                    ie.slot_revs[i] += 1;
+                    self.pending_events.push(PendingEvent {
+                        inst_obj: id, inst_handle: handle, is_change: true,
+                        target_id: i as u32, origin: VEYL_ORIGIN_USER, revision: ie.slot_revs[i],
+                        args: ArrayList<Value>.new(), source: node, sub_limit: self.subs.len(),
+                    });
+                }
+            }
+            effects.as_mut_slice().reverse();
+            while let effect = effects.pop() {
+                match move effect {
+                    .emit_event { event, args } => {
+                        self.pending_events.push(PendingEvent {
+                            inst_obj: id, inst_handle: handle, is_change: false,
+                            target_id: event as u32, origin: VEYL_ORIGIN_USER, revision: ie.interaction_rev,
+                            args: move args, source: node, sub_limit: self.subs.len(),
+                        });
+                    },
+                    .store_slot { slot: _, value: _ } => {},
+                }
+            }
+        },
+    }
+    return VEYL_OK;
+}
+
+extern C fn c_activate(inst: VeylHandle, label: VeylStr): VeylStatus {
+    /// SAFETY(sync): ABI_LOCK protects the instance and the caller lends label for this call.
+    unsafe {
+        let _g = ABI_LOCK.lock();
+        let st = get_abi_state();
+        let tchk = check_main_thread(st);
+        if (tchk != VEYL_OK) { return tchk; }
+        if (label.len == 0) { return VEYL_INVALID_ARGUMENT; }
+        let bytes = match copy_c_str(label.ptr, label.len, CAP_ONE_STRING) {
+            err(e) => { return e; }, ok(v) => move v,
+        };
+        let text = match utf8::view(bytes.as_slice()) {
+            err(_) => { return VEYL_INVALID_UTF8; }, ok(v) => v,
+        };
+        return (*st).activate(inst, text);
+    }
+}
+
+// Subscriber handles and target generations may change between commit and
+// delivery, or even in an earlier callback in this pump.
+fn AbiState.can_deliver(self: &AbiState, ev: &PendingEvent, sub: usize): bool {
+    if (sub >= ev.sub_limit || sub >= self.subs.len() || self.subs[sub].pending_drop || !self.subs[sub].alive) {
+        return false;
+    }
+    if ((self.handles.resolve_kind(ev.inst_handle, VEYL_KIND_INSTANCE) ?? NONE_U32) != ev.inst_obj) { return false; }
+    let ie = &self.instances[ev.inst_obj as usize];
+    let w = ie.win_obj as usize;
+    if (!ie.alive || ie.pending_unmount || w >= self.windows.len() || !self.windows[w].alive) { return false; }
+    if (!ev.source.is_valid()) { return true; }
+    return match self.app.window(self.windows[w].wid) {
+        ok(win) => win.nodes.is_alive(ev.source),
+        err(_) => false,
+    };
+}
+
 extern C fn c_app_pump(app: VeylHandle, timeout_ms: u32, out_flags: (u32*)?): VeylStatus {
     timeout_ms;
     var posts = ArrayList<QueuedPost>.new();
@@ -769,15 +915,12 @@ extern C fn c_app_pump(app: VeylHandle, timeout_ms: u32, out_flags: (u32*)?): Ve
             if ((*st).handles.resolve_kind(app, VEYL_KIND_APP) == null) {
                 return VEYL_STALE_HANDLE;
             }
-            if ((*st).in_dispatch > 0) {
+            if ((*st).in_dispatch > 0 || (*st).batch_active) {
                 return VEYL_REENTRANT;
             }
             (*st).app.pump_once(&mut fired_timers);
             (*st).in_dispatch += 1;
-            for (var ei: usize = 0; ei < (*st).pending_events.len(); ei += 1) {
-                events.push((*st).pending_events[ei]);
-            }
-            (*st).pending_events.clear();
+            events = memory::replace(&mut (*st).pending_events, ArrayList<PendingEvent>.new());
             for (var si: usize = 0; si < (*st).subs.len(); si += 1) {
                 subs_copy.push((*st).subs[si]);
             }
@@ -801,28 +944,52 @@ extern C fn c_app_pump(app: VeylHandle, timeout_ms: u32, out_flags: (u32*)?): Ve
             }
         }
 
+        // Defer subscriber writes together until all subscribers have seen
+        // the committed interaction. Posted tasks above retain normal writes.
+        if (!events.is_empty()) {
+            let _g = ABI_LOCK.lock();
+            let st = get_abi_state();
+            (*st).batch_active = true;
+            (*st).batch_poisoned_status = VEYL_OK;
+        }
         // Dispatch pending framework events without holding locks
         for (var ei: usize = 0; ei < events.len(); ei += 1) {
             let ev = &events[ei];
+            var args = ArrayList<VeylValue>.new();
+            for (i in 0..ev.args.len()) {
+                if let arg = scalar_arg(&ev.args[i]) { args.push(move arg); }
+            }
+            if (args.len() != ev.args.len()) {
+                let _g = ABI_LOCK.lock();
+                (*get_abi_state()).diag.push(VEYL_UNSUPPORTED, 4002, ev.target_id, 0, 0, "unsupported event argument");
+                continue;
+            }
+            var data: (const VeylValue*)? = null;
+            if (!args.is_empty()) { data = args.as_slice().as_ptr(); }
             for (var si: usize = 0; si < subs_copy.len(); si += 1) {
                 let s = &subs_copy[si];
                 if (!s.alive || s.inst_obj != ev.inst_obj) { continue; }
                 if (s.is_change != ev.is_change || s.target_id != ev.target_id) { continue; }
+                {
+                    let _g = ABI_LOCK.lock();
+                    if (!(*get_abi_state()).can_deliver(ev, si)) { continue; }
+                }
                 var cev = VeylEvent {
                     struct_size: memory::size_of<VeylEvent>() as u32,
                     event_id: ev.target_id,
                     instance: ev.inst_handle,
-                    slot: ev.target_id,
+                    slot: if (ev.is_change) { ev.target_id } else { NONE_U32 },
                     origin: ev.origin,
                     revision: ev.revision,
-                    args: null,
-                    arg_count: 0,
+                    args: data,
+                    arg_count: args.len() as u32,
                     reserved: 0,
                 };
                 let cst = (s.fn_ptr)(s.ud1, s.ud2, (&raw cev).cast<void>());
                 if (cst != VEYL_OK) {
                     let _g = ABI_LOCK.lock();
                     let st = get_abi_state();
+                    (*st).batch_poisoned_status = VEYL_CALLBACK_FAILED;
                     (*st).diag.push(VEYL_CALLBACK_FAILED, 4001, ev.target_id, 0, 0, "callback failed");
                 }
             }
@@ -832,6 +999,15 @@ extern C fn c_app_pump(app: VeylHandle, timeout_ms: u32, out_flags: (u32*)?): Ve
         {
             let _g = ABI_LOCK.lock();
             let st = get_abi_state();
+            if (!events.is_empty()) {
+                (*st).batch_active = false;
+                if ((*st).batch_poisoned_status == VEYL_OK && !(*st).batch_writes.is_empty()) {
+                    // commit_queued records the exact failed write in the diagnostic ring.
+                    discard (*st).commit_queued(true);
+                }
+                (*st).batch_writes.clear();
+                (*st).batch_poisoned_status = VEYL_OK;
+            }
             if ((*st).in_dispatch > 0) { (*st).in_dispatch -= 1; }
             for (var si: usize = 0; si < (*st).subs.len(); si += 1) {
                 if ((*st).subs[si].pending_drop) {
@@ -1317,6 +1493,8 @@ extern C fn c_mount(
         cloned_b.code_bytes.extend_from_slice(src_b.code_bytes.as_slice());
         for (var i: usize = 0; i < src_b.onevs.len(); i += 1) { cloned_b.onevs.push(src_b.onevs[i]); }
         for (var i: usize = 0; i < src_b.style_progs.len(); i += 1) { cloned_b.style_progs.push(src_b.style_progs[i]); }
+        for (var i: usize = 0; i < src_b.style_conds.len(); i += 1) { cloned_b.style_conds.push(src_b.style_conds[i]); }
+        for (var i: usize = 0; i < src_b.style_trans.len(); i += 1) { cloned_b.style_trans.push(src_b.style_trans[i]); }
         for (var i: usize = 0; i < src_b.style_ops.len(); i += 1) { cloned_b.style_ops.push(src_b.style_ops[i]); }
         for (var i: usize = 0; i < src_b.tokens.len(); i += 1) { cloned_b.tokens.push(src_b.tokens[i]); }
         for (var i: usize = 0; i < src_b.themes.len(); i += 1) { cloned_b.themes.push(src_b.themes[i]); }
@@ -1369,6 +1547,7 @@ extern C fn c_mount(
                             win_obj: woid as u32,
                             inst: move inst,
                             slot_revs: move revs,
+                            interaction_rev: 1,
                             pending_unmount: false,
                             ref_count: 1,
                         });
@@ -1469,6 +1648,148 @@ fn AbiState.check_write(self: &AbiState, ioid: usize, slot: u32, val: &Value): V
     }
 }
 
+// Only read the member selected by the checked C tag. The returned
+// value owns its string before the C caller regains control.
+unsafe fn decode_field(cell: const VeylValue*, ty: u32, remaining: &mut usize): Value fails VeylStatus {
+    /// SAFETY(ffi): the caller lends an initialized cell, including the active union member.
+    unsafe {
+        if ((*cell).reserved != 0) { return err(VEYL_INVALID_ARGUMENT); }
+        let tag = (*cell).vtype;
+        if (tag == VEYL_VALUE_NONE && type_is_opt(ty)) { return ok(.none_val); }
+        let base = type_base(ty);
+        if (tag == VEYL_VALUE_BOOL && base == TYPE_BOOL) {
+            let b = (*cell).payload.b;
+            if (b > 1) { return err(VEYL_INVALID_ARGUMENT); }
+            return ok(.bool_val { v: b != 0 });
+        }
+        if (tag == VEYL_VALUE_I64 && base == TYPE_I64) {
+            return ok(.i64_val { v: (*cell).payload.i });
+        }
+        if (tag == VEYL_VALUE_F64 && base == TYPE_F64) {
+            let n = (*cell).payload.f;
+            if (!is_finite_f64(n)) { return err(VEYL_NON_FINITE); }
+            return ok(.f64_val { v: n });
+        }
+        if (tag == VEYL_VALUE_STRING && base == TYPE_STRING) {
+            let s = (*cell).payload.s;
+            if (s.len > *remaining) { return err(VEYL_BUDGET_EXHAUSTED); }
+            *remaining -= s.len;
+            let bytes = try copy_c_str(s.ptr, s.len, CAP_ONE_STRING);
+            match String.from_utf8(move bytes) {
+                ok(text) => { return ok(.str_val { v: move text }); },
+                err(_) => { return err(VEYL_INVALID_UTF8); },
+            }
+        }
+        return err(VEYL_TYPE_MISMATCH);
+    }
+}
+
+unsafe fn decode_list(
+    inst: &ComponentInstance, slot: u32, desc: (const VeylListDesc*)?,
+): Value fails VeylStatus {
+    /// SAFETY(ffi): descriptor and row-major cells are borrowed for this call.
+    /// Reject inconsistent metadata and bound all dimensions before reading cells.
+    unsafe {
+        var d: const VeylListDesc* = memory::without_provenance<VeylListDesc>(1);
+        if let ptr = desc { d = ptr; } else { return err(VEYL_INVALID_ARGUMENT); }
+        let status = validate_in_struct(d.cast<u8>(), (*d).struct_size, memory::size_of<VeylListDesc>() as u32);
+        if (status != VEYL_OK) { return err(status); }
+        let comp = inst.bundle.comps[inst.comp_idx];
+        if ((*d).interface_hash != comp.interface_hash) { return err(VEYL_SCHEMA_MISMATCH); }
+        if (slot >= comp.slot_count) { return err(VEYL_INVALID_ARGUMENT); }
+        let target = inst.bundle.slots[(comp.slot_first + slot) as usize];
+        if (type_base(target.type_word) != TYPE_LIST) { return err(VEYL_TYPE_MISMATCH); }
+        let rec = inst.bundle.type_recs[type_ref(target.type_word) as usize];
+        if (rec.fld_count == 0 || (*d).field_count != rec.fld_count) { return err(VEYL_SCHEMA_MISMATCH); }
+        let width = rec.fld_count as usize;
+        if ((*d).row_count > 262144 / width) { return err(VEYL_BUDGET_EXHAUSTED); }
+        let key_bytes = try copy_c_str((*d).key.ptr, (*d).key.len, CAP_ONE_STRING);
+        let key = match utf8::view(key_bytes.as_slice()) {
+            ok(v) => v, err(_) => { return err(VEYL_INVALID_UTF8); },
+        };
+        var key_col = width;
+        for (i in 0..width) {
+            let field = inst.bundle.type_fields[(rec.fld_first as usize) + i];
+            let ty = type_base(field.type_word);
+            if (ty > TYPE_STRING) { return err(VEYL_UNSUPPORTED); }
+            if (inst.bundle.str_at(field.name) == key) {
+                if (type_is_opt(field.type_word) || (ty != TYPE_I64 && ty != TYPE_STRING)) {
+                    return err(VEYL_UNSUPPORTED);
+                }
+                key_col = i;
+            }
+        }
+        if (key_col == width) { return err(VEYL_SCHEMA_MISMATCH); }
+        if (target.key_field != 0 && ((target.key_field as usize) >= inst.bundle.strings.len()
+            || inst.bundle.str_at(target.key_field) != key)) {
+            return err(VEYL_SCHEMA_MISMATCH);
+        }
+        // Legacy direct lists carry the field only on the foreach site.
+        var keyed = target.key_field != 0;
+        for (i in 0..comp.site_count) {
+            let site = inst.bundle.sites[(comp.site_first + i) as usize];
+            if (site.kind == SITE_EACH && site.ref_idx == slot) {
+                if (inst.bundle.str_at(site.aux) != key) { return err(VEYL_SCHEMA_MISMATCH); }
+                keyed = true;
+            }
+        }
+        if (!keyed) { return err(VEYL_UNSUPPORTED); }
+        var list = UiList.new();
+        if ((*d).row_count == 0) { return ok(.list_val { v: move list }); }
+        var cells: const VeylValue* = memory::without_provenance<VeylValue>(1);
+        if let ptr = (*d).values { cells = ptr; } else { return err(VEYL_INVALID_ARGUMENT); }
+        var int_keys = Map<i64, bool>.new();
+        var str_keys = Map<String, bool>.new();
+        var remaining = CAP_STRING_BYTES as usize;
+        for (row in 0..(*d).row_count) {
+            var record = UiRecord.new();
+            for (col in 0..width) {
+                let field = inst.bundle.type_fields[(rec.fld_first as usize) + col];
+                let name = inst.bundle.str_at(field.name);
+                if (name.byte_len() > remaining) { return err(VEYL_BUDGET_EXHAUSTED); }
+                remaining -= name.byte_len();
+                let value = try decode_field(cells.add(row * width + col), field.type_word, &mut remaining);
+                if (col == key_col) {
+                    match &value {
+                        .i64_val { v } => {
+                            if (int_keys.contains_key(v)) { return err(VEYL_DUPLICATE_KEY); }
+                            int_keys.insert(*v, true);
+                        },
+                        .str_val { v } => {
+                            if (str_keys.contains_key(v)) { return err(VEYL_DUPLICATE_KEY); }
+                            str_keys.insert(v.clone(), true);
+                        },
+                        _ => { return err(VEYL_TYPE_MISMATCH); },
+                    }
+                }
+                record.set_field(name, move value);
+            }
+            list.push(move record);
+        }
+        return ok(.list_val { v: move list });
+    }
+}
+
+extern C fn c_set_list(inst: VeylHandle, slot: u32, desc: (const VeylListDesc*)?, out_rev: (u64*)?): VeylStatus {
+    /// SAFETY(sync): ABI_LOCK protects the instance through validation and submission.
+    unsafe {
+        let _g = ABI_LOCK.lock();
+        let st = get_abi_state();
+        let tchk = check_main_thread(st);
+        if (tchk != VEYL_OK) { return tchk; }
+        let index = (*st).batch_writes.len();
+        let id = (*st).handles.resolve_kind(inst, VEYL_KIND_INSTANCE) ?? NONE_U32;
+        let ioid = id as usize;
+        if (ioid >= (*st).instances.len() || !(*st).instances[ioid].alive) {
+            return (*st).reject_write(VEYL_STALE_HANDLE, index, ioid, slot);
+        }
+        match decode_list(&(*st).instances[ioid].inst, slot, desc) {
+            err(e) => { return (*st).reject_write(e, index, ioid, slot); },
+            ok(value) => { return submit_locked(st, inst, slot, move value, VEYL_OK, out_rev); },
+        }
+    }
+}
+
 fn submit_write(inst_h: VeylHandle, slot: u32, val: Value, input_status: VeylStatus, out_rev: (u64*)?): VeylStatus {
     /// SAFETY(sync): ABI_LOCK guards the process state. A non-null revision output is supplied by the caller for this call.
     unsafe {
@@ -1476,6 +1797,13 @@ fn submit_write(inst_h: VeylHandle, slot: u32, val: Value, input_status: VeylSta
         let st = get_abi_state();
         let tchk = check_main_thread(st);
         if (tchk != VEYL_OK) { return tchk; }
+        return submit_locked(st, inst_h, slot, move val, input_status, out_rev);
+    }
+}
+
+unsafe fn submit_locked(st: AbiState*, inst_h: VeylHandle, slot: u32, val: Value, input_status: VeylStatus, out_rev: (u64*)?): VeylStatus {
+    /// SAFETY(sync): the caller holds ABI_LOCK and has checked main-thread affinity.
+    unsafe {
         if ((*st).batch_active && (*st).batch_poisoned_status != VEYL_OK) {
             return (*st).batch_poisoned_status;
         }
@@ -1516,6 +1844,7 @@ fn submit_write(inst_h: VeylHandle, slot: u32, val: Value, input_status: VeylSta
                 target_id: slot,
                 origin: VEYL_ORIGIN_HOST,
                 revision: ie.slot_revs[slot as usize],
+                args: ArrayList<Value>.new(), source: NodeId.invalid(), sub_limit: (*st).subs.len(),
             });
         }
         if let rp = out_rev { *rp = ie.slot_revs[slot as usize]; }
@@ -1535,7 +1864,7 @@ struct BatchUndo {
 
 // ABI_LOCK covers validation through publication. Multiple instances may share
 // one window, so unwind their node and accessibility changes in reverse order.
-fn AbiState.commit_queued(self: &mut AbiState): VeylStatus {
+fn AbiState.commit_queued(self: &mut AbiState, notify: bool): VeylStatus {
     var last = Map<u64, usize>.new();
     for (var i: usize = 0; i < self.batch_writes.len(); i += 1) {
         let bw = &self.batch_writes[i];
@@ -1633,6 +1962,14 @@ fn AbiState.commit_queued(self: &mut AbiState): VeylStatus {
         for (j in 0..part.indices.len()) {
             let slot = self.batch_writes[part.indices[j]].slot;
             self.instances[part.ioid].slot_revs[slot as usize] += 1;
+            if (notify) {
+                let writer = &self.batch_writes[part.indices[j]];
+                self.pending_events.push(PendingEvent {
+                    inst_obj: writer.inst_obj, inst_handle: writer.handle, is_change: true,
+                    target_id: slot, origin: VEYL_ORIGIN_HOST, revision: self.instances[part.ioid].slot_revs[slot as usize],
+                    args: ArrayList<Value>.new(), source: NodeId.invalid(), sub_limit: self.subs.len(),
+                });
+            }
         }
     }
     return VEYL_OK;
@@ -1660,6 +1997,7 @@ extern C fn c_batch_commit(app: VeylHandle): VeylStatus {
         let tchk = check_main_thread(st);
         if (tchk != VEYL_OK) { return tchk; }
         if ((*st).handles.resolve_kind(app, VEYL_KIND_APP) == null) { return VEYL_STALE_HANDLE; }
+        if ((*st).in_dispatch != 0) { return VEYL_REENTRANT; }
         if (!(*st).batch_active) { return VEYL_INVALID_ARGUMENT; }
         (*st).batch_active = false;
         let poison = (*st).batch_poisoned_status;
@@ -1668,7 +2006,7 @@ extern C fn c_batch_commit(app: VeylHandle): VeylStatus {
             (*st).batch_writes.clear();
             return poison;
         }
-        let status = (*st).commit_queued();
+        let status = (*st).commit_queued(false);
         (*st).batch_writes.clear();
         return status;
     }
@@ -1681,6 +2019,7 @@ extern C fn c_batch_abort(app: VeylHandle): VeylStatus {
         let tchk = check_main_thread(st);
         if (tchk != VEYL_OK) { return tchk; }
         if ((*st).handles.resolve_kind(app, VEYL_KIND_APP) == null) { return VEYL_STALE_HANDLE; }
+        if ((*st).in_dispatch != 0) { return VEYL_REENTRANT; }
         (*st).batch_active = false;
         (*st).batch_poisoned_status = VEYL_OK;
         (*st).batch_writes.clear();
@@ -2112,6 +2451,41 @@ unsafe fn get_framework_api(): (const VeylFrameworkApi*)? {
     }
 }
 
+unsafe fn get_data_api(): (const VeylDataApi*)? {
+    unsafe {
+        let cur = DATA_API_PTR.load();
+        if (cur != 0) {
+            return memory::with_exposed_provenance<VeylDataApi>(cur);
+        }
+        var tbl = VeylDataApi {
+            header: VeylApiHeader {
+                struct_size: DATA_API_SIZE,
+                major: 1,
+                minor: 0,
+                reserved: 0,
+                caps: VEYL_CAP_PREVIEW,
+            },
+            set_list: c_set_list,
+        };
+        let bytes = DATA_API_SIZE as usize;
+        if let raw = memory::alloc(bytes, 8) {
+            let dst = raw.cast<VeylDataApi>();
+            memory::copy_nonoverlapping(&raw tbl, dst, 1);
+            let addr = dst.expose_provenance();
+            var final_addr = addr;
+            match DATA_API_PTR.compare_exchange_explicit(0, addr, .acq_rel, .acquire) {
+                ok(_) => {},
+                err(existing) => {
+                    memory::free(raw, bytes, 8);
+                    final_addr = existing;
+                },
+            }
+            return memory::with_exposed_provenance<VeylDataApi>(final_addr);
+        }
+        return null;
+    }
+}
+
 unsafe fn get_debug_api(): (const VeylDebugApi*)? {
     unsafe {
         let cur = DEBUG_API_PTR.load();
@@ -2122,12 +2496,13 @@ unsafe fn get_debug_api(): (const VeylDebugApi*)? {
             header: VeylApiHeader {
                 struct_size: DEBUG_API_SIZE,
                 major: 1,
-                minor: 0,
+                minor: 1,
                 reserved: 0,
                 caps: VEYL_CAP_PREVIEW,
             },
             live_handle_count: c_debug_live_handle_count,
             diag_count: c_debug_diag_count,
+            activate: c_activate,
         };
         let bytes = DEBUG_API_SIZE as usize;
         if let raw = memory::alloc(bytes, 8) {
@@ -2181,6 +2556,16 @@ pub export C fn veyl_get_api(api: u32, major: u32, caller_size: u32, out: (((con
                     return VEYL_VERSION_UNSUPPORTED;
                 }
                 if let p = get_debug_api() {
+                    *op = p.cast<void>();
+                    return VEYL_OK;
+                }
+                return VEYL_OUT_OF_MEMORY;
+            }
+            if (api == VEYL_API_DATA) {
+                if (major != 1 || caller_size > DATA_API_SIZE) {
+                    return VEYL_VERSION_UNSUPPORTED;
+                }
+                if let p = get_data_api() {
                     *op = p.cast<void>();
                     return VEYL_OK;
                 }

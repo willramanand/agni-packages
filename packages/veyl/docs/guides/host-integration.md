@@ -6,6 +6,16 @@ Veyl supports two host integration models:
 
 ---
 
+## Keyed lists and user activation
+
+The [external C++17 test](../../tests/abi/host_cpp_events.cpp) mounts the same [keyed component](../../tests/data/events/keyed/) as the headless renderer. It subscribes to `navigated`, supplies seven records, reorders them, and checks that activating Display delivers ID 701 once. See [the build and host test](../../tests/tools/test_event_host.py) for shared-library discovery. Provide the absolute paths `VEYL_CLI` and `VEYL_RUNTIME` to exercise prebuilt binaries.
+
+* Request `VEYL_API_DATA` 1.0 for `set_list`. Provide the component interface hash from its metadata and the key declared by the template. Values are borrowed for the duration of the call, in row-major order. The runtime checks field count, field types, key uniqueness and the owning slot. This operation replaces the collection.
+* Request `VEYL_API_DEBUG` 1.1 for semantic activation by label. It requires a unique enabled target. The 1.0 prefix remains usable. Activation goes through the mounted event route. Programmatic writes do not trigger user activation.
+* Read event arguments during the callback. The pump publishes committed values before invoking subscribers. A callback write belongs to a later transaction. Do not retain borrowed pointers beyond the callback.
+
+The engine and framework table sizes stay unchanged. Negotiate extensions through `veyl_get_api` and check the result before using any optional entry point.
+
 ## 1. Agni-Native Desktop Host (`SceneHost` + Platform Host)
 
 Add `veyl` and `rhift` in `agni.toml` (see [examples/samples/hello_agni/](../../examples/samples/hello_agni/README.md)):

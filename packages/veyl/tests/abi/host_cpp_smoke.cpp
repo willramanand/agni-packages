@@ -285,6 +285,8 @@ int main() {
         auto c1 = demo::Counter::mount(win, comp).take();
         demo::Counter c2 = std::move(c1); // Move-only ownership transfer
 
+        assert(c2.raw().activate("Missing").status() == VEYL_UNSUPPORTED);
+        assert(c2.raw().set_list(0, VeylListDesc{}).status() == VEYL_UNSUPPORTED);
         assert(c2.set_count(42).is_ok());
         assert(c2.get_count().value() == 42);
         auto lbl = c2.get_label();

@@ -39,6 +39,9 @@ typedef struct VeylValue {
     } as;
 } VeylValue;
 
+/* Event args and nested strings are borrowed for the callback. Copy before
+   returning to retain them. A user event's revision is per interaction and
+   slot is UINT32_MAX. A change callback reports its slot and slot revision. */
 typedef struct VeylEvent {
     uint32_t struct_size;
     uint32_t event_id;
@@ -50,6 +53,30 @@ typedef struct VeylEvent {
     uint32_t arg_count;
     uint32_t reserved;
 } VeylEvent;
+
+/* Data table 1.0. Replace a keyed list of flat records in one transaction.
+   Supply the exact component interface hash, key field name and fields in
+   declaration order. The row-major array has row_count * field_count cells.
+   All bytes and strings are borrowed only until set_list returns. NULL values
+   is allowed for an empty list. VEYL_VALUE_NONE represents an absent optional.
+   One call accepts up to 262144 cells and 16 MiB of field name and string
+   bytes in total. Keys are non-optional i64 or UTF-8 strings. */
+#define VEYL_DATA_ABI_MAJOR 1u
+#define VEYL_DATA_ABI_MINOR 0u
+
+typedef struct VeylListDesc {
+    uint32_t struct_size;
+    uint32_t field_count;
+    uint64_t interface_hash;
+    size_t row_count;
+    const VeylValue* values;
+    VeylStr key;
+} VeylListDesc;
+
+typedef struct VeylDataApi {
+    VeylApiHeader header;
+    VeylStatus (*set_list)(VeylInstance inst, uint32_t slot, const VeylListDesc* desc, uint64_t* out_rev);
+} VeylDataApi;
 
 typedef struct VeylMountDesc {
     uint32_t struct_size;

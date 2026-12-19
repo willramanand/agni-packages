@@ -99,6 +99,8 @@ private:
 struct Api final {
     const VeylEngineApi* eng = nullptr;
     const VeylFrameworkApi* fw = nullptr;
+    const VeylDebugApi* debug = nullptr;
+    const VeylDataApi* data = nullptr;
 
     using GetApiFn = VeylStatus (*)(uint32_t, uint32_t, uint32_t, const void**);
 
@@ -119,6 +121,19 @@ struct Api final {
         Api out;
         out.eng = static_cast<const VeylEngineApi*>(raw_eng);
         out.fw = static_cast<const VeylFrameworkApi*>(raw_fw);
+        // Both extensions are optional. Older runtimes remain usable for
+        // ordinary framework operations without either table.
+        const void* raw = nullptr;
+        if (fn(VEYL_API_DEBUG, VEYL_DEBUG_ABI_MAJOR, sizeof(VeylDebugApi), &raw) == VEYL_OK && raw) {
+            const auto* d = static_cast<const VeylDebugApi*>(raw);
+            if (d->header.struct_size >= sizeof(*d) && d->header.major == VEYL_DEBUG_ABI_MAJOR &&
+                d->header.minor >= VEYL_DEBUG_ABI_MINOR) out.debug = d;
+        }
+        raw = nullptr;
+        if (fn(VEYL_API_DATA, VEYL_DATA_ABI_MAJOR, sizeof(VeylDataApi), &raw) == VEYL_OK && raw) {
+            const auto* d = static_cast<const VeylDataApi*>(raw);
+            if (d->header.struct_size >= sizeof(*d) && d->header.major == VEYL_DATA_ABI_MAJOR) out.data = d;
+        }
         return Result<Api>::ok(out);
     }
 
@@ -670,6 +685,18 @@ public:
             (void)api_.eng->handle_release(handle_);
         }
         handle_ = 0;
+    }
+
+    Result<void> activate(std::string_view label) const noexcept {
+        if (!api_.debug || !api_.debug->activate) return Result<void>::err(VEYL_UNSUPPORTED);
+        const VeylStatus st = api_.debug->activate(handle_, detail::to_veyl_str(label));
+        return st == VEYL_OK ? Result<void>::ok() : Result<void>::err(st);
+    }
+
+    Result<void> set_list(uint32_t slot, const VeylListDesc& rows, uint64_t* out_rev = nullptr) const noexcept {
+        if (!api_.data || !api_.data->set_list) return Result<void>::err(VEYL_UNSUPPORTED);
+        const VeylStatus st = api_.data->set_list(handle_, slot, &rows, out_rev);
+        return st == VEYL_OK ? Result<void>::ok() : Result<void>::err(st);
     }
 
     Result<void> set_bool(uint32_t slot, bool value, uint64_t* out_rev = nullptr) const noexcept {

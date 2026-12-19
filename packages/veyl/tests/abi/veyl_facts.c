@@ -54,3 +54,13 @@ _Static_assert(sizeof(VeylPluginOutcome) == 16, "VeylPluginOutcome == 16");
 _Static_assert(sizeof(VeylPluginDesc) == 40, "VeylPluginDesc == 40");
 _Static_assert(offsetof(VeylPluginDesc, on_detach) == 32, "plugin_desc.on_detach");
 _Static_assert(sizeof(VeylFrameworkApi) == 192, "VeylFrameworkApi == 192");
+
+_Static_assert(sizeof(VeylEngineApi) == 136, "VeylEngineApi == 136");
+_Static_assert(offsetof(VeylDebugApi, activate) == 40, "preserve Debug 1.0 prefix");
+_Static_assert(sizeof(VeylDebugApi) == 48, "VeylDebugApi == 48");
+_Static_assert(sizeof(VeylDataApi) == 32, "VeylDataApi == 32");
+_Static_assert(offsetof(VeylDataApi, set_list) == 24, "data.set_list");
+_Static_assert(sizeof(VeylListDesc) == 48, "VeylListDesc == 48");
+_Static_assert(offsetof(VeylListDesc, interface_hash) == 8, "list.interface_hash");
+_Static_assert(offsetof(VeylListDesc, values) == 24, "list.values");
+_Static_assert(offsetof(VeylListDesc, key) == 32, "list.key");
