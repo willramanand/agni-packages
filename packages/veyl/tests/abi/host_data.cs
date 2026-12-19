@@ -20,6 +20,14 @@ class Host
     static void Require(bool b) { if (!b) throw new Exception("failed"); }
     static void Main(string[] args)
     {
+        var eventData = Marshal.AllocHGlobal(48);
+        for (int i = 0; i < 48; i += 4) Marshal.WriteInt32(eventData, i, 0);
+        Marshal.WriteInt32(eventData, 48);
+        try { VeylData.CopyEvent(eventData, 0); throw new Exception("wrong slot accepted"); }
+        catch (VeylException e) { Require(e.StatusCode == unchecked((uint)-5)); }
+        Marshal.WriteInt32(eventData, 16, -1);
+        Require(VeylData.CopyEvent(eventData, 0).Length == 0);
+        Marshal.FreeHGlobal(eventData);
         var lib = NativeLibrary.Load(Path.GetFullPath(args[0]));
         var get = Marshal.GetDelegateForFunctionPointer<VeylData.GetApi>(NativeLibrary.GetExport(lib, "veyl_get_api"));
         Ok(get(1, 1, 136, out var engine));

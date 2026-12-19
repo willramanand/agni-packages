@@ -268,7 +268,8 @@ namespace Veyl.Runtime
         {
             if (borrowed == IntPtr.Zero || Marshal.ReadInt32(borrowed) < Size<Event>()) Check(-1);
             var evt = Marshal.PtrToStructure<Event>(borrowed);
-            if (evt.Id != expectedId || evt.Count > 262144 || (evt.Count != 0 && evt.Arguments == IntPtr.Zero)) Check(-5);
+            if (evt.Slot != uint.MaxValue || evt.Id != expectedId || evt.Count > 262144 ||
+                (evt.Count != 0 && evt.Arguments == IntPtr.Zero)) Check(-5);
             var result = new object?[evt.Count];
             for (int i = 0; i < result.Length; ++i)
                 result[i] = Copy(Marshal.PtrToStructure<Cell>(IntPtr.Add(evt.Arguments, i * Marshal.SizeOf<Cell>())));
