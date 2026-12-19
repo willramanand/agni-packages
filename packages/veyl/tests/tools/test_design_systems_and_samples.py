@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -20,7 +21,7 @@ PROJECTS = [
     ("tests/data/legacy_controls/material/veyl.json", "material.MdButton", 2),
     ("design_systems/lumen/veyl.json", "lumen.Showcase", 14),
     ("design_systems/material/veyl.json", "material.Showcase", 28),
-    ("design_systems/fluent/veyl.json", "fluent.Showcase", 31),
+    ("design_systems/fluent/veyl.json", "fluent.Showcase", 37),
     ("examples/samples/settings_app/veyl.json", "sample.SettingsApp", 13),
     ("examples/samples/tasks_app/veyl.json", "sample.TasksApp", 12),
     ("examples/samples/system_monitor/veyl.json", "sample.SystemMonitor", 11),
@@ -35,6 +36,9 @@ class DesignSystemsAndSamplesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp_dir_obj = tempfile.TemporaryDirectory()
+        if os.environ.get("VEYL_CLI"):
+            cls.veyl_exe = pathlib.Path(os.environ["VEYL_CLI"]).resolve(strict=True)
+            return
         cls.veyl_exe = pathlib.Path(cls._tmp_dir_obj.name) / "veyl.exe"
         build = subprocess.run(
             [
