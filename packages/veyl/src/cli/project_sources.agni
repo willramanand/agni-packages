@@ -1,0 +1,506 @@
+// Resolve UIX sources before compilation. Paths passed to the compiler are
+// physical identities. Source bytes and parser spans are never rewritten.
+module cli::project_sources;
+
+import cli::source_manifest as manifests;
+import cli::source_manifest::Manifest;
+import cli::source_paths as paths;
+import std::collection::ArrayList;
+import std::ops::Ordering;
+import std::path::PathView;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+import uix::ast::ImportDecl;
+import uix::compiler::NamespaceImport;
+import uix::compiler::SourceConfig;
+import uix::compiler::UixSource;
+import uix::diag::DiagBag;
+import uix::diag::Span;
+import uix::diag::empty_span;
+import uix::parser::parse_uix_edition;
+
+const NONE: usize = 0xFFFFFFFF;
+const MAX_CHAIN: usize = 128;
+
+pub struct Project {
+    pub sources: ArrayList<UixSource>;
+    pub configs: ArrayList<SourceConfig>;
+    pub names: ArrayList<String>;
+    pub owned: ArrayList<bool>;
+    pub single: bool;
+    pub warnings: DiagBag;
+}
+
+pub struct Problem {
+    pub path: String;
+    pub diags: DiagBag;
+}
+
+struct Export {
+    name: String;
+    path: String;
+    is_module: bool;
+}
+
+struct Package {
+    manifest: Manifest;
+    roots: ArrayList<String>;
+    indexed: bool;
+    exports: ArrayList<Export>;
+}
+
+struct Graph {
+    project: Project;
+    entry_manifest: String;
+    packages: ArrayList<Package>;
+    stack: ArrayList<String>;
+    span: Span;
+    parse_errors: DiagBag;
+    modules: ArrayList<bool>;
+}
+
+pub fn physical(file: StringView, buffers: Slice<UixSource>): String fails String {
+    match paths::canonical(file) {
+        ok(path) => { return ok(move path); },
+        err(e) => {
+            // New unsaved files have no physical leaf. Require an existing
+            // parent directory and an exact canonical document overlay.
+            let dir = paths::parent(file);
+            if (!dir.is_empty() && !buffers.is_empty()) {
+                let base = try paths::canonical(dir);
+                let leaf = file.slice(dir.byte_len(), file.byte_len()).replace("\\", "/");
+                let name = leaf.view().strip_prefix("/") ?? leaf.view();
+                let full = try paths::join(base.view(), name);
+                for (i in 0..buffers.len()) {
+                    if (buffers[i].path == full.view()) { return ok(move full); }
+                }
+            }
+            return err(move e);
+        },
+    }
+}
+
+fn source(file: StringView, buffers: Slice<UixSource>): String fails String {
+    for (i in 0..buffers.len()) {
+        if (buffers[i].path == file) { return ok(buffers[i].src.clone()); }
+    }
+    return paths::read_text(file);
+}
+
+fn Graph.package(self: &mut Graph, path: StringView, watched: &mut ArrayList<String>): usize fails String {
+    if (path.is_empty()) { return ok(NONE); }
+    for (i in 0..self.packages.len()) {
+        if (self.packages[i].manifest.path == path) { return ok(i); }
+    }
+    let body = try paths::read_text(path);
+    return self.add_package(path, body.view(), watched);
+}
+
+fn Graph.add_package(
+    self: &mut Graph, path: StringView, body: StringView, watched: &mut ArrayList<String>,
+): usize fails String {
+    let mf = try manifests::parse(path, body, watched);
+    self.packages.push(Package {
+        manifest: move mf, roots: ArrayList<String>.new(),
+        indexed: false, exports: ArrayList<Export>.new(),
+    });
+    return ok(self.packages.len() - 1);
+}
+
+fn Graph.owner(self: &mut Graph, file: StringView, watched: &mut ArrayList<String>): usize fails String {
+    let path = try manifests::nearest(file, self.entry_manifest.view(), watched);
+    return self.package(path.view(), watched);
+}
+
+fn Graph.config(self: &Graph, owner: usize, file: StringView): SourceConfig {
+    var cfg = SourceConfig {
+        edition: 1, inferred_name: String.new(),
+        resolved_imports: ArrayList<String>.new(), namespace_imports: ArrayList<NamespaceImport>.new(),
+    };
+    if (owner != NONE) {
+        let mf = &self.packages[owner].manifest;
+        cfg.edition = mf.edition;
+        cfg.inferred_name = paths::infer(file, mf.root.view(), mf.ns.view());
+    }
+    return move cfg;
+}
+
+fn Graph.dependency(
+    self: &mut Graph, owner: usize, alias: StringView, watched: &mut ArrayList<String>,
+): usize fails String {
+    if (owner != NONE) {
+        let mf = &self.packages[owner].manifest;
+        if (alias == mf.ns.view()) { return ok(owner); }
+        for (i in 0..mf.packages.len()) {
+            if (mf.packages[i].name == alias) {
+                let path = mf.packages[i].path.clone();
+                return self.package(path.view(), watched);
+            }
+        }
+    }
+    return err(String.format($"package '{alias}' is not declared in packages"));
+}
+
+fn export_order(a: &Export, b: &Export): Ordering { return a.name.compare(&b.name); }
+
+fn Package.add_export(
+    self: &mut Package, key: StringView, path: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
+) fails String {
+    let mf = &self.manifest;
+    let dir = paths::parent(mf.path.view());
+    if (!PathView.from_bytes(path.bytes()).starts_with(dir)) {
+        return err(String.format($"external file '{path}' cannot be exported by '{mf.path}'"));
+    }
+    let owner = try manifests::nearest(path, mf.path.view(), watched);
+    if (owner != mf.path.view()) {
+        return err(String.format($"'{path}' belongs to a different package '{owner}'"));
+    }
+    paths::unique(watched, path);
+    let text = try source(path, buffers);
+    let parsed = parse_uix_edition(text.view(), mf.edition);
+    var name = String.from(key);
+    if (name.is_empty()) {
+        name = parsed.file.component.clone();
+        if (name.is_empty() && parsed.file.version == 2 && !parsed.file.is_module) {
+            name = paths::infer(path, mf.root.view(), mf.ns.view());
+        }
+        if (name.is_empty()) { return err(String.format($"UI1002 missing exported identity in '{path}'")); }
+        if (!mf.ns.is_empty()) {
+            let prefix = String.format($"{mf.ns}.");
+            if let short = name.view().strip_prefix(prefix.view()) { name = String.from(short); }
+        } else if let pos = name.view().rfind(".") {
+            name = String.from(name.view().slice(pos + 1, name.len()));
+        }
+    }
+    for (i in 0..self.exports.len()) {
+        if (self.exports[i].name.view().eq_ignore_ascii_case(name.view())) {
+            return err(String.format($"UI2002 ambiguous export '{name}' in '{mf.path}'"));
+        }
+    }
+    self.exports.push(Export { name: move name, path: String.from(path), is_module: parsed.file.is_module });
+    return ok();
+}
+
+fn Package.discover(self: &mut Package, watched: &mut ArrayList<String>) fails String {
+    if (self.roots.is_empty()) { self.roots = try self.manifest.sources(watched); }
+    return ok();
+}
+
+fn Package.exported(self: &mut Package, file: StringView, watched: &mut ArrayList<String>): bool {
+    if (self.manifest.explicit_exports) {
+        for (i in 0..self.manifest.exports.len()) {
+            if (self.manifest.exports[i].path == file) { return true; }
+        }
+        return false;
+    }
+    // A directly opened document can be outside the manifest's entry set.
+    // An absent or incomplete entry set cannot establish a public name.
+    match self.discover(watched) {
+        ok() => {
+            for (i in 0..self.roots.len()) { if (self.roots[i] == file) { return true; } }
+        },
+        err(_) => {},
+    }
+    return false;
+}
+
+fn Package.index(self: &mut Package, buffers: Slice<UixSource>, watched: &mut ArrayList<String>) fails String {
+    if (self.indexed) { return ok(); }
+    if (self.manifest.explicit_exports) {
+        for (i in 0..self.manifest.exports.len()) {
+            let name = self.manifest.exports[i].name.clone();
+            let path = self.manifest.exports[i].path.clone();
+            try self.add_export(name.view(), path.view(), buffers, watched);
+        }
+    } else {
+        try self.discover(watched);
+        for (i in 0..self.roots.len()) {
+            let path = self.roots[i].clone();
+            try self.add_export("", path.view(), buffers, watched);
+        }
+    }
+    self.exports.as_mut_slice().sort_unstable_by(export_order);
+    self.indexed = true;
+    return ok();
+}
+
+fn Graph.path_import(
+    self: &mut Graph, owner: usize, edition: u32, file: StringView, rel: StringView,
+    buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
+): String fails String {
+    let path = try paths::join(paths::parent(file), rel);
+    paths::unique(watched, path.view());
+    let target = try physical(path.view(), buffers);
+    // Legacy lists may explicitly reach sibling packages. New packages must
+    // declare dependencies and may only reach their public files.
+    if (owner != NONE && (edition == 2 || self.packages[owner].manifest.edition == 2)) {
+        let other = try self.owner(target.view(), watched);
+        if (other != owner) {
+            if (other != NONE) {
+                var declared = false;
+                let deps = &self.packages[owner].manifest.packages;
+                for (i in 0..deps.len()) {
+                    if (deps[i].path == self.packages[other].manifest.path.view()) { declared = true; }
+                }
+                if (declared) {
+                    try self.packages[other].index(buffers, watched);
+                    let exports = &self.packages[other].exports;
+                    for (j in 0..exports.len()) {
+                        if (exports[j].path == target.view()) { return ok(move target); }
+                    }
+                }
+            }
+            return err(String.format($"'{rel}' is outside the package or is not a declared public export"));
+        }
+    }
+    return ok(move target);
+}
+
+fn Graph.resolve(
+    self: &mut Graph, owner: usize, edition: u32, file: StringView, imp: &ImportDecl,
+    cfg: &mut SourceConfig, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
+) fails String {
+    let path = imp.path.view();
+    if (path.ends_with(".uix")) {
+        cfg.resolved_imports.push(try self.path_import(owner, edition, file, path, buffers, watched));
+        return ok();
+    }
+    let (alias, module_path) = path.split_once("::") ?? (path, "");
+    let id = try self.dependency(owner, alias, watched);
+    let key = if (module_path.is_empty()) { imp.symbol.clone() } else { module_path.replace("::", ".") };
+    if (id == owner && !module_path.is_empty()) {
+        let mf = &self.packages[id].manifest;
+        for (i in 0..mf.exports.len()) {
+            if (mf.exports[i].name == key.view()) {
+                let file_path = mf.exports[i].path.clone();
+                cfg.resolved_imports.push(try self.path_import(owner, edition, file, file_path.view(), buffers, watched));
+                return ok();
+            }
+        }
+        let root = self.packages[id].manifest.root.view();
+        if (!root.is_empty()) {
+            let relative = module_path.replace("::", "/");
+            let leaf = String.format($"{relative}.uix");
+            let file_path = try paths::join(root, leaf.view());
+            let target = try self.path_import(owner, edition, file, file_path.view(), buffers, watched);
+            cfg.resolved_imports.push(move target);
+            return ok();
+        }
+    }
+    try self.packages[id].index(buffers, watched);
+    let exports = &self.packages[id].exports;
+    if (imp.symbol.is_empty() && module_path.is_empty()) {
+        let before = cfg.namespace_imports.len();
+        for (i in 0..exports.len()) {
+            let item = &exports[i];
+            if (item.is_module) { continue; }
+            cfg.namespace_imports.push(NamespaceImport {
+                alias: imp.alias.clone(), qualified: String.format($"{imp.alias}.{item.name}"),
+                path: item.path.clone(),
+            });
+        }
+        if (before == cfg.namespace_imports.len()) {
+            return err(String.format($"no public components in package '{alias}'"));
+        }
+        cfg.resolved_imports.push(String.new());
+        return ok();
+    }
+    for (i in 0..exports.len()) {
+        if (exports[i].name == key.view()) {
+            cfg.resolved_imports.push(exports[i].path.clone());
+            return ok();
+        }
+    }
+    return err(String.format($"'{key}' is not a public export of '{alias}'"));
+}
+
+// A filename is only a location. A qualified selector also requires the
+// declared module identity of the target package.
+fn Graph.check_modules(
+    self: &mut Graph, owner: usize, imports: Slice<ImportDecl>, cfg: &SourceConfig,
+    watched: &mut ArrayList<String>,
+) fails String {
+    var next: usize = 0;
+    for (i in 0..imports.len()) {
+        let imp = &imports[i];
+        if (imp.is_plugin) { continue; }
+        let target = cfg.resolved_imports[next].view();
+        next += 1;
+        if (imp.path.view().ends_with(".uix")) { continue; }
+        if let pair = imp.path.view().split_once("::") {
+            let (alias, tail) = pair;
+            self.span = imp.span;
+            let id = try self.dependency(owner, alias, watched);
+            let ns = self.packages[id].manifest.ns.view();
+            let prefix = if (ns.is_empty()) { alias } else { ns };
+            let part = tail.replace("::", ".");
+            let qualified = String.format($"{prefix}.{part}");
+            for (j in 0..self.project.sources.len()) {
+                if (self.project.sources[j].path != target) { continue; }
+                let actual = self.project.names[j].view();
+                if (!self.modules[j] || qualified != actual) {
+                    return err(String.format($"expected @module {qualified} in '{target}', found '{actual}'"));
+                }
+                break;
+            }
+        }
+    }
+    return ok();
+}
+
+fn Graph.visit(
+    self: &mut Graph, file: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
+) fails String {
+    for (i in 0..self.stack.len()) {
+        if (self.stack[i] == file) { return err(String.format($"UI2020 cyclic @import of '{file}'")); }
+    }
+    for (i in 0..self.project.sources.len()) {
+        let known = self.project.sources[i].path.view();
+        if (known == file) { return ok(); }
+        if (known.eq_ignore_ascii_case(file)) {
+            return err(String.format($"UI2002 case-only source conflict '{known}' and '{file}'"));
+        }
+    }
+    if (self.stack.len() >= MAX_CHAIN || self.project.sources.len() + self.stack.len() >= paths::MAX_FILES) {
+        return err(String.from("source graph exceeds file or import depth limit"));
+    }
+    self.stack.push(String.from(file));
+    self.span = empty_span();
+    paths::unique(watched, file);
+    let owner = try self.owner(file, watched);
+    var cfg = self.config(owner, file);
+    let src = try source(file, buffers);
+    let parsed = parse_uix_edition(src.view(), cfg.edition);
+    if (parsed.diags.has_errors) {
+        self.parse_errors = move parsed.diags;
+        return err(String.from("invalid UIX source"));
+    }
+    let f = &parsed.file;
+    let infer = f.version == 2 && !f.is_module && f.component.is_empty() && !cfg.inferred_name.is_empty();
+    let name = if (infer) { cfg.inferred_name.clone() } else { f.component.clone() };
+    if (owner != NONE || f.version != 1 || !f.imports.is_empty()) { self.project.single = false; }
+    for (i in 0..f.imports.len()) {
+        let imp = &f.imports[i];
+        self.span = imp.span;
+        if (!imp.alias.is_empty()) {
+            for (j in 0..i) {
+                if (f.imports[j].alias.view().eq_ignore_ascii_case(imp.alias.view())) {
+                    return err(String.format($"UI2002 duplicate import alias '{imp.alias}'"));
+                }
+            }
+        }
+        if (!imp.is_plugin) {
+            try self.resolve(owner, f.version, file, imp, &mut cfg, buffers, watched);
+        }
+    }
+    // Visit in stable order, keeping the compiler's import-to-path array in
+    // source order. Namespace entries and repeated selectors share nodes.
+    var deps = ArrayList<String>.new();
+    for (i in 0..cfg.resolved_imports.len()) {
+        let path = cfg.resolved_imports[i].view();
+        if (!path.is_empty()) { paths::unique(&mut deps, path); }
+    }
+    for (i in 0..cfg.namespace_imports.len()) { paths::unique(&mut deps, cfg.namespace_imports[i].path.view()); }
+    if (f.version == 2) { deps.as_mut_slice().sort_unstable(); }
+    for (i in 0..deps.len()) {
+        try self.visit(deps[i].view(), buffers, watched);
+    }
+    try self.check_modules(owner, f.imports.as_slice(), &cfg, watched);
+    self.span = f.component_span;
+    if (!name.is_empty()) {
+        for (i in 0..self.project.names.len()) {
+            if (self.project.names[i].view().eq_ignore_ascii_case(name.view())) {
+                let other = self.project.sources[i].path.view();
+                return err(String.format($"UI2002 conflicting identity '{name}' in '{file}' and '{other}'"));
+            }
+        }
+    }
+    if (infer && owner != NONE) {
+        if (self.packages[owner].exported(file, watched)) {
+            let msg = String.format($"'{file}' exports the inferred name '{name}'. Declare @component to keep it stable across moves.");
+            let warnings = &mut self.project.warnings;
+            let index = warnings.items.len();
+            warnings.push_warning("UI1021", f.component_span, msg.view());
+            if (index < warnings.items.len()) { warnings.items[index].source_index = self.project.sources.len() as u32; }
+        }
+    }
+    let owned = owner != NONE && self.packages[owner].manifest.path == self.entry_manifest.view();
+    self.modules.push(f.is_module);
+    self.project.owned.push(owned);
+    self.project.names.push(move name);
+    self.project.sources.push(UixSource { path: String.from(file), src: move src });
+    self.project.configs.push(move cfg);
+    discard self.stack.pop();
+    return ok();
+}
+
+fn Graph.collect(self: &mut Graph, input: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>) fails String {
+    paths::unique(watched, input);
+    let path = try physical(input, buffers);
+    if (!input.ends_with(".json")) {
+        return self.visit(path.view(), buffers, watched);
+    }
+    self.project.single = false;
+    self.entry_manifest = path.clone();
+    // A migration must validate the proposed manifest and source edits
+    // together before replacing either one on disk.
+    let body = try source(path.view(), buffers);
+    let id = try self.add_package(path.view(), body.view(), watched);
+    try self.packages[id].discover(watched);
+    for (i in 0..self.packages[id].roots.len()) {
+        let root = self.packages[id].roots[i].clone();
+        if (self.packages[id].manifest.edition == 2) {
+            discard try self.path_import(id, 2, path.view(), root.view(), buffers, watched);
+        }
+        try self.visit(root.view(), buffers, watched);
+    }
+    return ok();
+}
+
+pub fn load(input: StringView, watched: &mut ArrayList<String>): Project fails Problem {
+    return load_overlays(input, slice::empty<UixSource>(), watched);
+}
+
+pub fn load_overlays(
+    input: StringView, buffers: Slice<UixSource>, watched: &mut ArrayList<String>,
+): Project fails Problem {
+    var graph = Graph {
+        project: Project {
+            sources: ArrayList<UixSource>.new(), configs: ArrayList<SourceConfig>.new(),
+            names: ArrayList<String>.new(), owned: ArrayList<bool>.new(), single: true, warnings: DiagBag.new(),
+        },
+        entry_manifest: String.new(), packages: ArrayList<Package>.new(),
+        stack: ArrayList<String>.new(), span: empty_span(), parse_errors: DiagBag.new(), modules: ArrayList<bool>.new(),
+    };
+    match graph.collect(input, buffers, watched) {
+        ok() => { return ok(move graph.project); },
+        err(e) => {
+            var code: StringView = "UI1020";
+            var msg = e.view();
+            if (msg.starts_with("UI") && msg.byte_len() >= 7 && msg.byte(6) == 32) {
+                code = msg.slice(0, 6);
+                msg = msg.slice(7, msg.byte_len());
+            }
+            var detail = String.from(msg);
+            var file = String.from(input);
+            for (i in 0..graph.stack.len()) {
+                if (i == 0) { detail.push_str(" (import chain: "); } else { detail.push_str(" -> "); }
+                detail.push_str(graph.stack[i].view());
+                file = graph.stack[i].clone();
+            }
+            if (!graph.stack.is_empty()) { detail.push(')'); }
+            if (graph.parse_errors.has_errors) {
+                if (graph.stack.len() > 1) {
+                    for (i in 0..graph.parse_errors.items.len()) {
+                        graph.parse_errors.items[i].message.push_str(detail.view().slice(msg.byte_len(), detail.len()));
+                    }
+                }
+                return err(Problem { path: move file, diags: move graph.parse_errors });
+            }
+            var diags = DiagBag.new();
+            diags.push_error(code, graph.span, detail.view());
+            return err(Problem { path: move file, diags: move diags });
+        },
+    }
+}

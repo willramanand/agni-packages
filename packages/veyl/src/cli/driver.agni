@@ -11,7 +11,7 @@ import bundle::format::TYPE_F64;
 import bundle::format::TYPE_I64;
 import bundle::format::TYPE_STRING;
 import bundle::format::type_base;
-import cli::bindgen::JsonReader;
+import bundle::format::{TYPE_LIST, TYPE_MODEL, TYPE_RECORD};
 import cli::bindgen::generate_veneer;
 import cli::bindgen::to_snake;
 import cli::lsp::run_lsp_stdio;
@@ -30,7 +30,11 @@ import tree::node_store::NodeStore;
 import uix::compiler::CompileOutput;
 import uix::compiler::UixSource;
 import uix::compiler::compile_uix;
-import uix::compiler::compile_uix_project;
+import cli::migrate::cmd_migrate;
+import cli::project_sources;
+import cli::project_sources::Project;
+import std::slice;
+import uix::compiler::{ProjectCompileOutput, compile_uix_project_with};
 import uix::diag::DiagBag;
 import uix::diag::Severity;
 import uix::diag::push_usize;
@@ -39,16 +43,24 @@ import uix::diag::sv_slice;
 
 fn push_json_str(out: &mut String, s: StringView) {
     out.push('"');
-    let b = s.bytes();
-    for (var i: usize = 0; i < b.len(); i += 1) {
-        let c = b[i];
+    var start: usize = 0;
+    for (i in 0..s.byte_len()) {
+        let c = s.byte(i);
+        if (c >= 32 && c != 34 && c != 92) { continue; }
+        out.push_str(s.slice(start, i));
         if (c == 34) { out.push_str("\\\""); }
         else if (c == 92) { out.push_str("\\\\"); }
-        else if (c == 10) { out.push_str("\\n"); }
-        else if (c == 13) { out.push_str("\\r"); }
-        else if (c == 9) { out.push_str("\\t"); }
-        else { out.push_str(sv_slice(s, i, i + 1)); }
+        else {
+            let hex: StringView = "0123456789abcdef";
+            let high = (c >> 4) as usize;
+            let low = (c & 15) as usize;
+            out.push_str("\\u00");
+            out.push_str(hex.slice(high, high + 1));
+            out.push_str(hex.slice(low, low + 1));
+        }
+        start = i + 1;
     }
+    out.push_str(s.slice(start, s.byte_len()));
     out.push('"');
 }
 
@@ -115,7 +127,7 @@ fn write_bytes_atomic(path: StringView, bytes: Slice<u8>): bool {
     return false;
 }
 
-fn format_diag_bag_json(path: StringView, is_ok: bool, iface_hash: u64, bag: &DiagBag): String {
+fn format_diag_bag_json(path: StringView, is_ok: bool, iface_hash: u64, bag: &DiagBag, sources: Slice<UixSource>): String {
     var j = String.from("{\"ok\":");
     if (is_ok) { j.push_str("true"); } else { j.push_str("false"); }
     j.push_str(",\"path\":");
@@ -138,6 +150,21 @@ fn format_diag_bag_json(path: StringView, is_ok: bool, iface_hash: u64, bag: &Di
         push_usize(&mut j, d.span.col);
         j.push_str(",\"message\":");
         push_json_str(&mut j, d.message.view());
+        if ((d.source_index as usize) < sources.len()) {
+            j.push_str(",\"path\":");
+            push_json_str(&mut j, sources[d.source_index as usize].path.view());
+        }
+        if ((d.related_index as usize) < sources.len()) {
+            j.push_str(",\"related\":{\"path\":");
+            push_json_str(&mut j, sources[d.related_index as usize].path.view());
+            if let span = d.related_span {
+                j.push_str(",\"line\":");
+                push_usize(&mut j, span.line);
+                j.push_str(",\"col\":");
+                push_usize(&mut j, span.col);
+            }
+            j.push('}');
+        }
         j.push('}');
     }
     j.push_str("]}");
@@ -146,15 +173,17 @@ fn format_diag_bag_json(path: StringView, is_ok: bool, iface_hash: u64, bag: &Di
 
 /// Formats `compile_uix` diagnostics as JSON (used by `veyl check --json` & `veyl watch` error overlay).
 pub fn format_diags_json(path: StringView, out: &CompileOutput): String {
-    return format_diag_bag_json(path, out.ok, out.interface_hash, &out.diags);
+    return format_diag_bag_json(path, out.ok, out.interface_hash, &out.diags, slice::empty<UixSource>());
 }
 
-fn format_diag_bag_human(path: StringView, bag: &DiagBag): String {
+fn format_diag_bag_human(path: StringView, bag: &DiagBag, sources: Slice<UixSource>): String {
     var txt = String.new();
     for (var i: usize = 0; i < bag.items.len(); i += 1) {
         let d = &bag.items[i];
         let sev: StringView = match d.severity { .error => "error", .warning => "warning", };
-        txt.push_str(path);
+        if ((d.source_index as usize) < sources.len()) {
+            txt.push_str(sources[d.source_index as usize].path.view());
+        } else { txt.push_str(path); }
         txt.push(':');
         push_usize(&mut txt, d.span.line);
         txt.push(':');
@@ -165,13 +194,19 @@ fn format_diag_bag_human(path: StringView, bag: &DiagBag): String {
         txt.push_str(d.code.view());
         txt.push_str("]: ");
         txt.push_str(d.message.view());
+        if ((d.related_index as usize) < sources.len()) {
+            txt.push_str("\n  see ");
+            txt.push_str(sources[d.related_index as usize].path.view());
+            if let span = d.related_span {
+                txt.push(':');
+                push_usize(&mut txt, span.line);
+                txt.push(':');
+                push_usize(&mut txt, span.col);
+            }
+        }
         txt.push('\n');
     }
     return txt;
-}
-
-fn format_diags_human(path: StringView, out: &CompileOutput): String {
-    return format_diag_bag_human(path, &out.diags);
 }
 
 fn slot_kind_label(k: u8): StringView {
@@ -186,6 +221,9 @@ fn type_label(tw: u32): StringView {
     if (b == TYPE_BOOL) { return "bool"; }
     if (b == TYPE_I64) { return "i64"; }
     if (b == TYPE_F64) { return "f64"; }
+    if (b == TYPE_LIST) { return "list"; }
+    if (b == TYPE_MODEL) { return "model"; }
+    if (b == TYPE_RECORD) { return "record"; }
     if (b == TYPE_STRING) { return "string"; }
     return "other";
 }
@@ -319,38 +357,6 @@ pub fn format_inspect_report(bun_bytes: Slice<u8>, with_a11y: bool, json_mode: b
     return ok(out);
 }
 
-fn is_json_manifest(path: StringView): bool {
-    let b = path.bytes();
-    if (b.len() < 5) { return false; }
-    return b[b.len() - 5] == 46 && b[b.len() - 4] == 106 && b[b.len() - 3] == 115 && b[b.len() - 2] == 111 && b[b.len() - 1] == 110;
-}
-
-fn dirname_of(path: StringView): StringView {
-    let b = path.bytes();
-    var i = b.len();
-    while (i > 0) {
-        i -= 1;
-        if (b[i] == 47 || b[i] == 92) {
-            return sv_slice(path, 0, i + 1);
-        }
-    }
-    return "";
-}
-
-fn join_rel_path(dir: StringView, rel: StringView): String {
-    let rb = rel.bytes();
-    if (!rb.is_empty() && (rb[0] == 47 || rb[0] == 92 || (rb.len() >= 2 && rb[1] == 58))) {
-        return String.from(rel);
-    }
-    var trimmed = rel;
-    if (rb.len() >= 2 && rb[0] == 46 && (rb[1] == 47 || rb[1] == 92)) {
-        trimmed = sv_slice(rel, 2, rb.len());
-    }
-    var out = String.from(dir);
-    out.push_str(trimmed);
-    return out;
-}
-
 fn join_dir_file(dir: StringView, file_name: StringView): String {
     var out = String.from(dir);
     let b = dir.bytes();
@@ -361,58 +367,6 @@ fn join_dir_file(dir: StringView, file_name: StringView): String {
     return out;
 }
 
-fn parse_project_manifest(json_src: StringView): ArrayList<String> fails String {
-    var r = JsonReader.new(json_src);
-    try r.expect(123, "veyl.json root must be a JSON object");
-    var comps = ArrayList<String>.new();
-    var has_comps = false;
-    if (r.peek() != 125) {
-        while (true) {
-            let key = try r.read_str();
-            try r.expect(58, "expected ':' after key in veyl.json");
-            if (sv_eq(key.view(), "components")) {
-                try r.expect(91, "'components' must be an array in veyl.json");
-                if (r.peek() != 93) {
-                    while (true) {
-                        let p = try r.read_str();
-                        comps.push(move p);
-                        let nx = r.peek();
-                        if (nx == 44) { r.pos += 1; }
-                        else if (nx == 93) { break; }
-                        else { return err(String.from("expected ',' or ']' in components array")); }
-                    }
-                }
-                try r.expect(93, "expected ']' closing components array");
-                has_comps = true;
-            } else {
-                try r.skip_value();
-            }
-            let nx = r.peek();
-            if (nx == 44) { r.pos += 1; }
-            else if (nx == 125) { break; }
-            else { return err(String.from("expected ',' or '}' in veyl.json")); }
-        }
-    }
-    try r.expect(125, "expected '}' closing veyl.json");
-    if (!has_comps || comps.is_empty()) {
-        return err(String.from("veyl.json missing non-empty 'components' array"));
-    }
-    return ok(comps);
-}
-
-fn load_project_sources(manifest_path: StringView): ArrayList<UixSource> fails String {
-    let mf_src = try read_text_file(manifest_path);
-    let comp_rels = try parse_project_manifest(mf_src.view());
-    let base_dir = dirname_of(manifest_path);
-    var out = ArrayList<UixSource>.new();
-    for (var i: usize = 0; i < comp_rels.len(); i += 1) {
-        let full_p = join_rel_path(base_dir, comp_rels[i].view());
-        let src_txt = try read_text_file(full_p.view());
-        out.push(UixSource { path: move full_p, src: move src_txt });
-    }
-    return ok(out);
-}
-
 fn print_usage() {
     discard io::println(
         "veyl — Agni .uix compiler, inspector, bindgen & LSP\n\n"
@@ -420,8 +374,9 @@ fn print_usage() {
         + "  veyl check <file.uix|veyl.json> [--json]\n"
         + "  veyl build <file.uix|veyl.json> -o <out.uib> [--meta <out.meta.json>] [--meta-dir <dir>]\n"
         + "  veyl inspect <file.uib> [--a11y] [--json]\n"
-        + "  veyl watch <file.uix> -o <out.uib> [--meta <out.meta.json>] [--interval-ms <N>] [--max-ticks <N>]\n"
+        + "  veyl watch <file.uix|veyl.json> -o <out.uib> [--meta <out.meta.json>] [--meta-dir <dir>] [--interval-ms <N>] [--max-ticks <N>]\n"
         + "  veyl bindgen --meta <file.meta.json> --lang <c|cpp|agni|csharp> --out <path>\n"
+        + "  veyl migrate <veyl.json> --to 2 (--check | --write | --rollback) [--json]\n"
         + "  veyl lsp\n"
     );
 }
@@ -442,126 +397,111 @@ fn cmd_check(args: &ArrayList<String>): i32 {
         discard io::eprintln("error: expected <file.uix|veyl.json>");
         return 2;
     }
-    if (is_json_manifest(path.view())) {
-        var sources = ArrayList<UixSource>.new();
-        match load_project_sources(path.view()) {
-            ok(s) => { sources = move s; },
-            err(e) => { discard io::eprintln(e.view()); return 2; },
-        };
-        let pout = compile_uix_project(sources.as_slice());
-        if (json_mode) {
-            let j = format_diag_bag_json(path.view(), pout.ok, 0, &pout.diags);
-            discard io::println(j.view());
-        } else if (!pout.diags.items.is_empty()) {
-            let h = format_diag_bag_human(path.view(), &pout.diags);
-            discard io::eprint(h.view());
-        }
-        if (pout.ok && !pout.diags.has_errors) { return 0; }
-        return 1;
-    }
-    var src = String.new();
-    match read_text_file(path.view()) {
-        ok(s) => { src = move s; },
-        err(e) => { discard io::eprintln(e.view()); return 2; },
-    };
-    let out = compile_uix(src.view());
-    if (json_mode) {
-        let j = format_diags_json(path.view(), &out);
-        discard io::println(j.view());
-    } else if (!out.diags.items.is_empty()) {
-        let h = format_diags_human(path.view(), &out);
-        discard io::eprint(h.view());
-    }
-    if (out.ok && !out.diags.has_errors) { return 0; }
+    var watched = Watch.new();
+    if (build_once(path.view(), "", "", "", json_mode, &mut watched)) { return 0; }
     return 1;
 }
 
-fn build_once(src_path: StringView, out_uib: StringView, out_meta: StringView, json_events: bool): bool {
-    var src = String.new();
-    match read_text_file(src_path) {
-        ok(s) => { src = move s; },
+fn compile(project: &Project): ProjectCompileOutput {
+    if (project.single) {
+        let out = compile_uix(project.sources[0].src.view());
+        var names = ArrayList<String>.new();
+        var metas = ArrayList<String>.new();
+        names.push(project.names[0].clone());
+        metas.push(move out.meta_json);
+        return {
+            ok: out.ok, diags: move out.diags, uib: move out.uib,
+            comp_names: move names, meta_jsons: move metas,
+        };
+    }
+    var result = compile_uix_project_with(project.sources.as_slice(), project.configs.as_slice());
+    for (i in 0..project.warnings.items.len()) {
+        let d = &project.warnings.items[i];
+        let pos = result.diags.items.len();
+        result.diags.push_warning(d.code.view(), d.span, d.message.view());
+        if (pos < result.diags.items.len()) { result.diags.items[pos].source_index = d.source_index; }
+    }
+    return move result;
+}
+
+fn diagnostics(
+    path: StringView, success: bool, hash: u64, bag: &DiagBag, sources: Slice<UixSource>, json: bool,
+) {
+    if (json) {
+        let j = format_diag_bag_json(path, success, hash, bag, sources);
+        discard io::println(j.view());
+    } else if (!bag.items.is_empty()) {
+        let txt = format_diag_bag_human(path, bag, sources);
+        discard io::eprint(txt.view());
+    }
+}
+
+// Check, build and watch share the same ownership, edition and import rules.
+// A file entry retains its own metadata and hash, even with dependencies.
+fn build_once(
+    path: StringView, out_uib: StringView, out_meta: StringView, out_meta_dir: StringView,
+    json_mode: bool, watched: &mut Watch,
+): bool {
+    let loaded = project_sources::load(path, &mut watched.paths);
+    if (json_mode && !out_uib.is_empty()) { watched.capture(); }
+    let project = match move loaded {
+        ok(p) => move p,
         err(e) => {
-            if (json_events) {
-                var ev = String.from("{\"event\":\"error\",\"message\":");
-                push_json_str(&mut ev, e.view());
-                ev.push('}');
-                discard io::println(ev.view());
-            } else {
-                discard io::eprintln(e.view());
-            }
+            diagnostics(e.path.view(), false, 0, &e.diags, slice::empty<UixSource>(), json_mode);
             return false;
         },
     };
-    let out = compile_uix(src.view());
+    let out = compile(&project);
     if (!out.ok || out.diags.has_errors) {
-        if (json_events) {
-            let dj = format_diags_json(src_path, &out);
-            discard io::println(dj.view());
-        } else {
-            let h = format_diags_human(src_path, &out);
-            discard io::eprint(h.view());
-        }
+        diagnostics(path, false, 0, &out.diags, project.sources.as_slice(), json_mode);
         return false;
     }
-
-    // Sanity-verify via Bundle.load before atomic write
-    match Bundle.load(out.uib.as_slice()) {
-        ok(b) => { discard move b; },
-        err(d) => {
-            discard io::eprintln(d.message.view());
-            return false;
-        },
+    let bundle = match Bundle.load(out.uib.as_slice()) {
+        ok(b) => move b,
+        err(d) => { discard io::eprintln(d.message.view()); return false; },
     };
-
-    if (!write_bytes_atomic(out_uib, out.uib.as_slice())) {
-        return false;
-    }
-    if (!out_meta.bytes().is_empty()) {
-        if (!write_text_atomic(out_meta, out.meta_json.view())) {
-            return false;
+    var index = out.comp_names.len();
+    var hash: u64 = 0;
+    if (!path.ends_with(".json")) {
+        let root = project.names[project.names.len() - 1].view();
+        for (i in 0..out.comp_names.len()) {
+            if (out.comp_names[i] == root) {
+                index = i;
+                hash = bundle.comps[i].interface_hash;
+                break;
+            }
         }
     }
-    if (json_events) {
+    if (out_uib.is_empty() || !out.diags.items.is_empty()) {
+        diagnostics(path, true, hash, &out.diags, project.sources.as_slice(), json_mode);
+    }
+    if (out_uib.is_empty()) { return true; }
+    if (!out_meta.is_empty() && index >= out.meta_jsons.len()) {
+        discard io::eprintln("error: --meta requires a component entry. For projects use --meta-dir.");
+        return false;
+    }
+    if (!write_bytes_atomic(out_uib, out.uib.as_slice())) { return false; }
+    if (!out_meta.is_empty() && !write_text_atomic(out_meta, out.meta_jsons[index].view())) { return false; }
+    if (!out_meta_dir.is_empty()) {
+        match fs::create_dir_all(out_meta_dir) {
+            ok() => {},
+            err(e) => { discard io::eprintln(e.description()); return false; },
+        }
+        for (i in 0..out.comp_names.len()) {
+            var name = to_snake(out.comp_names[i].view());
+            name.push_str(".meta.json");
+            let dest = join_dir_file(out_meta_dir, name.view());
+            if (!write_text_atomic(dest.view(), out.meta_jsons[i].view())) { return false; }
+        }
+    }
+    if (json_mode) {
         var ev = String.from("{\"event\":\"reloaded\",\"interface_hash\":\"");
-        let hx = format_hex16(out.interface_hash);
+        let hx = format_hex16(hash);
         ev.push_str(hx.view());
         ev.push_str("\",\"bytes\":");
         push_usize(&mut ev, out.uib.len());
         ev.push('}');
         discard io::println(ev.view());
-    }
-    return true;
-}
-
-fn build_project_once(manifest_path: StringView, out_uib: StringView, out_meta_dir: StringView): bool {
-    var sources = ArrayList<UixSource>.new();
-    match load_project_sources(manifest_path) {
-        ok(s) => { sources = move s; },
-        err(e) => { discard io::eprintln(e.view()); return false; },
-    };
-    let pout = compile_uix_project(sources.as_slice());
-    if (!pout.ok || pout.diags.has_errors) {
-        let h = format_diag_bag_human(manifest_path, &pout.diags);
-        discard io::eprint(h.view());
-        return false;
-    }
-    match Bundle.load(pout.uib.as_slice()) {
-        ok(b) => { discard move b; },
-        err(d) => { discard io::eprintln(d.message.view()); return false; },
-    };
-    if (!write_bytes_atomic(out_uib, pout.uib.as_slice())) {
-        return false;
-    }
-    if (!out_meta_dir.bytes().is_empty()) {
-        discard fs::create_dir_all(out_meta_dir);
-        for (var i: usize = 0; i < pout.comp_names.len(); i += 1) {
-            var fnm = to_snake(pout.comp_names[i].view());
-            fnm.push_str(".meta.json");
-            let mp = join_dir_file(out_meta_dir, fnm.view());
-            if (!write_text_atomic(mp.view(), pout.meta_jsons[i].view())) {
-                return false;
-            }
-        }
     }
     return true;
 }
@@ -598,13 +538,8 @@ fn cmd_build(args: &ArrayList<String>): i32 {
         discard io::eprintln("error: usage: veyl build <file.uix|veyl.json> -o <out.uib> [--meta <out.meta.json>] [--meta-dir <dir>]");
         return 2;
     }
-    if (is_json_manifest(src_path.view())) {
-        if (build_project_once(src_path.view(), out_uib.view(), out_meta_dir.view())) {
-            return 0;
-        }
-        return 1;
-    }
-    if (build_once(src_path.view(), out_uib.view(), out_meta.view(), false)) {
+    var watched = Watch.new();
+    if (build_once(src_path.view(), out_uib.view(), out_meta.view(), out_meta_dir.view(), false, &mut watched)) {
         return 0;
     }
     return 1;
@@ -642,6 +577,7 @@ fn cmd_watch(args: &ArrayList<String>): i32 {
     var src_path = String.new();
     var out_uib = String.new();
     var out_meta = String.new();
+    var out_meta_dir = String.new();
     var interval_ms: u64 = 50;
     var max_ticks: usize = 0; // 0 = forever
     var i: usize = 2;
@@ -655,6 +591,10 @@ fn cmd_watch(args: &ArrayList<String>): i32 {
             i += 1;
             if (i >= args.len()) { return 2; }
             out_meta = String.from(args[i].view());
+        } else if (sv_eq(a, "--meta-dir")) {
+            i += 1;
+            if (i >= args.len()) { return 2; }
+            out_meta_dir = String.from(args[i].view());
         } else if (sv_eq(a, "--interval-ms")) {
             i += 1;
             if (i >= args.len()) { return 2; }
@@ -677,61 +617,91 @@ fn cmd_watch(args: &ArrayList<String>): i32 {
         i += 1;
     }
     if (src_path.is_empty() || out_uib.is_empty()) {
-        discard io::eprintln("error: usage: veyl watch <file.uix> -o <out.uib> [...]");
+        discard io::eprintln("error: usage: veyl watch <file.uix|veyl.json> -o <out.uib> [...]");
         return 2;
     }
 
-    var last_sec: i64 = 0;
-    var last_nsec: u32 = 0;
-    var last_size: u64 = 0;
-    var last_content = String.new();
-    match fs::metadata(src_path.view()) {
-        ok(m) => { last_sec = m.modified_sec; last_nsec = m.modified_nsec; last_size = m.size; },
-        err(_) => {},
-    };
-    match read_text_file(src_path.view()) {
-        ok(s0) => { last_content = move s0; },
-        err(_) => {},
-    };
-    build_once(src_path.view(), out_uib.view(), out_meta.view(), true);
-
+    var watched = Watch.new();
     var ticks: usize = 0;
-    while (max_ticks == 0 || ticks < max_ticks) {
+    while (true) {
+        if (watched.paths.is_empty() || watched.changed()) {
+            watched.paths.clear();
+            discard build_once(src_path.view(), out_uib.view(), out_meta.view(), out_meta_dir.view(), true, &mut watched);
+        }
+        if (max_ticks != 0 && ticks >= max_ticks) { break; }
         thread::sleep(Duration.from_millis(interval_ms));
         ticks += 1;
-        var changed = false;
-        match fs::metadata(src_path.view()) {
-            ok(m) => {
-                if (m.modified_sec != last_sec || m.modified_nsec != last_nsec || m.size != last_size) {
-                    last_sec = m.modified_sec;
-                    last_nsec = m.modified_nsec;
-                    last_size = m.size;
-                    changed = true;
-                }
-            },
-            err(_) => {},
-        };
-        if (!changed) {
-            match read_text_file(src_path.view()) {
-                ok(cur) => {
-                    if (!(cur == last_content.view())) {
-                        last_content = move cur;
-                        changed = true;
-                    }
-                },
-                err(_) => {},
-            };
-        } else {
-            match read_text_file(src_path.view()) {
-                ok(cur) => { last_content = move cur; },
-                err(_) => {},
-            };
-        }
-        if (changed) {
-            build_once(src_path.view(), out_uib.view(), out_meta.view(), true);
-        }
     }
     return 0;
+}
+
+// File contents catch same-size edits at coarse filesystem time resolution.
+// Include glob directories, missing imports and candidate manifests so an
+// initially failed build can recover when a file appears.
+fn snapshot(path: StringView): String {
+    match fs::metadata(path) {
+        ok(m) => {
+            if (m.is_dir()) {
+                // Generated bundles and metadata can sit beside the glob.
+                // Only UIX entries and subdirectories affect its expansion.
+                var names = ArrayList<String>.new();
+                match fs::read_dir(path) {
+                    ok(entries) => {
+                        for (i in 0..entries.len()) {
+                            let name = match entries[i].name.to_str() {
+                                ok(text) => text,
+                                err(_) => { return String.from("non-UTF-8 directory entry"); },
+                            };
+                            match entries[i].kind {
+                                .directory => { names.push(String.format($"d{name}")); },
+                                .file => { if (name.ends_with(".uix")) { names.push(String.format($"f{name}")); } },
+                                _ => {},
+                            }
+                        }
+                    },
+                    err(e) => { return String.from(e.description()); },
+                }
+                names.as_mut_slice().sort_unstable();
+                var listing = String.from("dir");
+                for (i in 0..names.len()) {
+                    push_usize(&mut listing, names[i].len());
+                    listing.push_str(names[i].view());
+                }
+                return move listing;
+            }
+            var state = String.format($"{m.modified_sec}.{m.modified_nsec}/{m.size}/");
+            if (m.is_file()) {
+                match read_text_file(path) {
+                    ok(s) => { state.push_str(s.view()); },
+                    err(e) => { state.push_str(e.view()); },
+                }
+            }
+            return move state;
+        },
+        err(_) => { return String.new(); },
+    }
+}
+
+struct Watch {
+    paths: ArrayList<String>;
+    states: ArrayList<String>;
+}
+
+fn Watch.new(): Watch {
+    return { paths: ArrayList<String>.new(), states: ArrayList<String>.new() };
+}
+
+fn Watch.capture(self: &mut Watch) {
+    self.states.clear();
+    for (i in 0..self.paths.len()) { self.states.push(snapshot(self.paths[i].view())); }
+}
+
+fn Watch.changed(self: &Watch): bool {
+    for (i in 0..self.paths.len()) {
+        let state = snapshot(self.paths[i].view());
+        if (!(state == self.states[i].view())) { return true; }
+    }
+    return false;
 }
 
 fn cmd_bindgen(args: &ArrayList<String>): i32 {
@@ -797,6 +767,7 @@ pub fn run_cli(args: &ArrayList<String>): i32 {
     if (sv_eq(sub, "inspect")) { return cmd_inspect(args); }
     if (sv_eq(sub, "watch")) { return cmd_watch(args); }
     if (sv_eq(sub, "bindgen")) { return cmd_bindgen(args); }
+    if (sv_eq(sub, "migrate")) { return cmd_migrate(args); }
     if (sv_eq(sub, "lsp")) { return run_lsp_stdio(); }
 
     var msg = String.from("error: unknown subcommand '");
