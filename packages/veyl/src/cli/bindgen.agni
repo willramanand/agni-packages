@@ -1,6 +1,16 @@
 module cli::bindgen;
 
+import bundle::format::CAP_ARGS_PER_EVENT;
+import bundle::format::CAP_EVENTS_PER_COMP;
+import bundle::format::CAP_FIELDS_PER_REC;
+import bundle::format::CAP_RECORDS;
+import bundle::format::CAP_SLOTS_PER_COMP;
+import bundle::format::CAP_THEMES;
+import bundle::format::fnv1a_64_step;
 import std::collection::ArrayList;
+import std::json;
+import std::json::ValueKind;
+import std::ops::Ordering;
 import std::string::ascii;
 import std::string::String;
 import std::string::StringView;
@@ -13,11 +23,16 @@ struct MetaSlot {
     name: String;
     kind: String;
     ty: String;
+    optional: bool;
+    writable: bool;
+    row: String;
+    key: String;
 }
 
 struct MetaArg {
     name: String;
     ty: String;
+    optional: bool;
 }
 
 struct MetaEvent {
@@ -31,18 +46,32 @@ struct MetaTheme {
     name: String;
 }
 
+struct Member {
+    name: String;
+    tag: i64;
+}
+
+// Exactly one nonempty alternative. Names are checked, fully qualified
+// identities. Ordered record fields are the positional wire contract.
+struct Domain {
+    name: String;
+    members: ArrayList<Member>;
+    fields: ArrayList<MetaArg>;
+}
+
 struct MetaDoc {
+    modern: bool;
     component: String;
     segments: ArrayList<String>;
     interface_hash: u64;
     slots: ArrayList<MetaSlot>;
     events: ArrayList<MetaEvent>;
     themes: ArrayList<MetaTheme>;
+    types: ArrayList<Domain>;
 }
 
-fn is_ws(c: u8): bool => c == 32 || c == 9 || c == 10 || c == 13;
-fn is_digit(c: u8): bool => c >= 48 && c <= 57;
 fn is_ident_start(c: u8): bool => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+fn is_digit(c: u8): bool => c >= 48 && c <= 57;
 fn is_ident_cont(c: u8): bool => is_ident_start(c) || is_digit(c);
 
 fn push_ascii_byte(out: &mut String, ch: u8) {
@@ -166,469 +195,355 @@ fn parse_u64_hex_str(s: StringView): u64 fails String {
     return ok(acc);
 }
 
-// ---------- Minimal JSON reader ----------
-
-pub struct JsonReader {
-    src: String;
-    pub pos: usize;
-}
-
-pub fn JsonReader.new(src: StringView): JsonReader {
-    return { src: String.from(src), pos: 0 };
-}
-
-fn JsonReader.skip_ws(self: &mut JsonReader) {
-    let b = self.src.view().bytes();
-    while (self.pos < b.len() && is_ws(b[self.pos])) {
-        self.pos += 1;
+// Both editions use the same strict JSON parser and identifier checks.
+fn check_keys(obj: json::Value, allowed: StringView, where: StringView) fails String {
+    if (obj.kind() != ValueKind.object) { return err(String.format($"{where} must be an object")); }
+    var members = obj.members();
+    while let entry = members.next() {
+        var known = false;
+        for (key in allowed.split(" ")) { if (entry.key == key) { known = true; break; } }
+        if (!known) { return err(String.format($"unknown {where} field '{entry.key}'")); }
     }
-}
-
-pub fn JsonReader.peek(self: &mut JsonReader): u8 {
-    self.skip_ws();
-    let b = self.src.view().bytes();
-    if (self.pos >= b.len()) { return 0; }
-    return b[self.pos];
-}
-
-pub fn JsonReader.expect(self: &mut JsonReader, ch: u8, msg: StringView) fails String {
-    self.skip_ws();
-    let b = self.src.view().bytes();
-    if (self.pos >= b.len() || b[self.pos] != ch) {
-        return err(String.from(msg));
-    }
-    self.pos += 1;
     return ok();
 }
 
-pub fn JsonReader.read_str(self: &mut JsonReader): String fails String {
-    self.skip_ws();
-    let b = self.src.view().bytes();
-    if (self.pos >= b.len() || b[self.pos] != 34) {
-        return err(String.from("expected JSON string"));
+fn check_array(a: json::Value, where: StringView, cap: usize) fails String {
+    if (a.kind() != ValueKind.array || a.len() > cap) {
+        return err(String.format($"{where} must be an array of at most {cap} items"));
     }
-    self.pos += 1;
-    var out = String.new();
-    while (self.pos < b.len()) {
-        let c = b[self.pos];
-        if (c == 34) {
-            self.pos += 1;
-            return ok(out);
+    return ok();
+}
+
+fn read_bool(obj: json::Value, field: StringView): bool fails String {
+    if let b = obj.get(field).as_bool() { return ok(b); }
+    return err(String.format($"expected boolean '{field}'"));
+}
+
+fn read_id(obj: json::Value): u32 fails String {
+    if let id = obj.get("id").as_u64() {
+        if (id <= 0xFFFFFFFF) { return ok(id as u32); }
+    }
+    return err(String.from("expected uint32 id"));
+}
+
+fn qualified(value: StringView, where: StringView) fails String {
+    if (value.is_empty() || value.ends_with(".")) { return err(String.format($"invalid {where}")); }
+    for (segment in value.split(".")) {
+        try validate_ident(segment, where);
+    }
+    return ok();
+}
+
+fn fields(a: json::Value, modern: bool, where: StringView, cap: usize): ArrayList<MetaArg> fails String {
+    var result = ArrayList<MetaArg>.new();
+    if (!modern && a.kind() == ValueKind.missing) { return ok(move result); }
+    try check_array(a, where, cap);
+    for (i in 0..a.len()) {
+        let field = a.at(i);
+        try check_keys(field, if (modern) { "name type optional" } else { "name type" }, where);
+        let name = try validate_ident(field.get("name").as_str() ?? "", where);
+        let ty = field.get("type").as_str() ?? "";
+        if (ty.is_empty() || (!modern && !valid_type_name(ty))) {
+            return err(String.format($"invalid {where} type '{ty}'"));
         }
-        if (c == 92) {
-            self.pos += 1;
-            if (self.pos >= b.len()) { return err(String.from("unterminated JSON escape")); }
-            let esc = b[self.pos];
-            self.pos += 1;
-            if (esc == 34) { out.push('"'); }
-            else if (esc == 92) { out.push('\\'); }
-            else if (esc == 47) { out.push('/'); }
-            else if (esc == 110) { out.push('\n'); }
-            else if (esc == 114) { out.push('\r'); }
-            else if (esc == 116) { out.push('\t'); }
-            else { push_ascii_byte(&mut out, esc); }
+        for (j in 0..result.len()) {
+            if (result[j].name == name.view()) { return err(String.format($"duplicate {where} '{name}'")); }
+        }
+        let optional = if (modern) { try read_bool(field, "optional") } else { false };
+        result.push(MetaArg { name: move name, ty: String.from(ty), optional: optional });
+    }
+    return ok(move result);
+}
+
+fn read_domain(obj: json::Value): Domain fails String {
+    let kind = obj.get("kind").as_str() ?? "";
+    let name = obj.get("name").as_str() ?? "";
+    try qualified(name, "type name");
+    if (name.find(".") == null) { return err(String.format($"type '{name}' must be qualified")); }
+    var members = ArrayList<Member>.new();
+    var props = ArrayList<MetaArg>.new();
+    if (kind == "enum") {
+        try check_keys(obj, "name kind members", "enum");
+        let a = obj.get("members");
+        try check_array(a, "members", CAP_FIELDS_PER_REC as usize);
+        if (a.len() == 0) { return err(String.format($"empty enum '{name}'")); }
+        for (i in 0..a.len()) {
+            let item = a.at(i);
+            try check_keys(item, "name tag", "enum member");
+            let key = try validate_ident(item.get("name").as_str() ?? "", "enum member");
+            let tag = item.get("tag").as_i64() ?? 2147483648;
+            if (tag < -2147483648 || tag > 2147483647) {
+                return err(String.format($"expected explicit signed 32-bit tag on {name}.{key}"));
+            }
+            for (j in 0..members.len()) {
+                if (members[j].name == key.view() || members[j].tag == tag) {
+                    return err(String.format($"duplicate member or tag in {name}"));
+                }
+            }
+            members.push(Member { name: move key, tag: tag });
+        }
+    } else if (kind == "record") {
+        try check_keys(obj, "name kind fields", "record");
+        props = try fields(obj.get("fields"), true, "record field", CAP_FIELDS_PER_REC as usize);
+        if (props.is_empty()) { return err(String.format($"empty record '{name}'")); }
+    } else {
+        return err(String.format($"unknown type kind '{kind}'"));
+    }
+    return ok(Domain { name: String.from(name), members: move members, fields: move props });
+}
+
+fn read_slot(obj: json::Value, modern: bool): MetaSlot fails String {
+    let kind = obj.get("kind").as_str() ?? "";
+    let ty = obj.get("type").as_str() ?? "";
+    let name = try validate_ident(obj.get("name").as_str() ?? "", "slot");
+    let id = try read_id(obj);
+    let collection = ty == "list" || ty == "model";
+    var optional = false;
+    var writable = writable_kind(kind);
+    var row = String.new();
+    var key = String.new();
+    if (!valid_slot_kind(kind) || (modern && kind == "list")) {
+        return err(String.format($"invalid slot kind '{kind}'"));
+    }
+    if (modern) {
+        try check_keys(obj, if (collection) {
+            "id name kind type optional required writable bindable has_default bind_policy row key"
         } else {
-            out.push_str(sv_slice(self.src.view(), self.pos, self.pos + 1));
-            self.pos += 1;
+            "id name kind type optional required writable bindable has_default bind_policy"
+        }, "slot");
+        optional = try read_bool(obj, "optional");
+        writable = try read_bool(obj, "writable");
+        let required = try read_bool(obj, "required");
+        let bindable = try read_bool(obj, "bindable");
+        let has_default = try read_bool(obj, "has_default");
+        let policy = obj.get("bind_policy").as_u64() ?? 2;
+        if (policy > 1 || (kind == "derived" && writable) ||
+            (required && (kind != "prop" || has_default)) || (bindable && kind != "prop")) {
+            return err(String.format($"inconsistent permissions or binding policy on '{name}'"));
         }
+        if (collection) {
+            row = String.from(obj.get("row").as_str() ?? "");
+            if (row.is_empty() || obj.get("key").kind() != ValueKind.string) {
+                return err(String.format($"expected row and key on '{name}'"));
+            }
+            key = String.from(obj.get("key").as_str() ?? "");
+        }
+    } else {
+        try check_keys(obj, "id name kind type", "slot");
+        if (!valid_type_name(ty)) { return err(String.format($"invalid slot type '{ty}'")); }
     }
-    return err(String.from("unterminated JSON string"));
+    return ok(MetaSlot { id: id, name: move name, kind: String.from(kind), ty: String.from(ty),
+                         optional: optional, writable: writable, row: move row, key: move key });
 }
 
-fn JsonReader.read_u64(self: &mut JsonReader): u64 fails String {
-    self.skip_ws();
-    let b = self.src.view().bytes();
-    if (self.pos >= b.len() || !is_digit(b[self.pos])) {
-        return err(String.from("expected unsigned integer"));
-    }
-    var v: u64 = 0;
-    while (self.pos < b.len() && is_digit(b[self.pos])) {
-        let d = (b[self.pos] - 48) as u64;
-        if (v > (0xFFFF_FFFF_FFFF_FFFF - d) / 10) {
-            return err(String.from("integer overflows u64"));
-        }
-        v = v * 10 + d;
-        self.pos += 1;
-    }
-    return ok(v);
+fn MetaDoc.domain(self: &MetaDoc, name: StringView): usize? {
+    for (i in 0..self.types.len()) { if (self.types[i].name == name) { return i; } }
+    return null;
 }
 
-pub fn JsonReader.skip_value(self: &mut JsonReader) fails String {
-    let ch = self.peek();
-    if (ch == 34) {
-        try self.read_str();
-        return ok();
-    }
-    if (ch == 123) {
-        self.pos += 1;
-        if (self.peek() == 125) { self.pos += 1; return ok(); }
-        while (true) {
-            try self.read_str();
-            try self.expect(58, "expected ':'");
-            try self.skip_value();
-            let nx = self.peek();
-            if (nx == 44) { self.pos += 1; }
-            else if (nx == 125) { self.pos += 1; break; }
-            else { return err(String.from("malformed JSON object")); }
+fn check_fields(doc: &MetaDoc, args: &ArrayList<MetaArg>, optional: &mut bool) fails String {
+    for (i in 0..args.len()) {
+        let arg = &args[i];
+        if (arg.optional) { *optional = true; }
+        if (valid_type_name(arg.ty.view())) { continue; }
+        if let id = doc.domain(arg.ty.view()) {
+            if (!doc.types[id].members.is_empty()) { continue; }
         }
-        return ok();
+        return err(String.format($"field '{arg.name}' must be scalar or enum, got '{arg.ty}'"));
     }
-    if (ch == 91) {
-        self.pos += 1;
-        if (self.peek() == 93) { self.pos += 1; return ok(); }
-        while (true) {
-            try self.skip_value();
-            let nx = self.peek();
-            if (nx == 44) { self.pos += 1; }
-            else if (nx == 93) { self.pos += 1; break; }
-            else { return err(String.from("malformed JSON array")); }
-        }
-        return ok();
-    }
-    let start = self.pos;
-    let b = self.src.view().bytes();
-    while (self.pos < b.len() && !is_ws(b[self.pos]) && b[self.pos] != 44 && b[self.pos] != 125 && b[self.pos] != 93) {
-        self.pos += 1;
-    }
-    if (self.pos == start) { return err(String.from("unexpected token in JSON")); }
     return ok();
 }
 
-fn parse_u32_field(r: &mut JsonReader, ctx: StringView): u32 fails String {
-    let v = try r.read_u64();
-    if (v > 0xFFFF_FFFF) {
-        return err(String.from(ctx));
+fn check_row(doc: &MetaDoc, slot: &MetaSlot) fails String {
+    if let id = doc.domain(slot.row.view()) {
+        let row = &doc.types[id].fields;
+        if (row.is_empty()) { return err(String.format($"row '{slot.row}' must be a record")); }
+        if (slot.key.is_empty()) { return ok(); }
+        for (i in 0..row.len()) {
+            let field = &row[i];
+            if (field.name == slot.key.view() && !field.optional && (field.ty == "i64" || field.ty == "string")) {
+                return ok();
+            }
+        }
+        return err(String.format($"invalid key '{slot.key}' for row '{slot.row}'"));
     }
-    return ok(v as u32);
+    return err(String.format($"unknown row type '{slot.row}'"));
 }
 
-fn parse_slot_obj(r: &mut JsonReader): MetaSlot fails String {
-    try r.expect(123, "slot must be JSON object");
-    var has_id = false;
-    var has_name = false;
-    var has_kind = false;
-    var has_ty = false;
-    var sid: u32 = 0;
-    var sname = String.new();
-    var skind = String.new();
-    var sty = String.new();
-
-    if (r.peek() != 125) {
-        while (true) {
-            let key = try r.read_str();
-            try r.expect(58, "expected ':' after slot key");
-            let kv = key.view();
-            if (sv_eq(kv, "id")) {
-                sid = try parse_u32_field(r, "slot id out of u32 range");
-                has_id = true;
-            } else if (sv_eq(kv, "name")) {
-                let raw_n = try r.read_str();
-                sname = try validate_ident(raw_n.view(), "slot.name");
-                has_name = true;
-            } else if (sv_eq(kv, "kind")) {
-                skind = try r.read_str();
-                if (!valid_slot_kind(skind.view())) {
-                    return err(String.from("invalid slot kind"));
-                }
-                has_kind = true;
-            } else if (sv_eq(kv, "type")) {
-                sty = try r.read_str();
-                if (!valid_type_name(sty.view())) {
-                    return err(String.from("invalid slot type"));
-                }
-                has_ty = true;
-            } else {
-                var msg = String.from("unknown slot field: ");
-                msg.push_str(kv);
-                return err(msg);
-            }
-            let nx = r.peek();
-            if (nx == 44) { r.pos += 1; }
-            else if (nx == 125) { break; }
-            else { return err(String.from("expected ',' or '}' in slot object")); }
+fn check_contract(doc: &MetaDoc, root: json::Value) fails String {
+    let package = root.get("package");
+    if (package.kind() != ValueKind.string || root.get("source").kind() != ValueKind.object) {
+        return err(String.from("format 2 requires package string and source object"));
+    }
+    let prefix = package.as_str() ?? "";
+    if (!prefix.is_empty()) { try qualified(prefix, "package"); }
+    var optional = false;
+    var records = false;
+    var enums = false;
+    var lists = false;
+    var models = false;
+    for (i in 0..doc.types.len()) {
+        let def = &doc.types[i];
+        if (!def.members.is_empty()) { enums = true; }
+        else {
+            records = true;
+            try check_fields(doc, &def.fields, &mut optional);
         }
     }
-    try r.expect(125, "expected '}' closing slot");
-    if (!has_id || !has_name || !has_kind || !has_ty) {
-        return err(String.from("slot object missing required id/name/kind/type"));
-    }
-    return ok(MetaSlot { id: sid, name: move sname, kind: move skind, ty: move sty });
-}
-
-fn parse_arg_obj(r: &mut JsonReader): MetaArg fails String {
-    try r.expect(123, "event arg must be JSON object");
-    var aname = String.new();
-    var aty = String.new();
-    var has_name = false;
-    var has_ty = false;
-    if (r.peek() != 125) {
-        while (true) {
-            let key = try r.read_str();
-            try r.expect(58, "expected ':' after arg key");
-            let kv = key.view();
-            if (sv_eq(kv, "name")) {
-                let rn = try r.read_str();
-                aname = try validate_ident(rn.view(), "event.arg.name");
-                has_name = true;
-            } else if (sv_eq(kv, "type")) {
-                aty = try r.read_str();
-                if (!valid_type_name(aty.view())) {
-                    return err(String.from("invalid event arg type"));
-                }
-                has_ty = true;
-            } else {
-                try r.skip_value();
-            }
-            let nx = r.peek();
-            if (nx == 44) { r.pos += 1; }
-            else if (nx == 125) { break; }
-            else { return err(String.from("expected ',' or '}' in arg")); }
+    for (i in 0..doc.slots.len()) {
+        let slot = &doc.slots[i];
+        if (slot.id as usize != i) { return err(String.from("non-contiguous slot ids")); }
+        if (slot.optional) { optional = true; }
+        if (slot.ty == "list" || slot.ty == "model") {
+            if (slot.ty == "model") { models = true; } else { lists = true; }
+            try check_row(doc, slot);
+        } else if (!valid_type_name(slot.ty.view()) && doc.domain(slot.ty.view()) == null) {
+            return err(String.format($"unknown type '{slot.ty}' on '{slot.name}'"));
         }
     }
-    try r.expect(125, "expected '}' closing arg");
-    if (!has_name || !has_ty) {
-        return err(String.from("event arg missing name/type"));
+    for (i in 0..doc.events.len()) {
+        if (doc.events[i].id as usize != i) { return err(String.from("non-contiguous event ids")); }
+        try check_fields(doc, &doc.events[i].args, &mut optional);
     }
-    return ok(MetaArg { name: move aname, ty: move aty });
-}
-
-fn parse_event_obj(r: &mut JsonReader): MetaEvent fails String {
-    try r.expect(123, "event must be JSON object");
-    var eid: u32 = 0;
-    var ename = String.new();
-    var args = ArrayList<MetaArg>.new();
-    var has_id = false;
-    var has_name = false;
-
-    if (r.peek() != 125) {
-        while (true) {
-            let key = try r.read_str();
-            try r.expect(58, "expected ':' after event key");
-            let kv = key.view();
-            if (sv_eq(kv, "id")) {
-                eid = try parse_u32_field(r, "event id out of u32 range");
-                has_id = true;
-            } else if (sv_eq(kv, "name")) {
-                let rn = try r.read_str();
-                ename = try validate_ident(rn.view(), "event.name");
-                has_name = true;
-            } else if (sv_eq(kv, "args")) {
-                try r.expect(91, "events[].args must be array");
-                if (r.peek() != 93) {
-                    while (true) {
-                        let a = try parse_arg_obj(r);
-                        for (var ai: usize = 0; ai < args.len(); ai += 1) {
-                            if (args[ai].name == a.name.view()) {
-                                return err(String.from("duplicate event arg name"));
-                            }
-                        }
-                        args.push(move a);
-                        let nx = r.peek();
-                        if (nx == 44) { r.pos += 1; }
-                        else if (nx == 93) { break; }
-                        else { return err(String.from("expected ',' or ']' in args")); }
-                    }
-                }
-                try r.expect(93, "expected ']' closing args");
-            } else {
-                var msg = String.from("unknown event field: ");
-                msg.push_str(kv);
-                return err(msg);
+    let content = root.get("content_slots");
+    try check_array(content, "content_slots", CAP_SLOTS_PER_COMP as usize);
+    for (i in 0..content.len()) {
+        let item = content.at(i);
+        try check_keys(item, "name params", "content slot");
+        let key = item.get("name").as_str() ?? "";
+        if (!is_valid_ident(key)) { return err(String.from("invalid content slot name")); }
+        for (j in 0..i) {
+            if ((content.at(j).get("name").as_str() ?? "") == key) {
+                return err(String.format($"duplicate content slot '{key}'"));
             }
-            let nx = r.peek();
-            if (nx == 44) { r.pos += 1; }
-            else if (nx == 125) { break; }
-            else { return err(String.from("expected ',' or '}' in event")); }
         }
+        let params = try fields(item.get("params"), true, "content parameter", CAP_ARGS_PER_EVENT as usize);
+        try check_fields(doc, &params, &mut optional);
     }
-    try r.expect(125, "expected '}' closing event");
-    if (!has_id || !has_name) {
-        return err(String.from("event object missing id/name"));
-    }
-    return ok(MetaEvent { id: eid, name: move ename, args: move args });
-}
-
-fn parse_theme_obj(r: &mut JsonReader): MetaTheme fails String {
-    try r.expect(123, "theme must be JSON object");
-    var tid: u32 = 0;
-    var tname = String.new();
-    var has_id = false;
-    var has_name = false;
-    if (r.peek() != 125) {
-        while (true) {
-            let key = try r.read_str();
-            try r.expect(58, "expected ':' after theme key");
-            let kv = key.view();
-            if (sv_eq(kv, "id")) {
-                tid = try parse_u32_field(r, "theme id out of u32 range");
-                has_id = true;
-            } else if (sv_eq(kv, "name")) {
-                let rn = try r.read_str();
-                tname = try validate_ident(rn.view(), "theme.name");
-                has_name = true;
-            } else {
-                try r.skip_value();
-            }
-            let nx = r.peek();
-            if (nx == 44) { r.pos += 1; }
-            else if (nx == 125) { break; }
-            else { return err(String.from("expected ',' or '}' in theme")); }
+    let features = root.get("features");
+    try check_array(features, "features", 6);
+    var at: usize = 0;
+    for (key in "content_slots enums lists models optional records".split(" ")) {
+        let used = (key == "content_slots" && content.len() != 0) || (key == "enums" && enums) ||
+            (key == "lists" && lists) || (key == "models" && models) || (key == "optional" && optional) ||
+            (key == "records" && records);
+        if (!used) { continue; }
+        if ((features.at(at).as_str() ?? "") != key) {
+            return err(String.format($"missing or out-of-order feature '{key}'"));
         }
+        at += 1;
     }
-    try r.expect(125, "expected '}' closing theme");
-    if (!has_id || !has_name) {
-        return err(String.from("theme object missing id/name"));
-    }
-    return ok(MetaTheme { id: tid, name: move tname });
+    if (at != features.len()) { return err(String.from("unknown or redundant feature")); }
+    return ok();
 }
 
 fn parse_metadata(json_src: StringView): MetaDoc fails String {
-    var r = JsonReader.new(json_src);
-    try r.expect(123, "root must be a JSON object");
-
-    var fmt_ok = false;
-    var comp = String.new();
-    var has_hash = false;
-    var iface_hash: u64 = 0;
-    var has_slots = false;
-    var has_events = false;
-    var slots = ArrayList<MetaSlot>.new();
-    var events = ArrayList<MetaEvent>.new();
-    var themes = ArrayList<MetaTheme>.new();
-
-    if (r.peek() != 125) {
-        while (true) {
-            let key = try r.read_str();
-            try r.expect(58, "expected ':' after key");
-            let kv = key.view();
-            if (sv_eq(kv, "format")) {
-                let fv = try r.read_u64();
-                if (fv != 1) { return err(String.from("unsupported metadata format; expected 1")); }
-                fmt_ok = true;
-            } else if (sv_eq(kv, "component")) {
-                comp = try r.read_str();
-            } else if (sv_eq(kv, "interface_hash")) {
-                if (r.peek() == 34) {
-                    let hs = try r.read_str();
-                    iface_hash = try parse_u64_hex_str(hs.view());
-                } else {
-                    iface_hash = try r.read_u64();
-                }
-                has_hash = true;
-            } else if (sv_eq(kv, "slots")) {
-                try r.expect(91, "slots must be array");
-                if (r.peek() != 93) {
-                    while (true) {
-                        let s = try parse_slot_obj(&mut r);
-                        for (var si: usize = 0; si < slots.len(); si += 1) {
-                            if (slots[si].id == s.id) { return err(String.from("duplicate slot id")); }
-                            if (slots[si].name == s.name.view()) { return err(String.from("duplicate slot name")); }
-                        }
-                        slots.push(move s);
-                        let nx = r.peek();
-                        if (nx == 44) { r.pos += 1; }
-                        else if (nx == 93) { break; }
-                        else { return err(String.from("expected ',' or ']' in slots")); }
-                    }
-                }
-                try r.expect(93, "expected ']' closing slots");
-                has_slots = true;
-            } else if (sv_eq(kv, "events")) {
-                try r.expect(91, "events must be array");
-                if (r.peek() != 93) {
-                    while (true) {
-                        let ev = try parse_event_obj(&mut r);
-                        for (var ei: usize = 0; ei < events.len(); ei += 1) {
-                            if (events[ei].id == ev.id) { return err(String.from("duplicate event id")); }
-                            if (events[ei].name == ev.name.view()) { return err(String.from("duplicate event name")); }
-                        }
-                        events.push(move ev);
-                        let nx = r.peek();
-                        if (nx == 44) { r.pos += 1; }
-                        else if (nx == 93) { break; }
-                        else { return err(String.from("expected ',' or ']' in events")); }
-                    }
-                }
-                try r.expect(93, "expected ']' closing events");
-                has_events = true;
-            } else if (sv_eq(kv, "themes")) {
-                try r.expect(91, "themes must be array");
-                if (r.peek() != 93) {
-                    while (true) {
-                        let th = try parse_theme_obj(&mut r);
-                        for (var ti: usize = 0; ti < themes.len(); ti += 1) {
-                            if (themes[ti].id == th.id) { return err(String.from("duplicate theme id")); }
-                            if (themes[ti].name == th.name.view()) { return err(String.from("duplicate theme name")); }
-                        }
-                        themes.push(move th);
-                        let nx = r.peek();
-                        if (nx == 44) { r.pos += 1; }
-                        else if (nx == 93) { break; }
-                        else { return err(String.from("expected ',' or ']' in themes")); }
-                    }
-                }
-                try r.expect(93, "expected ']' closing themes");
-            } else {
-                var msg = String.from("unknown top-level field: ");
-                msg.push_str(kv);
-                return err(msg);
-            }
-            let nx = r.peek();
-            if (nx == 44) { r.pos += 1; }
-            else if (nx == 125) { break; }
-            else { return err(String.from("expected ',' or '}' in metadata root")); }
-        }
-    }
-    try r.expect(125, "expected '}' closing root");
-    if (r.peek() != 0) {
-        return err(String.from("trailing tokens after metadata JSON"));
-    }
-
-    if (!fmt_ok || comp.is_empty() || !has_hash || !has_slots || !has_events) {
-        return err(String.from("metadata missing required format/component/interface_hash/slots/events"));
-    }
-
+    let parsed = match json::parse(json_src) {
+        ok(doc) => move doc,
+        err(_) => { return err(String.from("invalid metadata JSON or duplicate key")); },
+    };
+    let root = parsed.root();
+    let format = root.get("format").as_u64() ?? 0;
+    if (format != 1 && format != 2) { return err(String.from("unsupported metadata format, expected 1 or 2")); }
+    let modern = format == 2;
+    try check_keys(root, if (modern) {
+        "format component interface_hash slots events themes package types features content_slots source"
+    } else { "format component interface_hash slots events themes" }, "metadata");
+    let name = root.get("component").as_str() ?? "";
+    try qualified(name, "component");
     var segments = ArrayList<String>.new();
-    var seg_iter = comp.view().split(".");
-    while let seg = seg_iter.next() {
-        let valid_seg = try validate_ident(seg, "component segment");
-        segments.push(move valid_seg);
+    for (part in name.split(".")) { segments.push(String.from(part)); }
+    let hash_value = root.get("interface_hash");
+    var hash: u64 = 0;
+    if let hex = hash_value.as_str() {
+        if (modern && hex.byte_len() != 18) { return err(String.from("expected 16 hex digits in interface_hash")); }
+        hash = try parse_u64_hex_str(hex);
+    } else if (!modern && hash_value.as_u64() != null) {
+        hash = hash_value.as_u64() ?? 0;
+    } else { return err(String.from("invalid interface_hash")); }
+    var doc = MetaDoc {
+        modern: modern, component: String.from(name), segments: move segments, interface_hash: hash,
+        slots: ArrayList<MetaSlot>.new(), events: ArrayList<MetaEvent>.new(),
+        themes: ArrayList<MetaTheme>.new(), types: ArrayList<Domain>.new(),
+    };
+    if (modern) {
+        let domains = root.get("types");
+        try check_array(domains, "types", 2 * (CAP_RECORDS as usize));
+        for (i in 0..domains.len()) {
+            let domain = try read_domain(domains.at(i));
+            if (doc.domain(domain.name.view()) != null) { return err(String.format($"duplicate type '{domain.name}'")); }
+            doc.types.push(move domain);
+        }
     }
-    if (segments.is_empty()) {
-        return err(String.from("component must have at least one segment"));
+    let slots = root.get("slots");
+    try check_array(slots, "slots", CAP_SLOTS_PER_COMP as usize);
+    for (i in 0..slots.len()) {
+        let s = try read_slot(slots.at(i), modern);
+        for (j in 0..i) {
+            if (doc.slots[j].id == s.id || doc.slots[j].name.view().eq_ignore_ascii_case(s.name.view())) {
+                return err(String.format($"duplicate slot id or generated name for '{s.name}'"));
+            }
+        }
+        doc.slots.push(move s);
     }
+    let events = root.get("events");
+    try check_array(events, "events", CAP_EVENTS_PER_COMP as usize);
+    for (i in 0..events.len()) {
+        let obj = events.at(i);
+        try check_keys(obj, "id name args", "event");
+        let eid = try read_id(obj);
+        let ev = try validate_ident(obj.get("name").as_str() ?? "", "event");
+        let args = try fields(obj.get("args"), modern, "event arg", CAP_ARGS_PER_EVENT as usize);
+        for (j in 0..i) {
+            if (doc.events[j].id == eid || doc.events[j].name.view().eq_ignore_ascii_case(ev.view())) {
+                return err(String.format($"duplicate event id or generated name for '{ev}'"));
+            }
+        }
+        doc.events.push(MetaEvent { id: eid, name: move ev, args: move args });
+    }
+    let themes = root.get("themes");
+    if (themes.kind() != ValueKind.missing) {
+        try check_array(themes, "themes", CAP_THEMES as usize);
+        for (i in 0..themes.len()) {
+            let obj = themes.at(i);
+            try check_keys(obj, "id name", "theme");
+            let tid = try read_id(obj);
+            let theme = try validate_ident(obj.get("name").as_str() ?? "", "theme");
+            for (j in 0..i) {
+                if (doc.themes[j].id == tid || doc.themes[j].name == theme.view()) {
+                    return err(String.from("duplicate theme id or name"));
+                }
+            }
+            doc.themes.push(MetaTheme { id: tid, name: move theme });
+        }
+    }
+    doc.slots.as_mut_slice().sort_unstable_by(slot_order);
+    doc.events.as_mut_slice().sort_unstable_by(event_order);
+    doc.themes.as_mut_slice().sort_unstable_by(theme_order);
+    if (modern) { try check_contract(&doc, root); }
+    return ok(move doc);
+}
 
-    // Insertion-sort slots, events, themes by ascending id (bitwise ArrayList swap)
-    for (var i: usize = 1; i < slots.len(); i += 1) {
-        var j = i;
-        while (j > 0 && slots[j - 1].id > slots[j].id) {
-            slots.as_mut_slice().swap(j - 1, j);
-            j -= 1;
-        }
-    }
-    for (var i: usize = 1; i < events.len(); i += 1) {
-        var j = i;
-        while (j > 0 && events[j - 1].id > events[j].id) {
-            events.as_mut_slice().swap(j - 1, j);
-            j -= 1;
-        }
-    }
-    for (var i: usize = 1; i < themes.len(); i += 1) {
-        var j = i;
-        while (j > 0 && themes[j - 1].id > themes[j].id) {
-            themes.as_mut_slice().swap(j - 1, j);
-            j -= 1;
-        }
-    }
+fn slot_order(a: &MetaSlot, b: &MetaSlot): Ordering => a.id.compare(&b.id);
+fn event_order(a: &MetaEvent, b: &MetaEvent): Ordering => a.id.compare(&b.id);
+fn theme_order(a: &MetaTheme, b: &MetaTheme): Ordering => a.id.compare(&b.id);
 
-    return ok(MetaDoc {
-        component: move comp,
-        segments: move segments,
-        interface_hash: iface_hash,
-        slots: move slots,
-        events: move events,
-        themes: move themes,
-    });
+// Do not let a new/unsupported value flow through the scalar i64 default.
+fn require_supported(doc: &MetaDoc) fails String {
+    if (!doc.modern) { return ok(); }
+    for (i in 0..doc.types.len()) {
+        let def = &doc.types[i];
+        if (!def.fields.is_empty()) {
+            return err(String.format($"unsupported record '{def.name}', requires Data API 1.1"));
+        }
+    }
+    for (i in 0..doc.slots.len()) {
+        let slot = &doc.slots[i];
+        if (slot.optional || !slot.row.is_empty()) {
+            return err(String.format($"unsupported optional or collection slot '{slot.name}', requires Data API 1.1"));
+        }
+    }
+    return ok();
 }
 
 fn snake_prefix(doc: &MetaDoc): String {
@@ -641,6 +556,234 @@ fn snake_prefix(doc: &MetaDoc): String {
     return out;
 }
 
+pub struct GeneratedFile {
+    pub path: String;
+    pub contents: String;
+}
+
+pub struct Generated {
+    pub main: String;
+    pub companions: ArrayList<GeneratedFile>;
+}
+
+fn type_symbol(name: StringView): String => name.replace(".", "_");
+
+fn type_tail(name: StringView): StringView {
+    let (_, leaf) = name.rsplit_once(".") ?? ("", name);
+    return leaf;
+}
+
+fn agni_alias(doc: &MetaDoc, name: StringView): String {
+    let leaf = type_tail(name);
+    for (j in 0..doc.types.len()) {
+        let other = doc.types[j].name.view();
+        if (other != name && type_tail(other) == leaf) { return type_symbol(name); }
+    }
+    let reserved = "|Event|Slot|String|StringView|Bundle|Instance|VeylError|Window|ModeFlags|Component|";
+    if (leaf == type_tail(doc.component.view()) || reserved.find(String.format($"|{leaf}|").view()) != null) {
+        return type_symbol(name);
+    }
+    return String.from(leaf);
+}
+
+fn agni_module(name: StringView): String {
+    let (parent, leaf) = name.rsplit_once(".") ?? ("", name);
+    let scope = parent.replace(".", "::");
+    let suffix = to_snake(leaf);
+    return String.format($"veyl_types::{scope}::{suffix}");
+}
+
+// The semantic name belongs to the schema, not to the referencing component.
+// C and C++ share checked definitions in headers. Agni and C# get one
+// companion per qualified type so repeated imports have the same identity.
+fn enum_decl(domain: &Domain, lang: StringView): String {
+    let name = domain.name.view();
+    let flat = type_symbol(name);
+    let (parent, leaf) = name.rsplit_once(".") ?? ("", name);
+    var out = String.new();
+    if (lang == "c") {
+        out.push_str(String.format($"typedef enum veyl_{flat} ").view());
+    } else if (lang == "cpp") {
+        let ns = parent.replace(".", "::");
+        out.push_str(String.format($"namespace {ns} ").view());
+        out.push_str("{\n");
+        out.push_str(String.format($"enum class {leaf} : int32_t ").view());
+    } else if (lang == "agni") {
+        let scope = agni_module(name);
+        out.push_str(String.format($"module {scope};\n\npub c enum {leaf}: i32 impl Copy ").view());
+    } else {
+        out.push_str(String.format($"namespace {parent}\n").view());
+        out.push_str("{\n");
+        out.push_str(String.format($"    public enum {leaf} : int ").view());
+    }
+    out.push_str("{\n");
+    for (j in 0..domain.members.len()) {
+        let member = &domain.members[j];
+        out.push_str("    ");
+        if (lang == "c") { out.push_str(String.format($"veyl_{flat}_").view()); }
+        if (lang == "csharp") { out.push_str("    "); }
+        out.push_str(String.format($"{member.name} = {member.tag},\n").view());
+    }
+    if (lang == "c") {
+        out.push_str("} veyl_");
+        out.push_str(flat.view());
+        out.push_str(";\n");
+    } else if (lang == "cpp") { out.push_str("};\n}\n"); }
+    else if (lang == "csharp") { out.push_str("    }\n}\n"); }
+    else { out.push_str("}\n"); }
+    return out;
+}
+
+fn emit_enum_validator(domain: &Domain, out: &mut String, lang: StringView) {
+    let symbol = type_symbol(domain.name.view());
+    if (lang == "csharp") {
+        out.push_str(String.format($"        private static global::{domain.name} Checked_{symbol}(long value) ").view());
+    } else if (lang == "agni") {
+        out.push_str(String.format($"fn valid_{symbol}(value: i64): bool ").view());
+    } else if (lang == "cpp") {
+        out.push_str(String.format($"static inline bool veyl_cpp_{symbol}_valid(int64_t value) noexcept ").view());
+    } else {
+        out.push_str(String.format($"static inline int veyl_{symbol}_valid(int64_t value) ").view());
+    }
+    out.push_str("{\n");
+    for (j in 0..domain.members.len()) {
+        let member = &domain.members[j];
+        if (lang == "csharp") {
+            out.push_str(String.format($"            if (value == {member.tag}) return global::{domain.name}.{member.name};\n").view());
+        } else {
+            out.push_str(String.format($"    if (value == {member.tag}) ").view());
+            if (lang == "c") { out.push_str("return 1;\n"); }
+            else { out.push_str("{ return true; }\n"); }
+        }
+    }
+    if (lang == "c") { out.push_str("    return 0;\n}\n"); }
+    else if (lang == "csharp") {
+        out.push_str("            throw new ArgumentOutOfRangeException(nameof(value), value, \"Unknown ");
+        out.push_str(domain.name.view());
+        out.push_str(" tag\");\n        }\n");
+    } else { out.push_str("    return false;\n}\n"); }
+}
+
+fn emit_domains(doc: &MetaDoc, out: &mut String, lang: StringView) {
+    for (i in 0..doc.types.len()) {
+        let domain = &doc.types[i];
+        let name = domain.name.view();
+        if (lang == "agni" || lang == "csharp") {
+            if (lang == "agni") {
+                let scope = agni_module(name);
+                let leaf = type_tail(name);
+                let alias = agni_alias(doc, name);
+                out.push_str(String.format($"pub import {scope}::{leaf}").view());
+                if (alias != leaf) { out.push_str(String.format($" as {alias}").view()); }
+                out.push_str(";\n\n");
+            }
+            emit_enum_validator(domain, out, lang);
+        } else {
+            var body = enum_decl(domain, lang);
+            emit_enum_validator(domain, &mut body, lang);
+            let digest = format_hex16_lower(fnv1a_64_step(14695981039346656037, body.as_bytes()));
+            let key = type_symbol(name);
+            let guard = String.format($"VEYL_{lang}_TYPE_{key}");
+            out.push_str(String.format($"#ifndef {guard}\n#define {guard} {digest}ULL\n").view());
+            out.push_str(body.view());
+            out.push_str(String.format($"#elif {guard} != {digest}ULL\n#error \"Conflicting UIX definition for {name}\"\n#endif\n").view());
+        }
+        out.push('\n');
+    }
+}
+
+fn companion_files(doc: &MetaDoc, lang: StringView): ArrayList<GeneratedFile> {
+    var files = ArrayList<GeneratedFile>.new();
+    if (lang != "agni" && lang != "csharp") { return files; }
+    for (i in 0..doc.types.len()) {
+        let domain = &doc.types[i];
+        let name = domain.name.view();
+        var path = String.new();
+        if (lang == "agni") {
+            path = agni_module(name).view().replace("::", "/");
+            path.push_str(".agni");
+        } else {
+            let relative = name.replace(".", "/");
+            path = String.format($"veyl_types/{relative}.g.cs");
+        }
+        let definition = enum_decl(domain, lang);
+        let contents = String.format($"// Generated by veyl bindgen (format=2) for {name}. Do not edit.\n{definition}");
+        files.push(GeneratedFile { path: move path, contents: move contents });
+    }
+    return files;
+}
+
+fn emit_c_enum(out: &mut String, slot: &MetaSlot, prefix: StringView, sid: StringView) {
+    let symbol = type_symbol(slot.ty.view());
+    let id = String.format($"veyl_{symbol}");
+    out.push_str(String.format($"static inline VeylStatus veyl_{prefix}_get_{slot.name}(\n").view());
+    out.push_str(String.format($"    const VeylFrameworkApi* fw, VeylInstance inst, {id}* out_val, uint64_t* out_rev\n").view());
+    out.push_str(") {\n    if (!out_val) return VEYL_INVALID_ARGUMENT;\n    int64_t value = 0;\n");
+    out.push_str(String.format($"    VeylStatus status = fw->get_i64(inst, {sid}, &value, out_rev);\n").view());
+    out.push_str("    if (status != VEYL_OK) return status;\n");
+    out.push_str(String.format($"    if (!{id}_valid(value)) return VEYL_TYPE_MISMATCH;\n    *out_val = ({id})value;\n").view());
+    out.push_str("    return VEYL_OK;\n}\n\n");
+    if (slot.writable) {
+        out.push_str(String.format($"static inline VeylStatus veyl_{prefix}_set_{slot.name}(\n").view());
+        out.push_str(String.format($"    const VeylFrameworkApi* fw, VeylInstance inst, {id} value, uint64_t* out_rev\n").view());
+        out.push_str(") {\n");
+        out.push_str(String.format($"    if (!{id}_valid((int64_t)value)) return VEYL_TYPE_MISMATCH;\n").view());
+        out.push_str(String.format($"    return fw->set_i64(inst, {sid}, (int64_t)value, out_rev);\n").view());
+        out.push_str("}\n\n");
+    }
+}
+
+fn emit_cpp_enum(out: &mut String, slot: &MetaSlot) {
+    let symbol = type_symbol(slot.ty.view());
+    let name = slot.name.view();
+    let ty = slot.ty.view().replace(".", "::");
+    let result = String.format($"::veyl::Result<::{ty}>");
+    out.push_str(String.format($"    {result} get_{name}(uint64_t* out_rev = nullptr) const noexcept ").view());
+    out.push_str("{\n");
+    out.push_str(String.format($"        auto r = inst_.get_i64(static_cast<uint32_t>(Slot::{name}), out_rev);\n").view());
+    out.push_str(String.format($"        if (!r) return {result}::err(r.status());\n").view());
+    out.push_str(String.format($"        if (!::veyl_cpp_{symbol}_valid(r.value())) return {result}::err(VEYL_TYPE_MISMATCH);\n").view());
+    out.push_str(String.format($"        return {result}::ok(static_cast<::{ty}>(r.value()));\n").view());
+    out.push_str("    }\n");
+    if (slot.writable) {
+        out.push_str(String.format($"    ::veyl::Result<void> set_{name}(::{ty} value, uint64_t* out_rev = nullptr) noexcept ").view());
+        out.push_str("{\n        auto tag = static_cast<int64_t>(value);\n");
+        out.push_str(String.format($"        if (!::veyl_cpp_{symbol}_valid(tag)) return ::veyl::Result<void>::err(VEYL_TYPE_MISMATCH);\n").view());
+        out.push_str(String.format($"        return inst_.set_i64(static_cast<uint32_t>(Slot::{name}), tag, out_rev);\n").view());
+        out.push_str("    }\n");
+    }
+}
+
+fn emit_agni_enum(out: &mut String, doc: &MetaDoc, slot: &MetaSlot, cls: StringView) {
+    let ty = agni_alias(doc, slot.ty.view());
+    let symbol = type_symbol(slot.ty.view());
+    let name = slot.name.view();
+    out.push_str(String.format($"pub fn {cls}.get_{name}(self: &Self): {ty} fails VeylError ").view());
+    out.push_str("{\n");
+    out.push_str(String.format($"    let value = try self.inst.get_i64(Slot.{name}.raw());\n    if (!valid_{symbol}(value)) ").view());
+    out.push_str("{ return err(.type_mismatch); }\n");
+    out.push_str(String.format($"    return ok({ty}.from_raw(value as i32));\n").view());
+    out.push_str("}\n\n");
+    if (slot.writable) {
+        out.push_str(String.format($"pub fn {cls}.set_{name}(self: &Self, value: {ty}) fails VeylError ").view());
+        out.push_str("{\n    let tag = value.raw() as i64;\n");
+        out.push_str(String.format($"    if (!valid_{symbol}(tag)) ").view());
+        out.push_str("{ return err(.type_mismatch); }\n");
+        out.push_str(String.format($"    return self.inst.set_i64(Slot.{name}.raw(), tag);\n").view());
+        out.push_str("}\n\n");
+    }
+}
+
+fn emit_csharp_enum(out: &mut String, slot: &MetaSlot) {
+    let symbol = type_symbol(slot.ty.view());
+    let name = slot.name.view();
+    out.push_str(String.format($"        public global::{slot.ty} Get_{name}() => Checked_{symbol}(Raw.GetI64(Slot_{name}));\n").view());
+    if (slot.writable) {
+        out.push_str(String.format($"        public void Set_{name}(global::{slot.ty} value) => Raw.SetI64(Slot_{name}, (long)Checked_{symbol}((long)value));\n").view());
+    }
+    out.push('\n');
+}
+
 fn emit_c(doc: &MetaDoc): String {
     let prefix = snake_prefix(doc);
     let upper = to_upper(prefix.view());
@@ -651,7 +794,8 @@ fn emit_c(doc: &MetaDoc): String {
     hash_hex.push_str("ULL");
     let comp = doc.component.view();
 
-    var out = String.from("/* Generated by veyl bindgen (format=1) for ");
+    var out = String.from("/* Generated by veyl bindgen (format=");
+    out.push_str(if (doc.modern) { "2) for " } else { "1) for " });
     out.push_str(comp);
     out.push_str(". Do not edit. */\n#ifndef ");
     out.push_str(guard.view());
@@ -671,6 +815,7 @@ fn emit_c(doc: &MetaDoc): String {
     out.push_str(hash_hex.view());
     out.push_str("\n\n");
 
+    emit_domains(doc, &mut out, "c");
     if (!doc.slots.is_empty()) {
         out.push_str("enum {\n");
         for (var i: usize = 0; i < doc.slots.len(); i += 1) {
@@ -731,6 +876,10 @@ fn emit_c(doc: &MetaDoc): String {
         sid_macro.push_str(su.view());
         let sty = s.ty.view();
 
+        if (doc.domain(sty) != null) {
+            emit_c_enum(&mut out, s, prefix.view(), sid_macro.view());
+            continue;
+        }
         if (sv_eq(sty, "string")) {
             out.push_str("static inline VeylStatus veyl_");
             out.push_str(prefix.view());
@@ -757,7 +906,7 @@ fn emit_c(doc: &MetaDoc): String {
             out.push_str(", out_val, out_rev);\n}\n\n");
         }
 
-        if (writable_kind(s.kind.view())) {
+        if (s.writable) {
             var c_in: StringView = "int64_t";
             var fn_s: StringView = "set_i64";
             if (sv_eq(sty, "bool")) { c_in = "uint8_t"; fn_s = "set_bool"; }
@@ -790,10 +939,12 @@ fn emit_cpp(doc: &MetaDoc): String {
     var hash_hex = format_hex16_lower(doc.interface_hash);
     hash_hex.push_str("ULL");
 
-    var out = String.from("// Generated by veyl bindgen (format=1) for ");
+    var out = String.from("// Generated by veyl bindgen (format=");
+    out.push_str(if (doc.modern) { "2) for " } else { "1) for " });
     out.push_str(comp);
     out.push_str(". Do not edit.\n#pragma once\n\n#include <cstdint>\n#include <functional>\n#include <string>\n#include <string_view>\n#include <utility>\n#include \"veyl.hpp\"\n\n");
 
+    emit_domains(doc, &mut out, "cpp");
     for (var i: usize = 0; i + 1 < seg_count; i += 1) {
         out.push_str("namespace ");
         out.push_str(doc.segments[i].view());
@@ -846,34 +997,38 @@ fn emit_cpp(doc: &MetaDoc): String {
         let s = &doc.slots[i];
         if (sv_eq(s.kind.view(), "list")) { continue; }
         let sty = s.ty.view();
-        var ret_t: StringView = "int64_t";
-        var fn_g: StringView = "get_i64";
-        var fn_s: StringView = "set_i64";
-        var arg_t: StringView = "int64_t";
-        if (sv_eq(sty, "bool")) { ret_t = "bool"; fn_g = "get_bool"; fn_s = "set_bool"; arg_t = "bool"; }
-        else if (sv_eq(sty, "f64")) { ret_t = "double"; fn_g = "get_f64"; fn_s = "set_f64"; arg_t = "double"; }
-        else if (sv_eq(sty, "string")) { ret_t = "std::string"; fn_g = "get_string"; fn_s = "set_string"; arg_t = "std::string_view"; }
+        if (doc.domain(sty) != null) {
+            emit_cpp_enum(&mut out, s);
+        } else {
+            var ret_t: StringView = "int64_t";
+            var fn_g: StringView = "get_i64";
+            var fn_s: StringView = "set_i64";
+            var arg_t: StringView = "int64_t";
+            if (sv_eq(sty, "bool")) { ret_t = "bool"; fn_g = "get_bool"; fn_s = "set_bool"; arg_t = "bool"; }
+            else if (sv_eq(sty, "f64")) { ret_t = "double"; fn_g = "get_f64"; fn_s = "set_f64"; arg_t = "double"; }
+            else if (sv_eq(sty, "string")) { ret_t = "std::string"; fn_g = "get_string"; fn_s = "set_string"; arg_t = "std::string_view"; }
 
-        out.push_str("    ::veyl::Result<");
-        out.push_str(ret_t);
-        out.push_str("> get_");
-        out.push_str(s.name.view());
-        out.push_str("(uint64_t* out_rev = nullptr) const noexcept {\n        return inst_.");
-        out.push_str(fn_g);
-        out.push_str("(static_cast<uint32_t>(Slot::");
-        out.push_str(s.name.view());
-        out.push_str("), out_rev);\n    }\n");
-
-        if (writable_kind(s.kind.view())) {
-            out.push_str("    ::veyl::Result<void> set_");
+            out.push_str("    ::veyl::Result<");
+            out.push_str(ret_t);
+            out.push_str("> get_");
             out.push_str(s.name.view());
-            out.push_str("(");
-            out.push_str(arg_t);
-            out.push_str(" value, uint64_t* out_rev = nullptr) noexcept {\n        return inst_.");
-            out.push_str(fn_s);
+            out.push_str("(uint64_t* out_rev = nullptr) const noexcept {\n        return inst_.");
+            out.push_str(fn_g);
             out.push_str("(static_cast<uint32_t>(Slot::");
             out.push_str(s.name.view());
-            out.push_str("), value, out_rev);\n    }\n");
+            out.push_str("), out_rev);\n    }\n");
+
+            if (s.writable) {
+                out.push_str("    ::veyl::Result<void> set_");
+                out.push_str(s.name.view());
+                out.push_str("(");
+                out.push_str(arg_t);
+                out.push_str(" value, uint64_t* out_rev = nullptr) noexcept {\n        return inst_.");
+                out.push_str(fn_s);
+                out.push_str("(static_cast<uint32_t>(Slot::");
+                out.push_str(s.name.view());
+                out.push_str("), value, out_rev);\n    }\n");
+            }
         }
 
         out.push_str("    ::veyl::Result<::veyl::Subscription> on_");
@@ -912,11 +1067,14 @@ fn emit_agni(doc: &MetaDoc): String {
     let cls_name = doc.segments[doc.segments.len() - 1].view();
     let hash_hex = format_hex16_lower(doc.interface_hash);
 
-    var out = String.from("// Generated by veyl bindgen (format=1) for ");
+    var out = String.from("// Generated by veyl bindgen (format=");
+    out.push_str(if (doc.modern) { "2) for " } else { "1) for " });
     out.push_str(comp);
     out.push_str(". Do not edit.\nmodule ");
     out.push_str(mod_name.view());
-    out.push_str(";\n\nimport veyl::Bundle;\nimport veyl::Component;\nimport veyl::Instance;\nimport veyl::ModeFlags;\nimport veyl::VeylError;\nimport veyl::Window;\nimport std::string::String;\nimport std::string::StringView;\n\npub const COMPONENT_NAME: StringView = \"");
+    out.push_str(";\n\nimport veyl::Bundle;\nimport veyl::Component;\nimport veyl::Instance;\nimport veyl::ModeFlags;\nimport veyl::VeylError;\nimport veyl::Window;\nimport std::string::String;\nimport std::string::StringView;\n\n");
+    emit_domains(doc, &mut out, "agni");
+    out.push_str("pub const COMPONENT_NAME: StringView = \"");
     out.push_str(comp);
     out.push_str("\";\npub const INTERFACE_HASH: u64 = ");
     out.push_str(hash_hex.view());
@@ -976,6 +1134,10 @@ fn emit_agni(doc: &MetaDoc): String {
         let s = &doc.slots[i];
         if (sv_eq(s.kind.view(), "list")) { continue; }
         let sty = s.ty.view();
+        if (doc.domain(sty) != null) {
+            emit_agni_enum(&mut out, doc, s, cls_name);
+            continue;
+        }
         var ret_t: StringView = "i64";
         var fn_g: StringView = "get_i64";
         var fn_s: StringView = "set_i64";
@@ -996,7 +1158,7 @@ fn emit_agni(doc: &MetaDoc): String {
         out.push_str(s.name.view());
         out.push_str(".raw());\n}\n\n");
 
-        if (writable_kind(s.kind.view())) {
+        if (s.writable) {
             out.push_str("pub fn ");
             out.push_str(cls_name);
             out.push_str(".set_");
@@ -1019,7 +1181,8 @@ fn emit_csharp(doc: &MetaDoc): String {
     let cls_name = doc.segments[doc.segments.len() - 1].view();
     let hash_hex = format_hex16_lower(doc.interface_hash);
 
-    var out = String.from("// Generated by veyl bindgen (format=1) for ");
+    var out = String.from("// Generated by veyl bindgen (format=");
+    out.push_str(if (doc.modern) { "2) for " } else { "1) for " });
     out.push_str(comp);
     out.push_str(". Do not edit.\n#nullable enable\nusing System;\nusing Veyl.Runtime;\n\nnamespace Veyl.Generated\n{\n    public sealed class ");
     out.push_str(cls_name);
@@ -1028,6 +1191,7 @@ fn emit_csharp(doc: &MetaDoc): String {
     out.push_str("\";\n        public const ulong InterfaceHash = ");
     out.push_str(hash_hex.view());
     out.push_str("UL;\n\n");
+    emit_domains(doc, &mut out, "csharp");
 
     for (var i: usize = 0; i < doc.slots.len(); i += 1) {
         out.push_str("        public const uint Slot_");
@@ -1058,6 +1222,10 @@ fn emit_csharp(doc: &MetaDoc): String {
         let s = &doc.slots[i];
         if (sv_eq(s.kind.view(), "list")) { continue; }
         let sty = s.ty.view();
+        if (doc.domain(sty) != null) {
+            emit_csharp_enum(&mut out, s);
+            continue;
+        }
         var ret_t: StringView = "long";
         var fn_g: StringView = "GetI64";
         var fn_s: StringView = "SetI64";
@@ -1075,7 +1243,7 @@ fn emit_csharp(doc: &MetaDoc): String {
         out.push_str(s.name.view());
         out.push_str(");\n");
 
-        if (writable_kind(s.kind.view())) {
+        if (s.writable) {
             out.push_str("        public void Set_");
             out.push_str(s.name.view());
             out.push_str("(");
@@ -1093,17 +1261,24 @@ fn emit_csharp(doc: &MetaDoc): String {
     return out;
 }
 
-/// Validates `.meta.json` (format=1) and emits deterministic LF source for `c`, `cpp`, `agni`, or `csharp`.
-pub fn generate_veneer(meta_json: StringView, lang: StringView): String fails String {
-    if (!sv_eq(lang, "c") && !sv_eq(lang, "cpp") && !sv_eq(lang, "agni") && !sv_eq(lang, "csharp")) {
-        var msg = String.from("unsupported bindgen target '");
-        msg.push_str(lang);
-        msg.push_str("' (expected c, cpp, agni, or csharp)");
-        return err(msg);
+/// Generate the primary veneer and all shared named types. A driver writes the
+/// complete result under one output root after checking for conflicting files.
+pub fn generate_sources(meta_json: StringView, lang: StringView): Generated fails String {
+    if (lang != "c" && lang != "cpp" && lang != "agni" && lang != "csharp") {
+        return err(String.format($"unsupported bindgen target '{lang}' (expected c, cpp, agni, or csharp)"));
     }
     let doc = try parse_metadata(meta_json);
-    if (sv_eq(lang, "c")) { return ok(emit_c(&doc)); }
-    if (sv_eq(lang, "cpp")) { return ok(emit_cpp(&doc)); }
-    if (sv_eq(lang, "agni")) { return ok(emit_agni(&doc)); }
-    return ok(emit_csharp(&doc));
+    try require_supported(&doc);
+    let main = if (lang == "c") { emit_c(&doc) } else if (lang == "cpp") { emit_cpp(&doc) }
+               else if (lang == "agni") { emit_agni(&doc) } else { emit_csharp(&doc) };
+    return ok(Generated { main: move main, companions: companion_files(&doc, lang) });
+}
+
+/// Single-file API for existing clients. Never return a veneer missing its dependencies.
+pub fn generate_veneer(meta_json: StringView, lang: StringView): String fails String {
+    let output = try generate_sources(meta_json, lang);
+    if (!output.companions.is_empty()) {
+        return err(String.from("shared type declarations require generate_sources"));
+    }
+    return ok(move output.main);
 }
