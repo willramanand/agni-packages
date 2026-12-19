@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+- fix(veyl): type showcase modes and surface loading, presentation and snapshot failures ([287d2db15](https://github.com/willramanand/agni-packages/commit/287d2db153b8946e4e47eaeac7371758450bbe0c))
+- fix(packages): regenerate fixed-width COM results and enforce Veyl fixture failures ([30199ab4d](https://github.com/willramanand/agni-packages/commit/30199ab4dd117f25b53315ef719ef1654f8309bc))
+- docs(rhift): record typed handle and root parameter migrations ([8fe18c5c0](https://github.com/willramanand/agni-packages/commit/8fe18c5c08a9d7ab2fcfa2683cd2763525c72688))
+- feat(packages)!: adopt typed SQL columns and simplify graphics, UI and driver code ([836471ac6](https://github.com/willramanand/agni-packages/commit/836471ac6556e2b4693175a4fa3ba262a99a0cd8))
+
 ## 0.4.0
 
 - ci: verify packages with the lean UUID import closure ([4e00e5233](https://github.com/willramanand/agni-packages/commit/4e00e52336b4524064351ee56777dd54ac9a06df))

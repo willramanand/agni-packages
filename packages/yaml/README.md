@@ -14,7 +14,7 @@ To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-yaml = "0.4.0"
+yaml = "0.5.0"
 ```
 
 ## Features
