@@ -158,7 +158,7 @@ int main(void) {
         reply_i32(r_cr, &cr);
         if (r_cr) p_msg_unref(r_cr);
         if (cr == 43 && !btn_path[0]) snprintf(btn_path, sizeof(btn_path), "%s", cpath);
-        if (cr == 60 && !inp_path[0]) snprintf(inp_path, sizeof(inp_path), "%s", cpath);
+        if (cr == 61 && !inp_path[0]) snprintf(inp_path, sizeof(inp_path), "%s", cpath);
         free(cpath);
     }
 
