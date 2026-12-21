@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -153,15 +154,61 @@ class PolicyTests(unittest.TestCase):
                     packages=[dict(path=".", name=cwd.name)], tests=[test] if cwd.name == "app" else [],
                     phases=[dict(name="veyl")])
 
-    def run_gate(self, command):
+    def run_gate(self, command, extra_args=()):
         with patch.object(gate, "ROOT", self.root), \
                 patch.object(gate, "git_files", side_effect=[set(), set(self.files)]), \
                 patch.object(gate, "checked_json", side_effect=command):
-            return gate.main(["--agni", __file__])
+            return gate.main(["--agni", __file__, *extra_args])
 
     def test_complete(self):
         self.assertEqual(self.run_gate(self.successful_command), 0)
         self.assertIn("COMPLETE formatted=2 linted=2 programs=1", self.output.getvalue())
+
+    def test_parallel_jobs_deterministic_order_and_concurrency(self):
+        policy_barrier = threading.Barrier(2, timeout=5)
+        lint_barrier = threading.Barrier(2, timeout=5)
+
+        def concurrent_command(agni, cwd, command, *args):
+            if "--policy" in args and args[1] == "--json":
+                policy_barrier.wait()
+            elif command == "lint" and "--policy" not in args:
+                self.assertIn("-j", args)
+                self.assertEqual(args[args.index("-j") + 1], "1")
+                lint_barrier.wait()
+            return self.successful_command(agni, cwd, command, *args)
+
+        self.assertEqual(self.run_gate(concurrent_command, ("--jobs", "2")), 0)
+        out = self.output.getvalue()
+        app_pos = out.index("LINT packages/app target=linux-x64 tests=1 diagnostics=0 tests/one.agni")
+        gfx_pos = out.index("LINT packages/app/gfx target=windows-x64 tests=0 diagnostics=0")
+        self.assertLess(app_pos, gfx_pos)
+        self.assertIn("COMPLETE formatted=2 linted=2 programs=1", out)
+
+    def test_parallel_failure_reports_exact_step(self):
+        for stage, expected_step in (("--policy", "packages/app/gfx policy"),
+                                     ("lint", "packages/app/gfx lint")):
+            self.output.seek(0)
+            self.output.truncate(0)
+
+            def failing_gfx(agni, cwd, command, *args):
+                if cwd.name == "gfx":
+                    if stage == "--policy" and "--policy" in args:
+                        raise ValueError("gfx policy boom")
+                    if stage == "lint" and command == "lint" and "--policy" not in args:
+                        raise ValueError("gfx lint boom")
+                return self.successful_command(agni, cwd, command, *args)
+
+            with self.subTest(stage=stage):
+                self.assertEqual(self.run_gate(failing_gfx, ("--jobs", "2")), 1)
+                out = self.output.getvalue()
+                self.assertIn(f"ERROR {expected_step}:", out)
+                self.assertNotIn("COMPLETE", out)
+
+    def test_invalid_jobs_rejected(self):
+        for bad in ("0", "-1"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as ctx:
+                gate.main(["--inventory", "--jobs", bad])
+            self.assertEqual(ctx.exception.code, 2)
 
     def test_lockless_resolution_stays_outside_checkout(self):
         project = self.inventory()[0][0]

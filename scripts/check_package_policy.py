@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -226,7 +228,18 @@ def require_clean_diagnostics(nested):
         raise ValueError("\n".join(details))
 
 
-def check_lint(agni: str, root: Path, project: Project):
+def default_jobs() -> int:
+    return min(4, os.cpu_count() or 1)
+
+
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
+def check_lint(agni: str, root: Path, project: Project) -> str:
     folder = root / project.directory
     options = ["--locked"]
     if project.target != "host":
@@ -250,10 +263,11 @@ def check_lint(agni: str, root: Path, project: Project):
         require(nested["status"] == "success" and nested["target"] == target
                 and nested["command"] == "check", "incomplete compiler report")
         require_clean_diagnostics(nested)
-    print(f"LINT {project.directory} target={target} tests={len(tests)} diagnostics=0", *project.tests)
+    return " ".join([f"LINT {project.directory} target={target} tests={len(tests)} diagnostics=0",
+                     *project.tests])
 
 
-def check_lockless(agni: str, root: Path, project: Project, files: set[str]):
+def check_lockless(agni: str, root: Path, project: Project, files: set[str]) -> str:
     # The notes example depends on its parent via "../..". An unlocked lint
     # cannot prepare dependencies, and fetch must not leave a lock in the tree.
     require(project.directory + "/agni.lock" not in files, "unexpected tracked example lock")
@@ -269,7 +283,22 @@ def check_lockless(agni: str, root: Path, project: Project, files: set[str]):
         success(result, "fetch")
         require(result["offline"] is True and (folder / "agni.lock").is_file(),
                 "offline example resolution did not produce a lock")
-        check_lint(agni, copy, project)
+        return check_lint(agni, copy, project)
+
+
+def check_project_policy(agni: str, root: Path, project: Project):
+    folder = root / project.directory
+    inspect_policy(checked_json(agni, folder, "lint", "--policy", "--json"),
+                   folder, "agni.toml")
+    for source in project.generated:
+        inspect_policy(checked_json(agni, folder, "lint", "--policy", source, "--json"),
+                       folder, source)
+
+
+def run_project_lint(agni: str, root: Path, project: Project, files: set[str]) -> str:
+    if project.directory in LOCKLESS_PROJECTS:
+        return check_lockless(agni, root, project, files)
+    return check_lint(agni, root, project)
 
 
 def main(argv=None):
@@ -278,6 +307,8 @@ def main(argv=None):
     mode.add_argument("--inventory", action="store_true", help="static scope and policy validation only")
     mode.add_argument("--agni", type=Path, help="run the complete gate with this Agni executable")
     parser.add_argument("--working-tree", action="store_true", help="also accept pending policy files locally")
+    parser.add_argument("--jobs", type=positive_int, default=default_jobs(),
+                        help="parallel project workers for policy and lint checks (default: %(default)s)")
     args = parser.parse_args(argv)
     step = "inventory"
     try:
@@ -289,22 +320,32 @@ def main(argv=None):
             print("STATIC ONLY (formatter and lint not run)")
             return 0
         agni = str(args.agni.resolve(strict=True))
-        for project in projects:
-            step = project.directory + " policy"
-            folder = ROOT / project.directory
-            inspect_policy(checked_json(agni, folder, "lint", "--policy", "--json"),
-                           folder, "agni.toml")
-            for source in project.generated:
-                inspect_policy(checked_json(agni, folder, "lint", "--policy", source, "--json"),
-                               folder, source)
+        workers = min(args.jobs, len(projects))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            policy_futures = [(project, pool.submit(check_project_policy, agni, ROOT, project))
+                              for project in projects]
+            try:
+                for project, future in policy_futures:
+                    step = project.directory + " policy"
+                    future.result()
+            except BaseException:
+                for _, future in policy_futures:
+                    future.cancel()
+                raise
         step = "format"
         check_format(agni, ROOT, sources, {p.directory for p in projects})
-        for project in projects:
-            step = project.directory + " lint"
-            if project.directory in LOCKLESS_PROJECTS:
-                check_lockless(agni, ROOT, project, files | pending)
-            else:
-                check_lint(agni, ROOT, project)
+        all_files = files | pending
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            lint_futures = [(project, pool.submit(run_project_lint, agni, ROOT, project, all_files))
+                            for project in projects]
+            try:
+                for project, future in lint_futures:
+                    step = project.directory + " lint"
+                    print(future.result(), flush=True)
+            except BaseException:
+                for _, future in lint_futures:
+                    future.cancel()
+                raise
         print(f"COMPLETE formatted={len(sources)} linted={len(projects)} "
               f"programs={sum(len(p.tests) for p in projects)}")
         return 0

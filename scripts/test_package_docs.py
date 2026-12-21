@@ -1,10 +1,16 @@
 """Local package documentation must link to real pages and unique anchors."""
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_package_docs as docs
 from check_package_docs import check_site, check_warnings, doc_warnings
 
 
@@ -60,6 +66,64 @@ class SiteTests(unittest.TestCase):
         (self.site / "search-index.js").unlink()
         with self.assertRaisesRegex(ValueError, "missing documentation"):
             check_site(self.site)
+
+    def test_parallel_main_aggregates_deterministically(self):
+        pkg_a = self.site / "pkg_a"
+        pkg_b = self.site / "pkg_b"
+        pkg_a.mkdir()
+        pkg_b.mkdir()
+        warnings_file = self.site / "warnings.txt"
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fake_run(cmd, cwd, capture_output, timeout):
+            self.assertIn("-j", cmd)
+            self.assertEqual(cmd[cmd.index("-j") + 1], "1")
+            out_dir = Path(cmd[cmd.index("--out") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "search-index.js").write_text("[]")
+            (out_dir / "all.html").write_text('<a href="index.html">index</a>')
+            (out_dir / "index.html").write_text('<a href="all.html">all</a>')
+            if cwd == pkg_b:
+                (out_dir / "extra.html").write_text('<a href="index.html">index</a>')
+            barrier.wait()
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        output = io.StringIO()
+        with patch.object(docs, "public_roots", return_value=[pkg_a, pkg_b]), \
+                patch.object(docs.subprocess, "run", side_effect=fake_run), \
+                redirect_stdout(output):
+            docs.main(["--agni", __file__, "--jobs", "2", "--warnings", str(warnings_file)])
+        text = output.getvalue()
+        self.assertLess(text.index("pkg_a: 2 HTML pages"), text.index("pkg_b: 3 HTML pages"))
+        self.assertIn("Checked 5 HTML pages across 2 packages", text)
+        self.assertEqual(warnings_file.read_text(), "")
+
+    def test_parallel_main_propagates_failure_and_invalid_jobs(self):
+        pkg_a = self.site / "pkg_a"
+        pkg_b = self.site / "pkg_b"
+        pkg_a.mkdir()
+        pkg_b.mkdir()
+
+        def failing_run(cmd, cwd, capture_output, timeout):
+            if cwd == pkg_b:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"error doc failed\n")
+            out_dir = Path(cmd[cmd.index("--out") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "search-index.js").write_text("[]")
+            (out_dir / "all.html").write_text('<a href="index.html">index</a>')
+            (out_dir / "index.html").write_text('<a href="all.html">all</a>')
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with patch.object(docs, "public_roots", return_value=[pkg_a, pkg_b]), \
+                patch.object(docs.subprocess, "run", side_effect=failing_run), \
+                redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(RuntimeError, "documentation failed for pkg_b"):
+            docs.main(["--agni", __file__, "--jobs", "2"])
+
+        for bad in ("0", "-2"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as ctx:
+                docs.main(["--agni", __file__, "--jobs", bad])
+            self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":
