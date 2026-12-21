@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- ci: pin released Agni main 99fb43a20 and exclude agni-fmt.toml from release triggers ([8f3bc575e](https://github.com/willramanand/agni-packages/commit/8f3bc575e7190d2b464a62861b7128b7b8ff5e36))
+- ci: pin agni feat-oo-syntax-inference for Linux validation ([af4a37087](https://github.com/willramanand/agni-packages/commit/af4a37087dd4d86b38247b02e4a0fb641c8bc5ee))
+- feat(packages): enforce first-party lint/fmt profiles and API Design Standard Edition 1 ([2ccfb9c8d](https://github.com/willramanand/agni-packages/commit/2ccfb9c8d3b7c4f72ab36f6ff81838d686b5b3dd))
+- chore(packages): migrate all 50 first-party projects and generators to Beta2026 OO-syntax ([e27156b82](https://github.com/willramanand/agni-packages/commit/e27156b828e1864d923bcde294e1ba4e0a27ab24))
+- docs: share purpose-based branch naming across coding agents ([f5d469a5e](https://github.com/willramanand/agni-packages/commit/f5d469a5eeeff8a5d643e633ea6531b419d5bce2))
+
 ## 0.5.1
 
 - fix(packages): validate native conversions and require clean compiler reports ([b68568b43](https://github.com/willramanand/agni-packages/commit/b68568b43e801cde652be31db4d06ff7ff72062e))

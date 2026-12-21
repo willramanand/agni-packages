@@ -14,7 +14,7 @@ To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-skein = "0.5.1"
+skein = "0.6.0"
 ```
 
 ## Features

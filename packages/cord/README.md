@@ -14,7 +14,7 @@ To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-cord = "0.5.1"
+cord = "0.6.0"
 ```
 
 ## Features
