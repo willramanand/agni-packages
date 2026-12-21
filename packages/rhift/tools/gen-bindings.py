@@ -501,7 +501,7 @@ def validate_com_overlay(overlay_path: Path) -> None:
 def _extract_fn_headers(text: str) -> list[tuple[bool, str, str]]:
     """Return (is_unsafe, fn_name, params_str) for every `pub [unsafe] fn` across newlines."""
     results: list[tuple[bool, str, str]] = []
-    pat = re.compile(r"\bpub\s+(?:(unsafe)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s*<[^>]*>)?\s*\(")
+    pat = re.compile(r"\bpub\s+(?:(unsafe)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_.:]*)(?:\s*<[^>]*>)?\s*\(")
     pos = 0
     while m := pat.search(text, pos):
         is_unsafe = m.group(1) is not None
@@ -590,7 +590,7 @@ def check_d3d12_safety_invariants(d3d12_cx: Path, overlay_path: Path = COM_OVERL
 
     text = d3d12_cx.read_text(encoding="utf-8")
     com_ifaces = set(
-        re.findall(r"\bpub\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)\s+impl\s+unsafe\s+com::Interface\s*\{", text)
+        re.findall(r"\bpub\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*|\s+impl\s+)unsafe\s+com::Interface\s*\{", text)
     )
     required_ifaces = (
         "ID3D12Device",
@@ -622,7 +622,8 @@ def check_d3d12_safety_invariants(d3d12_cx: Path, overlay_path: Path = COM_OVERL
 
     for is_unsafe, fn_name, params_str in fn_headers:
         params = _split_top_level_commas(params_str)
-        is_method = bool(params) and re.match(r"self\s*:\s*&", params[0]) is not None
+        has_explicit_self = bool(params) and re.match(r"self\s*:\s*&", params[0]) is not None
+        is_method = has_explicit_self or ("." in fn_name and "::" not in fn_name)
         if is_method:
             if is_unsafe:
                 unsafe_n += 1
@@ -631,7 +632,7 @@ def check_d3d12_safety_invariants(d3d12_cx: Path, overlay_path: Path = COM_OVERL
         if is_unsafe:
             continue
 
-        non_self_params = params[1:] if is_method else params
+        non_self_params = params[1:] if has_explicit_self else params
         for p in non_self_params:
             if ":" not in p:
                 continue
@@ -790,7 +791,7 @@ def _apply_traits(module: str, text: str) -> str:
         changed = match[0]
         if kind in ("c struct", "c union"):
             traits = "Copy, Plain" if name in PLAIN_RECORDS else "Copy"
-            changed = changed.replace(" {\n", f" impl {traits} {{\n", 1)
+            changed = changed.replace(" {\n", f": {traits} {{\n", 1)
         elif kind in ("c enum", "distinct"):
             traits = "Copy, Plain" if kind == "c enum" else "Copy"
             changed += f"\n{name} impl {traits};"
@@ -806,6 +807,53 @@ def _apply_traits(module: str, text: str) -> str:
     return result
 
 
+def _apply_oo_syntax(module: str, text: str) -> str:
+    """Translate raw bind-c legacy syntax into Beta2026 OO syntax."""
+    if module != "d3d12":
+        return text
+    text = re.sub(
+        r"(?m)^(pub struct \w+) impl (unsafe com::Interface) \{$",
+        r"\1: \2 {",
+        text,
+    )
+    text = re.sub(r"(?m)^(pub fn \w+)\.iid\(\)", r"\1::iid()", text)
+    text = re.sub(r"\bU\.iid\(\)", "U::iid()", text)
+    text = re.sub(r"\bcom::Com<(\w+)>\.(adopt_out|adopt_ptr)\(", r"com::Com<\1>::\2(", text)
+    text = re.sub(r"\bmemory::Uninit<(\w+)>\.new\(", r"memory::Uninit<\1>::new(", text)
+    text = re.sub(
+        r"(?m)^(pub (?:unsafe )?fn (\w+)\.\w+(?:<[^>]+>)?\()self: &\2(?:,\s*)?",
+        r"\1",
+        text,
+    )
+    return text
+
+
+def _revert_oo_syntax(module: str, text: str) -> str:
+    """Undo Beta2026 OO syntax back to the reviewed raw bind-c form."""
+    if module != "d3d12":
+        return text
+    text = re.sub(
+        r"(?m)^(pub (?:unsafe )?fn (\w+)\.\w+(?:<[^>]+>)?\()(\))",
+        r"\1self: &\2\3",
+        text,
+    )
+    text = re.sub(
+        r"(?m)^(pub (?:unsafe )?fn (\w+)\.\w+(?:<[^>]+>)?\()(?!self: &\2\b)",
+        r"\1self: &\2, ",
+        text,
+    )
+    text = re.sub(r"\bmemory::Uninit<(\w+)>::new\(", r"memory::Uninit<\1>.new(", text)
+    text = re.sub(r"\bcom::Com<(\w+)>::(adopt_out|adopt_ptr)\(", r"com::Com<\1>.\2(", text)
+    text = re.sub(r"\bU::iid\(\)", "U.iid()", text)
+    text = re.sub(r"(?m)^(pub fn \w+)::iid\(\)", r"\1.iid()", text)
+    text = re.sub(
+        r"(?m)^(pub struct \w+): (unsafe com::Interface) \{$",
+        r"\1 impl \2 {",
+        text,
+    )
+    return text
+
+
 def derive(module: str, raw: bytes, manifest: bytes) -> bytes:
     receipt = RECEIPTS[module]
     if hashlib.sha256(raw).hexdigest() != receipt.raw_sha256:
@@ -813,6 +861,7 @@ def derive(module: str, raw: bytes, manifest: bytes) -> bytes:
     if hashlib.sha256(manifest).hexdigest() != receipt.manifest_sha256:
         raise Refused(f"{module}: unreviewed bind-c manifest")
     text = _apply_traits(module, raw.decode("utf-8"))
+    text = _apply_oo_syntax(module, text)
     return text.replace(f"module {module};", _module_header(module), 1).encode("utf-8")
 
 
@@ -823,7 +872,8 @@ def recover_raw(module: str, derived: bytes, manifest: bytes) -> bytes:
     except UnicodeDecodeError as err:
         raise Refused(f"{module}: invalid derived source") from err
     text = text.replace(_module_header(module), f"module {module};", 1)
-    text = re.sub(r"(?m)^(pub c (?:struct|union) \w+) impl Copy(?:, Plain)? \{$", r"\1 {", text)
+    text = _revert_oo_syntax(module, text)
+    text = re.sub(r"(?m)^(pub c (?:struct|union) \w+): (Copy(?:, Plain)?) \{$", r"\1 {", text)
     text = re.sub(r"(?m)^\w+ impl Copy(?:, Plain)?;\n", "", text)
     raw = text.encode("utf-8")
     if derive(module, raw, manifest) != derived:

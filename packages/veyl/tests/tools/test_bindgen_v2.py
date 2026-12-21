@@ -404,7 +404,7 @@ import veyl_types::app::types::role::Role;
 import veyl::VeylError;
 
 pub fn transfer(a: &Profile, b: &Dialog) fails VeylError {
-    try a.set_role(Role.guest);
+    try a.set_role(Role::guest);
     let current = try a.get_role();
     try b.set_role(current);
     return ok();

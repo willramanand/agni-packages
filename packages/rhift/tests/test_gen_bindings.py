@@ -64,22 +64,21 @@ class TestVkXmlTrustBoundaries(unittest.TestCase):
 class TestComSafetyAndLockRefusals(unittest.TestCase):
     def test_refuses_multiline_d3d12_safe_iface_borrow(self):
         bad_cx = """
-pub struct ID3D12Device impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12CommandQueue impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12CommandAllocator impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12GraphicsCommandList impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12Fence impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12Resource impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12DescriptorHeap impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12RootSignature impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12PipelineState impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12Debug impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12InfoQueue impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct IDXGIFactory4 impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct IDXGIAdapter1 impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct IDXGISwapChain3 impl unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12Device: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12CommandQueue: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12CommandAllocator: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12GraphicsCommandList: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12Fence: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12Resource: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12DescriptorHeap: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12RootSignature: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12PipelineState: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12Debug: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12InfoQueue: unsafe com::Interface { lpVtbl: const void*; }
+pub struct IDXGIFactory4: unsafe com::Interface { lpVtbl: const void*; }
+pub struct IDXGIAdapter1: unsafe com::Interface { lpVtbl: const void*; }
+pub struct IDXGISwapChain3: unsafe com::Interface { lpVtbl: const void*; }
 pub fn ID3D12Device.CreateCommandList(
-    self: &ID3D12Device,
     pAlloc: &ID3D12CommandAllocator
 ): i32 { return 0; }
 """
@@ -91,22 +90,22 @@ pub fn ID3D12Device.CreateCommandList(
 
     def test_refuses_transitive_address_struct_in_safe_wrapper(self):
         bad_cx = """
-pub struct ID3D12Device impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12CommandQueue impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12CommandAllocator impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12GraphicsCommandList impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12Fence impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12Resource impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12DescriptorHeap impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12RootSignature impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12PipelineState impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12Debug impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct ID3D12InfoQueue impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct IDXGIFactory4 impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct IDXGIAdapter1 impl unsafe com::Interface { lpVtbl: const void*; }
-pub struct IDXGISwapChain3 impl unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12Device: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12CommandQueue: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12CommandAllocator: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12GraphicsCommandList: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12Fence: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12Resource: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12DescriptorHeap: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12RootSignature: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12PipelineState: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12Debug: unsafe com::Interface { lpVtbl: const void*; }
+pub struct ID3D12InfoQueue: unsafe com::Interface { lpVtbl: const void*; }
+pub struct IDXGIFactory4: unsafe com::Interface { lpVtbl: const void*; }
+pub struct IDXGIAdapter1: unsafe com::Interface { lpVtbl: const void*; }
+pub struct IDXGISwapChain3: unsafe com::Interface { lpVtbl: const void*; }
 pub c struct D3D12_VERTEX_BUFFER_VIEW { BufferLocation: D3D12_GPU_VIRTUAL_ADDRESS; }
-pub fn ID3D12GraphicsCommandList.IASetVertexBuffers(self: &ID3D12GraphicsCommandList, v: &D3D12_VERTEX_BUFFER_VIEW) {}
+pub fn ID3D12GraphicsCommandList.IASetVertexBuffers(v: &D3D12_VERTEX_BUFFER_VIEW) {}
 """
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "d3d12.agni"
@@ -193,8 +192,14 @@ class TestReviewedBindings(unittest.TestCase):
         for stage, source in (("native", raw), ("derived", derived)):
             with self.subTest(stage=stage):
                 lines = {line.strip() for line in source.splitlines()}
+                expected_complete = (
+                    b"pub fn IAsyncManager.CompleteCall(self: &IAsyncManager, Result_: i32) fails com::HResult {"
+                    if stage == "native"
+                    else b"pub fn IAsyncManager.CompleteCall(Result_: i32) fails com::HResult {"
+                )
                 for signature in signatures:
-                    self.assertTrue(signature in lines, f"Missing expected SDK signature {signature!r}")
+                    target = expected_complete if signature.startswith(b"pub fn IAsyncManager.CompleteCall(") else signature
+                    self.assertTrue(target in lines, f"Missing expected SDK signature {target!r}")
                 create = [line for line in lines if line.startswith(b"pub extern C fn D3D12CreateDevice(")]
                 self.assertEqual(1, len(create))
                 self.assertTrue(create[0].endswith(b"): i32;"), create[0])
@@ -206,7 +211,10 @@ class TestReviewedBindings(unittest.TestCase):
         self.assertEqual(moves, [line for line in derived.splitlines() if b"move " in line])
         wrappers = [line for line in raw.splitlines() if line.startswith(b"pub struct ")]
         self.assertEqual(216, len(wrappers))
-        self.assertEqual(wrappers, [line for line in derived.splitlines() if line.startswith(b"pub struct ")])
+        self.assertEqual(
+            [line.replace(b" impl unsafe com::Interface {", b": unsafe com::Interface {") for line in wrappers],
+            [line for line in derived.splitlines() if line.startswith(b"pub struct ")],
+        )
         for changed in (derived.replace(b"move ", b"", 1), derived + b"ID3D12Device impl Copy;\n"):
             with self.assertRaises(GB.Refused):
                 GB.recover_raw("d3d12", changed, manifest)
@@ -217,12 +225,12 @@ class TestReviewedBindings(unittest.TestCase):
             prefix = b'@target::os("' + os_name + b'")\n'
             self.assertIn(prefix + b"module " + module.encode() + b";", derived)
             self.assertIn(b"pub distinct VkBuffer: u64;\nVkBuffer impl Copy;", derived)
-            self.assertEqual(4, derived.count(b" impl Copy, Plain {"))
-            self.assertIn(b"pub c struct VkExtent3D impl Copy, Plain {", derived)
+            self.assertEqual(4, derived.count(b": Copy, Plain {"))
+            self.assertIn(b"pub c struct VkExtent3D: Copy, Plain {", derived)
             with self.assertRaises(GB.Refused):
                 GB.recover_raw(module, derived.replace(prefix, b""), manifest)
             with self.assertRaises(GB.Refused):
-                GB.recover_raw(module, derived.replace(b" impl Copy, Plain {", b" impl Copy {", 1), manifest)
+                GB.recover_raw(module, derived.replace(b": Copy, Plain {", b": Copy {", 1), manifest)
             with self.assertRaises(GB.Refused):
                 GB.derive(module, raw, self.pairs["d3d12"][2])
 
