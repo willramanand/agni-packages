@@ -15,7 +15,8 @@ spec.loader.exec_module(plan)
 
 class Policy(unittest.TestCase):
     def test_local_policy_does_not_create_a_release(self):
-        changes = ["packages/veyl/agni-lint.toml", "packages/rhift/window/agni-lint.toml",
+        changes = ["packages/veyl/agni-lint.toml", "packages/veyl/agni-fmt.toml",
+                   "packages/rhift/window/agni-lint.toml", "packages/rhift/window/agni-fmt.toml",
                    "scripts/check_package_policy.py"]
         self.assertFalse(plan.releasable(changes))
         self.assertTrue(plan.releasable([*changes, "packages/veyl/src/lib.agni"]))
