@@ -52,8 +52,8 @@ fn connect_odbc() fails SqlError {
     // Or specify Dialect explicitly and open a connection pool:
     let pool = try sql_odbc::open_pool(
         "Driver={ODBC Driver 18 for SQL Server};Server=127.0.0.1,1433;Database=master;Uid=sa;Pwd=secret;",
-        Dialect.mssql,
-        PoolConfig.default()
+        Dialect::mssql,
+        PoolConfig::default()
     );
     discard pool;
     return ok();
@@ -76,7 +76,7 @@ fn check_helpers(): bool {
         err(_) => { return false; },
     };
     if let d = sql_odbc::dialect_from_dbms_name("PostgreSQL") {
-        return text.view() == "SELECT 1" && d == Dialect.postgres;
+        return text.view() == "SELECT 1" && d == Dialect::postgres;
     }
     return false;
 }
@@ -103,7 +103,7 @@ fn check_helpers(): bool {
 |---|---|
 | `OdbcConn` | `connect`, `connect_auto`, `dialect`, `dbms_name`, `exec`, `query_rows`, `query_as<T>`, `prepare`, `begin_tx`, `begin_tx_with`, `commit_tx`, `rollback_tx`, `in_transaction`, `is_broken`, `set_query_timeout`, `set_context`, `clear_context` |
 | `OdbcStmt` / `OdbcRows` | Prepared statement (`exec`, `query_rows`, `query_as<T>`, `cursor`) and streaming row cursor (`next`, `next_as<T>`) |
-| `OdbcConnector` | `WireConnect` factory (`OdbcConnector.with_dialect`, `OdbcConnector.auto`) |
+| `OdbcConnector` | `WireConnect` factory (`OdbcConnector::with_dialect`, `OdbcConnector::auto`) |
 | Errors | All fallible operations return `std::sql::error::SqlError` (`driver_unavailable`, `odbc_error`, etc.) |
 
 ## License

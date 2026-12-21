@@ -52,24 +52,24 @@ struct UserRow {
 fn build_queries() fails SqlError {
     // Parameterized SELECT with verified column names and dialect pagination
     var q = try sql_table::select<UserRow>();
-    try q.where_eq("id", SqlParam.of_i64(7));
-    try q.order_by("name", sql_table::SortDir.asc);
+    try q.where_eq("id", SqlParam::of_i64(7));
+    try q.order_by("name", sql_table::SortDir::asc);
     q.limit(5);
 
-    let select_stmt = try q.to_sql(Dialect.sqlite);
+    let select_stmt = try q.to_sql(Dialect::sqlite);
     discard select_stmt; // SELECT "id", "display_name" FROM "users" WHERE "id" = ? ORDER BY "display_name" ASC LIMIT ?
 
     // Parameterized UPDATE (refuses empty WHERE unless exec_all / allow_unfiltered = true)
     var upd = try sql_table::update<UserRow>();
-    try upd.set("name", SqlParam.of_text("Alice"));
-    try upd.where_eq("id", SqlParam.of_i64(7));
-    let upd_stmt = try upd.to_sql(Dialect.postgres, false);
+    try upd.set("name", SqlParam::of_text("Alice"));
+    try upd.where_eq("id", SqlParam::of_i64(7));
+    let upd_stmt = try upd.to_sql(Dialect::postgres, false);
     discard upd_stmt;
 
     // Parameterized DELETE (guarded against unfiltered deletes)
     var del = try sql_table::delete_from<UserRow>();
-    try del.where_eq("id", SqlParam.of_i64(7));
-    let del_stmt = try del.to_sql(Dialect.sqlite, false);
+    try del.where_eq("id", SqlParam::of_i64(7));
+    let del_stmt = try del.to_sql(Dialect::sqlite, false);
     discard del_stmt;
 
     return ok();

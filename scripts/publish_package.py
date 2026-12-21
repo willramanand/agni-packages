@@ -43,7 +43,7 @@ MAX_GZIP = 10 << 20
 MAX_MANIFEST = 256 << 10
 # Neither the workspace's resolution nor its engineering policy travels with
 # a dependency. This applies to nested examples and bindings in the tar too.
-LOCAL_FILES = ("/agni.lock", "/agni-lint.toml")
+LOCAL_FILES = ("/agni.lock", "/agni-lint.toml", "/agni-fmt.toml")
 
 
 def _roots(files) -> list[str]:

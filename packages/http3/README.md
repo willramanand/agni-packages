@@ -48,19 +48,19 @@ import std::string::StringView;
 import std::time::duration::Duration;
 
 fn handle(_req: Request): Response {
-    return Response.text(Status.ok, "hello over HTTP/3");
+    return Response::text(Status::ok, "hello over HTTP/3");
 }
 
 fn run_server(ctx: &Context) fails quic::QuicError {
     let names: StringView[1] = ["localhost"];
-    let identity = try quic::Identity.self_signed(&names[..], Duration.from_secs(86400));
+    let identity = try quic::Identity::self_signed(&names[..], Duration::from_secs(86400));
 
     // Advertise HTTP/3 on an accompanying HTTP/1.1 or HTTP/2 listener:
-    let alt_svc = http3::alt_svc_value(443, Duration.from_secs(3600));
+    let alt_svc = http3::alt_svc_value(443, Duration::from_secs(3600));
     discard alt_svc;
 
-    let addr = net::SocketAddr.v4(127, 0, 0, 1, 4433);
-    try http3::serve_handler(handle, ServerLimits.default(), addr, move identity, ctx);
+    let addr = net::SocketAddr::v4(127, 0, 0, 1, 4433);
+    try http3::serve_handler(handle, ServerLimits::default(), addr, move identity, ctx);
     return ok();
 }
 ```
@@ -76,9 +76,9 @@ import std::net::addr as net;
 import std::time::duration::Duration;
 
 fn fetch_h3(ctx: &Context, remote: net::SocketAddr, trust: quic::Trust) fails quic::QuicError {
-    var client = try http3::H3Client.connect(ctx, remote, "localhost", move trust);
-    let req = Request.get("/");
-    let resp = try client.send(ctx, &req, Duration.from_secs(5));
+    var client = try http3::H3Client::connect(ctx, remote, "localhost", move trust);
+    let req = Request::get("/");
+    let resp = try client.send(ctx, &req, Duration::from_secs(5));
     discard resp;
     client.close();
     return ok();
@@ -102,7 +102,7 @@ fn fetch_h3(ctx: &Context, remote: net::SocketAddr, trust: quic::Trust) fails qu
 | Symbol | Purpose |
 |---|---|
 | `H3Client` | Multiplexed HTTP/3 client: `connect(ctx, remote, server_name, trust)`, `send(ctx, &req, timeout)`, `start_request(&req)`, `track_stream(sid)`, `await_response(ctx, sid, timeout)`, `await_goaway(ctx, timeout)`, `conn_id()`, `endpoint()`, `close()` |
-| `H3Client.set_max_response_bytes(limit)` | Sets the cumulative DATA limit for each subsequently started or tracked response. The default is 16 MiB. |
+| `H3Client::set_max_response_bytes(limit)` | Sets the cumulative DATA limit for each subsequently started or tracked response. The default is 16 MiB. |
 | `server_config(identity)` / `client_config(trust)` | Builds `quic::ServerConfig` / `quic::ClientConfig` preconfigured with ALPN `"h3"` |
 | `alt_svc_value(port, max_age)` | Re-exported helper formatting an `Alt-Svc: h3=":<port>"; ma=<secs>` header value |
 | `H3_ALPN` | `"h3"` ALPN string constant |
@@ -111,7 +111,7 @@ fn fetch_h3(ctx: &Context, remote: net::SocketAddr, trust: quic::Trust) fails qu
 
 ### Response completion and errors
 
-`H3Client.await_response` and `send` deliver only the final response. Each response header section starts with one valid `:status` from 100 through 599. HTTP/3 excludes 101. Other informational responses may precede the final response. Trailer fields are validated separately and do not replace or extend the final response headers. See [RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1), [§4.3.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2), [§4.5](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5) and [RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110.html#section-15).
+`H3Client::await_response` and `send` deliver only the final response. Each response header section starts with one valid `:status` from 100 through 599. HTTP/3 excludes 101. Other informational responses may precede the final response. Trailer fields are validated separately and do not replace or extend the final response headers. See [RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1), [§4.3.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2), [§4.5](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.5) and [RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110.html#section-15).
 
 | Condition | Result |
 |---|---|

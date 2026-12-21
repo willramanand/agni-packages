@@ -39,20 +39,20 @@ import std::diag::value::Tag;
 import tally;
 
 fn main() fails tally::TallyError {
-    var tel = try tally::Builder.new()
+    var tel = try tally::Builder::new()
         .service("checkout-api", "1.0.0")
         .prometheus()
         .otlp("http://127.0.0.1:4318")
         .bearer_token("otlp-secret")
         .build();
 
-    let meter = Meter.new("checkout", "1.0.0");
-    let tracer = Tracer.new("checkout", "1.0.0");
+    let meter = Meter::new("checkout", "1.0.0");
+    let tracer = Tracer::new("checkout", "1.0.0");
 
     let reqs = meter.counter("http.server.requests", "1", "Total HTTP requests");
     let latency = meter.histogram("http.server.duration", "s", "Request duration");
 
-    let tags: Tag[2] = [Tag.str("method", "POST"), Tag.i64("status", 200)];
+    let tags: Tag[2] = [Tag::str("method", "POST"), Tag::i64("status", 200)];
     {
         var span = tracer.start_span_with_tags("POST /checkout", null, .server, &tags[..]);
         reqs.inc(&tags[..]);
@@ -87,12 +87,12 @@ import std::net::tcp::TcpListener;
 import tally;
 
 fn main() {
-    let prom = tally::PrometheusExporter.new();
+    let prom = tally::PrometheusExporter::new();
     let _guard = prom.attach();
 
-    let meter = Meter.new("api", "1.0.0");
+    let meter = Meter::new("api", "1.0.0");
     let hits = meter.counter("api.hits", "1", "Total API hits");
-    let tags: Tag[1] = [Tag.str("route", "/health")];
+    let tags: Tag[1] = [Tag::str("route", "/health")];
     hits.inc(&tags[..]);
 
     // Render directly to string:
@@ -115,14 +115,14 @@ import std::time::duration::Duration;
 import tally;
 
 fn main() fails tally::TallyError {
-    let cfg = tally::OtlpConfig.new("http://127.0.0.1:4318")
+    let cfg = tally::OtlpConfig::new("http://127.0.0.1:4318")
         .with_service("worker", "0.2.0")
         .with_resource_str("deployment.environment", "production")
         .with_header("x-api-key", "my-key")
-        .with_timeout(Duration.from_secs(5))
+        .with_timeout(Duration::from_secs(5))
         .with_max_batch_size(256);
 
-    let otlp = try tally::OtlpExporter.new(move cfg);
+    let otlp = try tally::OtlpExporter::new(move cfg);
     let _guard = otlp.attach();
 
     // ... emit std::diag metrics and spans ...

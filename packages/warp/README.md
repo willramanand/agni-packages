@@ -66,8 +66,8 @@ fn demo() fails SqlError {
         &empty[..]
     );
 
-    let users = warp::Repo<User>.new();
-    let new_user = User { id: 0, email: String.from("ada@example.com"), active: true };
+    let users = warp::Repo<User>::new();
+    let new_user = User { id: 0, email: String::from("ada@example.com"), active: true };
     let id = try users.insert_auto(&mut conn, &new_user);
 
     if let found = try users.find_by_id(&mut conn, id) {
@@ -82,7 +82,7 @@ fn demo() fails SqlError {
 ### Fluent `Select`, `Insert`, `Update`, `Delete`
 
 `where_eq` and `where_ne` accept present optionals. An absent optional, an explicit
-`SqlParam.null_param()` or any encoder that produces SQL `NULL` records an
+`SqlParam::null_param()` or any encoder that produces SQL `NULL` records an
 `invalid_argument` error on the supplied field. Use `where_is_null("owner")`
 or `where_not_null("owner")` to test for a missing or present owner. These
 predicates consume no placeholder. A failed comparison stops rendering and
@@ -93,7 +93,7 @@ Builders accept a struct field name or its `@Column` override. Unknown names fai
 If the same name would select two different columns, rendering or executing the builder fails with
 `invalid_argument`. For example, with `legacy` mapped to `code` and `code` mapped to `current_code`,
 use `legacy` or `current_code` explicitly. The ambiguous spelling `code` fails in either declaration
-order. Matches that identify the same column are valid. Typed `Repo.delete_by_id` uses the declared
+order. Matches that identify the same column are valid. Typed `Repo::delete_by_id` uses the declared
 primary key directly.
 
 ```agni
@@ -103,13 +103,13 @@ import warp;
 
 fn query_and_mutate(conn: &mut Connection) fails SqlError {
     // INSERT
-    try warp::Insert<User>.new()
+    try warp::Insert<User>::new()
         .set("email", "grace@example.com")
         .set("active", true)
         .exec(conn);
 
     // SELECT with filters, ordering, and dialect-aware pagination
-    let active_users = try warp::Select<User>.new()
+    let active_users = try warp::Select<User>::new()
         .where_eq("active", true)
         .where_like("email", "%@example.com")
         .order_by("id", .desc)
@@ -117,18 +117,18 @@ fn query_and_mutate(conn: &mut Connection) fails SqlError {
         .offset(0)
         .all(conn);
 
-    let has_grace = try warp::Select<User>.new()
+    let has_grace = try warp::Select<User>::new()
         .where_eq("email", "grace@example.com")
         .exists(conn);
 
-    // Guarded UPDATE (fails with SqlErrorKind.unfiltered_update without WHERE; use .exec_all() to opt in)
-    try warp::Update<User>.new()
+    // Guarded UPDATE (fails with SqlErrorKind::unfiltered_update without WHERE; use .exec_all() to opt in)
+    try warp::Update<User>::new()
         .set("active", false)
         .where_eq("email", "grace@example.com")
         .exec(conn);
 
-    // Guarded DELETE (fails with SqlErrorKind.unfiltered_delete without WHERE; use .exec_all() to opt in)
-    try warp::Delete<User>.new()
+    // Guarded DELETE (fails with SqlErrorKind::unfiltered_delete without WHERE; use .exec_all() to opt in)
+    try warp::Delete<User>::new()
         .where_eq("active", false)
         .exec(conn);
 
@@ -146,11 +146,11 @@ import std::string::String;
 import warp;
 
 fn transfer(conn: &mut Connection) fails SqlError {
-    let users = warp::Repo<User>.new();
+    let users = warp::Repo<User>::new();
     let created_id = try warp::with_tx(
         conn,
         fn(tx: &mut Tx): Result<i64, SqlError> {
-            let u = User { id: 0, email: String.from("linus@example.com"), active: true };
+            let u = User { id: 0, email: String::from("linus@example.com"), active: true };
             return users.insert_auto(tx, &u);
         }
     );
@@ -169,21 +169,21 @@ import std::sql::error::SqlError;
 import warp;
 
 fn run_migrations(conn: &mut Connection) fails SqlError {
-    var migrator = warp::Migrator.new() // tracks history in "_warp_migrations"
+    var migrator = warp::Migrator::new() // tracks history in "_warp_migrations"
         .with_strict_ledger(true)       // fail closed if DB has unknown applied versions
         .with_applied_by("deploy-ci")   // record actor in applied_by column
         .with_advisory_lock(true)       // acquire dialect advisory lock (sp_getapplock / pg_advisory_lock / GET_LOCK)
         .with_lock_name("app_migrations");
 
     try migrator.add(
-        warp::Migration.new(
+        warp::Migration::new(
             1,
             "create_users",
             "CREATE TABLE users (id INTEGER PRIMARY KEY, email_addr TEXT NOT NULL, active INTEGER NOT NULL);"
         )
     );
     try migrator.add(
-        warp::Migration.reversible(
+        warp::Migration::reversible(
             2,
             "seed_admin",
             "INSERT INTO users (id, email_addr, active) VALUES (1, 'admin@example.com', 1);",
@@ -214,17 +214,17 @@ import std::sql::error::SqlError;
 import warp;
 
 fn traced_queries(conn: &mut Connection) fails SqlError {
-    let tel = warp::WarpTelemetry.with_name("billing-service");
+    let tel = warp::WarpTelemetry::with_name("billing-service");
     {
         var db = tel.wrap(conn); // Traced<Connection> implements SqlExecutor
-        let _rows = try warp::Select<User>.new().where_eq("active", true).all(&mut db);
+        let _rows = try warp::Select<User>::new().where_eq("active", true).all(&mut db);
     }
 
     // Traced transaction: both the transaction and inner queries emit spans & metrics
     let _count = try tel.with_tx(
         conn,
         fn(tx: &mut warp::TracedTx): Result<u64, SqlError> {
-            return warp::Select<User>.new().count_matches(tx);
+            return warp::Select<User>::new().count_matches(tx);
         }
     );
     return ok();
@@ -242,7 +242,7 @@ fn traced_queries(conn: &mut Connection) fails SqlError {
 | `Delete<T>` | `new()`, `where_*`, `to_sql(dialect)`, `to_sql_all(dialect)`, `exec(conn)`, `exec_all(conn)` |
 | Query helpers | `exec`, `exec_stmt`, `query_as`, `query_stmt`, `query_opt`, `query_one`, `insert`, `insert_auto`, `insert_sql`, `find`, `find_i64`, `table_name`, `primary_key_column`, `resolve_column` |
 | Transactions | `with_tx(conn, f)`, `with_tx_iso(conn, iso, f)`, `with_tx_opts(conn, &opts, f)` |
-| `Migrator` / `Migration` | `Migrator.new()`, `Migrator.with_table(name)`, `with_strict_ledger(bool)`, `with_applied_by(actor)`, `with_advisory_lock(bool)`, `with_lock_name(name)`, `add(m)`, `ensure_table(conn)`, `applied(conn)`, `is_current(db)`, `status(conn)`, `migrate_up(conn)`, `migrate(&mut traced)`, `rollback_last(conn)`; `Migration.new(...)`, `Migration.reversible(...)`; `split_sql_statements_for_dialect(dialect, sql)`, `advisory_lock_sql`, `advisory_unlock_sql` |
+| `Migrator` / `Migration` | `Migrator::new()`, `Migrator::with_table(name)`, `with_strict_ledger(bool)`, `with_applied_by(actor)`, `with_advisory_lock(bool)`, `with_lock_name(name)`, `add(m)`, `ensure_table(conn)`, `applied(conn)`, `is_current(db)`, `status(conn)`, `migrate_up(conn)`, `migrate(&mut traced)`, `rollback_last(conn)`; `Migration::new(...)`, `Migration::reversible(...)`; `split_sql_statements_for_dialect(dialect, sql)`, `advisory_lock_sql`, `advisory_unlock_sql` |
 | `WarpTelemetry` | `new()`, `with_name(name)`, `wrap(&mut conn) -> Traced<E>`, `with_tx`, `with_tx_iso`, `with_tx_opts` (yields `&mut TracedTx`) |
 | Error type | `SqlError` (re-exported from `std::sql::error::SqlError`; inspect `err.kind`, `err.column`, `err.description()`) |
 
@@ -255,13 +255,13 @@ from `query_one` to `query_opt`.
 ## Table names
 
 `@warp::Table { schema: "main", name: "items" }` selects `"main"."items"` on SQLite. `@warp::Table { name: "main.items" }` instead selects a single table named `"main.items"`. Omitting the schema or setting it to the empty string leaves the name unqualified. Each component is quoted separately for the selected dialect.
-`table_name<T>()` returns only the literal name. For both components use `Table.of<T>()` and render with `append_quoted`.
+`table_name<T>()` returns only the literal name. For both components use `Table::of<T>()` and render with `append_quoted`.
 
 ## Filter totals and pages
 
-`Select.count_matches` and `Select.has_matches` apply the filters and ignore order, limit and offset. For example, a query with three matches and an offset of 100 returns an empty page, a count of three and a positive existence check. A zero limit also leaves the totals alone. Check `rows.is_empty()` for the page you already fetched. Each terminal runs only its own query.
+`Select::count_matches` and `Select::has_matches` apply the filters and ignore order, limit and offset. For example, a query with three matches and an offset of 100 returns an empty page, a count of three and a positive existence check. A zero limit also leaves the totals alone. Check `rows.is_empty()` for the page you already fetched. Each terminal runs only its own query.
 
-Migrate `Select.count(conn)` to `Select.count_matches(conn)` and `Select.exists(conn)` to `Select.has_matches(conn)`. Keep `Repo.count(conn)` for the whole table. Borrowed SQL inspection still uses `to_count_sql` and `to_exists_sql`. SQL Server requires an order for a page with an offset.
+Migrate `Select::count(conn)` to `Select::count_matches(conn)` and `Select::exists(conn)` to `Select::has_matches(conn)`. Keep `Repo::count(conn)` for the whole table. Borrowed SQL inspection still uses `to_count_sql` and `to_exists_sql`. SQL Server requires an order for a page with an offset.
 
 ## Inspecting and executing queries
 
@@ -269,7 +269,7 @@ Borrowed inspection with `to_sql` produces an independent statement. You can ins
 
 ## Transactions with domain errors
 
-Use `Connection.transaction_typed(callback)` when a write can fail with a domain error. A callback can return its own enum and declare `database wraps SqlError` to propagate query failures. Return a conflict as an error so the runner rolls back. A success value commits. A pooled caller can use `lease.conn().transaction_typed(callback)`.
+Use `Connection::transaction_typed(callback)` when a write can fail with a domain error. A callback can return its own enum and declare `database wraps SqlError` to propagate query failures. Return a conflict as an error so the runner rolls back. A success value commits. A pooled caller can use `lease.conn().transaction_typed(callback)`.
 
 A failure distinguishes begin, callback and commit. Inspect any rollback error before considering another attempt. A lost commit response can mean the write succeeded. Publish effects after success and do not replay an uncertain commit. Keep `with_tx` for SQL-only callbacks. See [typed transactions](tests/typed_tx.agni) for a rejected change, retry policy, failed cleanup and a pooled version check.
 

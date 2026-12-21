@@ -47,17 +47,17 @@ struct Item {
 }
 
 fn run() fails SqlError {
-    var conn = try sql_sqlite::SqliteConn.open_memory();
-    var empty = ArrayList<SqlParam>.new();
+    var conn = try sql_sqlite::SqliteConn::open_memory();
+    var empty = ArrayList<SqlParam>::new();
 
     discard try conn.exec(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
         empty.as_slice()
     );
 
-    var params = ArrayList<SqlParam>.new();
-    params.push(SqlParam.of_i64(1));
-    params.push(SqlParam.of_text("alpha"));
+    var params = ArrayList<SqlParam>::new();
+    params.push(SqlParam::of_i64(1));
+    params.push(SqlParam::of_text("alpha"));
     discard try conn.exec(
         "INSERT INTO items (id, name) VALUES (?, ?)",
         params.as_slice()
@@ -78,15 +78,15 @@ import std::sql::pool::PoolConfig;
 import std::time::duration::Duration;
 
 fn open_app_db() fails SqlError {
-    var opts = sql_sqlite::SqliteOptions.default();
+    var opts = sql_sqlite::SqliteOptions::default();
     opts.wal = true;
-    opts.synchronous = sql_sqlite::SqliteSync.normal;
-    opts.busy_timeout = Duration.from_millis(5000);
+    opts.synchronous = sql_sqlite::SqliteSync::normal;
+    opts.busy_timeout = Duration::from_millis(5000);
 
     let conn = try sql_sqlite::open_with("app.db", &opts);
     discard conn;
 
-    let pool = try sql_sqlite::open_pool("app.db", PoolConfig.default());
+    let pool = try sql_sqlite::open_pool("app.db", PoolConfig::default());
     discard pool;
     return ok();
 }
@@ -115,7 +115,7 @@ fn open_app_db() fails SqlError {
 | `SqliteConn` | `open`, `open_with`, `open_readonly`, `open_memory`, `open_memory_with`, `exec`, `exec_args`, `query_rows`, `query_as<T>`, `query_opt_as<T>`, `query_one_as<T>`, `scalar<T>`, `scalar_opt<T>`, `prepare`, `begin_tx`, `begin_deferred_tx`, `begin_tx_with`, `commit_tx`, `rollback_tx`, `last_insert_rowid`, `set_query_timeout`, `set_context`, `clear_context` |
 | `SqliteStmt` | `exec`, `exec_args`, `query_rows`, `query_as<T>`, `query_opt_as<T>`, `query_one_as<T>`, `scalar<T>`, `scalar_opt<T>`, `cursor` |
 | `SqliteRows` / `SqliteRowRef` | Streaming row cursor: `next()`, `next_ref()`, `next_as<T>()`, zero-copy `text(idx)` / `bytes(idx)` / `get<T>(idx)` / `decode<T>()` |
-| `SqliteConnector` | `WireConnect` factory (`SqliteConnector.file`, `SqliteConnector.memory`) |
+| `SqliteConnector` | `WireConnect` factory (`SqliteConnector::file`, `SqliteConnector::memory`) |
 | Errors | All fallible operations return `std::sql::error::SqlError` |
 
 For a lookup that can miss, migrate `query_one_as<T>` to `query_opt_as<T>` on

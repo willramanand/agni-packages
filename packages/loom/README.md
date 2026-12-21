@@ -58,8 +58,8 @@ struct GreeterService {
 }
 
 fn di_demo() fails LoomError {
-    var sc = loom::ServiceCollection.new();
-    sc.add_singleton<AppSettings>(AppSettings { env: String.from("prod") });
+    var sc = loom::ServiceCollection::new();
+    sc.add_singleton<AppSettings>(AppSettings { env: String::from("prod") });
     sc.add_scoped_with(fn(_s: &mut loom::ServiceScope): RequestTracker {
         return RequestTracker { id: 42 };
     });
@@ -113,7 +113,7 @@ struct ApiConfig {
 }
 
 fn load_config() fails LoomError {
-    var cb = loom::ConfigBuilder.new();
+    var cb = loom::ConfigBuilder::new();
     cb.register_secrets<ApiConfig>()
         .add_optional_toml_file("config.toml")
         .add_toml_str("[api]\napi_key = \"super-secret-value\"\n", "defaults.toml")
@@ -142,18 +142,18 @@ import std::context::Context;
 import std::time::duration::Duration;
 
 fn run_host() fails LoomError {
-    var hb = loom::HostBuilder.named("orders-api");
+    var hb = loom::HostBuilder::named("orders-api");
     hb.add_optional_toml_file("config.toml")
         .add_env("ORDERS_")
         .configure<ApiConfig>()
-        .set_shutdown_timeout(Duration.from_secs(10));
+        .set_shutdown_timeout(Duration::from_secs(10));
 
     hb.health().register_fn(
         "alive",
         .liveness,
-        Duration.from_millis(200),
+        Duration::from_millis(200),
         fn(_ctx: &Context): loom::HealthCheckResult {
-            return loom::HealthCheckResult.healthy();
+            return loom::HealthCheckResult::healthy();
         }
     );
 
@@ -171,7 +171,7 @@ fn run_host() fails LoomError {
     var host = try hb.build();
     assert(host.check_liveness().is_ok(), "liveness probe");
     // In production: `try host.run();` (waits for OS shutdown signal, drains health, stops services in reverse order)
-    try host.start(&Context.none());
+    try host.start(&Context::none());
     try host.stop();
     return ok();
 }
@@ -187,7 +187,7 @@ fn run_host() fails LoomError {
 | `ConfigBuilder` / `ConfigSnapshot` | `new()`, `add_toml_file`/`add_optional_toml_file`/`add_toml_str`, `add_json_file`/`add_optional_json_file`/`add_json_str`, `add_env(prefix)`, `add_cli_args`/`add_process_args`, `set_str`/`set_int`/`set_bool`/`set_float`, `mark_secret`, `register_secrets<T>`, `build() -> ConfigSnapshot`; `bind<T>()`, `get(path)`, `dump_redacted()` |
 | Config annotations | `@Section { name }`, `@Key { name }`, `@DenyUnknown`, `@Required`, `@Secret`, `@DefaultStr`, `@DefaultInt`, `@DefaultBool`, `@DefaultFloat` |
 | `HostBuilder` / `Host` | `new()`, `named(name)`, `config()`, `services()`, `health()`, `configure<T>()`, `add_hosted`, `add_hosted_service_with`, `add_hosted_with`, `add_lifecycle`, `set_shutdown_timeout`, `set_signal_handlers`, `build() -> Host`; `start(&ctx)`, `stop()`, `run()`, `run_until(&ctx)`, `check_liveness()`, `check_readiness()` |
-| `HealthRegistry` | `new()`, `register`, `register_fn`, `check_liveness()`, `check_readiness()`, `check_all()`, `mark_draining()`, `clear_draining()`, `is_draining()`; `HealthCheckResult.healthy()` / `.degraded(...)` / `.unhealthy(...)` |
+| `HealthRegistry` | `new()`, `register`, `register_fn`, `check_liveness()`, `check_readiness()`, `check_all()`, `mark_draining()`, `clear_draining()`, `is_draining()`; `HealthCheckResult::healthy()` / `.degraded(...)` / `.unhealthy(...)` |
 | Error type | `LoomError` (`kind: LoomErrorKind`, `path: String`, `detail: String`, `description()`) |
 
 ## License

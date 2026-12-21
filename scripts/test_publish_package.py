@@ -104,10 +104,17 @@ class PublisherTest(unittest.TestCase):
 
     def test_local_policy_is_not_published(self):
         expected = pub.plan(self.files, "all")
-        configured = {**self.files, **{
-            name.removesuffix("agni.toml") + "agni-lint.toml": b'profile = "strict"\n'
-            for name in self.files if name.endswith("/agni.toml")
-        }}
+        configured = {
+            **self.files,
+            **{
+                name.removesuffix("agni.toml") + "agni-lint.toml": b'profile = "strict"\n'
+                for name in self.files if name.endswith("/agni.toml")
+            },
+            **{
+                name.removesuffix("agni.toml") + "agni-fmt.toml": b'profile = "first-party"\n'
+                for name in self.files if name.endswith("/agni.toml")
+            },
+        }
         self.assertEqual(pub.plan(configured, "all"), expected)
 
     def test_doc_links_and_reproducibility(self):
@@ -162,6 +169,7 @@ class PublisherTest(unittest.TestCase):
 
     def test_git_snapshot_only(self):
         self.files["packages/weft/agni-lint.toml"] = b'profile = "strict"\n'
+        self.files["packages/weft/agni-fmt.toml"] = b'profile = "first-party"\n'
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w") as tree:
             for path, payload in self.files.items():
@@ -176,6 +184,7 @@ class PublisherTest(unittest.TestCase):
             self.assertNotIn("packages/untracked", tracked)
             self.assertNotIn("packages/weft/agni.lock", tracked)
             self.assertNotIn("packages/weft/agni-lint.toml", tracked)
+            self.assertNotIn("packages/weft/agni-fmt.toml", tracked)
             self.assertEqual(git.call_args.args[0][-3:], ["abc", "--", "packages"])
         with patch.object(pub.subprocess, "call", return_value=1), \
                 patch.object(pub.subprocess, "check_output", return_value=b"abc\n"), \

@@ -22,7 +22,7 @@ cord = "0.5.1"
 - **CLI Builder (`App` / `Command` / `Arg`)**: nested subcommands, global flags, clustered short flags (`-abc`, `-abp8080`, `-vvv`), long options (`--port 8080`, `--port=8080`), `--no-<flag>` negation, `--` end-of-options, positional & repeatable args, environment variable & default fallbacks, discrete `possible_vals`, typed `Matches` getters, and Levenshtein `"did you mean ...?"` suggestions.
 - **Typed `@meta` Derive (`@cord::*`, `parse_args<T>` / `parse<T>`)**: reflect directly on any `struct` using `@Cli`, `@Flag`, `@Long`, `@Short`, `@Env`, `@Help`, `@Positional`, `@Values`, `@Default`, and `@Required`.
 - **Auto-Help & Auto-Version**: `-h` / `--help`, `help <subcommand>`, and `-V` / `--version` with automatic `std::term` TTY/color detection (`NO_COLOR` / non-TTY plain fallback).
-- **Shell Completions**: `generate_completions(&cmd, Shell.bash | .zsh | .fish | .powershell)`.
+- **Shell Completions**: `generate_completions(&cmd, Shell::bash | .zsh | .fish | .powershell)`.
 - **TUI Widgets (`std::term`)**: bounds-clipped `Buffer` with minimal ANSI cell-diff output (`render_diff_to` / `diff_to_string`), `Panel`, `Table`, `ProgressBar`, `Spinner`, and `SelectList`.
 
 ### Flag values
@@ -48,16 +48,16 @@ import std::string::StringView;
 
 fn main() {
     let env_vals: StringView[3] = ["dev", "staging", "prod"];
-    let serve = Command.new("serve")
+    let serve = Command::new("serve")
         .about_text("Start the HTTP server")
-        .arg(Arg.option("port").short_char('p').default_val("8080").help_text("Port to bind"))
-        .arg(Arg.option("env").possible_vals(&env_vals[..]).default_val("dev"))
-        .arg(Arg.positional("host").default_val("127.0.0.1"));
+        .arg(Arg::option("port").short_char('p').default_val("8080").help_text("Port to bind"))
+        .arg(Arg::option("env").possible_vals(&env_vals[..]).default_val("dev"))
+        .arg(Arg::positional("host").default_val("127.0.0.1"));
 
-    let app = App.new("mysvc")
+    let app = App::new("mysvc")
         .version_str("0.1.0")
         .about_text("Service manager")
-        .arg(Arg.flag("verbose").short_char('v').repeatable().global_arg().help_text("Log verbosity"))
+        .arg(Arg::flag("verbose").short_char('v').repeatable().global_arg().help_text("Log verbosity"))
         .subcommand(move serve);
 
     match app.parse_argv() {
@@ -126,20 +126,20 @@ remains one string and a configured empty string remains one empty item.
 An empty environment variable is unset. Explicit entries replace the entire
 fallback in command-line order, including an empty entry like `--tag=`.
 Each parse owns a fresh list. Native field initializers must be constant, which
-currently excludes `ArrayList<String>.new()` and nonempty list builders.
+currently excludes `ArrayList<String>::new()` and nonempty list builders.
 
 A child deliberately overrides a global by declaring the **same internal ID**.
-For example, a root `Arg.flag("color").global_arg()` can become a local
-`Arg.flag("color").long_name("local-color")` on a child. The root's `--color`
+For example, a root `Arg::flag("color").global_arg()` can become a local
+`Arg::flag("color").long_name("local-color")` on a child. The root's `--color`
 then applies before that child only. Sibling scopes may reuse spellings.
 Two effective arguments claiming the same long, short or generated negative
 spelling fail with `invalid_usage` naming both IDs. To assign `--no-color`
-its own meaning, use `Arg.flag("color").no_negate()` alongside
-`Arg.flag("literal").long_name("no-color")`.
+its own meaning, use `Arg::flag("color").no_negate()` alongside
+`Arg::flag("literal").long_name("no-color")`.
 
 ## Shell Completions
 
-`Command.render_help`, `cord::render_help` and `generate_completions` now
+`Command::render_help`, `cord::render_help` and `generate_completions` now
 return `String fails CordError`. Use `try` in a function that propagates
 `CordError` or handle the result with `match`. Help validates the requested
 scope. Completion generation checks every command in the tree before emitting
@@ -149,10 +149,10 @@ the script.
 import cord::Shell;
 import cord::generate_completions;
 
-let bash_script = try generate_completions(&app, Shell.bash);
-let zsh_script = try generate_completions(&app, Shell.zsh);
-let fish_script = try generate_completions(&app, Shell.fish);
-let ps_script = try generate_completions(&app, Shell.powershell);
+let bash_script = try generate_completions(&app, Shell::bash);
+let zsh_script = try generate_completions(&app, Shell::zsh);
+let fish_script = try generate_completions(&app, Shell::fish);
+let ps_script = try generate_completions(&app, Shell::powershell);
 ```
 
 ## TUI Widgets (`std::term`)
@@ -167,22 +167,22 @@ import cord::Rect;
 import cord::Table;
 import std::string::StringView;
 
-var prev = Buffer.new(40, 10);
-var next = Buffer.new(40, 10);
+var prev = Buffer::new(40, 10);
+var next = Buffer::new(40, 10);
 
-let panel = Panel.new().with_title("Status").with_border(BorderStyle.rounded);
-let area = Rect.new(0, 0, 40, 8);
+let panel = Panel::new().with_title("Status").with_border(BorderStyle::rounded);
+let area = Rect::new(0, 0, 40, 8);
 panel.render(&mut next, area);
 
 let headers: StringView[2] = ["Service", "Status"];
-var table = Table.new(&headers[..]).with_selected_row(0);
+var table = Table::new(&headers[..]).with_selected_row(0);
 let row: StringView[2] = ["api", "healthy"];
 table.add_row(&row[..]);
 table.render(&mut next, panel.inner_rect(area));
 
-var pb = ProgressBar.new(100).with_label("Sync");
+var pb = ProgressBar::new(100).with_label("Sync");
 pb.advance(60);
-pb.render(&mut next, Rect.new(0, 8, 40, 1));
+pb.render(&mut next, Rect::new(0, 8, 40, 1));
 
 let ansi_patch = next.diff_to_string(&prev, cord::should_color());
 ```

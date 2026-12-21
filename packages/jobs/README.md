@@ -51,7 +51,7 @@ fn main(): i32 {
     }
 
     // Private pool with an explicit worker count (0 is valid: caller runs jobs cooperatively)
-    let pool = jobs::Pool.new(2);
+    let pool = jobs::Pool::new(2);
     let result: i32 = pool.scope(fn(s: &jobs::Scope): i32 {
         let h = s.start(fn(): i32 {
             return 7 * 6;
@@ -67,12 +67,12 @@ fn main(): i32 {
 | Symbol | Purpose |
 |---|---|
 | `jobs::scope<R, F>(f)` | Runs `f(&Scope)` on the shared lazy pool (`available_parallelism` workers) and waits for all spawned jobs |
-| `jobs::Pool` | Private thread pool (`impl Share`); stops and joins all workers on drop |
-| `Pool.new(workers: usize): Pool` | Creates a pool with `workers` background threads (`0` runs work cooperatively on waiters) |
-| `Pool.workers(self: &Self): usize` | Returns the configured worker count |
-| `Pool.scope<R, F>(self: &Self, f)` | Runs `f(&Scope)` on this pool and waits for all spawned jobs |
+| `jobs::Pool` | Private thread pool (`: Share`); stops and joins all workers on drop |
+| `Pool::new(workers: usize): Pool` | Creates a pool with `workers` background threads (`0` runs work cooperatively on waiters) |
+| `Pool.workers(): usize` | Returns the configured worker count |
+| `Pool.scope<R, F>(f)` | Runs `f(&Scope)` on this pool and waits for all spawned jobs |
 | `jobs::Scope` | Scope token passed to `scope` callbacks; `s.start(closure)` queues a job and returns `Handle<R>` |
-| `jobs::Handle<R>` | Job completion handle (`impl task::Operation`); `.join()` blocks (cooperatively helping) and returns `R`, `.poll(cx)` supports async awaiting, dropping detaches while the enclosing scope still waits |
+| `jobs::Handle<R>` | Job completion handle (`: task::Operation`); `.join()` blocks (cooperatively helping) and returns `R`, `.poll(cx)` supports async awaiting, dropping detaches while the enclosing scope still waits |
 
 ## License
 

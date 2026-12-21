@@ -50,8 +50,8 @@ fn serve_blob(req: &Request, payload: Slice<u8>): Response {
             return http_conditional::range_not_satisfiable_response(total);
         },
         .span { start, end } => {
-            var resp = Response.bytes(
-                Status.from_code(206),
+            var resp = Response::bytes(
+                Status::from_code(206),
                 payload[(start as usize)..((end as usize) + 1)]
             );
             let cr = http_conditional::content_range_span(start, end, total);
@@ -64,7 +64,7 @@ fn serve_blob(req: &Request, payload: Slice<u8>): Response {
         .malformed => {},
     }
 
-    var resp = Response.bytes(Status.ok, payload);
+    var resp = Response::bytes(Status::ok, payload);
     discard resp.headers.set("Accept-Ranges", "bytes");
     discard resp.headers.set("ETag", etag.view());
     return move resp;

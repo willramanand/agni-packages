@@ -37,10 +37,10 @@ import smtp;
 import std::context::Context;
 
 fn send_welcome(ctx: &Context) fails smtp::SmtpError {
-    let from = try smtp::Address.with_name("Acme App", "noreply@example.com");
-    let to = try smtp::Address.parse("Alice <alice@example.com>");
+    let from = try smtp::Address::with_name("Acme App", "noreply@example.com");
+    let to = try smtp::Address::parse("Alice <alice@example.com>");
 
-    let msg = try smtp::Message.builder()
+    let msg = try smtp::Message::builder()
         .from(move from)
         .to(move to)
         .subject("Welcome to Acme")
@@ -48,8 +48,8 @@ fn send_welcome(ctx: &Context) fails smtp::SmtpError {
         .html("<p>Hi Alice, your account is <b>ready</b>.</p>")
         .build();
 
-    let creds = try smtp::Credentials.password("smtp-user", "smtp-secret");
-    let cfg = smtp::SmtpConfig.new("mail.example.com", smtp::DEFAULT_SUBMISSION_PORT)
+    let creds = try smtp::Credentials::password("smtp-user", "smtp-secret");
+    let cfg = smtp::SmtpConfig::new("mail.example.com", smtp::DEFAULT_SUBMISSION_PORT)
         .with_credentials(move creds);
 
     try smtp::send(ctx, &cfg, &msg);
@@ -64,7 +64,7 @@ import smtp;
 import std::context::Context;
 
 fn send_batch(ctx: &Context, cfg: &smtp::SmtpConfig, msgs: Slice<smtp::Message>) fails smtp::SmtpError {
-    var client = try smtp::SmtpClient.connect(ctx, cfg.host.view(), cfg.port, cfg);
+    var client = try smtp::SmtpClient::connect(ctx, cfg.host.view(), cfg.port, cfg);
     var i: usize = 0;
     while (i < msgs.len()) {
         try client.send(ctx, &msgs[i]);
@@ -85,15 +85,15 @@ fn send_batch(ctx: &Context, cfg: &smtp::SmtpConfig, msgs: Slice<smtp::Message>)
 | `SmtpConfig` | Connection settings: `new(host, port)`, `default()`, `with_tls(tls_cfg, mode)`, `with_credentials(creds)`, `with_ehlo_domain(domain)`, `with_timeouts(connect, cmd, data)`, `with_allow_insecure_auth`, `with_allow_helo_fallback` |
 | `SmtpClient` | Reusable SMTP session: `connect`, `send`, `noop`, `rset`, `quit`, `is_tls`, `is_authenticated`, `is_closed`, `server_max_size` |
 | `TlsMode` | TLS negotiation mode (implicit SMTPS, `STARTTLS`, etc.) |
-| `Credentials` / `AuthMechanism` | `Credentials.password(user, pass)`, `Credentials.xoauth2(user, token)`, `with_mechanism`, `validate`, `hmac_md5` |
+| `Credentials` / `AuthMechanism` | `Credentials::password(user, pass)`, `Credentials::xoauth2(user, token)`, `with_mechanism`, `validate`, `hmac_md5` |
 
 ### MIME Message Builder
 
 | Symbol | Purpose |
 |---|---|
-| `Message` / `MessageBuilder` | `Message.builder()` with `.from`, `.sender`, `.to`, `.cc`, `.bcc`, `.reply_to`, `.subject`, `.text`, `.html`, `.attach`, `.header`, `.date`, `.message_id`, `.build()`; accessors `envelope_from`, `envelope_recipients`, `raw_bytes`, `needs_8bitmime`, `needs_smtputf8` |
-| `Address` | `Address.new(email)`, `Address.with_name(name, email)`, `Address.parse(raw)`, `validate()` |
-| `Attachment` | `Attachment.new(filename, content_type, data)`, `Attachment.new_inline(filename, content_type, content_id, data)`, `validate()` |
+| `Message` / `MessageBuilder` | `Message::builder()` with `.from`, `.sender`, `.to`, `.cc`, `.bcc`, `.reply_to`, `.subject`, `.text`, `.html`, `.attach`, `.header`, `.date`, `.message_id`, `.build()`; accessors `envelope_from`, `envelope_recipients`, `raw_bytes`, `needs_8bitmime`, `needs_smtputf8` |
+| `Address` | `Address::new(email)`, `Address::with_name(name, email)`, `Address::parse(raw)`, `validate()` |
+| `Attachment` | `Attachment::new(filename, content_type, data)`, `Attachment::new_inline(filename, content_type, content_id, data)`, `validate()` |
 
 ### Wire Protocol, Limits & Errors
 

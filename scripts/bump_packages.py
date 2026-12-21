@@ -89,7 +89,7 @@ def references(root: Path, public: set[Path], version: str) -> dict[Path, bytes]
     for package in ("loom", "redis", "s3", "seam", "spool", "syn", "warp"):
         filename = "host.agni" if package in ("loom", "seam") else "diag.agni"
         update(root / "packages" / package / "src" / filename,
-               r'((?:Meter|Tracer)\.new\([^,\n]+, ")' + SEMVER + r'(?="\))', 1 if package == "seam" else 2)
+               r'((?:Meter|Tracer)::new\([^,\n]+, ")' + SEMVER + r'(?="\))', 1 if package == "seam" else 2)
     return result
 
 

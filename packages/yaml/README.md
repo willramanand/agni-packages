@@ -33,7 +33,7 @@ import std::serial;
 import std::string::String;
 
 @serial::DenyUnknown
-pub struct ServerConfig impl yaml::Decode, yaml::Encode {
+pub struct ServerConfig: yaml::Decode, yaml::Encode {
     pub host: String;
     pub port: u16 = 8080;
     @serial::Rename { name: "enable-tls" }
@@ -74,7 +74,7 @@ fn dom_examples() fails yaml::YamlError {
     discard emitted;
 
     // Strict Limits defending against alias bombs / deep nesting
-    var lim = yaml::Limits.default();
+    var lim = yaml::Limits::default();
     lim.max_alias_expansions = 100;
     let bounded = try yaml::parse_with_limits(text, lim);
     discard bounded;
