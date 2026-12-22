@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+- docs(veyl): document pub(pkg) canvas command and external texture descriptor items ([808308992](https://github.com/willramanand/agni-packages/commit/8083089927dae9154950af68f08d8f29f3d0bd12))
+- chore(veyl): resolve first-party lint diagnostics in canvas tests, sample, and bench ([248350c41](https://github.com/willramanand/agni-packages/commit/248350c4175529973b9d094e017c403f153b9fa5))
+- feat(veyl): add retained &lt;canvas&gt;, external textures, UIX unknown-tag errors, transform % translate, and async brightness probe ([2f9a894dc](https://github.com/willramanand/agni-packages/commit/2f9a894dce76b3a8c90c26980dbe5ced6b24fcf2))
+- feat(quic): expose ConnStats and stream/datagram progress events ([faa25222b](https://github.com/willramanand/agni-packages/commit/faa25222ba052fa994c037848b64e974d834abbc))
+- ci: parallelize policy/doc gates and cache LLVM, ccache, and aws-lc ([ae527341e](https://github.com/willramanand/agni-packages/commit/ae527341e022a607ec1c496e4597e3e1469b6ed0))
+
 ## 0.6.0
 
 - ci: pin released Agni main 99fb43a20 and exclude agni-fmt.toml from release triggers ([8f3bc575e](https://github.com/willramanand/agni-packages/commit/8f3bc575e7190d2b464a62861b7128b7b8ff5e36))
