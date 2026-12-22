@@ -1,0 +1,513 @@
+module main;
+
+import quic;
+import std::collection::array_list::ArrayList;
+import std::net::addr::SocketAddr;
+import std::option;
+import std::result;
+import std::string::StringView;
+import std::time::Duration;
+import std::time::Instant;
+
+enum WireDir {
+    to_server,
+    to_client,
+}
+
+enum WireAction {
+    deliver,
+    drop_pkt,
+}
+
+struct FlightPkt {
+    deliver_at: Instant;
+    from: SocketAddr;
+    ecn: u8;
+    payload: ArrayList<u8>;
+    dir: WireDir;
+}
+
+fn push_flight_pkt(
+    deliver_at: Instant,
+    from: SocketAddr,
+    dir: WireDir,
+    tx: &quic::Transmit,
+    wire: &mut ArrayList<FlightPkt>
+) {
+    var copy = ArrayList<u8>::with_capacity(tx.payload.len());
+    copy.extend_from_slice(tx.payload.as_slice());
+    wire.push(
+        FlightPkt {
+            deliver_at: deliver_at,
+            from: from,
+            ecn: tx.ecn.as_u8(),
+            payload: move copy,
+            dir: dir,
+        }
+    );
+}
+
+fn enqueue_tx(
+    now: Instant,
+    delay: Duration,
+    from: SocketAddr,
+    dir: WireDir,
+    action: WireAction,
+    src: &mut quic::Engine,
+    wire: &mut ArrayList<FlightPkt>
+): usize {
+    var tx = quic::Transmit::new();
+    var sent: usize = 0;
+    while (sent < 64 && src.poll_transmit(now, &mut tx)) {
+        sent += 1;
+        if let .drop_pkt = action {
+            continue;
+        }
+        push_flight_pkt(
+            now.checked_add(delay).expect("deliver_at"),
+            from,
+            dir,
+            &tx,
+            wire
+        );
+    }
+    return sent;
+}
+
+fn deliver_due(
+    now: Instant,
+    wire: &mut ArrayList<FlightPkt>,
+    client: &mut quic::Engine,
+    server: &mut quic::Engine
+) {
+    var i: usize = 0;
+    while (i < wire.len()) {
+        if (wire[i].deliver_at.compare(&now) != .greater) {
+            let pkt = wire.remove(i);
+            match pkt.dir {
+                .to_server => {
+                    server.handle_datagram(
+                        now,
+                        pkt.from,
+                        pkt.payload.as_slice(),
+                        pkt.ecn
+                    );
+                },
+                .to_client => {
+                    client.handle_datagram(
+                        now,
+                        pkt.from,
+                        pkt.payload.as_slice(),
+                        pkt.ecn
+                    );
+                },
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn test_sans_io_stats_and_progress() {
+    let names: StringView[1] = ["localhost"];
+    let id = quic::Identity::self_signed(
+        &names[..],
+        Duration::from_secs(3600)
+    ).ok().expect("identity");
+    let pin = id.cert_hash();
+    let alpn: StringView[1] = ["test-quic"];
+    let cli_addr = SocketAddr::v4(127, 0, 0, 1, 20001);
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 20443);
+
+    var sc = quic::ServerConfig::new(move id, &alpn[..]).ok().expect("server config");
+    sc.limits.max_datagram_frame_size = 1200;
+    var server = quic::Engine::server(move sc).ok().expect("server");
+    server.set_local_addr(srv_addr);
+
+    var cc = quic::ClientConfig::new(
+        quic::Trust::pinned_one(pin),
+        &alpn[..]
+    ).ok().expect("client config");
+    cc.limits.max_datagram_frame_size = 1200;
+    var client = quic::Engine::client(move cc).ok().expect("client");
+    client.set_local_addr(cli_addr);
+
+    let delay = Duration::from_millis(10);
+    let step = Duration::from_millis(2);
+    var now = Instant::now();
+    let c = client.connect(now, srv_addr, "localhost").ok().expect("connect");
+
+    // Pre-RTT sample: min_rtt must map U64_MAX sentinel to zero.
+    let st_pre = client.conn_stats(c).ok().expect("conn_stats pre-rtt");
+    assert(st_pre.min_rtt == Duration::from_nanos(0), "pre-rtt min_rtt == 0");
+
+    // Stale handle check before server has accepted any connection.
+    match server.conn_stats(c) {
+        ok(_) => {
+            assert(false, "expected stale error");
+        },
+        err(e) => {
+            assert(e.kind == .stale, "expected ErrorKind::stale");
+        },
+    }
+
+    var wire = ArrayList<FlightPkt>::new();
+    var cli_connected = false;
+    var srv_conn: quic::ConnId? = null;
+    var round: usize = 0;
+    while (round < 200 && (!cli_connected || srv_conn == null)) {
+        enqueue_tx(now, delay, cli_addr, .to_server, .deliver, &mut client, &mut wire);
+        enqueue_tx(now, delay, srv_addr, .to_client, .deliver, &mut server, &mut wire);
+        deliver_due(now, &mut wire, &mut client, &mut server);
+        while (true) {
+            if let ev = client.poll_event() {
+                if let .connected { conn } = ev {
+                    assert(conn == c);
+                    cli_connected = true;
+                }
+            } else {
+                break;
+            }
+        }
+        while (true) {
+            if let ev = server.poll_event() {
+                if let .connected { conn } = ev {
+                    srv_conn = conn;
+                }
+            } else {
+                break;
+            }
+        }
+        now = now.checked_add(step).expect("time");
+        round += 1;
+    }
+    assert(cli_connected, "client connected");
+    let s = srv_conn.expect("server connected");
+
+    // Flush any post-handshake ACKs and drain wire.
+    round = 0;
+    while (round < 40) {
+        enqueue_tx(now, delay, cli_addr, .to_server, .deliver, &mut client, &mut wire);
+        enqueue_tx(now, delay, srv_addr, .to_client, .deliver, &mut server, &mut wire);
+        deliver_due(now, &mut wire, &mut client, &mut server);
+        now = now.checked_add(step).expect("time");
+        round += 1;
+    }
+    while (client.poll_event() != null) {}
+    while (server.poll_event() != null) {}
+
+    let st_hs = client.conn_stats(c).ok().expect("conn_stats after handshake");
+    assert((st_hs.smoothed_rtt.as_nanos() ?? 0) > 0, "smoothed_rtt > 0");
+    assert((st_hs.latest_rtt.as_nanos() ?? 0) > 0, "latest_rtt > 0");
+    assert((st_hs.min_rtt.as_nanos() ?? 0) > 0, "min_rtt > 0");
+    assert((st_hs.rtt_variance.as_nanos() ?? 0) > 0, "rtt_variance > 0");
+    assert(st_hs.congestion_window > 0, "cwnd > 0");
+    assert(st_hs.packets_sent > 0, "packets_sent > 0");
+    assert(st_hs.bytes_sent > 0, "bytes_sent > 0");
+    assert(st_hs.packets_received > 0, "packets_received > 0");
+    assert(st_hs.bytes_received > 0, "bytes_received > 0");
+    assert(st_hs.bytes_in_flight == 0, "bytes_in_flight == 0 when quiescent");
+
+    // Stream send (4096 bytes): check bytes_in_flight > 0 while in flight, 0 after ACK,
+    // and stream_acked events + stream_acked_bytes sum to 4096.
+    let stream = client.open_uni_stream(c).ok().expect("open_uni_stream");
+    var payload: u8[4096] = [0; 4096];
+    var pi: usize = 0;
+    while (pi < 4096) {
+        payload[pi] = (pi % 251) as u8;
+        pi += 1;
+    }
+    let written = client.write(c, stream, &payload[..], false).ok().expect("write");
+    assert(written == 4096, "wrote 4096 bytes");
+
+    let tx_count = enqueue_tx(
+        now,
+        delay,
+        cli_addr,
+        .to_server,
+        .deliver,
+        &mut client,
+        &mut wire
+    );
+    assert(tx_count > 0, "stream packets emitted");
+    let st_inflight = client.conn_stats(c).ok().expect("conn_stats in flight");
+    assert(st_inflight.bytes_in_flight > 0, "bytes_in_flight > 0 while in flight");
+
+    var acked_sum: u64 = 0;
+    round = 0;
+    while (round < 60) {
+        enqueue_tx(now, delay, cli_addr, .to_server, .deliver, &mut client, &mut wire);
+        enqueue_tx(now, delay, srv_addr, .to_client, .deliver, &mut server, &mut wire);
+        deliver_due(now, &mut wire, &mut client, &mut server);
+        while (true) {
+            if let ev = client.poll_event() {
+                if let .stream_acked { conn, stream: sid, offset: _, bytes } = ev {
+                    if (conn == c && sid == stream) {
+                        acked_sum += bytes;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        now = now.checked_add(step).expect("time");
+        round += 1;
+    }
+    assert(acked_sum == 4096, "stream_acked events sum to 4096");
+    assert(client.stream_acked_bytes(c, stream) == 4096, "stream_acked_bytes == 4096");
+    let st_after_ack = client.conn_stats(c).ok().expect("conn_stats after ack");
+    assert(st_after_ack.bytes_in_flight == 0, "bytes_in_flight == 0 after ack");
+
+    // Verify server received the stream data.
+    var rbuf: u8[4096] = [0; 4096];
+    var rtotal: usize = 0;
+    while (rtotal < 4096) {
+        let got = server.read(s, stream, &mut rbuf[rtotal..4096]).ok().expect("read");
+        if (got == 0) {
+            break;
+        }
+        rtotal += got;
+    }
+    assert(rtotal == 4096, "server read 4096");
+    while (server.poll_event() != null) {}
+
+    // Datagram #1: delivered and ACKed.
+    let dg1_msg = "hello-dgram-1".bytes();
+    let dg1_id = client.send_datagram(c, dg1_msg).ok().expect("send dg1");
+    var dg1_sent = false;
+    var dg1_acked = false;
+    var dg1_lost = false;
+    var dg1_recv = false;
+    var dg_buf: u8[128] = [0; 128];
+
+    round = 0;
+    while (round < 60 && !(dg1_sent && dg1_acked && dg1_recv)) {
+        enqueue_tx(now, delay, cli_addr, .to_server, .deliver, &mut client, &mut wire);
+        enqueue_tx(now, delay, srv_addr, .to_client, .deliver, &mut server, &mut wire);
+        deliver_due(now, &mut wire, &mut client, &mut server);
+        while (true) {
+            if let ev = client.poll_event() {
+                match ev {
+                    .datagram_sent { conn, id: eid } => {
+                        if (conn == c && eid == dg1_id) {
+                            dg1_sent = true;
+                        }
+                    },
+                    .datagram_acked { conn, id: eid } => {
+                        if (conn == c && eid == dg1_id) {
+                            dg1_acked = true;
+                        }
+                    },
+                    .datagram_lost { conn, id: eid } => {
+                        if (conn == c && eid == dg1_id) {
+                            dg1_lost = true;
+                        }
+                    },
+                    _ => {},
+                }
+            } else {
+                break;
+            }
+        }
+        while (true) {
+            if let ev = server.poll_event() {
+                if let .datagram { conn } = ev {
+                    assert(conn == s);
+                    let got = server.recv_datagram(
+                        s,
+                        &mut dg_buf[..]
+                    ).ok().expect("recv_datagram");
+                    assert((got ?? 0) == dg1_msg.len(), "dg1 payload len");
+                    dg1_recv = true;
+                }
+            } else {
+                break;
+            }
+        }
+        now = now.checked_add(step).expect("time");
+        round += 1;
+    }
+    assert(dg1_sent, "dg1 datagram_sent");
+    assert(dg1_recv, "dg1 server datagram received");
+    assert(dg1_acked, "dg1 datagram_acked");
+    assert(!dg1_lost, "dg1 not lost");
+
+    // Datagram #2: dropped on wire; follow with stream packets + time advance so ngtcp2 detects loss.
+    let dg2_msg = "dropped-dgram-2".bytes();
+    let dg2_id = client.send_datagram(c, dg2_msg).ok().expect("send dg2");
+    var dg2_sent = false;
+    var dg2_acked = false;
+    var dg2_lost = false;
+
+    // Emit dg2 packet and DROP it on the wire.
+    let dropped = enqueue_tx(
+        now,
+        delay,
+        cli_addr,
+        .to_server,
+        .drop_pkt,
+        &mut client,
+        &mut wire
+    );
+    assert(dropped > 0, "dg2 emitted to drop");
+
+    // Follow with subsequent stream packets (delivered) and advance time to trigger loss detection.
+    let probe = client.open_uni_stream(c).ok().expect("probe stream");
+    client.write(c, probe, "probe-after-drop".bytes(), true).ok().expect("probe write");
+
+    round = 0;
+    while (round < 250 && !dg2_lost) {
+        enqueue_tx(now, delay, cli_addr, .to_server, .deliver, &mut client, &mut wire);
+        enqueue_tx(now, delay, srv_addr, .to_client, .deliver, &mut server, &mut wire);
+        deliver_due(now, &mut wire, &mut client, &mut server);
+        while (true) {
+            if let ev = client.poll_event() {
+                match ev {
+                    .datagram_sent { conn, id: eid } => {
+                        if (conn == c && eid == dg2_id) {
+                            dg2_sent = true;
+                        }
+                    },
+                    .datagram_acked { conn, id: eid } => {
+                        if (conn == c && eid == dg2_id) {
+                            dg2_acked = true;
+                        }
+                    },
+                    .datagram_lost { conn, id: eid } => {
+                        if (conn == c && eid == dg2_id) {
+                            dg2_lost = true;
+                        }
+                    },
+                    _ => {},
+                }
+            } else {
+                break;
+            }
+        }
+        now = now.checked_add(Duration::from_millis(5)).expect("time");
+        round += 1;
+    }
+    assert(dg2_sent, "dg2 datagram_sent");
+    assert(dg2_lost, "dg2 datagram_lost");
+    assert(!dg2_acked, "dg2 not datagram_acked");
+
+    let st_loss = client.conn_stats(c).ok().expect("conn_stats after loss");
+    assert(st_loss.packets_lost > 0, "packets_lost > 0");
+    assert(st_loss.bytes_lost > 0, "bytes_lost > 0");
+
+    // Closed / stale check after explicit close and closing-period expiry.
+    match client.close(now, c, 0) {
+        ok() => {},
+        err(_) => {
+            assert(false, "close");
+        },
+    }
+    var close_tx = quic::Transmit::new();
+    var step_close: usize = 0;
+    while (step_close < 16) {
+        while (client.poll_transmit(now, &mut close_tx)) {}
+        if let dl = client.next_timeout() {
+            now = dl.checked_add(Duration::from_millis(1)).expect("after drain");
+        } else {
+            break;
+        }
+        step_close += 1;
+    }
+    while (client.poll_transmit(now, &mut close_tx)) {}
+    while (client.poll_event() != null) {}
+    match client.conn_stats(c) {
+        ok(_) => {
+            assert(false, "expected stale after close retire");
+        },
+        err(e) => {
+            assert(e.kind == .stale, "expected ErrorKind::stale after close retire");
+        },
+    }
+}
+
+fn test_endpoint_stats_and_acked_bytes() {
+    let names: StringView[1] = ["127.0.0.1"];
+    let id = quic::Identity::self_signed(
+        &names[..],
+        Duration::from_secs(3600)
+    ).ok().expect("identity");
+    let pin = id.cert_hash();
+    let alpn: StringView[1] = ["ep-stats"];
+
+    let sc = quic::ServerConfig::new(move id, &alpn[..]).ok().expect("server cfg");
+    let cc = quic::ClientConfig::new(
+        quic::Trust::pinned_one(pin),
+        &alpn[..]
+    ).ok().expect("client cfg");
+
+    var server = quic::Endpoint::server(
+        SocketAddr::v4(127, 0, 0, 1, 0),
+        move sc
+    ).ok().expect("bind server");
+    var client = quic::Endpoint::client(
+        SocketAddr::v4(127, 0, 0, 1, 0),
+        move cc
+    ).ok().expect("bind client");
+    let srv_addr = server.local_addr().ok().expect("server addr");
+
+    let c = client.engine().connect(
+        Instant::now(),
+        srv_addr,
+        "127.0.0.1"
+    ).ok().expect("connect");
+
+    var cli_ok = false;
+    var srv_ok = false;
+    var iter: usize = 0;
+    while (iter < 200 && (!cli_ok || !srv_ok)) {
+        client.pump_once(Duration::from_millis(5)).ok().expect("cli pump");
+        server.pump_once(Duration::from_millis(5)).ok().expect("srv pump");
+        while (true) {
+            if let ev = client.engine().poll_event() {
+                if let .connected { conn } = ev {
+                    assert(conn == c);
+                    cli_ok = true;
+                }
+            } else {
+                break;
+            }
+        }
+        while (true) {
+            if let ev = server.engine().poll_event() {
+                if let .connected { conn: _ } = ev {
+                    srv_ok = true;
+                }
+            } else {
+                break;
+            }
+        }
+        iter += 1;
+    }
+    assert(cli_ok && srv_ok, "endpoint handshake completed");
+
+    let stats = client.conn_stats(c).ok().expect("endpoint conn_stats");
+    assert(stats.congestion_window > 0, "endpoint cwnd > 0");
+    assert(stats.packets_sent > 0, "endpoint packets_sent > 0");
+
+    let stream = client.engine().open_uni_stream(c).ok().expect("open stream");
+    let msg = "endpoint-stream-ack-test".bytes();
+    let wrote = client.engine().write(c, stream, msg, false).ok().expect("write");
+    assert(wrote == msg.len(), "endpoint wrote all");
+
+    iter = 0;
+    while (iter < 200 && client.stream_acked_bytes(c, stream) < (msg.len() as u64)) {
+        client.pump_once(Duration::from_millis(5)).ok().expect("cli pump ack");
+        server.pump_once(Duration::from_millis(5)).ok().expect("srv pump ack");
+        iter += 1;
+    }
+    assert(
+        client.stream_acked_bytes(c, stream) == (msg.len() as u64),
+        "endpoint stream_acked_bytes matched"
+    );
+}
+
+fn main(): i32 {
+    test_sans_io_stats_and_progress();
+    test_endpoint_stats_and_acked_bytes();
+    return 0;
+}

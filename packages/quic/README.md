@@ -83,8 +83,8 @@ fn inspect_types(): bool {
 
 | Symbol | Purpose |
 |---|---|
-| `Endpoint` | UDP-backed QUIC endpoint: `server`, `client`, `bind`, `local_addr`, `engine`, `pump`, `pump_once`, `pump_with`, `pump_with_limit`, `register`, `next` (async `NextEvent`), `split`, `demux`, `demux_ctx` |
-| `Engine` | Sans-I/O QUIC state machine: `server`, `client`, `connect`, `handle_datagram`, `poll_transmit`, `poll_event`, `next_timeout`, `open_bidi_stream`, `open_uni_stream`, `read`, `write`, `stream_finished`, `reset_stream`, `stop_sending`, `send_datagram`, `recv_datagram`, `migrate`, `close`, `split`, `router` |
+| `Endpoint` | UDP-backed QUIC endpoint: `server`, `client`, `bind`, `local_addr`, `engine`, `conn_stats`, `stream_acked_bytes`, `pump`, `pump_once`, `pump_with`, `pump_with_limit`, `register`, `next` (async `NextEvent`), `split`, `demux`, `demux_ctx` |
+| `Engine` | Sans-I/O QUIC state machine: `server`, `client`, `connect`, `handle_datagram`, `poll_transmit`, `poll_event`, `next_timeout`, `conn_stats`, `open_bidi_stream`, `open_uni_stream`, `read`, `write`, `stream_queued_bytes`, `stream_acked_bytes`, `stream_finished`, `reset_stream`, `stop_sending`, `send_datagram`, `recv_datagram`, `migrate`, `close`, `split`, `router` |
 | `ShardRouter` | Stateless CID-based datagram router (`single`, `count`, `route`, `first_flight_key`) |
 | `NextEvent` / `NextOutcome` | Async `task::Operation` returned by `Endpoint::next()` |
 | `Transmit` | Outbound UDP datagram / GSO-coalesced batch (`to`, `ecn`, `segment_size`, `payload`) |
@@ -98,7 +98,8 @@ fn inspect_types(): bool {
 | `Trust` | Certificate verification policy (e.g. `Trust::pinned_one(sha256)`) |
 | `ServerConfig` / `ClientConfig` | TLS + ALPN configuration (`ServerConfig::new`, `ClientConfig::new`) |
 | `ConnId` / `StreamId` | Generation-tagged connection handle and RFC 9000 stream ID (`from_raw`, `is_bidi`, `is_uni`, `is_client_initiated`, `is_server_initiated`) |
-| `Event` / `CloseReason` | Connection lifecycle & stream/datagram events (`connected`, `incoming`, `stream_opened`, `readable`, `writable`, `stream_reset`, `stop_sending`, `datagram`, `datagram_lost`, `closed`) |
+| `ConnStats` | Zero-allocation snapshot of RTT, congestion window, bytes in flight, and packet/byte counters (`smoothed_rtt`, `latest_rtt`, `min_rtt`, `rtt_variance`, `congestion_window`, `bytes_in_flight`, `packets_lost`, `packets_sent`, `bytes_sent`, `packets_received`, `bytes_received`, `bytes_lost`) |
+| `Event` / `CloseReason` | Connection lifecycle & stream/datagram events (`connected`, `incoming`, `stream_opened`, `readable`, `writable`, `stream_acked`, `stream_reset`, `stop_sending`, `datagram`, `datagram_sent`, `datagram_acked`, `datagram_lost`, `closed`) |
 | `QuicError` / `ErrorKind` | Error struct (`kind`, `code`, `new`, `with_code`, `from_io`, `description`) |
 
 ## License

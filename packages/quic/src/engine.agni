@@ -6,6 +6,7 @@ module engine;
 
 import error::CloseReason;
 import error::ConnId;
+import error::ConnStats;
 import error::QuicError;
 import std::atomic::Atomic;
 import std::collection::array_list::ArrayList;
@@ -114,6 +115,7 @@ struct SendChunk {
 struct StreamState {
     pub id: i64;
     pub send_total: u64;
+    pub acked_bytes: u64;
     pub send_chunks: ArrayList<own SendChunk>;
     pub fin_queued: bool;
     pub fin_sent: bool;
@@ -135,6 +137,7 @@ fn new_stream_state(id: i64): own StreamState {
     return new StreamState {
         id: id,
         send_total: 0,
+        acked_bytes: 0,
         send_chunks: ArrayList<own SendChunk>::new(),
         fin_queued: false,
         fin_sent: false,
@@ -904,13 +907,16 @@ extern C fn cb_acked_stream_data_offset(
     user_data: void*?,
     stream_user_data: void*?
 ): c_int {
-    /// SAFETY(raw-rw): `user_data` (`ConnSlot*`) is live for the `acked_stream_data_offset` callback.
+    /// SAFETY(raw-rw): `user_data` (`ConnSlot*`) and `slot.engine_raw` (`EngineState*`) are live for the `acked_stream_data_offset` callback.
     unsafe {
         if let u = user_data {
             let slot = u.cast<ConnSlot>();
             if let s_idx = slot_find_stream(&*slot, stream_id) {
                 let strm = &mut **(*slot).streams.index_mut(s_idx);
-                let ack_end = offset + datalen;
+                let ack_end = if (offset > U64_MAX - datalen) { U64_MAX } else { offset + datalen };
+                if (ack_end > strm.acked_bytes) {
+                    strm.acked_bytes = ack_end;
+                }
                 while (strm.send_chunks.len() > 0) {
                     let front = &mut **strm.send_chunks.index_mut(0);
                     let chunk_end = front.start_off + (front.data.len() as u64);
@@ -927,6 +933,20 @@ extern C fn cb_acked_stream_data_offset(
                         break;
                     } else {
                         break;
+                    }
+                }
+                if (datalen > 0) {
+                    if let eng = (*slot).engine_raw {
+                        let st = eng.cast<EngineState>();
+                        push_event(
+                            &mut *st,
+                            Event::stream_acked {
+                                conn: slot_conn_id(&*slot),
+                                stream: StreamId::from_raw(stream_id),
+                                offset: offset,
+                                bytes: datalen,
+                            }
+                        );
                     }
                 }
             }
@@ -1135,6 +1155,27 @@ extern C fn cb_recv_datagram(
     }
 }
 
+extern C fn cb_ack_datagram(
+    conn: ngtcp2::ngtcp2_conn*?,
+    dgram_id: u64,
+    user_data: void*?
+): c_int {
+    /// SAFETY(raw-rw): `user_data` (`ConnSlot*`) and `slot.engine_raw` (`EngineState*`) are live for the `ack_datagram` callback.
+    unsafe {
+        if let ud = user_data {
+            let slot = ud.cast<ConnSlot>();
+            if let eng = (*slot).engine_raw {
+                let st = eng.cast<EngineState>();
+                push_event(
+                    &mut *st,
+                    Event::datagram_acked { conn: slot_conn_id(&*slot), id: dgram_id }
+                );
+            }
+        }
+        return 0;
+    }
+}
+
 extern C fn cb_lost_datagram(
     conn: ngtcp2::ngtcp2_conn*?,
     dgram_id: u64,
@@ -1211,6 +1252,7 @@ fn fill_callbacks(cb: &mut ngtcp2::ngtcp2_callbacks, is_server: bool) {
     cb.extend_max_stream_data = cb_extend_max_stream_data;
     cb.extend_max_data = cb_extend_max_data;
     cb.recv_datagram = cb_recv_datagram;
+    cb.ack_datagram = cb_ack_datagram;
     cb.lost_datagram = cb_lost_datagram;
     cb.recv_stateless_reset2 = cb_recv_stateless_reset2;
     cb.rand = cb_rand;
@@ -2569,8 +2611,11 @@ fn try_poll_slot_packet(
             while (slot.dgram_out.len() > 0) {
                 var accepted: c_int = 0;
                 var nwrite: ngtcp2::ngtcp2_ssize = 0;
+                var dgram_id: u64 = 0;
+                let cid = slot_conn_id(&**slot);
                 if let conn = slot.conn {
                     let item = &slot.dgram_out[0];
+                    dgram_id = item.id;
                     let d = item.data.as_slice();
                     /// SAFETY(ffi): `conn` is live `ngtcp2_conn*`; `dptr` (`d.len()`) and `pkt_ptr[0..pkt_cap]` are live for `ngtcp2_conn_write_datagram_versioned`.
                     unsafe {
@@ -2596,6 +2641,12 @@ fn try_poll_slot_packet(
                 }
                 if (accepted != 0) {
                     slot.dgram_out.remove(0);
+                    if (
+                        nwrite > 0 ||
+                            nwrite == (ngtcp2::NGTCP2_ERR_WRITE_MORE as ngtcp2::ngtcp2_ssize)
+                    ) {
+                        st.events.push(Event::datagram_sent { conn: cid, id: dgram_id });
+                    }
                 }
                 if (nwrite > 0) {
                     seg.to = slot.remote;
@@ -3032,6 +3083,66 @@ pub fn Engine.stream_queued_bytes(conn: ConnId, stream: StreamId): usize {
         }
     }
     return 0;
+}
+
+/// Returns the highest contiguous acknowledged send offset (in bytes) on `(conn, stream)`, or 0.
+pub fn Engine.stream_acked_bytes(conn: ConnId, stream: StreamId): u64 {
+    let st = &*self.state;
+    var idx: usize = 0;
+    if let found = lookup_live_slot_idx(st, conn) {
+        idx = found;
+    } else {
+        return 0;
+    }
+    if let slot = &st.slots[idx].slot {
+        if let found_s = slot_find_stream(&**slot, stream.raw) {
+            return slot.streams[found_s].acked_bytes;
+        }
+    }
+    return 0;
+}
+
+/// Returns a zero-allocation snapshot of transport statistics for `conn`.
+/// @fails Returns `stale` if `conn` is unknown or already closed.
+pub fn Engine.conn_stats(conn: ConnId): ConnStats fails QuicError {
+    let st = &*self.state;
+    var idx: usize = 0;
+    if let found = lookup_live_slot_idx(st, conn) {
+        idx = found;
+    } else {
+        return err(QuicError::new(.stale));
+    }
+    if let slot = &st.slots[idx].slot {
+        if let ngc = slot.conn {
+            var cinfo = memory_core::c_zeroed<ngtcp2::ngtcp2_conn_info>();
+            /// SAFETY(ffi): `ngc` is a live `ngtcp2_conn*` and `&raw mut cinfo` points to stack-allocated storage matching `NGTCP2_CONN_INFO_VERSION`.
+            unsafe {
+                ngtcp2::ngtcp2_conn_get_conn_info2_versioned(
+                    ngc.cast_const(),
+                    ngtcp2::NGTCP2_CONN_INFO_VERSION,
+                    &raw mut cinfo
+                );
+            }
+            let min_rtt_ns = if (cinfo.min_rtt == U64_MAX) { 0 } else { cinfo.min_rtt };
+            return ok(
+                ConnStats {
+                    smoothed_rtt: Duration::from_nanos(cinfo.smoothed_rtt),
+                    latest_rtt: Duration::from_nanos(cinfo.latest_rtt),
+                    min_rtt: Duration::from_nanos(min_rtt_ns),
+                    rtt_variance: Duration::from_nanos(cinfo.rttvar),
+                    congestion_window: cinfo.cwnd,
+                    bytes_in_flight: cinfo.bytes_in_flight,
+                    packets_lost: cinfo.pkt_lost,
+                    packets_sent: cinfo.pkt_sent,
+                    bytes_sent: cinfo.bytes_sent,
+                    packets_received: cinfo.pkt_recv,
+                    bytes_received: cinfo.bytes_recv,
+                    bytes_lost: cinfo.bytes_lost,
+                }
+            );
+        }
+    }
+    return err(QuicError::new(.stale));
 }
 
 /// Reads buffered inbound bytes from `stream` into `out`, extending QUIC flow-control windows.
