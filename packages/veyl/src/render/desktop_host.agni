@@ -7,7 +7,10 @@ import a11y::tree::A11yRegistry;
 @build::test
 import a11y::tree::{A11Y_SELECTED, ROLE_TAB, ROLE_TAB_LIST};
 import a11y::tree::A11Y_DISABLED;
+import a11y::tree::A11Y_FOCUSABLE;
 import a11y::tree::A11Y_INVALID;
+import a11y::tree::A11ySpec;
+import a11y::tree::ROLE_CANVAS;
 import a11y::tree::ROLE_MULTILINE_TEXT_INPUT;
 import a11y::tree::ROLE_SLIDER;
 import a11y::tree::ROLE_TEXT_INPUT;
@@ -18,6 +21,7 @@ import behavior::dnd::DropTargetSpec;
 import behavior::scroll::RectF;
 import bundle::format::BIND_POLICY_REJECT;
 import bundle::format::Bundle;
+import bundle::format::ELEM_CANVAS;
 import bundle::format::ELEM_SLIDER;
 import bundle::format::ELEM_TEXTAREA;
 import bundle::format::ELEM_TEXT_INPUT;
@@ -52,6 +56,12 @@ import layout::engine::LeafMeasurer;
 import layout::engine::NoopMeasurer;
 import render::backend::DamageTracker;
 import render::backend::PaintList;
+import render::canvas::CanvasDrawList;
+import render::canvas::CanvasEvent;
+import render::canvas::CanvasEventKind;
+import render::canvas::CanvasRegistry;
+import render::canvas::CanvasSurface;
+import render::canvas::CanvasTransform;
 import render::image::AnimatedImage;
 import render::image::GifFrame;
 import render::image::ImageCache;
@@ -73,8 +83,10 @@ import std::string::StringView;
 import text::atlas::GlyphAtlas;
 import text::edit::EditController;
 import tree::node_store::DIRTY_ALL_OWN;
+import tree::node_store::DIRTY_OWN_PAINT;
 import tree::node_store::DISPLAY_NONE;
 import tree::node_store::FLAG_CLIP;
+import tree::node_store::FLAG_FOCUSABLE;
 import tree::node_store::FLAG_HIDDEN;
 import tree::node_store::FLAG_VISIBLE;
 import tree::node_store::NONE_SLOT;
@@ -205,6 +217,8 @@ pub struct SceneHost {
     pub images: ImageCache;
     /// Registered vector geometry used by paint commands.
     pub paths: PathMeshTable;
+    /// Retained `<canvas>` drawing surfaces and replay scratch buffers.
+    pub canvases: CanvasRegistry;
     /// Root from which layout, painting and hit testing begin.
     pub root: NodeId;
     /// Scene viewport width used for layout.
@@ -346,6 +360,7 @@ pub fn SceneHost::new(width: u32, height: u32, max_nodes: u32): SceneHost {
         atlas: GlyphAtlas::new(2048, 2048, 1),
         images: ImageCache::new(16 * 1024 * 1024),
         paths: PathMeshTable::new(),
+        canvases: CanvasRegistry::new(),
         root: NodeId::invalid(),
         width: safe_w,
         height: safe_h,
@@ -765,6 +780,7 @@ pub mut fn SceneHost.unmount_component() {
     self.pending_events.clear();
     self.pending_row_sources.clear();
     self.motion.clear();
+    self.canvases.clear();
     self.focus = FocusManager::new();
     self.modal = NodeId::invalid();
     self.needs_layout = true;
@@ -811,7 +827,7 @@ mut fn SceneHost.reset_after_mount() {
     self.pending_click_caret_x = null;
     self.pending_click_caret_y = null;
     self.hovered_node = NodeId::invalid();
-    self.captured_node = NodeId::invalid();
+    self.set_captured_node(NodeId::invalid());
     self.svg_cache.clear();
     self.motion.clear();
     self.paths = PathMeshTable::new();
@@ -1757,6 +1773,7 @@ pub mut fn SceneHost.dispatch_pointer_move(x: f32, y: f32) {
         self.needs_paint = true;
     }
     let hit = hit_test(&self.store, self.root, x, y);
+    self.route_canvas_pointer_move(hit, x, y);
     if (self.inspector.enabled) {
         self.inspector.inspect_hover(&self.store, self.root, x, y);
         self.needs_paint = true;
@@ -1820,6 +1837,9 @@ pub mut fn SceneHost.dispatch_scroll_at(x: f32, y: f32, delta_x: i32, delta_y: i
         }
     }
     var cur = hit_test(&self.store, self.root, x, y);
+    if (self.route_canvas_scroll(cur, delta_x, delta_y)) {
+        return;
+    }
     while (cur.is_valid() && self.store.is_alive(cur)) {
         let slot = cur.index();
         let st = *self.store.style_at(slot);
@@ -2750,7 +2770,7 @@ pub mut fn SceneHost.dispatch_pointer_down_at(x: f32, y: f32, button: u8, click_
     }
     let root_idx = self.root.index();
     if (button == 1 && self.try_begin_scrollbar_drag_rec(root_idx, x, y)) {
-        self.captured_node = self.active_scroll_node;
+        self.set_captured_node(self.active_scroll_node);
         self.needs_paint = true;
         return;
     }
@@ -2768,7 +2788,7 @@ pub mut fn SceneHost.dispatch_pointer_down_at(x: f32, y: f32, button: u8, click_
     }
     if (post_hit.is_valid()) {
         self.focus.capture_pointer(&self.store, post_hit);
-        self.captured_node = post_hit;
+        self.set_captured_node(post_hit);
         var did_focus = false;
         var cur = post_hit;
         while (cur.is_valid() && self.store.is_alive(cur)) {
@@ -2879,6 +2899,7 @@ pub mut fn SceneHost.dispatch_pointer_down_at(x: f32, y: f32, button: u8, click_
         if (button == 1 && self.dispatch_target_event(post_hit, "")) {
             self.last_click_clicks += 1;
         }
+        self.route_canvas_pointer_down(post_hit, x, y, button);
     } else {
         self.focus.blur();
         self.dispatch_focus_change(prev_focus, NodeId::invalid());
@@ -2889,6 +2910,7 @@ pub mut fn SceneHost.dispatch_pointer_down_at(x: f32, y: f32, button: u8, click_
 
 /// Releases the pointer button and completes pending interactions, including primary-button drops.
 pub mut fn SceneHost.dispatch_pointer_up(x: f32, y: f32, button: u8) {
+    let keep_canvas_capture = self.route_canvas_pointer_up(x, y, button);
     if (button == 1) {
         let dev = self.dnd.release_pointer(x, y);
         self.dnd_drop_hover = NodeId::invalid();
@@ -2905,8 +2927,10 @@ pub mut fn SceneHost.dispatch_pointer_up(x: f32, y: f32, button: u8) {
     self.text_selecting = false;
     self.pending_drag_caret_x = null;
     self.pending_drag_caret_y = null;
-    self.focus.release_pointer();
-    self.captured_node = NodeId::invalid();
+    if (!keep_canvas_capture) {
+        self.focus.release_pointer();
+        self.set_captured_node(NodeId::invalid());
+    }
     self.sync_interactive_states();
 }
 
@@ -3059,6 +3083,398 @@ pub fn SceneHost.focused_is_text_input(): bool {
 
 /// Reports whether text input should be routed to the current focus.
 pub fn SceneHost.is_text_input_focused(): bool => self.focused_is_text_input();
+
+fn SceneHost.is_canvas_node(nid: NodeId): bool {
+    if (!nid.is_valid() || !self.store.is_alive(nid)) {
+        return false;
+    }
+    if (self.has_comp && self.comp.elem_for_node(nid) == ELEM_CANVAS) {
+        return true;
+    }
+    if let pe = self.store.paint_ext_at(nid.index()) {
+        if (pe.canvas_id != 0) {
+            return true;
+        }
+    }
+    return self.canvases.contains(nid);
+}
+
+/// Reports whether keyboard focus currently rests on a `<canvas>` node.
+pub fn SceneHost.is_canvas_focused(): bool => self.is_canvas_node(self.focus.focused);
+
+mut fn SceneHost.set_captured_node(next: NodeId) {
+    if (self.captured_node.is_valid() && !self.captured_node.eq(next)) {
+        if let prev_surf = self.canvases.surface_mut(self.captured_node) {
+            if (prev_surf.pointer_captured) {
+                prev_surf.pointer_captured = false;
+                prev_surf.capture_button = 0;
+            }
+        }
+    }
+    self.captured_node = next;
+}
+
+struct CanvasPointerInput {
+    kind: CanvasEventKind;
+    x: f32;
+    y: f32;
+    button: u8;
+    dx: i32;
+    dy: i32;
+    captured: bool;
+}
+
+mut fn SceneHost.emit_canvas_pointer_event(node: NodeId, ev: CanvasPointerInput) {
+    let idx = self.canvases.ensure_surface(node);
+    var ox: f32 = 0.0;
+    var oy: f32 = 0.0;
+    let b = self.canvases.surfaces[idx].bounds;
+    if (b[2] > 0.0 && b[3] > 0.0) {
+        ox = b[0];
+        oy = b[1];
+    } else {
+        let pos = self.node_screen_pos(node);
+        ox = pos[0];
+        oy = pos[1];
+    }
+    let lx = ev.x - ox;
+    let ly = ev.y - oy;
+    let world = self.canvases.surfaces[idx].transform.local_to_world(lx, ly);
+    self.canvases.surfaces[idx].pending_events.push(
+        CanvasEvent {
+            kind: ev.kind,
+            local_x: lx,
+            local_y: ly,
+            world_x: world[0],
+            world_y: world[1],
+            button: ev.button,
+            delta_x: ev.dx,
+            delta_y: ev.dy,
+            key: 0,
+            mods: self.held_mods,
+            captured: ev.captured,
+        }
+    );
+}
+
+mut fn SceneHost.emit_canvas_key_event(
+    node: NodeId,
+    kind: CanvasEventKind,
+    key: u32,
+    mods: u8,
+) {
+    let idx = self.canvases.ensure_surface(node);
+    var is_cap = false;
+    if (
+        self.canvases.surfaces[idx].pointer_captured || self.captured_node.eq(node)
+    ) {
+        is_cap = true;
+    }
+    self.canvases.surfaces[idx].pending_events.push(
+        CanvasEvent {
+            kind: kind,
+            local_x: 0.0,
+            local_y: 0.0,
+            world_x: 0.0,
+            world_y: 0.0,
+            button: 0,
+            delta_x: 0,
+            delta_y: 0,
+            key: key,
+            mods: mods,
+            captured: is_cap,
+        }
+    );
+}
+
+struct CanvasReleaseResult {
+    was_captured: bool;
+    keep_capture: bool;
+}
+
+fn SceneHost.resolve_canvas_pointer_target(hit: NodeId): NodeId {
+    if (self.captured_node.is_valid() && self.is_canvas_node(self.captured_node)) {
+        return self.captured_node;
+    }
+    if (hit.is_valid() && self.is_canvas_node(hit)) {
+        return hit;
+    }
+    return NodeId::invalid();
+}
+
+mut fn SceneHost.release_canvas_capture(target: NodeId, button: u8): CanvasReleaseResult {
+    if let surf = self.canvases.surface_mut(target) {
+        if (!surf.pointer_captured) {
+            return CanvasReleaseResult { was_captured: false, keep_capture: false };
+        }
+        if (surf.capture_button == 0 || surf.capture_button == button) {
+            surf.pointer_captured = false;
+            surf.capture_button = 0;
+            return CanvasReleaseResult { was_captured: true, keep_capture: false };
+        }
+        return CanvasReleaseResult { was_captured: true, keep_capture: true };
+    }
+    return CanvasReleaseResult { was_captured: false, keep_capture: false };
+}
+
+mut fn SceneHost.route_canvas_pointer_move(hit: NodeId, x: f32, y: f32) {
+    let target = self.resolve_canvas_pointer_target(hit);
+    if (!target.is_valid()) {
+        return;
+    }
+    var captured = self.captured_node.eq(target);
+    if let surf = self.canvases.surface(target) {
+        captured = captured || surf.pointer_captured;
+    }
+    let ev = CanvasPointerInput {
+        kind: .pointer_move,
+        x: x,
+        y: y,
+        button: 0,
+        dx: 0,
+        dy: 0,
+        captured: captured,
+    };
+    self.emit_canvas_pointer_event(target, ev);
+}
+
+mut fn SceneHost.route_canvas_scroll(hit: NodeId, delta_x: i32, delta_y: i32): bool {
+    let target = self.resolve_canvas_pointer_target(hit);
+    if (!target.is_valid()) {
+        return false;
+    }
+    let ev = CanvasPointerInput {
+        kind: .wheel,
+        x: self.pointer_x,
+        y: self.pointer_y,
+        button: 0,
+        dx: delta_x,
+        dy: delta_y,
+        captured: self.captured_node.eq(target),
+    };
+    self.emit_canvas_pointer_event(target, ev);
+    return true;
+}
+
+mut fn SceneHost.route_canvas_pointer_down(hit: NodeId, x: f32, y: f32, button: u8) {
+    if (!self.is_canvas_node(hit)) {
+        return;
+    }
+    self.canvases.ensure_surface(hit);
+    var is_cap = false;
+    if let surf = self.canvases.surface(hit) {
+        is_cap = surf.pointer_captured;
+    }
+    let ev = CanvasPointerInput {
+        kind: .pointer_down,
+        x: x,
+        y: y,
+        button: button,
+        dx: 0,
+        dy: 0,
+        captured: is_cap,
+    };
+    self.emit_canvas_pointer_event(hit, ev);
+    self.needs_paint = true;
+}
+
+mut fn SceneHost.route_canvas_pointer_up(x: f32, y: f32, button: u8): bool {
+    var target = self.resolve_canvas_pointer_target(NodeId::invalid());
+    if (!target.is_valid() && self.store.is_alive(self.root)) {
+        target = self.resolve_canvas_pointer_target(
+            hit_test(&self.store, self.root, x, y)
+        );
+    }
+    if (!target.is_valid()) {
+        return false;
+    }
+    let rel = self.release_canvas_capture(target, button);
+    let was_captured = self.captured_node.eq(target) || rel.was_captured;
+    self.emit_canvas_pointer_event(
+        target,
+        CanvasPointerInput {
+            kind: .pointer_up,
+            x: x,
+            y: y,
+            button: button,
+            dx: 0,
+            dy: 0,
+            captured: was_captured,
+        },
+    );
+    return rel.keep_capture;
+}
+
+mut fn SceneHost.route_canvas_key_up(key: u32) {
+    if (self.is_canvas_focused()) {
+        self.emit_canvas_key_event(self.focus.focused, .key_up, key, self.held_mods);
+    }
+}
+
+mut fn SceneHost.route_canvas_key_down(key: u32, mods: u8): bool {
+    if (!self.is_canvas_focused()) {
+        return false;
+    }
+    self.emit_canvas_key_event(self.focus.focused, .key_down, key, mods);
+    return true;
+}
+
+/// Finds a `<canvas>` node by its `id` attribute and ensures a retained surface exists for it.
+pub mut fn SceneHost.canvas_by_id(id: StringView): NodeId {
+    if (!self.store.is_alive(self.root) || id.bytes().is_empty()) {
+        return NodeId::invalid();
+    }
+    let nid = find_node_by_element_id_rec(&self.store, self.root.index(), id);
+    if (nid.is_valid() && self.is_canvas_node(nid)) {
+        self.canvases.ensure_surface(nid);
+        return nid;
+    }
+    return NodeId::invalid();
+}
+
+/// Registers a programmatic `NodeStore` node as a focusable, clipped `<canvas>` surface with
+/// `ROLE_CANVAS` accessibility metadata.
+pub mut fn SceneHost.register_canvas(node: NodeId) {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return;
+    }
+    discard self.store.set_flags(node, FLAG_VISIBLE | FLAG_FOCUSABLE | FLAG_CLIP);
+    match self.store.ensure_paint_ext_mut(node) {
+        ok(pe) => {
+            pe.canvas_id = node.index() + 1;
+        },
+        // Node liveness was checked above; absent paint storage leaves canvas_id unset safely.
+        err(_) => {},
+    };
+    var spec = A11ySpec::new(ROLE_CANVAS);
+    spec.states = A11Y_FOCUSABLE;
+    self.a11y.set_spec(node, move spec);
+    self.a11y_dirty = true;
+    self.uia_dirty = true;
+    self.canvases.ensure_surface(node);
+    discard self.store.mark_dirty(node, DIRTY_OWN_PAINT);
+    self.needs_paint = true;
+}
+
+/// Returns a mutable handle to the retained draw list for `node`, creating a surface if needed,
+/// bumping its revision, and scheduling a repaint.
+pub mut fn SceneHost.canvas_draw_list_mut(node: NodeId): (&mut CanvasDrawList)? {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return null;
+    }
+    self.needs_paint = true;
+    return self.canvases.draw_list_mut(node);
+}
+
+/// Marks a `<canvas>` surface dirty so retained redraw logic knows to repopulate it, and
+/// schedules a scene repaint.
+pub mut fn SceneHost.mark_canvas_dirty(node: NodeId) {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return;
+    }
+    let idx = self.canvases.ensure_surface(node);
+    self.canvases.surfaces[idx].dirty = true;
+    self.canvases.surfaces[idx].revision += 1;
+    discard self.store.mark_dirty(node, DIRTY_OWN_PAINT);
+    self.needs_paint = true;
+}
+
+/// Returns whether `node`'s canvas surface is marked dirty and clears the flag when set.
+pub mut fn SceneHost.consume_canvas_dirty(node: NodeId): bool {
+    if let surf = self.canvases.surface_mut(node) {
+        let was = surf.dirty;
+        surf.dirty = false;
+        return was;
+    }
+    return false;
+}
+
+/// Reports whether `node`'s canvas surface is currently marked dirty.
+pub fn SceneHost.is_canvas_dirty(node: NodeId): bool {
+    if let surf = self.canvases.surface(node) {
+        return surf.dirty;
+    }
+    return false;
+}
+
+/// Updates the pan/zoom transform on `node`'s canvas surface and schedules a repaint without
+/// marking the retained draw list dirty.
+pub mut fn SceneHost.set_canvas_transform(node: NodeId, tf: CanvasTransform) {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return;
+    }
+    let idx = self.canvases.ensure_surface(node);
+    self.canvases.surfaces[idx].transform = tf;
+    discard self.store.mark_dirty(node, DIRTY_OWN_PAINT);
+    self.needs_paint = true;
+}
+
+/// Returns the current pan/zoom transform for `node`'s canvas surface (or identity if absent).
+pub fn SceneHost.canvas_transform(node: NodeId): CanvasTransform {
+    if let surf = self.canvases.surface(node) {
+        return surf.transform;
+    }
+    return CanvasTransform::identity();
+}
+
+/// Captures pointer input to `node`'s canvas surface for `button`.
+pub mut fn SceneHost.canvas_capture_pointer(node: NodeId, button: u8): bool {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return false;
+    }
+    let idx = self.canvases.ensure_surface(node);
+    self.canvases.surfaces[idx].pointer_captured = true;
+    self.canvases.surfaces[idx].capture_button = button;
+    self.focus.capture_pointer(&self.store, node);
+    self.set_captured_node(node);
+    return true;
+}
+
+/// Releases any active pointer capture held by `node`'s canvas surface.
+pub mut fn SceneHost.canvas_release_pointer(node: NodeId) {
+    if let surf = self.canvases.surface_mut(node) {
+        surf.pointer_captured = false;
+        surf.capture_button = 0;
+    }
+    if (self.captured_node.eq(node)) {
+        self.focus.release_pointer();
+        self.set_captured_node(NodeId::invalid());
+    }
+}
+
+/// Drains queued canvas events for `node` into caller-owned buffer `out` without allocating once
+/// `out` is warm.
+pub mut fn SceneHost.drain_canvas_events(node: NodeId, out: &mut ArrayList<CanvasEvent>) {
+    out.clear();
+    if let surf = self.canvases.surface_mut(node) {
+        var i: usize = 0;
+        while (i < surf.pending_events.len()) {
+            out.push(surf.pending_events[i]);
+            i += 1;
+        }
+        surf.pending_events.clear();
+    }
+}
+
+/// Moves all queued canvas events for `node` into a newly returned list.
+pub mut fn SceneHost.take_canvas_events(node: NodeId): ArrayList<CanvasEvent> {
+    var out = ArrayList<CanvasEvent>::new();
+    self.drain_canvas_events(node, &mut out);
+    return out;
+}
+
+/// Updates accessibility label and role for a `<canvas>` node and marks accessibility dirty.
+pub mut fn SceneHost.set_canvas_a11y(node: NodeId, label: StringView, role: u16) {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return;
+    }
+    var spec = A11ySpec::new(role);
+    spec.states = A11Y_FOCUSABLE;
+    spec.name = String::from(label);
+    self.a11y.set_spec(node, move spec);
+    self.a11y_dirty = true;
+    self.uia_dirty = true;
+}
 
 /// Determines whether edits belong to the mounted component's two-way binding or the host editor.
 pub fn SceneHost.uses_comp_edit(): bool {
@@ -3393,6 +3809,7 @@ pub mut fn SceneHost.dispatch_key_up(key: u32) {
     } else if (key == 0x12 || key == 0xA4 || key == 0xA5 || key == 0xFFE9 || key == 0xFFEA) {
         self.held_mods = self.held_mods & ~MOD_ALT;
     }
+    self.route_canvas_key_up(key);
 }
 
 enum EditKey: u8 impl ops::Eq {
@@ -3824,6 +4241,9 @@ pub mut fn SceneHost.dispatch_key_down(key: u32, mods: u8) {
         let prev_focus = self.focus.focused;
         self.focus.tab_move(&self.store, self.root, (m & MOD_SHIFT) != 0);
         self.finish_keyboard_focus(prev_focus);
+        return;
+    }
+    if (self.route_canvas_key_down(key, m)) {
         return;
     }
     if (m == 0 && self.navigate_tab(key)) {

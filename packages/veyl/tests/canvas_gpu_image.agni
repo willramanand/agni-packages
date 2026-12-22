@@ -1,0 +1,797 @@
+// GPU D3D12 + Vulkan + Validated<Null> image tests for Veyl Items 11 (<canvas>, external zero-copy
+// Rhift texture display & resize rebind) and 14 (non-stalling async backdrop brightness readback).
+module canvas_gpu_image;
+
+import layout::engine::NoopMeasurer;
+import render::backend::DamageRect;
+import render::backend::PaintList;
+import render::canvas::CanvasDrawList;
+import render::canvas::CanvasShapeStyle;
+import render::canvas::CanvasStroke;
+import render::canvas::CanvasTransform;
+import render::embedded_host::BackdropBrightnessProbe;
+import render::embedded_host::BrightnessRect;
+import render::embedded_host::BrightnessSample;
+import render::embedded_host::EmbeddedHost;
+import render::path::PathBuilder;
+import render::path::PathMesh;
+import render::path::WINDING_NONZERO;
+import render::rhift_resources::RendererConfig;
+import render::scene_text_paint::NoopTextSyncSink;
+import rhift::Backend;
+import rhift::Buffer;
+import rhift::BufferDesc;
+import rhift::CLEAR_COLOR_UNSPECIFIED;
+import rhift::CommandPool;
+@target::os("windows")
+import rhift::D3d12;
+import rhift::DebugLevel;
+import rhift::Format;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import rhift::LoadOp;
+import rhift::MemoryUsage;
+import rhift::Null;
+import rhift::QueueKind;
+import rhift::ResourceState;
+import rhift::Submission;
+import rhift::Texture;
+import rhift::TextureDesc;
+import rhift::TextureUsageFlags;
+import rhift::TextureView;
+import rhift::TextureViewDesc;
+import rhift::Validated;
+import rhift::Vulkan;
+import rhift::null_advance_completed;
+import rhift::null_set_auto_complete;
+import std::collection::ArrayList;
+import tree::node_store::NodeId;
+
+struct OwnedTex {
+    tex: Texture;
+    view: TextureView;
+}
+
+fn create_rt_tex<B: Backend>(eh: &mut EmbeddedHost<B>, w: u32, h: u32): OwnedTex? {
+    let usage: TextureUsageFlags = .color_attachment | .copy_src | .copy_dst | .sampled;
+    let desc = TextureDesc {
+        width: w,
+        height: h,
+        depth: 1,
+        mip_levels: 1,
+        sample_count: 1,
+        format: Format::rgba8_unorm,
+        usage: usage,
+        clear_color: CLEAR_COLOR_UNSPECIFIED,
+        clear_depth: 1.0,
+    };
+    match eh.renderer.dev.core.create_texture(desc) {
+        ok(tex) => {
+            match eh.renderer.dev.core.create_texture_view(&tex, TextureViewDesc { .. }) {
+                ok(view) => {
+                    return OwnedTex { tex: move tex, view: move view };
+                },
+                err(_) => {
+                    discard eh.renderer.dev.core.retire_texture(
+                        move tex,
+                        eh.renderer.last_sub
+                    );
+                    return null;
+                },
+            }
+        },
+        err(_) => {
+            return null;
+        },
+    }
+}
+
+fn new_host<B: Backend>(
+    inst: &Instance<B>,
+    w: u32,
+    h: u32,
+    atlas_dim: u32
+): EmbeddedHost<B>? {
+    match EmbeddedHost<B>::new(inst, 0, w, h, atlas_dim, RendererConfig::defaults()) {
+        ok(e) => {
+            return move e;
+        },
+        err(_) => {
+            return null;
+        },
+    }
+}
+
+fn retire_owned_tex<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    target: OwnedTex,
+    sub: Submission
+) {
+    discard eh.renderer.dev.core.retire_texture_view(move target.view, sub);
+    discard eh.renderer.dev.core.retire_texture(move target.tex, sub);
+}
+
+fn run_readback_cmd<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    tex: &Texture,
+    rb: &Buffer,
+    dims: u32[3],
+): ArrayList<u8> {
+    let w = dims[0];
+    let h = dims[1];
+    let pitch = dims[2];
+    let rb_bytes = (pitch as u64) * (h as u64);
+    match eh.renderer.dev.core.create_command_pool(QueueKind::graphics) {
+        ok(cpool_in) => {
+            var cpool = move cpool_in;
+            return run_readback_on_pool<B>(
+                eh,
+                &mut cpool,
+                tex,
+                rb,
+                [w, h, pitch, rb_bytes as u32]
+            );
+        },
+        err(_) => {
+            assert(false, "create readback cmd pool");
+            return ArrayList<u8>::new();
+        },
+    }
+}
+
+fn run_readback_on_pool<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    cpool: &mut CommandPool<B>,
+    tex: &Texture,
+    rb: &Buffer,
+    dims: u32[4],
+): ArrayList<u8> {
+    match cpool.begin(&eh.renderer.dev.core) {
+        ok(cl_in) => {
+            var cl = move cl_in;
+            cl.buffer_barrier(rb, ResourceState::common, ResourceState::copy_dst);
+            cl.copy_texture_to_buffer(tex, rb, dims[0], dims[1], dims[2], 0);
+            cl.buffer_barrier(rb, ResourceState::copy_dst, ResourceState::common);
+            let sub = eh.renderer.dev.graphics.submit(
+                &eh.renderer.dev.core,
+                move cl
+            ).ok().expect("submit readback");
+            eh.renderer.last_sub = sub;
+            discard eh.renderer.dev.core.wait(sub, 10_000_000_000);
+            var raw = ArrayList<u8>::new();
+            discard raw.try_resize_zeroed(dims[3] as usize);
+            discard eh.renderer.dev.core.read_buffer(rb, 0, raw.as_mut_slice());
+            return raw;
+        },
+        err(_) => {
+            assert(false, "begin readback cl");
+            return ArrayList<u8>::new();
+        },
+    }
+}
+
+fn readback_rgba<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    tex: &Texture,
+    w: u32,
+    h: u32,
+): ArrayList<u8> {
+    let pitch = ((w * 4 + 255) / 256) * 256;
+    let rb_bytes = (pitch as u64) * (h as u64);
+    match eh.renderer.dev.core.create_buffer(
+        BufferDesc { size: rb_bytes, usage: .copy_dst, memory: MemoryUsage::readback },
+    ) {
+        ok(rb) => {
+            let raw = run_readback_cmd<B>(eh, tex, &rb, [w, h, pitch]);
+            discard eh.renderer.dev.core.retire_buffer(move rb, eh.renderer.last_sub);
+            return raw;
+        },
+        err(_) => {
+            assert(false, "create readback buffer");
+            return ArrayList<u8>::new();
+        },
+    }
+}
+
+fn px_off(pitch: u32, x: u32, y: u32): usize {
+    return (y as usize) * (pitch as usize) + (x as usize) * 4;
+}
+
+fn must_ok<E>(res: Result<void, E>) {
+    match move res {
+        ok() => {},
+        err(_) => {
+            assert(false, "unexpected error result");
+        },
+    }
+}
+
+fn build_triangle_path<B: Backend>(eh: &mut EmbeddedHost<B>): u32 {
+    var pb = PathBuilder::new();
+    pb.move_to(20.0, 180.0);
+    must_ok(pb.line_to(60.0, 180.0));
+    must_ok(pb.line_to(40.0, 140.0));
+    must_ok(pb.close());
+    let mesh = PathMesh::compile(&pb, WINDING_NONZERO, 32.0).ok().expect("compile path mesh");
+    return eh.scene.paths.add(move mesh);
+}
+
+fn upload_magenta_test_image<B: Backend>(eh: &mut EmbeddedHost<B>) {
+    var img_px = ArrayList<u8>::new();
+    for (var i: usize = 0; i < 16; i += 1) {
+        img_px.push(240);
+        img_px.push(30);
+        img_px.push(220);
+        img_px.push(255);
+    }
+    must_ok(eh.renderer.upload_image_rgba(77, 4, 4, img_px.as_slice()));
+}
+
+fn record_full_drawlist(dl: &mut CanvasDrawList, path_id: u32) {
+    var poly = ArrayList<f32[2]>::new();
+    poly.push([16.0, 120.0]);
+    poly.push([40.0, 96.0]);
+    poly.push([64.0, 120.0]);
+
+    dl.line(
+        [16.0, 16.0],
+        [112.0, 64.0],
+        CanvasStroke { width: 6.0, color_rgba: 0xFF20_20FF }
+    );
+    dl.polyline(
+        poly.as_slice(),
+        CanvasStroke { width: 3.0, color_rgba: 0x00EE_EEFF },
+        false
+    );
+    dl.quad_bezier(
+        [80.0, 120.0],
+        [120.0, 70.0],
+        [160.0, 120.0],
+        CanvasStroke { width: 4.0, color_rgba: 0xFFE0_00FF }
+    );
+    dl.cubic_bezier(
+        [16.0, 220.0],
+        [60.0, 190.0],
+        [120.0, 250.0],
+        [164.0, 220.0],
+        CanvasStroke { width: 4.0, color_rgba: 0xFF88_00FF },
+    );
+    dl.rect(
+        [140.0, 16.0, 40.0, 32.0],
+        CanvasShapeStyle { fill_rgba: 0x10D0_40FF, stroke_rgba: 0xFFFF_FFFF, stroke_w: 3.0 },
+    );
+    dl.rounded_rect(
+        [196.0, 16.0, 44.0, 36.0],
+        10.0,
+        CanvasShapeStyle { fill_rgba: 0x2060_F0FF, stroke_rgba: 0xFFEE_00FF, stroke_w: 3.0 },
+    );
+    dl.circle(
+        [210.0, 110.0],
+        24.0,
+        CanvasShapeStyle { fill_rgba: 0x00C8_B0FF, stroke_rgba: 0xFFFF_FFFF, stroke_w: 4.0 },
+    );
+    dl.path(path_id, [0.0, 0.0], 0x9040_F0FF);
+    dl.image([100.0, 150.0, 32.0, 32.0], 77, 0xFFFF_FFFF);
+    dl.push_clip([180.0, 180.0, 60.0, 60.0]);
+    dl.rect([170.0, 185.0, 80.0, 45.0], CanvasShapeStyle { fill_rgba: 0x20F0_80FF, .. });
+    dl.pop_clip();
+}
+
+fn is_bg_px(raw: &ArrayList<u8>, p: usize): bool {
+    return raw[p] < 25 && raw[p + 1] < 25 && raw[p + 2] < 35;
+}
+
+fn verify_beziers(raw: &ArrayList<u8>, pitch: u32) {
+    var saw_qbez = false;
+    for (var y: u32 = 92; y <= 98; y += 1) {
+        let p = px_off(pitch, 120, y);
+        if (raw[p] > 180 && raw[p + 1] > 160 && raw[p + 2] < 60) {
+            saw_qbez = true;
+        }
+    }
+    assert(saw_qbez, "quad_bezier midpoint rendered yellow");
+
+    var saw_cbez = false;
+    for (var y: u32 = 217; y <= 223; y += 1) {
+        let p = px_off(pitch, 90, y);
+        if (raw[p] > 180 && raw[p + 1] > 80 && raw[p + 2] < 60) {
+            saw_cbez = true;
+        }
+    }
+    assert(saw_cbez, "cubic_bezier midpoint rendered orange");
+}
+
+fn verify_aa_and_curves(raw: &ArrayList<u8>, pitch: u32) {
+    let lc = px_off(pitch, 64, 40);
+    assert(raw[lc] > 200 && raw[lc + 1] < 80, "diagonal line center rendered red");
+    var saw_aa_blend = false;
+    for (var y: u32 = 35; y <= 45; y += 1) {
+        let r = raw[px_off(pitch, 64, y)];
+        if (r > 20 && r < 230) {
+            saw_aa_blend = true;
+        }
+    }
+    assert(saw_aa_blend, "diagonal line has anti-aliased intermediate edge pixels");
+
+    let pl = px_off(pitch, 40, 96);
+    assert(
+        raw[pl] < 60 && raw[pl + 1] > 170 && raw[pl + 2] > 170,
+        "polyline rendered cyan"
+    );
+    verify_beziers(raw, pitch);
+}
+
+fn verify_shapes_and_clip(raw: &ArrayList<u8>, pitch: u32) {
+    let rf_px = px_off(pitch, 160, 32);
+    assert(raw[rf_px + 1] > 170 && raw[rf_px] < 60, "rect fill rendered green");
+    let rs_px = px_off(pitch, 141, 32);
+    assert(
+        raw[rs_px] > 200 && raw[rs_px + 1] > 200 && raw[rs_px + 2] > 200,
+        "rect stroke white"
+    );
+
+    let rr_px = px_off(pitch, 218, 34);
+    assert(raw[rr_px + 2] > 190 && raw[rr_px] < 80, "rounded_rect fill rendered blue");
+    let rrs_px = px_off(pitch, 197, 34);
+    assert(
+        raw[rrs_px] > 190 && raw[rrs_px + 1] > 180 && raw[rrs_px + 2] < 60,
+        "rounded_rect stroke yellow"
+    );
+
+    let cf_px = px_off(pitch, 210, 110);
+    assert(
+        raw[cf_px + 1] > 160 && raw[cf_px + 2] > 140 && raw[cf_px] < 60,
+        "circle fill teal"
+    );
+    let cs_px = px_off(pitch, 210, 88);
+    assert(
+        raw[cs_px] > 200 && raw[cs_px + 1] > 200 && raw[cs_px + 2] > 200,
+        "circle stroke white"
+    );
+    assert(is_bg_px(raw, px_off(pitch, 187, 87)), "outside circle background");
+
+    let pt_px = px_off(pitch, 40, 165);
+    assert(raw[pt_px] > 100 && raw[pt_px + 2] > 180, "path triangle rendered purple");
+    let im_px = px_off(pitch, 116, 166);
+    assert(
+        raw[im_px] > 200 && raw[im_px + 1] < 60 && raw[im_px + 2] > 180,
+        "canvas image magenta"
+    );
+
+    let ci_px = px_off(pitch, 210, 205);
+    assert(
+        raw[ci_px + 1] > 190 && raw[ci_px + 2] > 80 && raw[ci_px] < 60,
+        "inside clip drawn"
+    );
+    assert(is_bg_px(raw, px_off(pitch, 174, 205)), "left of clip untouched");
+    assert(is_bg_px(raw, px_off(pitch, 246, 205)), "right of clip untouched");
+}
+
+fn render_clear_and_readback<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    rt: &OwnedTex,
+    prev_state: ResourceState,
+    size: u32[2],
+    clear_rgba: f32[4],
+): ArrayList<u8> {
+    let rf = eh.render_into_texture(
+        &rt.tex,
+        &rt.view,
+        prev_state,
+        ResourceState::copy_src,
+        LoadOp::clear,
+        clear_rgba,
+    ).ok().expect("render canvas");
+    discard eh.renderer.dev.core.wait(rf.submission, 10_000_000_000);
+    return readback_rgba<B>(eh, &rt.tex, size[0], size[1]);
+}
+
+fn verify_transformed_canvas<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    cid: NodeId,
+    rt: &OwnedTex,
+    bg: f32[4],
+) {
+    let pitch: u32 = 1024;
+    var sink = NoopTextSyncSink {};
+    var meas = NoopMeasurer {};
+    eh.set_canvas_transform(cid, CanvasTransform { pan_x: 20.0, pan_y: 40.0, zoom: 0.5 });
+    discard eh.prepare_with_text<NoopTextSyncSink, NoopMeasurer>(32, &mut sink, &mut meas);
+    let raw2 = render_clear_and_readback<B>(
+        eh,
+        rt,
+        ResourceState::copy_src,
+        [256, 256],
+        bg
+    );
+    let t_new = px_off(pitch, 100, 56);
+    assert(
+        raw2[t_new + 1] > 170 && raw2[t_new] < 60,
+        "transformed rect moved to (100, 56)"
+    );
+    assert(
+        is_bg_px(&raw2, px_off(pitch, 160, 32)),
+        "old rect pos cleared after transform"
+    );
+}
+
+fn exec_canvas_full_drawlist<B: Backend>(eh: &mut EmbeddedHost<B>) {
+    let uix = "@ui 1\n@component app.CanvasGpu\n<box class=\"root\"><canvas id=\"c\" class=\"c\"/></box>\n<style>.root { width: 256px; height: 256px; } .c { width: 256px; height: 256px; }</style>\n";
+    assert(eh.scene.compile_and_mount_uix(uix), "compile canvas scene");
+    let cid = eh.canvas_by_id("c");
+    assert(cid.is_valid(), "find canvas c");
+    upload_magenta_test_image<B>(eh);
+    let path_id = build_triangle_path<B>(eh);
+    if let dl = eh.canvas_draw_list_mut(cid) {
+        record_full_drawlist(dl, path_id);
+    } else {
+        assert(false, "draw_list_mut null");
+    }
+    var sink = NoopTextSyncSink {};
+    var meas = NoopMeasurer {};
+    discard eh.prepare_with_text<NoopTextSyncSink, NoopMeasurer>(16, &mut sink, &mut meas);
+    if let rt = create_rt_tex<B>(eh, 256, 256) {
+        let bg: f32[4] = [10.0 / 255.0, 10.0 / 255.0, 18.0 / 255.0, 1.0];
+        let raw = render_clear_and_readback<B>(
+            eh,
+            &rt,
+            ResourceState::undefined,
+            [256, 256],
+            bg
+        );
+        verify_aa_and_curves(&raw, 1024);
+        verify_shapes_and_clip(&raw, 1024);
+        verify_transformed_canvas<B>(eh, cid, &rt, bg);
+        retire_owned_tex<B>(eh, move rt, eh.renderer.last_sub);
+        assert(eh.renderer.debug_message_count() == 0, "0 GPU validation errors");
+    } else {
+        assert(false, "create rt texture");
+    }
+}
+
+fn clear_ext_tex<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    rt: &OwnedTex,
+    dim: u32,
+    rgba: f32[4]
+) {
+    var empty_list = PaintList::new();
+    empty_list.damage.push(DamageRect { x: 0, y: 0, w: dim, h: dim });
+    let clr = eh.renderer.render_into_texture_ex(
+        &rt.tex,
+        &rt.view,
+        ResourceState::undefined,
+        ResourceState::shader_read,
+        &empty_list,
+        LoadOp::clear,
+        rgba,
+    ).ok().expect("clear ext tex");
+    discard eh.renderer.dev.core.wait(clr.submission, 10_000_000_000);
+}
+
+fn check_ext_tex_rebind<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    target: &OwnedTex,
+    ext1: &OwnedTex,
+    ext2: &OwnedTex,
+    ext_id: u32,
+) {
+    clear_ext_tex<B>(eh, ext1, 32, [0.0, 220.0 / 255.0, 40.0 / 255.0, 1.0]);
+    must_ok(eh.register_external_texture(ext_id, &ext1.tex, &ext1.view));
+    var sink = NoopTextSyncSink {};
+    var meas = NoopMeasurer {};
+    discard eh.prepare_with_text<NoopTextSyncSink, NoopMeasurer>(1, &mut sink, &mut meas);
+    let px1 = render_clear_and_readback<B>(
+        eh,
+        target,
+        ResourceState::undefined,
+        [128, 128],
+        [0.0; 4]
+    );
+    let c1 = px_off(512, 64, 64);
+    assert(
+        px1[c1] < 20 && px1[c1 + 1] > 190 && px1[c1 + 2] < 70,
+        "ext tex 1 sampled green"
+    );
+
+    clear_ext_tex<B>(eh, ext2, 64, [20.0 / 255.0, 80.0 / 255.0, 240.0 / 255.0, 1.0]);
+    must_ok(eh.register_external_texture(ext_id, &ext2.tex, &ext2.view));
+    let px2 = render_clear_and_readback<B>(
+        eh,
+        target,
+        ResourceState::copy_src,
+        [128, 128],
+        [0.0; 4]
+    );
+    let c2 = px_off(512, 64, 64);
+    assert(
+        px2[c2] < 45 && px2[c2 + 1] > 55 && px2[c2 + 1] < 110 && px2[c2 + 2] > 210,
+        "ext tex 2 rebind blue"
+    );
+    assert(eh.unregister_external_texture(ext_id), "unregister external texture");
+    assert(!eh.unregister_external_texture(ext_id), "double unregister returns false");
+}
+
+fn finish_ext_tex_2<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    tv: &OwnedTex,
+    e1: &OwnedTex,
+    ext_id: u32
+) {
+    if let e2 = create_rt_tex<B>(eh, 64, 64) {
+        check_ext_tex_rebind<B>(eh, tv, e1, &e2, ext_id);
+        retire_owned_tex<B>(eh, move e2, eh.renderer.last_sub);
+    } else {
+        assert(false, "create ext2");
+    }
+}
+
+fn exec_external_texture_and_resize<B: Backend>(eh: &mut EmbeddedHost<B>) {
+    let ext_id: u32 = 9001;
+    let uix = "@ui 1\n@component app.ExtTex\n<box class=\"root\"><canvas id=\"c\" class=\"c\"/></box>\n<style>.root { width: 128px; height: 128px; } .c { width: 128px; height: 128px; }</style>\n";
+    assert(eh.scene.compile_and_mount_uix(uix), "compile ext tex scene");
+    let cid = eh.canvas_by_id("c");
+    if let dl = eh.canvas_draw_list_mut(cid) {
+        dl.texture(
+            [16.0, 16.0, 96.0, 96.0],
+            ext_id,
+            [0.0, 0.0, 1.0, 1.0],
+            0xFFFF_FFFF
+        );
+    }
+    if let tv = create_rt_tex<B>(eh, 128, 128) {
+        if let e1 = create_rt_tex<B>(eh, 32, 32) {
+            finish_ext_tex_2<B>(eh, &tv, &e1, ext_id);
+            retire_owned_tex<B>(eh, move e1, eh.renderer.last_sub);
+        } else {
+            assert(false, "create ext1");
+        }
+        retire_owned_tex<B>(eh, move tv, eh.renderer.last_sub);
+        assert(
+            eh.renderer.debug_message_count() == 0,
+            "0 GPU validation errors on external texture test"
+        );
+    } else {
+        assert(false, "create target");
+    }
+}
+
+fn run_null_probe_on_pool(
+    eh: &mut EmbeddedHost<Null>,
+    cpool: &mut CommandPool<Null>,
+    rt: &OwnedTex,
+    probe: &mut BackdropBrightnessProbe
+) {
+    match cpool.begin(&eh.renderer.dev.core) {
+        ok(cl_in) => {
+            var cl = move cl_in;
+            let slot = eh.record_brightness_probe(
+                probe,
+                &mut cl,
+                &rt.tex,
+                ResourceState::render_target,
+                BrightnessRect { x: 0, y: 0, width: 32, height: 32 },
+            ).ok().expect("record null probe").expect("slot assigned");
+            let sub = eh.renderer.dev.graphics.submit(
+                &eh.renderer.dev.core,
+                move cl
+            ).ok().expect("submit null probe");
+            eh.renderer.last_sub = sub;
+            probe.mark_submitted(slot, sub);
+            assert(
+                eh.poll_brightness_probe(probe) == null,
+                "poll null before serial completes"
+            );
+            null_advance_completed(&eh.renderer.dev.core, sub.queue, sub.serial);
+            let sample = eh.poll_brightness_probe(probe).expect("poll returns BrightnessSample");
+            assert(sample.width == 32 && sample.height == 32, "sample dimensions match rect");
+        },
+        err(_) => {
+            assert(false, "null cl");
+        },
+    }
+}
+
+fn exec_brightness_probe_null(eh: &mut EmbeddedHost<Null>) {
+    if let rt = create_rt_tex<Null>(eh, 128, 128) {
+        null_set_auto_complete(&eh.renderer.dev.core, false);
+        var probe = BackdropBrightnessProbe::new();
+        match eh.renderer.dev.core.create_command_pool(QueueKind::graphics) {
+            ok(cpool_in) => {
+                var cpool = move cpool_in;
+                run_null_probe_on_pool(eh, &mut cpool, &rt, &mut probe);
+            },
+            err(_) => {
+                assert(false, "null cmd pool");
+            },
+        }
+        let last = eh.renderer.last_sub;
+        discard (move probe).retire<Null>(&eh.renderer.dev.core, last);
+        retire_owned_tex<Null>(eh, move rt, last);
+    } else {
+        assert(false, "null rt");
+    }
+}
+
+fn run_brightness_probe_null() {
+    let inst = Instance<Null>::create(InstanceDesc { .. }).ok().expect("Null instance");
+    if let eh_init = new_host<Null>(&inst, 128, 128, 32) {
+        var eh = move eh_init;
+        exec_brightness_probe_null(&mut eh);
+        (move eh).close();
+    } else {
+        assert(false, "EmbeddedHost<Null>");
+    }
+}
+
+fn submit_and_poll_probe<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    probe: &mut BackdropBrightnessProbe,
+    cpool: &mut CommandPool<B>,
+    tex: &Texture,
+    rect: BrightnessRect,
+): BrightnessSample? {
+    match cpool.begin(&eh.renderer.dev.core) {
+        ok(cl_in) => {
+            var cl = move cl_in;
+            let slot = eh.record_brightness_probe(
+                probe,
+                &mut cl,
+                tex,
+                ResourceState::render_target,
+                rect,
+            ).ok().expect("record probe").expect("probe slot");
+            let sub = eh.renderer.dev.graphics.submit(
+                &eh.renderer.dev.core,
+                move cl
+            ).ok().expect("submit probe");
+            eh.renderer.last_sub = sub;
+            probe.mark_submitted(slot, sub);
+            discard eh.renderer.dev.core.wait(sub, 10_000_000_000);
+            return eh.poll_brightness_probe(probe);
+        },
+        err(_) => {
+            assert(false, "begin probe cl");
+            return null;
+        },
+    }
+}
+
+fn run_gpu_probe_pair<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    probe: &mut BackdropBrightnessProbe,
+    rt: &OwnedTex,
+) {
+    match eh.renderer.dev.core.create_command_pool(QueueKind::graphics) {
+        ok(cpool_in) => {
+            var cpool = move cpool_in;
+            let dark = submit_and_poll_probe<B>(
+                eh,
+                probe,
+                &mut cpool,
+                &rt.tex,
+                BrightnessRect { x: 8, y: 8, width: 32, height: 32 },
+            ).expect("dark sample ready");
+            assert(dark.luma < 0.15, "dark backdrop luma < 0.15");
+            let bright = submit_and_poll_probe<B>(
+                eh,
+                probe,
+                &mut cpool,
+                &rt.tex,
+                BrightnessRect { x: 80, y: 8, width: 32, height: 32 },
+            ).expect("bright sample ready");
+            assert(bright.luma > 0.85, "bright backdrop luma > 0.85");
+        },
+        err(_) => {
+            assert(false, "probe cmd pool");
+        },
+    }
+}
+
+fn exec_brightness_probe_gpu<B: Backend>(eh: &mut EmbeddedHost<B>) {
+    if let rt = create_rt_tex<B>(eh, 128, 128) {
+        var split = PaintList::new();
+        split.push_solid_rect(
+            64.0,
+            0.0,
+            64.0,
+            128.0,
+            0.0,
+            0.0,
+            128.0,
+            128.0,
+            0,
+            0xF0F0_F0FF,
+            1.0
+        );
+        split.damage.push(DamageRect { x: 0, y: 0, w: 128, h: 128 });
+        let fill_res = eh.renderer.render_into_texture_ex(
+            &rt.tex,
+            &rt.view,
+            ResourceState::undefined,
+            ResourceState::render_target,
+            &split,
+            LoadOp::clear,
+            [16.0 / 255.0, 16.0 / 255.0, 16.0 / 255.0, 1.0],
+        ).ok().expect("render split backdrop");
+        discard eh.renderer.dev.core.wait(fill_res.submission, 10_000_000_000);
+
+        var probe = BackdropBrightnessProbe::new();
+        run_gpu_probe_pair<B>(eh, &mut probe, &rt);
+        let last = eh.renderer.last_sub;
+        discard (move probe).retire<B>(&eh.renderer.dev.core, last);
+        retire_owned_tex<B>(eh, move rt, last);
+        assert(
+            eh.renderer.debug_message_count() == 0,
+            "0 GPU validation errors on brightness probe"
+        );
+    } else {
+        assert(false, "backdrop rt");
+    }
+}
+
+fn run_backend_suite<B: Backend>(inst: &Instance<B>) {
+    if let eh_a = new_host<B>(inst, 256, 256, 128) {
+        var eh = move eh_a;
+        exec_canvas_full_drawlist<B>(&mut eh);
+        (move eh).close();
+    } else {
+        assert(false, "EmbeddedHost.new full");
+    }
+    if let eh_b = new_host<B>(inst, 128, 128, 64) {
+        var eh = move eh_b;
+        exec_external_texture_and_resize<B>(&mut eh);
+        (move eh).close();
+    } else {
+        assert(false, "EmbeddedHost.new ext");
+    }
+    if let eh_c = new_host<B>(inst, 128, 128, 32) {
+        var eh = move eh_c;
+        exec_brightness_probe_gpu<B>(&mut eh);
+        (move eh).close();
+    } else {
+        assert(false, "EmbeddedHost.new probe");
+    }
+}
+
+@target::os("windows")
+fn run_d3d12_suite() {
+    let desc = InstanceDesc { debug: DebugLevel::validation, allow_software: true, .. };
+    match Instance<D3d12>::create(desc) {
+        ok(inst) => {
+            if (!inst.adapters().is_empty()) {
+                run_backend_suite<D3d12>(&inst);
+            }
+        },
+        err(_) => {
+            assert(false, "D3d12 instance creation failed");
+        },
+    }
+}
+
+@target::os("linux")
+fn run_d3d12_suite() {}
+
+fn run_vulkan_suite() {
+    let desc = InstanceDesc { debug: DebugLevel::validation, allow_software: true, .. };
+    match Instance<Vulkan>::create(desc) {
+        ok(inst) => {
+            if (!inst.adapters().is_empty()) {
+                run_backend_suite<Vulkan>(&inst);
+            }
+        },
+        // The Vulkan canvas suite runs only on hosts providing a Vulkan instance.
+        err(_) => {},
+    }
+}
+
+fn main(): i32 {
+    run_brightness_probe_null();
+    run_vulkan_suite();
+    run_d3d12_suite();
+    // Sanity check Validated<Null> instance creation succeeds
+    let _vinst = Instance<Validated<Null>>::create(
+        InstanceDesc { .. }
+    ).ok().expect("Validated<Null> inst",);
+    return 0;
+}

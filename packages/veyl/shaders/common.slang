@@ -12,6 +12,8 @@ static const uint QUAD_KIND_GRADIENT       = 5u;
 static const uint QUAD_KIND_BACKDROP       = 6u;
 static const uint QUAD_KIND_PATH_TILE      = 7u;
 static const uint QUAD_KIND_SHADOW         = 8u;
+static const uint QUAD_KIND_LINE           = 9u;
+static const uint QUAD_KIND_CIRCLE         = 10u;
 
 static const uint QUAD_FLAG_DASHED_BORDER   = 1u << 12;
 static const uint QUAD_FLAG_RADIAL_GRADIENT = 1u << 12;
@@ -79,6 +81,14 @@ float sd_rounded_box(float2 p, float2 half_size, float4 radii) {
     r = clamp(r, 0.0, min(half_size.x, half_size.y));
     float2 q = abs(p) - half_size + r;
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float sd_segment(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float denom = dot(ba, ba);
+    float h = (denom > 1e-6) ? saturate(dot(pa, ba) / denom) : 0.0;
+    return length(pa - ba * h);
 }
 
 /// Fast rational approximation to erf(x), adapted from Raph Levien's analytic blurred box shadow technique (Apache-2.0 / MIT).

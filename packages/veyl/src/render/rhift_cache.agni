@@ -40,6 +40,8 @@ pub struct CachedTextureInfo {
     pub tex_key: ResourceKey;
     /// Borrowed view identity for resource bindings.
     pub view_key: ResourceKey;
+    /// True when this entry borrows a caller-owned texture rather than owning it.
+    pub external: bool;
 }
 
 struct CachedTextureSlot {
@@ -49,6 +51,7 @@ struct CachedTextureSlot {
     bpp: u32;
     tex: Texture?;
     view: TextureView?;
+    external: bool;
     tex_key: ResourceKey;
     view_key: ResourceKey;
     state: ResourceState;
@@ -75,7 +78,9 @@ pub fn GpuTextureTable::new(): GpuTextureTable {
 
 fn GpuTextureTable.find_index(id: u32): usize? {
     for (i in 0..self.slots.len()) {
-        if (self.slots[i].tex != null && self.slots[i].id == id) {
+        if (
+            (self.slots[i].tex != null || self.slots[i].external) && self.slots[i].id == id
+        ) {
             return i;
         }
     }
@@ -98,6 +103,7 @@ pub fn GpuTextureTable.info(id: u32): CachedTextureInfo? {
             state: s.state,
             tex_key: s.tex_key,
             view_key: s.view_key,
+            external: s.external,
         };
     }
     return null;
@@ -107,7 +113,7 @@ pub fn GpuTextureTable.info(id: u32): CachedTextureInfo? {
 pub fn GpuTextureTable.live_count(): usize {
     var cnt: usize = 0;
     for (i in 0..self.slots.len()) {
-        if (self.slots[i].tex != null) {
+        if (self.slots[i].tex != null || self.slots[i].external) {
             cnt += 1;
         }
     }
@@ -162,7 +168,7 @@ pub(pkg) mut fn GpuTextureTable.insert<B: Backend>(
     let tk = tex.key();
     let vk = view.key();
     for (var i: usize = 0; i < self.slots.len(); i += 1) {
-        if (self.slots[i].tex == null) {
+        if (self.slots[i].tex == null && !self.slots[i].external) {
             self.slots[i] = CachedTextureSlot {
                 id: id,
                 width: w,
@@ -170,6 +176,7 @@ pub(pkg) mut fn GpuTextureTable.insert<B: Backend>(
                 bpp: bpp,
                 tex: move tex,
                 view: move view,
+                external: false,
                 tex_key: tk,
                 view_key: vk,
                 state: initial_state,
@@ -193,12 +200,107 @@ pub(pkg) mut fn GpuTextureTable.insert<B: Backend>(
             bpp: bpp,
             tex: move tex,
             view: move view,
+            external: false,
             tex_key: tk,
             view_key: vk,
             state: initial_state,
         }
     );
     return ok();
+}
+
+/// Descriptor for registering a borrowed caller-owned texture and view under `id`.
+pub(pkg) struct ExternalTextureDesc {
+    pub id: u32;
+    pub width: u32;
+    pub height: u32;
+    pub tex_key: ResourceKey;
+    pub view_key: ResourceKey;
+    pub state: ResourceState;
+}
+
+mut fn GpuTextureTable.write_external_slot(idx: usize, desc: ExternalTextureDesc) {
+    self.slots[idx].id = desc.id;
+    self.slots[idx].width = desc.width;
+    self.slots[idx].height = desc.height;
+    self.slots[idx].bpp = 0;
+    self.slots[idx].external = true;
+    self.slots[idx].tex_key = desc.tex_key;
+    self.slots[idx].view_key = desc.view_key;
+    self.slots[idx].state = desc.state;
+}
+
+/// Registers a borrowed caller-owned texture and view under `id` without copying pixels or
+/// transferring ownership. Replacing an existing external slot updates it in place with zero
+/// allocation; replacing an owned slot retires the previous owned resources after `after`.
+/// @fails invalid `id`, `width` or `height` must be nonzero.
+/// @fails alloc Reserving a new table slot failed.
+/// @fails out_of_memory,device_lost,native,timeout,unsupported Retiring a replaced owned entry
+/// failed.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable Registering an external entry
+/// uses an open device without acquiring a surface.
+/// @fails validation_messages,validation_unavailable Validation errors originate from retiring
+/// a replaced owned entry.
+pub(pkg) mut fn GpuTextureTable.register_external<B: Backend>(
+    core: &DeviceCore<B>,
+    desc: ExternalTextureDesc,
+    after: Submission,
+) fails GpuError {
+    if (desc.id == 0 || desc.width == 0 || desc.height == 0) {
+        return err(GpuError::invalid { what: InvalidKind::zero_size });
+    }
+    if let idx = self.find_index(desc.id) {
+        if (!self.slots[idx].external) {
+            try self.retire_at<B>(core, idx, after);
+        }
+        self.write_external_slot(idx, move desc);
+        return ok();
+    }
+    for (var i: usize = 0; i < self.slots.len(); i += 1) {
+        if (self.slots[i].tex == null && !self.slots[i].external) {
+            self.write_external_slot(i, move desc);
+            return ok();
+        }
+    }
+    match self.slots.try_reserve(1) {
+        ok() => {},
+        err(e) => {
+            return err(GpuError::alloc { cause: e });
+        },
+    }
+    self.slots.push_within_capacity(
+        CachedTextureSlot {
+            id: desc.id,
+            width: desc.width,
+            height: desc.height,
+            bpp: 0,
+            tex: null,
+            view: null,
+            external: true,
+            tex_key: desc.tex_key,
+            view_key: desc.view_key,
+            state: desc.state,
+        }
+    );
+    return ok();
+}
+
+/// Clears a borrowed external texture slot without retiring or destroying the caller's texture or
+/// view. Returns `false` if `id` is absent or refers to an owned cached entry.
+pub mut fn GpuTextureTable.unregister_external(id: u32): bool {
+    if let idx = self.find_index(id) {
+        if (!self.slots[idx].external) {
+            return false;
+        }
+        self.slots[idx].external = false;
+        self.slots[idx].id = 0;
+        self.slots[idx].width = 0;
+        self.slots[idx].height = 0;
+        self.slots[idx].bpp = 0;
+        self.slots[idx].state = ResourceState::undefined;
+        return true;
+    }
+    return false;
 }
 
 /// Records a transition from the tracked state for a live texture. Matching states need no command.
@@ -209,7 +311,7 @@ pub mut fn GpuTextureTable.barrier<B: Backend>(
     new_state: ResourceState,
 ) {
     if let idx = self.find_index(id) {
-        if (self.slots[idx].state == new_state) {
+        if (self.slots[idx].external || self.slots[idx].state == new_state) {
             return;
         }
         let before = self.slots[idx].state;
@@ -228,6 +330,9 @@ pub mut fn GpuTextureTable.barrier_same<B: Backend>(
     state: ResourceState,
 ) {
     if let idx = self.find_index(id) {
+        if (self.slots[idx].external) {
+            return;
+        }
         if let t = &self.slots[idx].tex {
             cl.texture_barrier(t, state, state);
         }
@@ -238,6 +343,9 @@ pub mut fn GpuTextureTable.barrier_same<B: Backend>(
 /// Checks that a live texture has the requested dimensions and single-channel coverage format.
 pub(pkg) fn GpuTextureTable.is_alpha_page(id: u32, w: u32, h: u32): bool {
     if let idx = self.find_index(id) {
+        if (self.slots[idx].external) {
+            return false;
+        }
         if let t = &self.slots[idx].tex {
             return t.format() == Format::r8_unorm && t.width() == w && t.height() == h;
         }
@@ -250,6 +358,9 @@ pub(pkg) fn GpuTextureTable.is_alpha_page(id: u32, w: u32, h: u32): bool {
 /// Restores the cached state after abandoning a recording, without issuing a GPU barrier.
 pub(pkg) mut fn GpuTextureTable.restore_recording_state(id: u32, before: ResourceState,) {
     if let idx = self.find_index(id) {
+        if (self.slots[idx].external) {
+            return;
+        }
         self.slots[idx].state = before;
     }
 }
@@ -270,6 +381,9 @@ pub(pkg) fn GpuTextureTable.copy_region<B: Backend>(
     pixels: Slice<u8>,
 ) fails GpuError {
     if let idx = self.find_index(id) {
+        if (self.slots[idx].external) {
+            return err(GpuError::invalid { what: InvalidKind::invalid_state });
+        }
         if let t = &self.slots[idx].tex {
             return ctx.copy_texture_region(t, region, pixels);
         }
@@ -298,6 +412,9 @@ pub(pkg) mut fn GpuTextureTable.copy_region_from_buffer<B: Backend>(
     buffer_offset: u64,
 ) fails GpuError {
     if let idx = self.find_index(id) {
+        if (self.slots[idx].external) {
+            return err(GpuError::invalid { what: InvalidKind::invalid_state });
+        }
         if let t = &self.slots[idx].tex {
             cl.copy_buffer_to_texture_region(
                 src,
@@ -335,6 +452,9 @@ pub(pkg) mut fn GpuTextureTable.copy_from_buffer<B: Backend>(
     buffer_offset: u64,
 ) fails GpuError {
     if let idx = self.find_index(id) {
+        if (self.slots[idx].external) {
+            return err(GpuError::invalid { what: InvalidKind::invalid_state });
+        }
         self.barrier<B>(id, cl, ResourceState::copy_dst);
         if let t = &self.slots[idx].tex {
             cl.copy_buffer_to_texture(src, t, width, height, row_pitch, buffer_offset);
@@ -351,7 +471,19 @@ mut fn GpuTextureTable.retire_at<B: Backend>(
     idx: usize,
     after: Submission,
 ) fails GpuError {
-    if (idx >= self.slots.len() || self.slots[idx].tex == null) {
+    if (idx >= self.slots.len()) {
+        return ok();
+    }
+    if (self.slots[idx].external) {
+        self.slots[idx].external = false;
+        self.slots[idx].id = 0;
+        self.slots[idx].width = 0;
+        self.slots[idx].height = 0;
+        self.slots[idx].bpp = 0;
+        self.slots[idx].state = ResourceState::undefined;
+        return ok();
+    }
+    if (self.slots[idx].tex == null) {
         return ok();
     }
     var first_err: GpuError? = null;
@@ -424,6 +556,9 @@ pub mut fn GpuTextureTable.ensure_rt<B: Backend>(
         return err(GpuError::invalid { what: InvalidKind::zero_size });
     }
     if let idx = self.find_index(id) {
+        if (self.slots[idx].external) {
+            return err(GpuError::invalid { what: InvalidKind::invalid_state });
+        }
         if (self.slots[idx].width == width && self.slots[idx].height == height) {
             if let info = self.info(id) {
                 return ok(info);
@@ -481,7 +616,7 @@ pub mut fn GpuTextureTable.retire_all<B: Backend>(
 ) fails GpuError {
     var first_err: GpuError? = null;
     for (var i: usize = 0; i < self.slots.len(); i += 1) {
-        if (self.slots[i].tex != null) {
+        if (self.slots[i].tex != null || self.slots[i].external) {
             match self.retire_at<B>(core, i, after) {
                 ok() => {},
                 err(e) => {

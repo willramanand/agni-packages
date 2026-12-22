@@ -1,0 +1,401 @@
+// Veyl Item 11 warm 120 FPS benchmark:
+//   Workload A: 10,000 anti-aliased line segments
+//   Workload B: 2,000 nodes (rounded_rect + header + 2 port circles + connecting wire)
+// Warms 10 frames, locks PaintList.quads & paint_words capacities, runs 120 measured frames,
+// asserts zero capacity growth (zero per-frame allocation once warm), and reports avg/p95 ms
+// and effective FPS for CPU prepare+replay and full GPU render (D3D12 + Vulkan).
+module main;
+
+import rhift::AdapterKind;
+import rhift::Backend;
+import rhift::CLEAR_COLOR_UNSPECIFIED;
+@target::os("windows")
+import rhift::D3d12;
+import rhift::DebugLevel;
+import rhift::Format;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import rhift::LoadOp;
+import rhift::ResourceState;
+import rhift::Texture;
+import rhift::TextureDesc;
+import rhift::TextureUsageFlags;
+import rhift::TextureView;
+import rhift::TextureViewDesc;
+import rhift::Vulkan;
+import std::collection::ArrayList;
+import std::io;
+import std::string::String;
+import std::string::StringView;
+import veyl::CanvasDrawList;
+import veyl::CanvasShapeStyle;
+import veyl::CanvasStroke;
+import veyl::EmbeddedHost;
+import veyl::NodeId;
+import veyl::NoopMeasurer;
+import veyl::NoopTextSyncSink;
+import veyl::RendererConfig;
+import veyl::monotonic_us;
+
+const BENCH_W: u32 = 1280;
+const BENCH_H: u32 = 720;
+const WARMUP_FRAMES: usize = 10;
+const MEASURE_FRAMES: usize = 120;
+
+struct BenchTarget {
+    tex: Texture;
+    view: TextureView;
+}
+
+struct BenchState {
+    frame: usize;
+    cur_state: ResourceState;
+    sink: NoopTextSyncSink;
+    meas: NoopMeasurer;
+}
+
+struct BenchStats {
+    quad_count: usize;
+    cpu_avg: u64;
+    cpu_p95: u64;
+    gpu_avg: u64;
+    gpu_p95: u64;
+    tot_avg: u64;
+    tot_p95: u64;
+}
+
+fn pick_hw_adapter<B: Backend>(inst: &Instance<B>): usize {
+    let ads = inst.adapters();
+    for (i in 0..ads.len()) {
+        if (ads[i].kind != AdapterKind::software) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+fn sort_u64(vals: &mut ArrayList<u64>) {
+    let n = vals.len();
+    var i: usize = 1;
+    while (i < n) {
+        let key = vals[i];
+        var j = i;
+        while (j > 0 && vals[j - 1] > key) {
+            vals[j] = vals[j - 1];
+            j -= 1;
+        }
+        vals[j] = key;
+        i += 1;
+    }
+}
+
+fn fmt_us_ms(us: u64): String {
+    let whole = us / 1000;
+    let frac = (us % 1000) / 10;
+    if (frac < 10) {
+        return String::format($"{whole}.0{frac}");
+    }
+    return String::format($"{whole}.{frac}");
+}
+
+fn fmt_fps(avg_us: u64): String {
+    if (avg_us == 0) {
+        return String::from("inf");
+    }
+    let fps10 = 10_000_000 / avg_us;
+    return String::format($"{fps10 / 10}.{fps10 % 10}");
+}
+
+fn record_10k_lines(dl: &mut CanvasDrawList, frame_idx: u32) {
+    dl.clear();
+    let shift = ((frame_idx & 7) as f32) * 0.5;
+    let palette: u32[4] = [0x38BD_F8FF, 0x4ADE_80FF, 0xFACC_15FF, 0xF472_B6FF];
+    for (var i: u32 = 0; i < 10_000; i += 1) {
+        let gx = (i % 125) as f32;
+        let gy = (i / 125) as f32;
+        let x0 = gx * 10.0 + shift;
+        let y0 = gy * 8.5 + 12.0;
+        let y1 = y0 + (if ((i & 1) == 0) { 6.0 } else { -6.0 });
+        dl.line(
+            [x0, y0],
+            [x0 + 8.0, y1],
+            CanvasStroke { width: 1.5, color_rgba: palette[(i & 3) as usize] }
+        );
+    }
+}
+
+fn record_2k_nodes(dl: &mut CanvasDrawList, frame_idx: u32) {
+    dl.clear();
+    let shift = ((frame_idx & 7) as f32) * 0.5;
+    let cols: u32 = 50;
+    let body_style = CanvasShapeStyle {
+        fill_rgba: 0x1E29_3BFF,
+        stroke_rgba: 0x4755_69FF,
+        stroke_w: 1.0
+    };
+    let hdr_style = CanvasShapeStyle { fill_rgba: 0x2563_EBFF, .. };
+    let in_style = CanvasShapeStyle { fill_rgba: 0x38BD_F8FF, .. };
+    let out_style = CanvasShapeStyle { fill_rgba: 0x4ADE_80FF, .. };
+    let wire_stroke = CanvasStroke { width: 1.25, color_rgba: 0x94A3_B8FF };
+    for (var i: u32 = 0; i < 2_000; i += 1) {
+        let nx = 8.0 + ((i % cols) as f32) * 25.0 + shift;
+        let ny = 8.0 + ((i / cols) as f32) * 17.5;
+        dl.rounded_rect([nx, ny, 20.0, 13.0], 2.0, body_style);
+        dl.rect([nx, ny, 20.0, 4.0], hdr_style);
+        dl.circle([nx, ny + 8.0], 2.0, in_style);
+        dl.circle([nx + 20.0, ny + 8.0], 2.0, out_style);
+        if ((i % cols) + 1 < cols) {
+            dl.line([nx + 20.0, ny + 8.0], [nx + 25.0, ny + 8.0], wire_stroke);
+        }
+    }
+}
+
+fn record_workload(dl: &mut CanvasDrawList, is_nodes: bool, frame_idx: u32) {
+    if (is_nodes) {
+        record_2k_nodes(dl, frame_idx);
+    } else {
+        record_10k_lines(dl, frame_idx);
+    }
+}
+
+fn wrap_bench_view<B: Backend>(eh: &mut EmbeddedHost<B>, tex: Texture): BenchTarget? {
+    match eh.renderer.dev.core.create_texture_view(&tex, TextureViewDesc { .. }) {
+        ok(view) => {
+            return BenchTarget { tex: move tex, view: move view };
+        },
+        err(_) => {
+            discard eh.renderer.dev.core.retire_texture(move tex, eh.renderer.last_sub);
+            return null;
+        },
+    }
+}
+
+fn create_bench_target<B: Backend>(eh: &mut EmbeddedHost<B>): BenchTarget? {
+    let rt_usage: TextureUsageFlags = .color_attachment | .copy_src | .copy_dst | .sampled;
+    match eh.renderer.dev.core.create_texture(
+        TextureDesc {
+            width: BENCH_W,
+            height: BENCH_H,
+            depth: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format: Format::rgba8_unorm,
+            usage: rt_usage,
+            clear_color: CLEAR_COLOR_UNSPECIFIED,
+            clear_depth: 1.0,
+        },
+    ) {
+        ok(tex) => {
+            return wrap_bench_view<B>(eh, move tex);
+        },
+        err(_) => {
+            return null;
+        },
+    }
+}
+
+fn step_bench_frame<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    cid: NodeId,
+    target: &BenchTarget,
+    is_nodes: bool,
+    state: &mut BenchState,
+): u64[2] {
+    let t0 = monotonic_us();
+    if let dl = eh.canvas_draw_list_mut(cid) {
+        record_workload(dl, is_nodes, state.frame as u32);
+    }
+    eh.mark_canvas_dirty(cid);
+    discard eh.prepare_with_text<
+        NoopTextSyncSink,
+        NoopMeasurer
+    >((state.frame as u64) * 8, &mut state.sink, &mut state.meas,);
+    let t1 = monotonic_us();
+    let rf = eh.render_into_texture(
+        &target.tex,
+        &target.view,
+        state.cur_state,
+        ResourceState::render_target,
+        LoadOp::clear,
+        [0.04, 0.06, 0.11, 1.0],
+    ).ok().expect("bench render");
+    state.cur_state = ResourceState::render_target;
+    discard eh.renderer.dev.core.wait(rf.submission, 10_000_000_000);
+    let t2 = monotonic_us();
+    state.frame += 1;
+    return [t1 - t0, t2 - t1];
+}
+
+fn avg_u64(vals: &ArrayList<u64>): u64 {
+    var sum: u64 = 0;
+    for (i in 0..vals.len()) {
+        sum += vals[i];
+    }
+    return sum / (vals.len() as u64);
+}
+
+fn summarize_samples(
+    quad_count: usize,
+    cpu: &mut ArrayList<u64>,
+    gpu: &mut ArrayList<u64>,
+    tot: &mut ArrayList<u64>,
+): BenchStats {
+    sort_u64(cpu);
+    sort_u64(gpu);
+    sort_u64(tot);
+    let p95 = (MEASURE_FRAMES * 95) / 100;
+    return BenchStats {
+        quad_count: quad_count,
+        cpu_avg: avg_u64(cpu),
+        cpu_p95: cpu[p95],
+        gpu_avg: avg_u64(gpu),
+        gpu_p95: gpu[p95],
+        tot_avg: avg_u64(tot),
+        tot_p95: tot[p95],
+    };
+}
+
+fn print_bench_stats(backend_name: StringView, workload_name: StringView, s: BenchStats) {
+    let cpu_a = fmt_us_ms(s.cpu_avg);
+    let cpu_p = fmt_us_ms(s.cpu_p95);
+    let gpu_a = fmt_us_ms(s.gpu_avg);
+    let gpu_p = fmt_us_ms(s.gpu_p95);
+    let tot_a = fmt_us_ms(s.tot_avg);
+    let tot_p = fmt_us_ms(s.tot_p95);
+    let fps = fmt_fps(s.tot_avg);
+    let line = String::format(
+        $"[{backend_name}] {workload_name} quads={s.quad_count} | CPU avg={cpu_a}ms p95={cpu_p}ms | GPU avg={gpu_a}ms p95={gpu_p}ms | TOTAL avg={tot_a}ms p95={tot_p}ms ({fps} FPS) | warm_alloc_growth=0",
+    );
+    discard io::println(line.view());
+}
+
+fn exec_workload<B: Backend>(
+    eh: &mut EmbeddedHost<B>,
+    backend_name: StringView,
+    workload_name: StringView,
+    is_nodes: bool,
+) {
+    let uix = "@ui 1\n@component bench.Canvas\n<box class=\"r\"><canvas id=\"c\" class=\"c\"/></box>\n<style>.r { width: 1280px; height: 720px; } .c { width: 1280px; height: 720px; }</style>\n";
+    assert(eh.scene.compile_and_mount_uix(uix), "mount bench canvas");
+    let cid = eh.canvas_by_id("c");
+    assert(cid.is_valid(), "find bench canvas");
+    var target_opt = create_bench_target<B>(eh);
+    if let target = move target_opt {
+        var state = BenchState {
+            frame: 0,
+            cur_state: ResourceState::undefined,
+            sink: NoopTextSyncSink {},
+            meas: NoopMeasurer {},
+        };
+        for (var f: usize = 0; f < WARMUP_FRAMES; f += 1) {
+            discard step_bench_frame<B>(eh, cid, &target, is_nodes, &mut state);
+        }
+        let q_cap = eh.scene.paint.quads.capacity();
+        let w_cap = eh.scene.paint.paint_words.capacity();
+        let quad_count = eh.scene.paint.quads.len();
+        var cpu = ArrayList<u64>::new();
+        var gpu = ArrayList<u64>::new();
+        var tot = ArrayList<u64>::new();
+        cpu.reserve(MEASURE_FRAMES);
+        gpu.reserve(MEASURE_FRAMES);
+        tot.reserve(MEASURE_FRAMES);
+        var alloc_grown = false;
+        for (var f: usize = 0; f < MEASURE_FRAMES; f += 1) {
+            let dt = step_bench_frame<B>(eh, cid, &target, is_nodes, &mut state);
+            if (
+                eh.scene.paint.quads.capacity() != q_cap ||
+                    eh.scene.paint.paint_words.capacity() != w_cap
+            ) {
+                alloc_grown = true;
+            }
+            cpu.push(dt[0]);
+            gpu.push(dt[1]);
+            tot.push(dt[0] + dt[1]);
+        }
+        assert(!alloc_grown, "warm PaintList capacity must not grow across 120 measured frames");
+        print_bench_stats(
+            backend_name,
+            workload_name,
+            summarize_samples(quad_count, &mut cpu, &mut gpu, &mut tot)
+        );
+        let last = eh.renderer.last_sub;
+        discard eh.renderer.dev.core.retire_texture_view(move target.view, last);
+        discard eh.renderer.dev.core.retire_texture(move target.tex, last);
+    } else {
+        assert(false, "bench rt");
+    }
+}
+
+fn run_workload<B: Backend>(
+    backend_name: StringView,
+    workload_name: StringView,
+    is_nodes: bool,
+    inst: &Instance<B>,
+) {
+    var cfg = RendererConfig::defaults();
+    cfg.upload_bytes_per_frame = 4 * 1024 * 1024;
+    var eh_opt: EmbeddedHost<B>? = null;
+    match EmbeddedHost<B>::new(
+        inst,
+        pick_hw_adapter<B>(inst),
+        BENCH_W,
+        BENCH_H,
+        64,
+        move cfg
+    ) {
+        ok(e) => {
+            eh_opt = move e;
+        },
+        err(_) => {
+            assert(false, "EmbeddedHost.new");
+            return;
+        },
+    }
+    if let eh_init = move eh_opt {
+        var eh = move eh_init;
+        exec_workload<B>(&mut eh, backend_name, workload_name, is_nodes);
+        (move eh).close();
+    }
+}
+
+@target::os("windows")
+fn run_d3d12_bench() {
+    match Instance<D3d12>::create(
+        InstanceDesc { debug: DebugLevel::off, allow_software: true, .. },
+    ) {
+        ok(inst) => {
+            if (!inst.adapters().is_empty()) {
+                run_workload<D3d12>("D3D12", "10k_lines", false, &inst);
+                run_workload<D3d12>("D3D12", "2k_nodes", true, &inst);
+            }
+        },
+        err(_) => {
+            discard io::eprintln("[D3D12] unavailable");
+        },
+    }
+}
+
+@target::os("linux")
+fn run_d3d12_bench() {}
+
+fn run_vulkan_bench() {
+    match Instance<Vulkan>::create(
+        InstanceDesc { debug: DebugLevel::off, allow_software: true, .. },
+    ) {
+        ok(inst) => {
+            if (!inst.adapters().is_empty()) {
+                run_workload<Vulkan>("Vulkan", "10k_lines", false, &inst);
+                run_workload<Vulkan>("Vulkan", "2k_nodes", true, &inst);
+            }
+        },
+        err(_) => {
+            discard io::eprintln("[Vulkan] unavailable");
+        },
+    }
+}
+
+fn main(): i32 {
+    run_d3d12_bench();
+    run_vulkan_bench();
+    return 0;
+}

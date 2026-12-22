@@ -1,0 +1,737 @@
+// Retained `<canvas>` drawing engine: draw list, transform, events, and replay registry.
+module render::canvas;
+
+import std::math;
+
+import std::collection::ArrayList;
+import std::memory;
+import std::option;
+import std::string::String;
+import std::string::StringView;
+import text::atlas::GlyphAtlas;
+import text::backend::FontId;
+import text::backend::ShapedParagraph;
+import tree::node_store::NodeId;
+
+/// Minimum allowed zoom scale on a canvas transform.
+pub const CANVAS_MIN_ZOOM: f32 = 0.05;
+/// Maximum allowed zoom scale on a canvas transform.
+pub const CANVAS_MAX_ZOOM: f32 = 32.0;
+
+/// Pan and uniform zoom transform mapping canvas world coordinates to element-local DIPs.
+pub struct CanvasTransform: Copy {
+    /// Horizontal pan offset in element-local DIPs.
+    pub pan_x: f32 = 0.0;
+    /// Vertical pan offset in element-local DIPs.
+    pub pan_y: f32 = 0.0;
+    /// Uniform zoom multiplier clamped to `[0.05, 32.0]`.
+    pub zoom: f32 = 1.0;
+}
+
+/// Returns the identity canvas transform (zero pan, unit zoom).
+pub fn CanvasTransform::identity(): CanvasTransform {
+    return CanvasTransform { pan_x: 0.0, pan_y: 0.0, zoom: 1.0 };
+}
+
+/// Stroke width and packed RGBA color for canvas primitives.
+pub struct CanvasStroke: Copy {
+    /// Stroke thickness in canvas world units.
+    pub width: f32 = 1.0;
+    /// Packed RGBA stroke color (`0xRRGGBBAA`).
+    pub color_rgba: u32 = 0;
+}
+
+/// Fill and optional stroke style for closed canvas shapes.
+pub struct CanvasShapeStyle: Copy {
+    /// Packed RGBA fill color (`0xRRGGBBAA`).
+    pub fill_rgba: u32 = 0;
+    /// Packed RGBA stroke color (`0xRRGGBBAA`).
+    pub stroke_rgba: u32 = 0;
+    /// Stroke width in canvas world units.
+    pub stroke_w: f32 = 0.0;
+}
+
+pub(pkg) fn safe_canvas_zoom(z: f32): f32 {
+    if (z < CANVAS_MIN_ZOOM) {
+        return CANVAS_MIN_ZOOM;
+    }
+    if (z > CANVAS_MAX_ZOOM) {
+        return CANVAS_MAX_ZOOM;
+    }
+    return z;
+}
+
+/// Converts canvas world coordinates into element-local DIP coordinates.
+pub fn CanvasTransform.world_to_local(wx: f32, wy: f32): f32[2] {
+    let z = safe_canvas_zoom(self.zoom);
+    return [wx * z + self.pan_x, wy * z + self.pan_y];
+}
+
+/// Converts element-local DIP coordinates into canvas world coordinates.
+pub fn CanvasTransform.local_to_world(lx: f32, ly: f32): f32[2] {
+    let z = safe_canvas_zoom(self.zoom);
+    return [(lx - self.pan_x) / z, (ly - self.pan_y) / z];
+}
+
+/// Multiplies zoom by `factor` (clamped to `[0.05, 32.0]`) while keeping the world point under
+/// `(local_x, local_y)` anchored.
+pub mut fn CanvasTransform.zoom_at(local_x: f32, local_y: f32, factor: f32) {
+    if (factor <= 0.0) {
+        return;
+    }
+    let old_z = safe_canvas_zoom(self.zoom);
+    let new_z = safe_canvas_zoom(old_z * factor);
+    let world_x = (local_x - self.pan_x) / old_z;
+    let world_y = (local_y - self.pan_y) / old_z;
+    self.zoom = new_z;
+    self.pan_x = local_x - world_x * new_z;
+    self.pan_y = local_y - world_y * new_z;
+}
+
+/// Classifies an input event delivered to a `<canvas>` surface.
+pub enum CanvasEventKind: Copy {
+    pointer_down,
+    pointer_move,
+    pointer_up,
+    wheel,
+    key_down,
+    key_up,
+}
+
+/// Input event routed to a `<canvas>` surface in both element-local and world coordinates.
+pub struct CanvasEvent: Copy {
+    /// Kind of pointer, wheel, or keyboard event.
+    pub kind: CanvasEventKind;
+    /// Pointer horizontal position in element-local DIPs.
+    pub local_x: f32 = 0.0;
+    /// Pointer vertical position in element-local DIPs.
+    pub local_y: f32 = 0.0;
+    /// Pointer horizontal position transformed into canvas world coordinates.
+    pub world_x: f32 = 0.0;
+    /// Pointer vertical position transformed into canvas world coordinates.
+    pub world_y: f32 = 0.0;
+    /// Pointer button identifier (1 = primary, 2 = secondary, 3 = middle).
+    pub button: u8 = 0;
+    /// Horizontal wheel delta.
+    pub delta_x: i32 = 0;
+    /// Vertical wheel delta.
+    pub delta_y: i32 = 0;
+    /// Platform key code for key events.
+    pub key: u32 = 0;
+    /// Modifier bitmask active during the event.
+    pub mods: u8 = 0;
+    /// Whether the surface currently holds pointer capture.
+    pub captured: bool = false;
+}
+
+pub(pkg) const CMD_LINE: u8 = 0;
+pub(pkg) const CMD_RECT: u8 = 1;
+pub(pkg) const CMD_CIRCLE: u8 = 2;
+pub(pkg) const CMD_PATH: u8 = 3;
+pub(pkg) const CMD_TEXT: u8 = 4;
+pub(pkg) const CMD_IMAGE: u8 = 5;
+pub(pkg) const CMD_PUSH_CLIP: u8 = 6;
+pub(pkg) const CMD_POP_CLIP: u8 = 7;
+
+pub(pkg) struct CanvasCmd: Copy {
+    pub kind: u8;
+    pub x: f32;
+    pub y: f32;
+    pub w: f32;
+    pub h: f32;
+    pub p0: f32;
+    pub p1: f32;
+    pub p2: f32;
+    pub p3: f32;
+    pub color_rgba: u32;
+    pub stroke_rgba: u32;
+    pub resource_id: u32;
+    pub text_off: u32;
+    pub text_len: u32;
+}
+
+/// Retained draw command list for a `<canvas>` surface. Calling `clear()` resets counts while
+/// retaining heap capacity so steady-state frames perform zero allocations.
+pub struct CanvasDrawList {
+    cmds: ArrayList<CanvasCmd>;
+    text_arena: String;
+}
+
+/// Creates an empty retained canvas draw list.
+pub fn CanvasDrawList::new(): CanvasDrawList {
+    return CanvasDrawList {
+        cmds: ArrayList<CanvasCmd>::new(),
+        text_arena: String::new(),
+    };
+}
+
+/// Clears all recorded commands and text bytes while preserving allocated capacities.
+pub mut fn CanvasDrawList.clear() {
+    self.cmds.clear();
+    self.text_arena.clear();
+}
+
+/// Pre-allocates capacity for at least `cmd_cap` commands.
+pub mut fn CanvasDrawList.reserve(cmd_cap: usize) {
+    self.cmds.reserve(cmd_cap);
+}
+
+/// Returns the number of recorded draw commands.
+pub fn CanvasDrawList.cmd_count(): usize => self.cmds.len();
+
+/// Reports whether the draw list contains no commands.
+pub fn CanvasDrawList.is_empty(): bool => self.cmds.is_empty();
+
+pub(pkg) fn CanvasDrawList.cmd_len(): usize => self.cmds.len();
+
+pub(pkg) fn CanvasDrawList.cmd_at(index: usize): CanvasCmd => self.cmds[index];
+
+pub(pkg) fn CanvasDrawList.text_slice(off: u32, len: u32): StringView? {
+    let t0 = off as usize;
+    let t1 = t0 + (len as usize);
+    if (t1 > self.text_arena.len()) {
+        return null;
+    }
+    return self.text_arena.view()[t0..t1];
+}
+
+/// Appends an anti-aliased line segment from `p0` to `p1`.
+pub mut fn CanvasDrawList.line(p0: f32[2], p1: f32[2], stroke: CanvasStroke) {
+    if ((stroke.color_rgba & 0xFF) == 0 || stroke.width <= 0.0) {
+        return;
+    }
+    self.cmds.push(
+        CanvasCmd {
+            kind: CMD_LINE,
+            x: p0[0],
+            y: p0[1],
+            w: p1[0],
+            h: p1[1],
+            p0: stroke.width,
+            p1: 0.0,
+            p2: 0.0,
+            p3: 0.0,
+            color_rgba: stroke.color_rgba,
+            stroke_rgba: 0,
+            resource_id: 0,
+            text_off: 0,
+            text_len: 0,
+        }
+    );
+}
+
+/// Appends connected anti-aliased line segments through `points`. When `closed` is true and at
+/// least three points are supplied, connects the last point back to the first.
+pub mut fn CanvasDrawList.polyline(
+    points: Slice<f32[2]>,
+    stroke: CanvasStroke,
+    closed: bool,
+) {
+    if (points.len() < 2 || (stroke.color_rgba & 0xFF) == 0 || stroke.width <= 0.0) {
+        return;
+    }
+    var i: usize = 0;
+    while (i + 1 < points.len()) {
+        self.line(points[i], points[i + 1], stroke);
+        i += 1;
+    }
+    if (closed && points.len() >= 3) {
+        let last = points.len() - 1;
+        self.line(points[last], points[0], stroke);
+    }
+}
+
+pub(pkg) fn abs_f32(v: f32): f32 {
+    if (v < 0.0) {
+        return -v;
+    }
+    return v;
+}
+
+fn approx_dist(ax: f32, ay: f32, bx: f32, by: f32): f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    return (dx * dx + dy * dy).sqrt();
+}
+
+/// Appends an adaptively subdivided quadratic Bezier curve (6..24 line segments).
+pub mut fn CanvasDrawList.quad_bezier(
+    p0: f32[2],
+    p1: f32[2],
+    p2: f32[2],
+    stroke: CanvasStroke,
+) {
+    if ((stroke.color_rgba & 0xFF) == 0 || stroke.width <= 0.0) {
+        return;
+    }
+    let ctrl_len = approx_dist(
+        p0[0],
+        p0[1],
+        p1[0],
+        p1[1]
+    ) + approx_dist(p1[0], p1[1], p2[0], p2[1]);
+    var segs = ((ctrl_len / 12.0) + 0.5).saturating_to_u32();
+    if (segs < 6) {
+        segs = 6;
+    }
+    if (segs > 24) {
+        segs = 24;
+    }
+    let inv = 1.0 / (segs as f32);
+    var prev = p0;
+    var si: u32 = 1;
+    while (si <= segs) {
+        let t = (si as f32) * inv;
+        let u = 1.0 - t;
+        let w0 = u * u;
+        let w1 = 2.0 * u * t;
+        let w2 = t * t;
+        let next: f32[2] = [
+            w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
+            w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
+        ];
+        self.line(prev, next, stroke);
+        prev = next;
+        si += 1;
+    }
+}
+
+/// Appends an adaptively subdivided cubic Bezier curve (8..32 line segments).
+pub mut fn CanvasDrawList.cubic_bezier(
+    p0: f32[2],
+    p1: f32[2],
+    p2: f32[2],
+    p3: f32[2],
+    stroke: CanvasStroke,
+) {
+    if ((stroke.color_rgba & 0xFF) == 0 || stroke.width <= 0.0) {
+        return;
+    }
+    let ctrl_len = approx_dist(
+        p0[0],
+        p0[1],
+        p1[0],
+        p1[1]
+    ) + approx_dist(
+        p1[0],
+        p1[1],
+        p2[0],
+        p2[1]
+    ) + approx_dist(p2[0], p2[1], p3[0], p3[1]);
+    var segs = ((ctrl_len / 12.0) + 0.5).saturating_to_u32();
+    if (segs < 8) {
+        segs = 8;
+    }
+    if (segs > 32) {
+        segs = 32;
+    }
+    let inv = 1.0 / (segs as f32);
+    var prev = p0;
+    var si: u32 = 1;
+    while (si <= segs) {
+        let t = (si as f32) * inv;
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        let w0 = u2 * u;
+        let w1 = 3.0 * u2 * t;
+        let w2 = 3.0 * u * t2;
+        let w3 = t2 * t;
+        let next: f32[2] = [
+            w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0],
+            w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1],
+        ];
+        self.line(prev, next, stroke);
+        prev = next;
+        si += 1;
+    }
+}
+
+/// Appends a filled and/or stroked axis-aligned rectangle `[x, y, w, h]`.
+pub mut fn CanvasDrawList.rect(bounds: f32[4], style: CanvasShapeStyle) {
+    self.rounded_rect(bounds, 0.0, style);
+}
+
+/// Appends a filled and/or stroked rounded rectangle `[x, y, w, h]`.
+pub mut fn CanvasDrawList.rounded_rect(
+    bounds: f32[4],
+    radius: f32,
+    style: CanvasShapeStyle
+) {
+    let has_fill = (style.fill_rgba & 0xFF) != 0;
+    let has_stroke = (style.stroke_rgba & 0xFF) != 0 && style.stroke_w > 0.0;
+    if (bounds[2] <= 0.0 || bounds[3] <= 0.0 || (!has_fill && !has_stroke)) {
+        return;
+    }
+    var r = radius;
+    if (r < 0.0) {
+        r = 0.0;
+    }
+    var sw = style.stroke_w;
+    if (sw < 0.0) {
+        sw = 0.0;
+    }
+    self.cmds.push(
+        CanvasCmd {
+            kind: CMD_RECT,
+            x: bounds[0],
+            y: bounds[1],
+            w: bounds[2],
+            h: bounds[3],
+            p0: r,
+            p1: sw,
+            p2: 0.0,
+            p3: 0.0,
+            color_rgba: style.fill_rgba,
+            stroke_rgba: style.stroke_rgba,
+            resource_id: 0,
+            text_off: 0,
+            text_len: 0,
+        }
+    );
+}
+
+/// Appends a filled and/or stroked anti-aliased circle centered at `center`.
+pub mut fn CanvasDrawList.circle(center: f32[2], radius: f32, style: CanvasShapeStyle) {
+    let has_fill = (style.fill_rgba & 0xFF) != 0;
+    let has_stroke = (style.stroke_rgba & 0xFF) != 0 && style.stroke_w > 0.0;
+    if (radius <= 0.0 || (!has_fill && !has_stroke)) {
+        return;
+    }
+    var sw = style.stroke_w;
+    if (sw < 0.0) {
+        sw = 0.0;
+    }
+    self.cmds.push(
+        CanvasCmd {
+            kind: CMD_CIRCLE,
+            x: center[0],
+            y: center[1],
+            w: radius,
+            h: 0.0,
+            p0: sw,
+            p1: 0.0,
+            p2: 0.0,
+            p3: 0.0,
+            color_rgba: style.fill_rgba,
+            stroke_rgba: style.stroke_rgba,
+            resource_id: 0,
+            text_off: 0,
+            text_len: 0,
+        }
+    );
+}
+
+/// Appends a retained vector path command referencing a mesh ID in `PathMeshTable`.
+pub mut fn CanvasDrawList.path(path_id: u32, origin: f32[2], color_rgba: u32) {
+    if (path_id == 0 || (color_rgba & 0xFF) == 0) {
+        return;
+    }
+    self.cmds.push(
+        CanvasCmd {
+            kind: CMD_PATH,
+            x: origin[0],
+            y: origin[1],
+            w: 0.0,
+            h: 0.0,
+            p0: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+            p3: 0.0,
+            color_rgba: color_rgba,
+            stroke_rgba: 0,
+            resource_id: path_id,
+            text_off: 0,
+            text_len: 0,
+        }
+    );
+}
+
+/// Appends a text run copied into the draw list's retained UTF-8 arena (zero allocations once
+/// warm).
+pub mut fn CanvasDrawList.text(
+    origin: f32[2],
+    text: StringView,
+    font_size: f32,
+    color_rgba: u32,
+) {
+    let blen = text.bytes().len();
+    if (blen == 0 || font_size <= 0.0 || (color_rgba & 0xFF) == 0) {
+        return;
+    }
+    let off = self.text_arena.len().checked_to_u32().expect("canvas text arena offset fits u32");
+    let len_u32 = blen.checked_to_u32().expect("canvas text run length fits u32");
+    self.text_arena.push_str(text);
+    self.cmds.push(
+        CanvasCmd {
+            kind: CMD_TEXT,
+            x: origin[0],
+            y: origin[1],
+            w: 0.0,
+            h: 0.0,
+            p0: font_size,
+            p1: 0.0,
+            p2: 0.0,
+            p3: 0.0,
+            color_rgba: color_rgba,
+            stroke_rgba: 0,
+            resource_id: 0,
+            text_off: off,
+            text_len: len_u32,
+        }
+    );
+}
+
+/// Appends an image quad `[x, y, w, h]` referencing an uploaded image ID with `[0, 0, 1, 1]` UVs.
+pub mut fn CanvasDrawList.image(bounds: f32[4], image_id: u32, tint_rgba: u32) {
+    self.texture(bounds, image_id, [0.0, 0.0, 1.0, 1.0], tint_rgba);
+}
+
+/// Appends a textured quad `[x, y, w, h]` referencing a zero-copy registered external Rhift
+/// texture or uploaded image ID with explicit `[u0, v0, u1, v1]` UVs.
+pub mut fn CanvasDrawList.texture(
+    bounds: f32[4],
+    texture_id: u32,
+    uv: f32[4],
+    tint_rgba: u32,
+) {
+    if (texture_id == 0 || bounds[2] <= 0.0 || bounds[3] <= 0.0) {
+        return;
+    }
+    self.cmds.push(
+        CanvasCmd {
+            kind: CMD_IMAGE,
+            x: bounds[0],
+            y: bounds[1],
+            w: bounds[2],
+            h: bounds[3],
+            p0: uv[0],
+            p1: uv[1],
+            p2: uv[2],
+            p3: uv[3],
+            color_rgba: tint_rgba,
+            stroke_rgba: 0,
+            resource_id: texture_id,
+            text_off: 0,
+            text_len: 0,
+        }
+    );
+}
+
+/// Pushes a canvas-world clipping rectangle `[x, y, w, h]` intersected with the active clip region.
+pub mut fn CanvasDrawList.push_clip(bounds: f32[4]) {
+    self.cmds.push(
+        CanvasCmd {
+            kind: CMD_PUSH_CLIP,
+            x: bounds[0],
+            y: bounds[1],
+            w: bounds[2],
+            h: bounds[3],
+            p0: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+            p3: 0.0,
+            color_rgba: 0,
+            stroke_rgba: 0,
+            resource_id: 0,
+            text_off: 0,
+            text_len: 0,
+        }
+    );
+}
+
+/// Pops the most recent clip rectangle pushed with `push_clip`.
+pub mut fn CanvasDrawList.pop_clip() {
+    self.cmds.push(
+        CanvasCmd {
+            kind: CMD_POP_CLIP,
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+            p0: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+            p3: 0.0,
+            color_rgba: 0,
+            stroke_rgba: 0,
+            resource_id: 0,
+            text_off: 0,
+            text_len: 0,
+        }
+    );
+}
+
+/// Minimal text shaping/packing interface used by `render::canvas_replay::emit_canvas_surface`
+/// to avoid circular imports with `render::scene_text_paint`.
+pub interface CanvasTextSink {
+    mut fn shape_text(
+        text: StringView,
+        font_id: FontId,
+        font_family: StringView,
+        font_size: f32,
+        font_weight: u16,
+        max_w: f32?,
+        nowrap: bool,
+        tabular_nums: bool,
+        lining_nums: bool,
+        font_italic: bool,
+        letter_spacing: f32,
+        dpi_scale: f32,
+        out: &mut ShapedParagraph,
+    );
+    mut fn pack_glyphs_at(
+        para: &ShapedParagraph,
+        font_size: f32,
+        dpi_scale: f32,
+        origin_x: f32,
+        atlas: &mut GlyphAtlas,
+    );
+}
+
+/// Retained state for a single `<canvas>` element in a scene.
+pub struct CanvasSurface {
+    /// Owning scene node handle.
+    pub node: NodeId;
+    /// Retained draw commands for this canvas surface.
+    pub draw_list: CanvasDrawList;
+    /// Pan and zoom transform mapping world coordinates to element-local DIPs.
+    pub transform: CanvasTransform;
+    /// Whether application redraw logic should repopulate `draw_list`.
+    pub dirty: bool;
+    /// Monotonic revision bumped whenever `draw_list` is mutated or marked dirty.
+    pub revision: u64;
+    /// Queued input events waiting for application draining.
+    pub pending_events: ArrayList<CanvasEvent>;
+    /// Whether pointer capture is active on this canvas surface.
+    pub pointer_captured: bool;
+    /// Pointer button that initiated active capture.
+    pub capture_button: u8;
+    /// Last painted screen-space bounds `[x, y, w, h]` in logical DIPs.
+    pub bounds: f32[4];
+}
+
+/// Creates an empty dirty canvas surface associated with `node`.
+pub fn CanvasSurface::new(node: NodeId): CanvasSurface {
+    return CanvasSurface {
+        node: node,
+        draw_list: CanvasDrawList::new(),
+        transform: CanvasTransform::identity(),
+        dirty: true,
+        revision: 0,
+        pending_events: ArrayList<CanvasEvent>::new(),
+        pointer_captured: false,
+        capture_button: 0,
+        bounds: [0.0; 4],
+    };
+}
+
+/// Reusable scratch buffers swapped out during replay to avoid per-frame allocations.
+pub(pkg) struct CanvasReplayScratch {
+    /// Active screen-space clip rectangle stack during replay.
+    pub clip_stack: ArrayList<f32[4]>;
+    /// Reusable shaped paragraph buffer for `CMD_TEXT` replay.
+    pub scratch_para: ShapedParagraph;
+}
+
+/// Registry owning all retained `<canvas>` surfaces and reusable replay scratch storage.
+pub struct CanvasRegistry {
+    /// Active canvas surfaces keyed by `NodeId`.
+    pub surfaces: ArrayList<CanvasSurface>;
+    replay_scratch: CanvasReplayScratch;
+}
+
+/// Creates an empty canvas registry.
+pub fn CanvasRegistry::new(): CanvasRegistry {
+    return CanvasRegistry {
+        surfaces: ArrayList<CanvasSurface>::new(),
+        replay_scratch: CanvasReplayScratch {
+            clip_stack: ArrayList<f32[4]>::new(),
+            scratch_para: ShapedParagraph::new(),
+        },
+    };
+}
+
+/// Removes all registered canvas surfaces while preserving reusable scratch buffers.
+pub mut fn CanvasRegistry.clear() {
+    self.surfaces.clear();
+    self.replay_scratch.clip_stack.clear();
+    self.replay_scratch.scratch_para.clear();
+}
+
+pub(pkg) mut fn CanvasRegistry.take_replay_scratch(): CanvasReplayScratch {
+    return memory::replace(
+        &mut self.replay_scratch,
+        CanvasReplayScratch {
+            clip_stack: ArrayList<f32[4]>::new(),
+            scratch_para: ShapedParagraph::new(),
+        },
+    );
+}
+
+pub(pkg) mut fn CanvasRegistry.put_replay_scratch(scratch: CanvasReplayScratch) {
+    self.replay_scratch = move scratch;
+}
+
+/// Finds the surface index for `node`, or returns `null` when absent.
+pub fn CanvasRegistry.find_index(node: NodeId): usize? {
+    if (!node.is_valid()) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i < self.surfaces.len()) {
+        if (self.surfaces[i].node.eq(node)) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Reports whether `node` has a registered canvas surface.
+pub fn CanvasRegistry.contains(node: NodeId): bool => self.find_index(node) != null;
+
+/// Ensures a canvas surface exists for `node` and returns its index.
+pub mut fn CanvasRegistry.ensure_surface(node: NodeId): usize {
+    if let idx = self.find_index(node) {
+        return idx;
+    }
+    let idx = self.surfaces.len();
+    self.surfaces.push(CanvasSurface::new(node));
+    return idx;
+}
+
+/// Returns a mutable reference to the draw list for `node`, creating a surface if needed.
+pub mut fn CanvasRegistry.draw_list_mut(node: NodeId): (&mut CanvasDrawList)? {
+    if (!node.is_valid()) {
+        return null;
+    }
+    let idx = self.ensure_surface(node);
+    self.surfaces[idx].revision += 1;
+    return &mut self.surfaces[idx].draw_list;
+}
+
+/// Returns a shared reference to the surface for `node`, if registered.
+pub fn CanvasRegistry.surface(node: NodeId): (&CanvasSurface)? {
+    if let idx = self.find_index(node) {
+        return &self.surfaces[idx];
+    }
+    return null;
+}
+
+/// Returns a mutable reference to the surface for `node`, if registered.
+pub mut fn CanvasRegistry.surface_mut(node: NodeId): (&mut CanvasSurface)? {
+    if let idx = self.find_index(node) {
+        return &mut self.surfaces[idx];
+    }
+    return null;
+}
+
+/// Enqueues an input event on `node`'s canvas surface if registered.
+pub mut fn CanvasRegistry.push_event(node: NodeId, ev: CanvasEvent): bool {
+    if let idx = self.find_index(node) {
+        self.surfaces[idx].pending_events.push(ev);
+        return true;
+    }
+    return false;
+}

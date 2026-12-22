@@ -32,7 +32,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
     uint qidx = g_frame.first_quad + instance_id;
     QuadInstance q = g_quads[qidx];
     uint kind = q.flags & 0xFu;
-    bool pad_aa = (kind == QUAD_KIND_SOLID || kind == QUAD_KIND_BORDER || kind == QUAD_KIND_GRADIENT || kind == QUAD_KIND_IMAGE);
+    bool pad_aa = (kind == QUAD_KIND_SOLID || kind == QUAD_KIND_BORDER || kind == QUAD_KIND_GRADIENT || kind == QUAD_KIND_IMAGE || kind == QUAD_KIND_LINE || kind == QUAD_KIND_CIRCLE);
     float pad = pad_aa ? 1.0 : 0.0;
     float2 corner = CORNERS[vertex_id % 6u];
     float2 pos = (q.rect.xy - pad) + corner * (q.rect.zw + 2.0 * pad);
@@ -94,6 +94,46 @@ float4 ps_main(VsOut inp) : SV_Target0 {
         float cov = eval_rounded_box_shadow(inp.px_pos, box_rect, params.x, params.y);
         float4 sc = unpack_rgba8(q.style.y);
         return float4(sc.rgb, sc.a * cov * group_op * clip_mask);
+    }
+
+    if (kind == QUAD_KIND_LINE) {
+        float4 seg = g_paint_words[q.payload_offset].data;
+        float half_w = max(q.uv.x, 0.25);
+        float d = sd_segment(inp.px_pos, seg.xy, seg.zw) - half_w;
+        float aa = smoothstep(0.55, -0.55, d);
+        if (aa <= 0.0) { discard; }
+        float4 col = unpack_rgba8(q.style.y);
+        return float4(col.rgb, col.a * aa * group_op * clip_mask);
+    }
+
+    if (kind == QUAD_KIND_CIRCLE) {
+        float2 center = q.rect.xy + 0.5 * q.rect.zw;
+        float outer_r = 0.5 * min(q.rect.z, q.rect.w);
+        float dist = length(inp.px_pos - center);
+        float d_outer = dist - outer_r;
+        float outer_cov = smoothstep(0.55, -0.55, d_outer);
+        if (outer_cov <= 0.0) { discard; }
+        float stroke_w = max(q.uv.x, 0.0);
+        float4 fill_col = unpack_rgba8(q.style.y);
+        float4 stroke_col = unpack_rgba8(q.style.z);
+        if (stroke_w <= 0.0 || stroke_col.a <= 0.0) {
+            return float4(fill_col.rgb, fill_col.a * outer_cov * group_op * clip_mask);
+        }
+        float inner_r = max(outer_r - stroke_w, 0.0);
+        float inner_cov = (inner_r > 0.0) ? smoothstep(0.55, -0.55, dist - inner_r) : 0.0;
+        float border_cov = max(outer_cov - inner_cov, 0.0);
+        float fa = fill_col.a * inner_cov;
+        float ba = stroke_col.a * border_cov;
+        float total_a = fa + ba;
+        if (total_a <= 0.0) { discard; }
+        if (fa <= 0.0) {
+            return float4(stroke_col.rgb, ba * group_op * clip_mask);
+        }
+        if (ba <= 0.0) {
+            return float4(fill_col.rgb, fa * group_op * clip_mask);
+        }
+        float3 lin_mix = (srgb_to_linear(fill_col.rgb) * fa + srgb_to_linear(stroke_col.rgb) * ba) / total_a;
+        return float4(linear_to_srgb(lin_mix), total_a * group_op * clip_mask);
     }
 
     float2 local_uv = (inp.px_pos - q.rect.xy) / max(q.rect.zw, float2(1e-4, 1e-4));

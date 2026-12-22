@@ -1,0 +1,512 @@
+// Triple-buffered non-stalling async backdrop brightness readback probe.
+module render::brightness_probe;
+
+import render::rhift_resources::empty_submission;
+import render::rhift_ssbo::align_up_u32;
+import rhift::Backend;
+import rhift::Buffer;
+import rhift::BufferDesc;
+import rhift::BufferUsage;
+import rhift::CommandList;
+import rhift::DeviceCore;
+import rhift::Format;
+import rhift::GpuError;
+import rhift::InvalidKind;
+import rhift::MemoryUsage;
+import rhift::QueueId;
+import rhift::ResourceState;
+import rhift::Submission;
+import rhift::Texture;
+import rhift::TextureCopySubresource;
+import std::collection::ArrayList;
+import std::flags::Flags;
+import std::memory;
+
+const BRIGHTNESS_RING_SLOTS: usize = 3;
+
+/// Rec.709 average luminance sample read back asynchronously from a backdrop region.
+pub struct BrightnessSample: Copy {
+    /// Average Rec.709 luminance in the range `0.0..1.0`.
+    pub luma: f32;
+    /// Monotonic probe frame identifier assigned when the readback was recorded.
+    pub frame_id: u64;
+    /// Clamped width in pixels of the sampled region.
+    pub width: u32;
+    /// Clamped height in pixels of the sampled region.
+    pub height: u32;
+}
+
+/// Pixel rectangle selecting the backdrop region for brightness readback.
+pub struct BrightnessRect: Copy {
+    /// Left origin in pixels.
+    pub x: u32;
+    /// Top origin in pixels.
+    pub y: u32;
+    /// Width in pixels.
+    pub width: u32;
+    /// Height in pixels.
+    pub height: u32;
+}
+
+struct ClampedBrightnessCopy {
+    x: u32;
+    y: u32;
+    width: u32;
+    height: u32;
+    row_pitch: u32;
+    need_bytes: u64;
+    is_bgra: bool;
+}
+
+struct BrightnessSlot {
+    buf: Buffer?;
+    capacity_bytes: u64;
+    pending: bool;
+    sub: Submission?;
+    frame_id: u64;
+    width: u32;
+    height: u32;
+    row_pitch: u32;
+    is_bgra: bool;
+}
+
+drop fn BrightnessSlot(self: &mut BrightnessSlot) {
+    if let b = memory::replace(&mut self.buf, null) {
+        (move b).abandon();
+    }
+}
+
+fn brightness_format_info(fmt: Format): (bool, bool) {
+    return match fmt {
+        .rgba8_unorm => (true, false),
+        .rgba8_srgb => (true, false),
+        .bgra8_unorm => (true, true),
+        .bgra8_srgb => (true, true),
+        _ => (false, false),
+    };
+}
+
+fn clamp_brightness_rect(tw: u32, th: u32, rect: BrightnessRect): BrightnessRect? {
+    if (
+        tw == 0 || th == 0 || rect.width == 0 || rect.height == 0 || rect.x >= tw || rect.y >= th
+    ) {
+        return null;
+    }
+    let max_w = tw - rect.x;
+    let max_h = th - rect.y;
+    let rw = if (rect.width < max_w) { rect.width } else { max_w };
+    let rh = if (rect.height < max_h) { rect.height } else { max_h };
+    if (rw == 0 || rh == 0) {
+        return null;
+    }
+    return BrightnessRect { x: rect.x, y: rect.y, width: rw, height: rh };
+}
+
+fn prepare_copy_plan(
+    src_tex: &Texture,
+    rect: BrightnessRect,
+): ClampedBrightnessCopy? fails GpuError {
+    let clamped = if let r = clamp_brightness_rect(
+        src_tex.width(),
+        src_tex.height(),
+        rect
+    ) {
+        r
+    } else {
+        return ok(null);
+    };
+    let (fmt_ok, is_bgra) = brightness_format_info(src_tex.format());
+    if (!fmt_ok) {
+        return err(GpuError::invalid { what: InvalidKind::invalid_state });
+    }
+    let row_bytes = (clamped.width as u64) * 4;
+    if (row_bytes > 0xFFFFFF00) {
+        return err(GpuError::invalid { what: InvalidKind::out_of_bounds });
+    }
+    let row_pitch = align_up_u32(row_bytes as u32, 256);
+    return ok(
+        ClampedBrightnessCopy {
+            x: clamped.x,
+            y: clamped.y,
+            width: clamped.width,
+            height: clamped.height,
+            row_pitch: row_pitch,
+            need_bytes: (row_pitch as u64) * (clamped.height as u64),
+            is_bgra: is_bgra,
+        }
+    );
+}
+
+fn pixel_luma(bytes: Slice<u8>, offset: usize, is_bgra: bool): f32 {
+    let c0 = bytes[offset] as f32;
+    let c1 = bytes[offset + 1] as f32;
+    let c2 = bytes[offset + 2] as f32;
+    let r = if (is_bgra) { c2 } else { c0 };
+    let b = if (is_bgra) { c0 } else { c2 };
+    return (0.2126 * r + 0.7152 * c1 + 0.0722 * b) / 255.0;
+}
+
+fn average_rect_luma(
+    bytes: Slice<u8>,
+    w: usize,
+    h: usize,
+    pitch: usize,
+    is_bgra: bool,
+): f32 {
+    var luma_rows: f32 = 0.0;
+    let inv_w: f32 = 1.0 / (w as f32);
+    for (y in 0..h) {
+        let row_off = y * pitch;
+        var row_sum: f32 = 0.0;
+        for (x in 0..w) {
+            row_sum += pixel_luma(bytes, row_off + x * 4, is_bgra);
+        }
+        luma_rows += row_sum * inv_w;
+    }
+    return luma_rows / (h as f32);
+}
+
+fn select_retire_submission(
+    pending: bool,
+    slot_sub: Submission?,
+    after: Submission,
+): Submission {
+    if (!pending) {
+        return after;
+    }
+    if let s = slot_sub {
+        if (
+            s.queue.repr() != after.queue.repr() || s.serial.repr() > after.serial.repr()
+        ) {
+            return s;
+        }
+    }
+    return after;
+}
+
+fn retire_slot_buffer<B: Backend>(
+    core: &DeviceCore<B>,
+    slot: &mut BrightnessSlot,
+    after: Submission,
+): GpuError? {
+    var out_err: GpuError? = null;
+    if let b = memory::replace(&mut slot.buf, null) {
+        let retire_sub = select_retire_submission(slot.pending, slot.sub, after);
+        match core.retire_buffer(move b, retire_sub) {
+            ok() => {},
+            err(e) => {
+                out_err = e;
+            },
+        }
+    }
+    slot.capacity_bytes = 0;
+    slot.pending = false;
+    slot.sub = null;
+    return out_err;
+}
+
+/// Triple-buffered non-stalling readback probe computing average Rec.709 backdrop luminance.
+/// Never calls `DeviceCore.wait`; when all ring slots remain in flight on the GPU, recording skips
+/// the frame and returns `null`.
+pub struct BackdropBrightnessProbe {
+    slots: ArrayList<BrightnessSlot>;
+    scratch: ArrayList<u8>;
+    next_slot: usize;
+    next_frame_id: u64;
+    last_polled_frame_id: u64;
+    latest_sample: BrightnessSample?;
+}
+
+/// Creates an empty brightness probe whose ring buffers are allocated lazily on first use.
+pub fn BackdropBrightnessProbe::new(): BackdropBrightnessProbe {
+    return BackdropBrightnessProbe {
+        slots: ArrayList<BrightnessSlot>::new(),
+        scratch: ArrayList<u8>::new(),
+        next_slot: 0,
+        next_frame_id: 1,
+        last_polled_frame_id: 0,
+        latest_sample: null,
+    };
+}
+
+mut fn BackdropBrightnessProbe.ensure_slots() fails GpuError {
+    if (self.slots.len() >= BRIGHTNESS_RING_SLOTS) {
+        return ok();
+    }
+    match self.slots.try_reserve(BRIGHTNESS_RING_SLOTS - self.slots.len()) {
+        ok() => {},
+        err(e) => {
+            return err(GpuError::alloc { cause: e });
+        },
+    }
+    while (self.slots.len() < BRIGHTNESS_RING_SLOTS) {
+        self.slots.push_within_capacity(
+            BrightnessSlot {
+                buf: null,
+                capacity_bytes: 0,
+                pending: false,
+                sub: null,
+                frame_id: 0,
+                width: 0,
+                height: 0,
+                row_pitch: 0,
+                is_bgra: false,
+            }
+        );
+    }
+    return ok();
+}
+
+mut fn BackdropBrightnessProbe.ensure_slot_buffer<B: Backend>(
+    core: &DeviceCore<B>,
+    slot_idx: usize,
+    need_bytes: u64,
+) fails GpuError {
+    if (
+        self.slots[slot_idx].capacity_bytes >= need_bytes && self.slots[slot_idx].buf != null
+    ) {
+        return ok();
+    }
+    if let old_buf = memory::replace(&mut self.slots[slot_idx].buf, null) {
+        let retire_sub = if let s = self.slots[slot_idx].sub {
+            s
+        } else {
+            empty_submission(QueueId::from_repr(0))
+        };
+        discard core.retire_buffer(move old_buf, retire_sub);
+        self.slots[slot_idx].capacity_bytes = 0;
+    }
+    var bu = Flags<BufferUsage>::empty();
+    bu.insert(.copy_dst);
+    let new_buf = try core.create_buffer(
+        BufferDesc { size: need_bytes, usage: bu, memory: MemoryUsage::readback }
+    );
+    if let leftover = memory::replace(&mut self.slots[slot_idx].buf, move new_buf) {
+        (move leftover).abandon();
+    }
+    self.slots[slot_idx].capacity_bytes = need_bytes;
+    return ok();
+}
+
+mut fn BackdropBrightnessProbe.record_slot_copy<B: Backend>(
+    cl: &mut CommandList<B>,
+    src_tex: &Texture,
+    src_state: ResourceState,
+    slot_idx: usize,
+    plan: ClampedBrightnessCopy,
+) {
+    if let buf = &self.slots[slot_idx].buf {
+        if (src_state != ResourceState::copy_src) {
+            cl.texture_barrier(src_tex, src_state, ResourceState::copy_src);
+        }
+        cl.buffer_barrier(buf, ResourceState::common, ResourceState::copy_dst);
+        cl.copy_texture_to_buffer_subresource(
+            src_tex,
+            TextureCopySubresource {
+                mip_level: 0,
+                array_layer: 0,
+                x: plan.x,
+                y: plan.y,
+                z: 0,
+            },
+            buf,
+            plan.width,
+            plan.height,
+            1,
+            plan.row_pitch,
+            0,
+            0,
+        );
+        cl.buffer_barrier(buf, ResourceState::copy_dst, ResourceState::common);
+        if (src_state != ResourceState::copy_src) {
+            cl.texture_barrier(src_tex, ResourceState::copy_src, src_state);
+        }
+    }
+}
+
+mut fn BackdropBrightnessProbe.update_latest_sample(sample: BrightnessSample) {
+    if let prev = self.latest_sample {
+        if (sample.frame_id >= prev.frame_id) {
+            self.latest_sample = sample;
+        }
+        return;
+    }
+    self.latest_sample = sample;
+}
+
+mut fn BackdropBrightnessProbe.read_slot_bytes<B: Backend>(
+    core: &DeviceCore<B>,
+    idx: usize,
+    need_bytes: usize,
+): bool {
+    if (self.scratch.len() < need_bytes) {
+        match self.scratch.try_resize_zeroed(need_bytes) {
+            ok() => {},
+            err(_) => {
+                return false;
+            },
+        }
+    }
+    if let buf = &self.slots[idx].buf {
+        let dst = self.scratch.as_mut_slice()[0..need_bytes];
+        return match core.read_buffer(buf, 0, dst) {
+            ok() => true,
+            // Readback mapping failed; return false so poll returns null without stalling.
+            err(_) => false,
+        };
+    }
+    return false;
+}
+
+mut fn BackdropBrightnessProbe.consume_completed_slot<B: Backend>(
+    core: &DeviceCore<B>,
+    idx: usize,
+): BrightnessSample? {
+    let w = self.slots[idx].width as usize;
+    let h = self.slots[idx].height as usize;
+    let pitch = self.slots[idx].row_pitch as usize;
+    let is_bgra = self.slots[idx].is_bgra;
+    let frame_id = self.slots[idx].frame_id;
+    let need_bytes = pitch * h;
+    if (w == 0 || h == 0 || need_bytes == 0) {
+        self.slots[idx].pending = false;
+        return null;
+    }
+    let read_ok = self.read_slot_bytes<B>(core, idx, need_bytes);
+    self.slots[idx].pending = false;
+    if (!read_ok) {
+        return null;
+    }
+    let luma = average_rect_luma(
+        self.scratch.as_slice()[0..need_bytes],
+        w,
+        h,
+        pitch,
+        is_bgra,
+    );
+    let sample = BrightnessSample {
+        luma: luma,
+        frame_id: frame_id,
+        width: self.slots[idx].width,
+        height: self.slots[idx].height,
+    };
+    self.update_latest_sample(sample);
+    return sample;
+}
+
+/// Records a non-stalling GPU readback copy of `rect` (clamped to `src_tex` bounds) into the next
+/// available ring slot. Returns `null` without blocking if the clamped region is empty or the next
+/// slot is still in flight on the GPU. After submitting `cl`, pass the resulting `Submission` to
+/// `mark_submitted`.
+/// @fails invalid The source texture format must be RGBA8 or BGRA8, and row pitch must not
+/// overflow.
+/// @fails alloc,out_of_memory Host slot reservation or readback buffer allocation failed.
+/// @fails device_lost,native,validation_messages,validation_unavailable,timeout Preserve the
+/// backend diagnostics from readback buffer creation.
+/// @fails unsupported Check device capabilities for readback buffer creation.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable Recording uses an open device
+/// without acquiring a surface.
+pub mut fn BackdropBrightnessProbe.record_readback<B: Backend>(
+    core: &DeviceCore<B>,
+    cl: &mut CommandList<B>,
+    src_tex: &Texture,
+    src_state: ResourceState,
+    rect: BrightnessRect,
+): usize? fails GpuError {
+    if (src_state == ResourceState::undefined) {
+        return err(GpuError::invalid { what: InvalidKind::invalid_state });
+    }
+    let maybe_plan = try prepare_copy_plan(src_tex, rect);
+    let plan = if let p = maybe_plan {
+        p
+    } else {
+        return ok(null);
+    };
+    try self.ensure_slots();
+    let slot_idx = self.next_slot % BRIGHTNESS_RING_SLOTS;
+    if (self.slots[slot_idx].pending) {
+        if let s = self.slots[slot_idx].sub {
+            if (core.completed(s.queue).repr() < s.serial.repr()) {
+                return ok(null);
+            }
+        }
+        self.consume_completed_slot<B>(core, slot_idx);
+    }
+    try self.ensure_slot_buffer<B>(core, slot_idx, plan.need_bytes);
+    self.record_slot_copy<B>(cl, src_tex, src_state, slot_idx, plan);
+    let fid = self.next_frame_id;
+    self.next_frame_id += 1;
+    self.slots[slot_idx].frame_id = fid;
+    self.slots[slot_idx].width = plan.width;
+    self.slots[slot_idx].height = plan.height;
+    self.slots[slot_idx].row_pitch = plan.row_pitch;
+    self.slots[slot_idx].is_bgra = plan.is_bgra;
+    self.next_slot = (slot_idx + 1) % BRIGHTNESS_RING_SLOTS;
+    return ok(slot_idx);
+}
+
+/// Associates a recorded ring slot with the `Submission` returned by `Queue.submit`.
+pub mut fn BackdropBrightnessProbe.mark_submitted(slot_idx: usize, sub: Submission) {
+    if (slot_idx >= self.slots.len()) {
+        return;
+    }
+    self.slots[slot_idx].sub = sub;
+    self.slots[slot_idx].pending = true;
+}
+
+/// Non-blocking poll over pending readback slots. Consumes every completed slot, updates `latest`,
+/// and returns the newest completed sample if any finished since the last poll. Never waits.
+pub mut fn BackdropBrightnessProbe.poll<B: Backend>(core: &DeviceCore<B>): BrightnessSample? {
+    for (var i: usize = 0; i < self.slots.len(); i += 1) {
+        if (!self.slots[i].pending) {
+            continue;
+        }
+        var done = false;
+        if let s = self.slots[i].sub {
+            done = core.completed(s.queue).repr() >= s.serial.repr();
+        }
+        if (!done) {
+            continue;
+        }
+        self.consume_completed_slot<B>(core, i);
+    }
+    if let sample = self.latest_sample {
+        if (sample.frame_id > self.last_polled_frame_id) {
+            self.last_polled_frame_id = sample.frame_id;
+            return sample;
+        }
+    }
+    return null;
+}
+
+/// Returns the most recently completed brightness sample without polling the device.
+pub fn BackdropBrightnessProbe.latest(): BrightnessSample? {
+    return self.latest_sample;
+}
+
+/// Consumes the probe and schedules deferred retirement of all owned readback ring buffers.
+/// @fails alloc,out_of_memory Rhift could not reserve storage for deferred destruction.
+/// @fails invalid,device_lost,native,timeout,unsupported Retiring a ring buffer failed.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable Retirement uses an open device
+/// without acquiring a surface.
+/// @fails validation_messages,validation_unavailable Validation errors are forwarded from device
+/// retirement.
+pub move fn BackdropBrightnessProbe.retire<B: Backend>(
+    core: &DeviceCore<B>,
+    after: Submission,
+) fails GpuError {
+    var p = move self;
+    var first_err: GpuError? = null;
+    for (var i: usize = 0; i < p.slots.len(); i += 1) {
+        if let e = retire_slot_buffer<B>(core, &mut p.slots[i], after) {
+            if (first_err == null) {
+                first_err = e;
+            }
+        }
+    }
+    p.slots.clear();
+    if let e = first_err {
+        return err(e);
+    }
+    return ok();
+}

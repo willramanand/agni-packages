@@ -1,0 +1,523 @@
+// Replay engine for retained `<canvas>` draw lists with clip stacking and frustum culling.
+module render::canvas_replay;
+
+import render::backend::CircleQuadDesc;
+import render::backend::LineQuadDesc;
+import render::backend::PaintList;
+import render::backend::QUAD_KIND_PATH_TILE;
+import render::backend::intersect_clip;
+import render::canvas::CMD_CIRCLE;
+import render::canvas::CMD_IMAGE;
+import render::canvas::CMD_LINE;
+import render::canvas::CMD_PATH;
+import render::canvas::CMD_POP_CLIP;
+import render::canvas::CMD_PUSH_CLIP;
+import render::canvas::CMD_RECT;
+import render::canvas::CMD_TEXT;
+import render::canvas::CanvasCmd;
+import render::canvas::CanvasDrawList;
+import render::canvas::CanvasRegistry;
+import render::canvas::CanvasReplayScratch;
+import render::canvas::CanvasSurface;
+import render::canvas::CanvasTextSink;
+import render::canvas::abs_f32;
+import render::canvas::safe_canvas_zoom;
+import render::path::PathMeshTable;
+import std::collection::ArrayList;
+import std::string::StringView;
+import text::atlas::GlyphAtlas;
+import text::backend::FontId;
+import text::backend::ShapedParagraph;
+import tree::node_store::NodeId;
+
+/// Screen bounds, clip rectangle, opacity, and DPI scale for a canvas replay pass.
+pub(pkg) struct CanvasReplayTarget: Copy {
+    /// Element screen-space bounds `[x, y, w, h]` in logical DIPs.
+    pub bounds: f32[4];
+    /// Incoming clip rectangle `[x, y, w, h]` in logical DIPs.
+    pub clip: f32[4];
+    /// Propagated opacity multiplier in `[0, 1]`.
+    pub eff_op: f32;
+    /// Logical-to-physical DPI scale factor.
+    pub dpi_scale: f32;
+}
+
+/// Borrowed rendering and text resources used synchronously during canvas replay.
+pub(pkg) struct CanvasReplayResources<S: CanvasTextSink> {
+    /// Vector path mesh table used to emit `CMD_PATH` commands.
+    pub paths: const PathMeshTable*;
+    /// Text shaping and glyph packing sink used for `CMD_TEXT` commands.
+    pub sink: S*;
+    /// Glyph atlas updated during text replay.
+    pub atlas: GlyphAtlas*;
+    /// Destination paint list receiving emitted quads.
+    pub paint: PaintList*;
+}
+
+struct CanvasDrawCtx {
+    origin_x: f32;
+    origin_y: f32;
+    zoom: f32;
+    clip: f32[4];
+    eff_op: f32;
+    dpi_scale: f32;
+}
+
+fn min_f32(a: f32, b: f32): f32 {
+    if (a < b) {
+        return a;
+    }
+    return b;
+}
+
+fn max_f32(a: f32, b: f32): f32 {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+fn rect_outside_clip(rect: f32[4], clip: f32[4]): bool {
+    if (clip[2] <= 0.0 || clip[3] <= 0.0) {
+        return true;
+    }
+    return (rect[0] + rect[2]) < clip[0] || rect[0] > (clip[0] + clip[2]) ||
+        (rect[1] + rect[3]) < clip[1] || rect[1] > (clip[1] + clip[3]);
+}
+
+fn scale_path_tile_words(
+    paint: &mut PaintList,
+    q_flags: u32,
+    payload_offset: u32,
+    origin: f32[2],
+    z: f32,
+) {
+    let sx = origin[0];
+    let sy = origin[1];
+    let po = payload_offset as usize;
+    let count = ((q_flags >> 16) & 0xFFFF) as usize;
+    var k: usize = 0;
+    while (k < count) {
+        let w_idx = po + k * 2;
+        if (w_idx + 1 < paint.paint_words.len()) {
+            let w0 = &mut paint.paint_words[w_idx];
+            w0.x = sx + (w0.x - sx) * z;
+            w0.y = sy + (w0.y - sy) * z;
+            w0.z = sx + (w0.z - sx) * z;
+            w0.w = sy + (w0.w - sy) * z;
+            let w1 = &mut paint.paint_words[w_idx + 1];
+            w1.x = sx + (w1.x - sx) * z;
+            w1.y = sy + (w1.y - sy) * z;
+        }
+        k += 1;
+    }
+}
+
+fn scale_emitted_path(paint: &mut PaintList, q_start: usize, origin: f32[2], z: f32) {
+    let sx = origin[0];
+    let sy = origin[1];
+    var qi: usize = q_start;
+    while (qi < paint.quads.len()) {
+        let q = &mut paint.quads[qi];
+        q.x = sx + (q.x - sx) * z;
+        q.y = sy + (q.y - sy) * z;
+        q.w = q.w * z;
+        q.h = q.h * z;
+        let q_flags = q.flags;
+        let po = q.payload_offset;
+        if ((q_flags & 0xF) == QUAD_KIND_PATH_TILE) {
+            scale_path_tile_words(paint, q_flags, po, origin, z);
+        }
+        qi += 1;
+    }
+}
+
+fn emit_canvas_line(cmd: &CanvasCmd, ctx: &CanvasDrawCtx, paint: &mut PaintList) {
+    let x0 = ctx.origin_x + cmd.x * ctx.zoom;
+    let y0 = ctx.origin_y + cmd.y * ctx.zoom;
+    let x1 = ctx.origin_x + cmd.w * ctx.zoom;
+    let y1 = ctx.origin_y + cmd.h * ctx.zoom;
+    let w_scaled = cmd.p0 * ctx.zoom;
+    var pad = w_scaled * 0.5;
+    if (pad < 0.25) {
+        pad = 0.25;
+    }
+    pad += 1.0;
+    let min_x = min_f32(x0, x1);
+    let max_x = max_f32(x0, x1);
+    let min_y = min_f32(y0, y1);
+    let max_y = max_f32(y0, y1);
+    let bounds: f32[4] = [
+        min_x - pad,
+        min_y - pad,
+        (max_x - min_x) + pad * 2.0,
+        (max_y - min_y) + pad * 2.0,
+    ];
+    if (rect_outside_clip(bounds, ctx.clip)) {
+        return;
+    }
+    paint.push_line_quad(
+        LineQuadDesc {
+            p0: [x0, y0],
+            p1: [x1, y1],
+            width: w_scaled,
+            clip: ctx.clip,
+            color_rgba: cmd.color_rgba,
+            eff_op: ctx.eff_op,
+        }
+    );
+}
+
+fn emit_canvas_rect(cmd: &CanvasCmd, ctx: &CanvasDrawCtx, paint: &mut PaintList) {
+    let sx = ctx.origin_x + cmd.x * ctx.zoom;
+    let sy = ctx.origin_y + cmd.y * ctx.zoom;
+    let sw = cmd.w * ctx.zoom;
+    let sh = cmd.h * ctx.zoom;
+    let sr = cmd.p0 * ctx.zoom;
+    let stroke_w = cmd.p1 * ctx.zoom;
+    let pad = abs_f32(stroke_w) + 1.0;
+    let bounds: f32[4] = [sx - pad, sy - pad, sw + pad * 2.0, sh + pad * 2.0];
+    if (rect_outside_clip(bounds, ctx.clip)) {
+        return;
+    }
+    paint.push_styled_rect(
+        sx,
+        sy,
+        sw,
+        sh,
+        ctx.clip[0],
+        ctx.clip[1],
+        ctx.clip[2],
+        ctx.clip[3],
+        sr,
+        cmd.color_rgba,
+        cmd.stroke_rgba,
+        stroke_w,
+        ctx.eff_op,
+    );
+}
+
+fn emit_canvas_circle(cmd: &CanvasCmd, ctx: &CanvasDrawCtx, paint: &mut PaintList) {
+    let scx = ctx.origin_x + cmd.x * ctx.zoom;
+    let scy = ctx.origin_y + cmd.y * ctx.zoom;
+    let rad = cmd.w * ctx.zoom;
+    let stroke_w = cmd.p0 * ctx.zoom;
+    let bounds: f32[4] = [scx - rad - 1.0, scy - rad - 1.0, rad * 2.0 + 2.0, rad * 2.0 + 2.0];
+    if (rect_outside_clip(bounds, ctx.clip)) {
+        return;
+    }
+    paint.push_circle_quad(
+        CircleQuadDesc {
+            center: [scx, scy],
+            radius: rad,
+            clip: ctx.clip,
+            fill_rgba: cmd.color_rgba,
+            stroke_rgba: cmd.stroke_rgba,
+            stroke_w: stroke_w,
+            eff_op: ctx.eff_op,
+        }
+    );
+}
+
+fn emit_canvas_path(
+    cmd: &CanvasCmd,
+    ctx: &CanvasDrawCtx,
+    paths: &PathMeshTable,
+    paint: &mut PaintList,
+) {
+    let sx = ctx.origin_x + cmd.x * ctx.zoom;
+    let sy = ctx.origin_y + cmd.y * ctx.zoom;
+    let q_start = paint.quads.len();
+    paths.emit_path(
+        cmd.resource_id,
+        paint,
+        sx,
+        sy,
+        ctx.clip[0],
+        ctx.clip[1],
+        ctx.clip[2],
+        ctx.clip[3],
+        cmd.color_rgba,
+        ctx.eff_op,
+    );
+    if (abs_f32(ctx.zoom - 1.0) > 0.0001) {
+        scale_emitted_path(paint, q_start, [sx, sy], ctx.zoom);
+    }
+}
+
+fn emit_canvas_image(cmd: &CanvasCmd, ctx: &CanvasDrawCtx, paint: &mut PaintList) {
+    let sx = ctx.origin_x + cmd.x * ctx.zoom;
+    let sy = ctx.origin_y + cmd.y * ctx.zoom;
+    let sw = cmd.w * ctx.zoom;
+    let sh = cmd.h * ctx.zoom;
+    if (rect_outside_clip([sx, sy, sw, sh], ctx.clip)) {
+        return;
+    }
+    paint.push_image_quad(
+        sx,
+        sy,
+        sw,
+        sh,
+        ctx.clip[0],
+        ctx.clip[1],
+        ctx.clip[2],
+        ctx.clip[3],
+        0,
+        cmd.p0,
+        cmd.p1,
+        cmd.p2,
+        cmd.p3,
+        cmd.resource_id,
+        cmd.color_rgba,
+        ctx.eff_op,
+    );
+}
+
+fn push_canvas_shaped_text<S: CanvasTextSink>(
+    cmd: &CanvasCmd,
+    pos: f32[2],
+    fs: f32,
+    ctx: &CanvasDrawCtx,
+    scratch_para: &ShapedParagraph,
+    res: &mut CanvasReplayResources<S>,
+) {
+    /// SAFETY(raw-rw): Canvas replay holds exclusive synchronous access to sink, atlas, and paint.
+    unsafe {
+        (*res.sink).pack_glyphs_at(
+            scratch_para,
+            fs,
+            ctx.dpi_scale,
+            pos[0],
+            &mut *res.atlas
+        );
+        (*res.paint).push_shaped_paragraph_scaled(
+            scratch_para,
+            pos[0],
+            pos[1],
+            ctx.clip[0],
+            ctx.clip[1],
+            ctx.clip[2],
+            ctx.clip[3],
+            fs,
+            cmd.color_rgba,
+            ctx.eff_op,
+            ctx.dpi_scale,
+            &*res.atlas,
+        );
+    }
+}
+
+fn emit_canvas_text<S: CanvasTextSink>(
+    cmd: &CanvasCmd,
+    draw_list: &CanvasDrawList,
+    ctx: &CanvasDrawCtx,
+    scratch_para: &mut ShapedParagraph,
+    res: &mut CanvasReplayResources<S>,
+) {
+    let sx = ctx.origin_x + cmd.x * ctx.zoom;
+    let sy = ctx.origin_y + cmd.y * ctx.zoom;
+    let fs = cmd.p0 * ctx.zoom;
+    if (fs <= 0.0) {
+        return;
+    }
+    var run_sv: StringView = "";
+    if let sv = draw_list.text_slice(cmd.text_off, cmd.text_len) {
+        run_sv = sv;
+    } else {
+        return;
+    }
+    scratch_para.clear();
+    /// SAFETY(raw-rw): Canvas replay holds exclusive synchronous access to the sink.
+    unsafe {
+        (*res.sink).shape_text(
+            run_sv,
+            FontId::from_repr(0),
+            "",
+            fs,
+            400,
+            null,
+            true,
+            false,
+            false,
+            false,
+            0.0,
+            ctx.dpi_scale,
+            scratch_para,
+        );
+    }
+    if (
+        scratch_para.glyphs.is_empty() ||
+            rect_outside_clip(
+                [sx, sy, scratch_para.width, scratch_para.height],
+                ctx.clip
+            )
+    ) {
+        return;
+    }
+    push_canvas_shaped_text<S>(cmd, [sx, sy], fs, ctx, scratch_para, res);
+}
+
+fn emit_canvas_cmd<S: CanvasTextSink>(
+    cmd: &CanvasCmd,
+    draw_list: &CanvasDrawList,
+    ctx: &CanvasDrawCtx,
+    scratch_para: &mut ShapedParagraph,
+    res: &mut CanvasReplayResources<S>,
+) {
+    if (cmd.kind == CMD_LINE) {
+        /// SAFETY(raw-rw): Canvas replay holds exclusive access to the destination paint list.
+        unsafe {
+            emit_canvas_line(cmd, ctx, &mut *res.paint);
+        }
+        return;
+    }
+    if (cmd.kind == CMD_RECT) {
+        /// SAFETY(raw-rw): Canvas replay holds exclusive access to the destination paint list.
+        unsafe {
+            emit_canvas_rect(cmd, ctx, &mut *res.paint);
+        }
+        return;
+    }
+    if (cmd.kind == CMD_CIRCLE) {
+        /// SAFETY(raw-rw): Canvas replay holds exclusive access to the destination paint list.
+        unsafe {
+            emit_canvas_circle(cmd, ctx, &mut *res.paint);
+        }
+        return;
+    }
+    if (cmd.kind == CMD_PATH) {
+        /// SAFETY(raw-rw): Canvas replay borrows paths immutably and paint list exclusively.
+        unsafe {
+            emit_canvas_path(cmd, ctx, &*res.paths, &mut *res.paint);
+        }
+        return;
+    }
+    if (cmd.kind == CMD_TEXT) {
+        emit_canvas_text<S>(cmd, draw_list, ctx, scratch_para, res);
+        return;
+    }
+    if (cmd.kind == CMD_IMAGE) {
+        /// SAFETY(raw-rw): Canvas replay holds exclusive access to the destination paint list.
+        unsafe {
+            emit_canvas_image(cmd, ctx, &mut *res.paint);
+        }
+    }
+}
+
+fn push_canvas_clip(
+    cmd: &CanvasCmd,
+    origin: f32[2],
+    z: f32,
+    clip_stack: &mut ArrayList<f32[4]>,
+) {
+    let active = clip_stack[clip_stack.len() - 1];
+    let sx = origin[0] + cmd.x * z;
+    let sy = origin[1] + cmd.y * z;
+    let sw = cmd.w * z;
+    let sh = cmd.h * z;
+    clip_stack.push(
+        intersect_clip(
+            active[0],
+            active[1],
+            active[2],
+            active[3],
+            sx,
+            sy,
+            sw,
+            sh
+        )
+    );
+}
+
+fn pop_canvas_clip(clip_stack: &mut ArrayList<f32[4]>) {
+    if (clip_stack.len() > 1) {
+        clip_stack.pop();
+    }
+}
+
+fn replay_surface_cmds<S: CanvasTextSink>(
+    surf: &CanvasSurface,
+    target: CanvasReplayTarget,
+    base_clip: f32[4],
+    scratch: &mut CanvasReplayScratch,
+    res: &mut CanvasReplayResources<S>,
+) {
+    let z = safe_canvas_zoom(surf.transform.zoom);
+    let px = target.bounds[0] + surf.transform.pan_x;
+    let py = target.bounds[1] + surf.transform.pan_y;
+    scratch.clip_stack.clear();
+    scratch.clip_stack.push(base_clip);
+
+    let cmd_count = surf.draw_list.cmd_len();
+    var ci: usize = 0;
+    while (ci < cmd_count) {
+        let cmd = surf.draw_list.cmd_at(ci);
+        let active = scratch.clip_stack[scratch.clip_stack.len() - 1];
+        if (cmd.kind == CMD_PUSH_CLIP) {
+            push_canvas_clip(&cmd, [px, py], z, &mut scratch.clip_stack);
+        } else if (cmd.kind == CMD_POP_CLIP) {
+            pop_canvas_clip(&mut scratch.clip_stack);
+        } else if (active[2] > 0.0 && active[3] > 0.0) {
+            let ctx = CanvasDrawCtx {
+                origin_x: px,
+                origin_y: py,
+                zoom: z,
+                clip: active,
+                eff_op: target.eff_op,
+                dpi_scale: target.dpi_scale,
+            };
+            emit_canvas_cmd<S>(
+                &cmd,
+                &surf.draw_list,
+                &ctx,
+                &mut scratch.scratch_para,
+                res
+            );
+        }
+        ci += 1;
+    }
+}
+
+/// Replays the retained draw list for `node` into `res.paint` with element clipping, nested clip
+/// stack, frustum culling, `CanvasTransform`, and propagated opacity. Returns `false` if `node`
+/// has no registered surface.
+pub(pkg) fn emit_canvas_surface<S: CanvasTextSink>(
+    registry: &mut CanvasRegistry,
+    node: NodeId,
+    target: CanvasReplayTarget,
+    res: &mut CanvasReplayResources<S>,
+): bool {
+    var idx: usize = 0;
+    if let found = registry.find_index(node) {
+        idx = found;
+    } else {
+        return false;
+    }
+    registry.surfaces[idx].bounds = target.bounds;
+    if (target.eff_op <= 0.0 || target.bounds[2] <= 0.0 || target.bounds[3] <= 0.0) {
+        return true;
+    }
+    let base_clip = intersect_clip(
+        target.clip[0],
+        target.clip[1],
+        target.clip[2],
+        target.clip[3],
+        target.bounds[0],
+        target.bounds[1],
+        target.bounds[2],
+        target.bounds[3],
+    );
+    if (base_clip[2] <= 0.0 || base_clip[3] <= 0.0) {
+        return true;
+    }
+    var scratch = registry.take_replay_scratch();
+    replay_surface_cmds<S>(
+        &registry.surfaces[idx],
+        target,
+        base_clip,
+        &mut scratch,
+        res
+    );
+    registry.put_replay_scratch(move scratch);
+    return true;
+}

@@ -14,12 +14,18 @@ import layout::engine::LeafMeasurer;
 import layout::engine::NoopMeasurer;
 import render::backend::DamageRect;
 import render::backend::PaintList;
+import render::canvas::CanvasDrawList;
+import render::canvas::CanvasEvent;
+import render::canvas::CanvasTransform;
 import render::desktop_host::HotReloadReport;
 import render::desktop_host::SceneHost;
 import render::desktop_host::StateError;
 import render::desktop_host::UiEmittedEvent;
 import render::desktop_host::UiStatePatch;
 import render::rhift_cache::TransientBgPool;
+pub import render::rhift_renderer::BackdropBrightnessProbe;
+pub import render::rhift_renderer::BrightnessRect;
+pub import render::rhift_renderer::BrightnessSample;
 import render::rhift_renderer::RecordedUiFrame;
 import render::rhift_renderer::RhiftRenderer;
 import render::rhift_resources::RenderFrameResult;
@@ -58,6 +64,7 @@ import std::string::StringView;
 import text::atlas::GlyphAtlas;
 import text::backend::FontId;
 import text::backend::ShapedParagraph;
+import tree::node_store::NodeId;
 import uix::diag::UiCompileDiag;
 import uix::diag::UiCompileResult;
 import uix::diag::sv_eq;
@@ -171,9 +178,10 @@ pub fn EmbeddedHost.wants_pointer(x: f32, y: f32): bool {
     return surface_hit(&self.scene.store, self.scene.root, lxy.0, lxy.1);
 }
 
-/// Requests keyboard routing while a text input has focus or a focus trap is active.
+/// Requests keyboard routing while a text input or canvas has focus, or a focus trap is active.
 pub fn EmbeddedHost.wants_keyboard(): bool {
-    return self.scene.is_text_input_focused() || self.scene.focus.has_trap();
+    return self.scene.is_text_input_focused() || self.scene.is_canvas_focused() ||
+        self.scene.focus.has_trap();
 }
 
 /// Updates physical dimensions and DPI. Zero dimensions become one and a nonpositive scale becomes
@@ -380,6 +388,69 @@ pub mut fn EmbeddedHost.register_image_rgba(
     return self.scene.register_image_rgba(id, width, height, rgba_bytes);
 }
 
+/// Registers a borrowed external Rhift texture and view under `id` for zero-copy sampling without
+/// transferring ownership or copying pixels through the CPU.
+///
+/// Contract:
+/// 1. **Resource state**: Caller MUST transition the texture to `ResourceState::shader_read`
+///    before calling `render_into_texture` / `record_into_command_list`; Veyl only samples it
+///    read-only and leaves it in `ResourceState::shader_read`.
+/// 2. **Resize**: When recreating the texture on resize, call `register_external_texture` again
+///    with the same `id` and new `&Texture`/`&TextureView` (after waiting on prior submissions that
+///    sampled the old texture). Replacing an external slot updates it in place with zero
+///    allocation.
+/// 3. **Lifetime**: Veyl does NOT own or destroy the texture/view; caller MUST keep both alive
+///    until the `Submission` returned by the last render/record call referencing `id` completes,
+///    and call `unregister_external_texture(id)` before destroying them.
+///
+/// @fails invalid `id`, texture width or texture height must be nonzero.
+/// @fails alloc Reserving a new table slot failed.
+/// @fails out_of_memory,device_lost,native,timeout,unsupported Retiring a replaced owned entry
+/// failed.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable Registration uses an open device
+/// without acquiring a surface.
+/// @fails validation_messages,validation_unavailable Validation errors originate from retiring
+/// a replaced owned entry.
+pub mut fn EmbeddedHost.register_external_texture(
+    id: u32,
+    tex: &Texture,
+    view: &TextureView,
+) fails GpuError {
+    return self.renderer.register_external_texture(id, tex, view);
+}
+
+/// Unregisters a previously registered external texture ID without retiring or destroying the
+/// caller's texture or view. Returns `false` if `id` is absent or refers to an owned cache entry.
+pub mut fn EmbeddedHost.unregister_external_texture(id: u32): bool {
+    return self.renderer.unregister_external_texture(id);
+}
+
+/// Records a non-stalling brightness readback from `src_tex` into `probe`.
+/// @fails invalid The source texture format must be RGBA8 or BGRA8, and row pitch must not
+/// overflow.
+/// @fails alloc,out_of_memory Host slot reservation or readback buffer allocation failed.
+/// @fails device_lost,native,validation_messages,validation_unavailable,timeout Preserve the
+/// backend diagnostics from readback buffer creation.
+/// @fails unsupported Check device capabilities for readback buffer creation.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable Recording uses an open device
+/// without acquiring a surface.
+pub mut fn EmbeddedHost.record_brightness_probe(
+    probe: &mut BackdropBrightnessProbe,
+    cl: &mut CommandList<B>,
+    src_tex: &Texture,
+    src_state: ResourceState,
+    rect: BrightnessRect,
+): usize? fails GpuError {
+    return self.renderer.record_brightness_probe(probe, cl, src_tex, src_state, rect);
+}
+
+/// Polls completed brightness readbacks in `probe` without blocking or stalling the GPU.
+pub fn EmbeddedHost.poll_brightness_probe(
+    probe: &mut BackdropBrightnessProbe,
+): BrightnessSample? {
+    return self.renderer.poll_brightness_probe(probe);
+}
+
 /// Updates provisional text and its cursor without committing the edit.
 pub mut fn EmbeddedHost.set_ime_preedit(text: StringView, cursor: usize) {
     self.scene.set_ime_preedit(text, cursor);
@@ -433,6 +504,79 @@ pub fn EmbeddedHost.current_cursor(): u8 {
 /// Reports whether the focused accessible node is a text input.
 pub fn EmbeddedHost.is_text_input_focused(): bool {
     return self.scene.is_text_input_focused();
+}
+
+/// Reports whether keyboard focus currently rests on a `<canvas>` node.
+pub fn EmbeddedHost.is_canvas_focused(): bool {
+    return self.scene.is_canvas_focused();
+}
+
+/// Finds a `<canvas>` node by its `id` attribute and ensures a retained surface exists for it.
+pub mut fn EmbeddedHost.canvas_by_id(id: StringView): NodeId {
+    return self.scene.canvas_by_id(id);
+}
+
+/// Registers a programmatic `NodeStore` node as a focusable, clipped `<canvas>` surface.
+pub mut fn EmbeddedHost.register_canvas(node: NodeId) {
+    self.scene.register_canvas(node);
+}
+
+/// Returns a mutable handle to the retained draw list for `node`, creating a surface if needed.
+pub mut fn EmbeddedHost.canvas_draw_list_mut(node: NodeId): (&mut CanvasDrawList)? {
+    return self.scene.canvas_draw_list_mut(node);
+}
+
+/// Marks a `<canvas>` surface dirty and schedules a scene repaint.
+pub mut fn EmbeddedHost.mark_canvas_dirty(node: NodeId) {
+    self.scene.mark_canvas_dirty(node);
+}
+
+/// Returns whether `node`'s canvas surface is dirty and clears the flag when set.
+pub mut fn EmbeddedHost.consume_canvas_dirty(node: NodeId): bool {
+    return self.scene.consume_canvas_dirty(node);
+}
+
+/// Reports whether `node`'s canvas surface is currently marked dirty.
+pub fn EmbeddedHost.is_canvas_dirty(node: NodeId): bool {
+    return self.scene.is_canvas_dirty(node);
+}
+
+/// Updates the pan/zoom transform on `node`'s canvas surface without marking the draw list dirty.
+pub mut fn EmbeddedHost.set_canvas_transform(node: NodeId, tf: CanvasTransform) {
+    self.scene.set_canvas_transform(node, tf);
+}
+
+/// Returns the current pan/zoom transform for `node`'s canvas surface.
+pub fn EmbeddedHost.canvas_transform(node: NodeId): CanvasTransform {
+    return self.scene.canvas_transform(node);
+}
+
+/// Captures pointer input to `node`'s canvas surface for `button`.
+pub mut fn EmbeddedHost.canvas_capture_pointer(node: NodeId, button: u8): bool {
+    return self.scene.canvas_capture_pointer(node, button);
+}
+
+/// Releases any active pointer capture held by `node`'s canvas surface.
+pub mut fn EmbeddedHost.canvas_release_pointer(node: NodeId) {
+    self.scene.canvas_release_pointer(node);
+}
+
+/// Drains queued canvas events for `node` into caller-owned buffer `out`.
+pub mut fn EmbeddedHost.drain_canvas_events(
+    node: NodeId,
+    out: &mut ArrayList<CanvasEvent>
+) {
+    self.scene.drain_canvas_events(node, out);
+}
+
+/// Moves all queued canvas events for `node` into a newly returned list.
+pub mut fn EmbeddedHost.take_canvas_events(node: NodeId): ArrayList<CanvasEvent> {
+    return self.scene.take_canvas_events(node);
+}
+
+/// Updates accessibility label and role for a `<canvas>` node.
+pub mut fn EmbeddedHost.set_canvas_a11y(node: NodeId, label: StringView, role: u16) {
+    self.scene.set_canvas_a11y(node, label, role);
 }
 
 /// Advances animation and prepares DPI-scaled paint with the supplied text services. Returns false
