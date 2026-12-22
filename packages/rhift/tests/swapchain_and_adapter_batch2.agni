@@ -1,0 +1,551 @@
+// Batch 2 regression tests covering Items 35-39:
+// - FR-100: SwapchainExDesc.max_frame_latency default & explicit pacing config
+// - FR-125: Vulkan wait_for_frame (VK_KHR_present_wait or pending-acquire fallback)
+// - FR-126: Vulkan adapter dedicated_video_memory & luid parity with D3D12
+// - FR-127: Vulkan swapchain extent matches surface capabilities / Win32 DPI docs
+// - FR-128: D3D12 begin_frame (acquire) returns occluded on minimized HWND
+module swapchain_and_adapter_batch2;
+
+import rhift::AcquireStatus;
+import rhift::Acquired;
+import rhift::AdapterKind;
+import rhift::Backend;
+import rhift::Device;
+import rhift::DeviceDesc;
+import rhift::Format;
+import rhift::GpuError;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import rhift::NativeWindow;
+import rhift::Null;
+import rhift::PresentMode;
+import rhift::Swapchain;
+import rhift::SwapchainExDesc;
+import rhift::Validated;
+import rhift::Vulkan;
+import rhift::validated_hazard_count_raw;
+import std::dylib::Library;
+import std::io;
+import std::memory;
+
+@target::os("windows")
+import rhift::D3d12;
+
+const WAIT_TIMEOUT_NS: u64 = 5000000000;
+
+fn present_required_frame<B: Backend>(
+    dev: &mut Device<B>,
+    sc: &mut Swapchain<B>,
+) fails GpuError {
+    assert(try sc.wait_for_frame(WAIT_TIMEOUT_NS));
+    match try sc.acquire(&dev.core, &mut dev.graphics, WAIT_TIMEOUT_NS) {
+        .ready { image } => {
+            try dev.graphics.present(&dev.core, move image);
+        },
+        .suboptimal { image } => {
+            try dev.graphics.present(&dev.core, move image);
+        },
+        .out_of_date => {
+            assert(false, "unexpected out_of_date");
+        },
+        .occluded => {
+            assert(false, "unexpected occluded");
+        },
+    }
+    return ok();
+}
+
+fn check_null_max_frame_latency() fails GpuError {
+    let def = SwapchainExDesc::defaults();
+    assert(def.max_frame_latency == 0);
+    let desc = SwapchainExDesc {
+        width: 128,
+        height: 96,
+        format: Format::rgba8_unorm,
+        buffer_count: 3,
+        present_mode: PresentMode::fifo,
+        waitable: true,
+        max_frame_latency: 1,
+        ..
+    };
+    assert(desc.buffer_count == 3 && desc.max_frame_latency == 1);
+    let inst = try Instance<Null>::create(InstanceDesc { allow_software: true, .. });
+    var dev = try inst.open_default(DeviceDesc::presenting());
+    assert(dev.features.swapchain != null, "Null backend must advertise swapchain");
+    if let cap = dev.features.swapchain {
+        /// SAFETY(handle): Headless creation borrows no native window and keeps dev live.
+        unsafe {
+            var sc = try dev.core.create_swapchain_ex(
+                cap,
+                &mut dev.graphics,
+                NativeWindow::headless,
+                desc
+            );
+            assert(sc.extent().width == 128 && sc.extent().height == 96);
+            try present_required_frame<Null>(&mut dev, &mut sc);
+            (move sc).close();
+        }
+    }
+    (move dev).close();
+    return ok();
+}
+
+fn check_validated_null_latency() fails GpuError {
+    let inst = try Instance<Validated<Null>>::create(InstanceDesc { allow_software: true, .. });
+    var dev = try inst.open_default(DeviceDesc::presenting());
+    let desc = SwapchainExDesc {
+        width: 64,
+        height: 64,
+        buffer_count: 3,
+        waitable: true,
+        max_frame_latency: 1,
+        ..
+    };
+    if let sc_cap = dev.features.swapchain {
+        /// SAFETY(handle): Headless creation borrows no native window and keeps dev live.
+        unsafe {
+            var sc = try dev.core.create_swapchain_ex(
+                sc_cap,
+                &mut dev.graphics,
+                NativeWindow::headless,
+                desc
+            );
+            try present_required_frame<Validated<Null>>(&mut dev, &mut sc);
+            (move sc).close();
+        }
+    }
+    /// SAFETY(handle): Borrowed core retains the validated device throughout the counter query.
+    unsafe {
+        if let r = dev.core.raw_handle() {
+            assert(validated_hazard_count_raw(r) == 0);
+        }
+    }
+    (move dev).close();
+    return ok();
+}
+
+fn print_vk_adapters(inst: &Instance<Vulkan>) {
+    var saw_gpu = false;
+    for (adapter in inst.adapters()) {
+        let mb = adapter.dedicated_video_memory / 1_048_576;
+        let has_luid = adapter.luid != null;
+        discard io::println($"Vulkan adapter {adapter.index}: {mb} MB, LUID {has_luid}");
+        if (adapter.kind != AdapterKind::software) {
+            saw_gpu = true;
+            assert(adapter.dedicated_video_memory > 0, "Vulkan GPU must report VRAM > 0");
+        }
+    }
+    if (!saw_gpu) {
+        discard io::println("No non-software Vulkan adapter present on host");
+    }
+}
+
+fn check_vulkan_adapters_common() {
+    match Instance<Vulkan>::create(InstanceDesc { allow_software: true, .. }) {
+        ok(inst) => {
+            print_vk_adapters(&inst);
+        },
+        // Host without a Vulkan runtime skips live adapter assertions.
+        err(_) => {
+            discard io::println("Vulkan unavailable on host; skipping adapter assertion");
+        },
+    }
+}
+
+@target::os("linux")
+fn check_platform_adapters_and_minimized() fails GpuError {
+    check_vulkan_adapters_common();
+    return ok();
+}
+
+@target::os("windows")
+type FnGetModuleHandleW = extern C fn((const u16*)?): void*?;
+@target::os("windows")
+type FnCreateWindowExW = extern C fn(
+    u32,
+    const u16*,
+    const u16*,
+    u32,
+    i32,
+    i32,
+    i32,
+    i32,
+    void*?,
+    void*?,
+    void*?,
+    void*?
+): void*?;
+@target::os("windows")
+type FnDestroyWindow = extern C fn(void*): i32;
+@target::os("windows")
+type FnShowWindow = extern C fn(void*, i32): i32;
+
+@target::os("windows")
+struct TestWin {
+    kernel32: Library;
+    user32: Library;
+    fn_destroy: FnDestroyWindow;
+    fn_show: FnShowWindow;
+    hwnd: void*;
+    hinst: void*?;
+}
+
+@target::os("windows")
+drop fn TestWin(self: &mut TestWin) {
+    /// SAFETY(owner): Owner destroys its Win32 window once before DLLs unload.
+    unsafe {
+        (self.fn_destroy)(self.hwnd);
+    }
+}
+
+@target::os("windows")
+struct WinProcs {
+    gmh: FnGetModuleHandleW;
+    cw: FnCreateWindowExW;
+    dw: FnDestroyWindow;
+    sw: FnShowWindow;
+}
+
+@target::os("windows")
+fn load_win_procs(k32: &Library, u32_lib: &Library): WinProcs? {
+    /// SAFETY(ffi): Win32 system DLLs remain retained by caller throughout use.
+    unsafe {
+        let gmh = match k32.symbol<FnGetModuleHandleW>("GetModuleHandleW") {
+            ok(s) => s.get(),
+            err(_) => {
+                return null;
+            },
+        };
+        let cw = match u32_lib.symbol<FnCreateWindowExW>("CreateWindowExW") {
+            ok(s) => s.get(),
+            err(_) => {
+                return null;
+            },
+        };
+        let dw = match u32_lib.symbol<FnDestroyWindow>("DestroyWindow") {
+            ok(s) => s.get(),
+            err(_) => {
+                return null;
+            },
+        };
+        let sw = match u32_lib.symbol<FnShowWindow>("ShowWindow") {
+            ok(s) => s.get(),
+            err(_) => {
+                return null;
+            },
+        };
+        return WinProcs { gmh: gmh, cw: cw, dw: dw, sw: sw };
+    }
+}
+
+@target::os("windows")
+fn open_dll_opt(name: std::string::StringView): Library? {
+    /// SAFETY(ffi): Win32 system DLLs remain retained by TestWin for its lifetime.
+    unsafe {
+        return match Library::open(name) {
+            ok(l) => l,
+            err(_) => null,
+        };
+    }
+}
+
+@target::os("windows")
+fn create_test_hwnd(procs: &WinProcs, w: i32, h: i32): (void*?, void*?) {
+    let cls: u16[7] = [83, 84, 65, 84, 73, 67, 0];
+    let title: u16[6] = [82, 104, 105, 102, 116, 0];
+    /// SAFETY(ffi): Valid Win32 class/title arrays live through CreateWindowExW.
+    unsafe {
+        let hinst = (procs.gmh)(null);
+        let hwnd = (procs.cw)(
+            0,
+            &raw cls[0],
+            &raw title[0],
+            0x00CF0000,
+            0,
+            0,
+            w,
+            h,
+            null,
+            null,
+            hinst,
+            null,
+        );
+        return (hwnd, hinst);
+    }
+}
+
+@target::os("windows")
+fn open_win(w: i32, h: i32): TestWin? {
+    var k32_opt = open_dll_opt("kernel32.dll");
+    var u32_opt = open_dll_opt("user32.dll");
+    if (k32_opt == null || u32_opt == null) {
+        return null;
+    }
+    if let k32 = move k32_opt {
+        if let u32_lib = move u32_opt {
+            return open_win_with_libs(move k32, move u32_lib, w, h);
+        }
+    }
+    return null;
+}
+
+@target::os("windows")
+fn open_win_with_libs(k32: Library, u32_lib: Library, w: i32, h: i32): TestWin? {
+    if let procs = load_win_procs(&k32, &u32_lib) {
+        let (hwnd_opt, hinst) = create_test_hwnd(&procs, w, h);
+        if let hwnd = hwnd_opt {
+            return TestWin {
+                kernel32: move k32,
+                user32: move u32_lib,
+                fn_destroy: procs.dw,
+                fn_show: procs.sw,
+                hwnd: hwnd,
+                hinst: hinst,
+            };
+        }
+    }
+    return null;
+}
+
+@target::os("windows")
+fn d3d12_has_luid(d3d_inst: &Instance<D3d12>, target: u64): bool {
+    for (d in d3d_inst.adapters()) {
+        if let dl = d.luid {
+            if (dl == target) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+@target::os("windows")
+fn assert_vk_luids_in_d3d12(d3d_inst: &Instance<D3d12>, vk_inst: &Instance<Vulkan>) {
+    for (v in vk_inst.adapters()) {
+        if (v.kind == AdapterKind::software) {
+            continue;
+        }
+        if let v_luid = v.luid {
+            assert(
+                d3d12_has_luid(d3d_inst, v_luid),
+                "Vulkan hardware adapter LUID must match a D3D12 adapter LUID"
+            );
+        }
+    }
+}
+
+@target::os("windows")
+fn print_d3d12_adapters_and_parity(d3d_inst: &Instance<D3d12>) {
+    for (d in d3d_inst.adapters()) {
+        let mb = d.dedicated_video_memory / 1_048_576;
+        let has_luid = d.luid != null;
+        discard io::println($"D3D12 adapter {d.index}: {mb} MB, LUID {has_luid}");
+    }
+    if let ok(vk_inst) = Instance<Vulkan>::create(InstanceDesc { allow_software: true, .. }) {
+        assert_vk_luids_in_d3d12(d3d_inst, &vk_inst);
+    }
+}
+
+@target::os("windows")
+fn check_windows_luid_parity() {
+    match Instance<D3d12>::create(InstanceDesc { allow_software: true, .. }) {
+        ok(d3d_inst) => {
+            print_d3d12_adapters_and_parity(&d3d_inst);
+        },
+        // Host without D3D12 skips cross-backend LUID parity check.
+        err(_) => {
+            discard io::println("D3D12 unavailable on host; skipping LUID parity");
+        },
+    }
+}
+
+@target::os("windows")
+fn try_present_one<B: Backend>(
+    dev: &mut Device<B>,
+    sc: &mut Swapchain<B>,
+): bool fails GpuError {
+    try sc.wait_for_frame(WAIT_TIMEOUT_NS);
+    match try sc.acquire(&dev.core, &mut dev.graphics, WAIT_TIMEOUT_NS) {
+        .ready { image } => {
+            try dev.graphics.present(&dev.core, move image);
+            return ok(true);
+        },
+        .suboptimal { image } => {
+            try dev.graphics.present(&dev.core, move image);
+            return ok(true);
+        },
+        .occluded => {
+            return ok(false);
+        },
+        .out_of_date => {
+            return ok(false);
+        },
+    }
+}
+
+@target::os("windows")
+fn count_drawn_frames<B: Backend>(
+    dev: &mut Device<B>,
+    sc: &mut Swapchain<B>,
+    frames: u32,
+): u32 fails GpuError {
+    var drawn: u32 = 0;
+    for (_ in 0..frames) {
+        if (try try_present_one<B>(dev, sc)) {
+            drawn += 1;
+        }
+    }
+    return ok(drawn);
+}
+
+@target::os("windows")
+fn run_d3d12_minimized_on_window(inst: &Instance<D3d12>, win: &TestWin) fails GpuError {
+    var dev = try inst.open_default(DeviceDesc::presenting());
+    if let sc_cap = dev.features.swapchain {
+        let nw = win_to_native(win);
+        let desc = SwapchainExDesc {
+            width: 320,
+            height: 240,
+            buffer_count: 3,
+            waitable: true,
+            max_frame_latency: 1,
+            ..
+        };
+        /// SAFETY(handle): TestWin outlives sc and dev on this thread.
+        unsafe {
+            var sc = try dev.core.create_swapchain_ex(sc_cap, &mut dev.graphics, nw, desc);
+            (win.fn_show)(win.hwnd, 6); // SW_MINIMIZE
+            let drawn = try count_drawn_frames<D3d12>(&mut dev, &mut sc, 60);
+            assert(drawn == 0, "D3D12 must draw 0 of 60 frames into a minimized window");
+            (move sc).close();
+        }
+    }
+    (move dev).close();
+    return ok();
+}
+
+@target::os("windows")
+fn check_d3d12_minimized_acquire() fails GpuError {
+    let win_opt = open_win(320, 240);
+    if let win = move win_opt {
+        match Instance<D3d12>::create(InstanceDesc { allow_software: true, .. }) {
+            ok(inst) => {
+                return run_d3d12_minimized_on_window(&inst, &win);
+            },
+            // Skip minimized acquire check when D3D12 is unavailable on host.
+            err(_) => {
+                return ok();
+            },
+        }
+    }
+    return ok();
+}
+
+@target::os("windows")
+fn win_to_native(win: &TestWin): NativeWindow {
+    var hwnd_addr: usize = 0;
+    var hinst_addr: usize = 0;
+    /// SAFETY(ffi): Live Win32 handles converted to integer addresses for NativeWindow::win32.
+    unsafe {
+        hwnd_addr = memory::transmute<usize>(win.hwnd);
+        if let hi = win.hinst {
+            hinst_addr = memory::transmute<usize>(hi);
+        }
+    }
+    return NativeWindow::win32 { hwnd: hwnd_addr, hinstance: hinst_addr };
+}
+
+@target::os("windows")
+fn run_vulkan_pacing_on_window(inst: &Instance<Vulkan>, win: &TestWin) fails GpuError {
+    var dev = try inst.open_default(DeviceDesc::presenting());
+    let cap_opt = dev.features.swapchain;
+    if (cap_opt == null) {
+        (move dev).close();
+        return ok();
+    }
+    if let sc_cap = cap_opt {
+        let nw = win_to_native(win);
+        let desc = SwapchainExDesc {
+            width: 320,
+            height: 240,
+            buffer_count: 3,
+            present_mode: PresentMode::fifo,
+            waitable: true,
+            max_frame_latency: 1,
+            ..
+        };
+        /// SAFETY(handle): TestWin outlives sc and dev on this thread.
+        unsafe {
+            var sc = try dev.core.create_swapchain_ex(sc_cap, &mut dev.graphics, nw, desc);
+            let ext = sc.extent();
+            assert(ext.width > 0 && ext.height > 0);
+            for (_ in 0..4) {
+                try try_present_one<Vulkan>(&mut dev, &mut sc);
+            }
+            (move sc).close();
+        }
+    }
+    (move dev).close();
+    return ok();
+}
+
+@target::os("windows")
+fn run_vk_pacing_if_hw(inst: &Instance<Vulkan>) fails GpuError {
+    var has_hw = false;
+    for (a in inst.adapters()) {
+        if (a.kind != AdapterKind::software) {
+            has_hw = true;
+        }
+    }
+    if (!has_hw) {
+        return ok();
+    }
+    if let win = open_win(320, 240) {
+        try run_vulkan_pacing_on_window(inst, &win);
+    }
+    return ok();
+}
+
+@target::os("windows")
+fn check_vulkan_swapchain_pacing() fails GpuError {
+    match Instance<Vulkan>::create(InstanceDesc { allow_software: true, .. }) {
+        ok(inst) => {
+            return run_vk_pacing_if_hw(&inst);
+        },
+        // Skip Vulkan swapchain pacing check when Vulkan is unavailable on host.
+        err(_) => {
+            return ok();
+        },
+    }
+}
+
+@target::os("windows")
+fn check_platform_adapters_and_minimized() fails GpuError {
+    check_vulkan_adapters_common();
+    check_windows_luid_parity();
+    try check_vulkan_swapchain_pacing();
+    try check_d3d12_minimized_acquire();
+    return ok();
+}
+
+fn main(): i32 {
+    match check_null_max_frame_latency() {
+        ok() => {},
+        err(_) => {
+            return 1;
+        },
+    }
+    match check_validated_null_latency() {
+        ok() => {},
+        err(_) => {
+            return 2;
+        },
+    }
+    match check_platform_adapters_and_minimized() {
+        ok() => {},
+        err(_) => {
+            return 3;
+        },
+    }
+    return 0;
+}

@@ -1,0 +1,265 @@
+module main;
+
+import quic;
+import std::net::addr::SocketAddr;
+import std::option;
+import std::result;
+import std::string::StringView;
+import std::time::Duration;
+import std::time::Instant;
+
+struct ServerEnv {
+    server: quic::Engine;
+    pin: u8[32];
+    srv_addr: SocketAddr;
+}
+
+fn is_retry_packet(bytes: Slice<u8>): bool {
+    return bytes.len() > 5 && (bytes[0] & 0xf0) == 0xf0;
+}
+
+fn make_server(
+    srv_addr: SocketAddr,
+    max_conns: u32,
+    retry_threshold: u32,
+    always_retry: bool
+): ServerEnv {
+    let names: StringView[1] = ["localhost"];
+    let id = quic::Identity::self_signed(
+        &names[..],
+        Duration::from_secs(3600)
+    ).ok().expect("identity");
+    let pin = id.cert_hash();
+    let alpn: StringView[1] = ["h3"];
+    var cfg = quic::ServerConfig::new(move id, &alpn[..]).ok().expect("server cfg");
+    cfg.limits.max_connections = max_conns;
+    cfg.limits.retry_threshold = retry_threshold;
+    cfg.limits.always_retry = always_retry;
+    var server = quic::Engine::server(move cfg).ok().expect("server");
+    server.set_local_addr(srv_addr);
+    return ServerEnv { server: move server, pin: pin, srv_addr: srv_addr };
+}
+
+fn make_client(local: SocketAddr, pin: u8[32]): quic::Engine {
+    let alpn: StringView[1] = ["h3"];
+    let cfg = quic::ClientConfig::new(
+        quic::Trust::pinned_one(pin),
+        &alpn[..]
+    ).ok().expect("client cfg");
+    var client = quic::Engine::client(move cfg).ok().expect("client");
+    client.set_local_addr(local);
+    return client;
+}
+
+fn drain_incoming(eng: &mut quic::Engine): (quic::ConnId, bool)? {
+    while let ev = eng.poll_event() {
+        if let .incoming { conn, remote: _, address_validated } = ev {
+            return (conn, address_validated);
+        }
+    }
+    return null;
+}
+
+fn client_first_flight(
+    client: &mut quic::Engine,
+    now: Instant,
+    srv_addr: SocketAddr
+): quic::Transmit {
+    client.connect(now, srv_addr, "localhost").ok().expect("connect");
+    var tx = quic::Transmit::new();
+    assert(client.poll_transmit(now, &mut tx));
+    return tx;
+}
+
+fn relay_one_retry(
+    client: &mut quic::Engine,
+    server: &mut quic::Engine,
+    now: Instant,
+    cli_addr: SocketAddr,
+    srv_addr: SocketAddr
+): (quic::ConnId, bool) {
+    let init = client_first_flight(client, now, srv_addr);
+    server.handle_datagram(
+        now,
+        cli_addr,
+        init.payload.as_slice(),
+        init.ecn.as_u8()
+    );
+    var rtx = quic::Transmit::new();
+    assert(server.poll_transmit(now, &mut rtx));
+    assert(is_retry_packet(rtx.payload.as_slice()));
+    assert(drain_incoming(server) == null);
+    client.handle_datagram(now, srv_addr, rtx.payload.as_slice(), rtx.ecn.as_u8());
+    var init2 = quic::Transmit::new();
+    assert(client.poll_transmit(now, &mut init2));
+    server.handle_datagram(
+        now,
+        cli_addr,
+        init2.payload.as_slice(),
+        init2.ecn.as_u8()
+    );
+    return drain_incoming(server).expect("incoming after retry");
+}
+
+fn test_incoming_below_and_above_threshold() {
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 14433);
+    let c1_addr = SocketAddr::v4(127, 0, 0, 1, 15001);
+    let c2_addr = SocketAddr::v4(127, 0, 0, 1, 15002);
+    let now = Instant::now();
+    var env = make_server(srv_addr, 4, 1, false);
+    var c1 = make_client(c1_addr, env.pin);
+    var c2 = make_client(c2_addr, env.pin);
+
+    let init1 = client_first_flight(&mut c1, now, srv_addr);
+    env.server.handle_datagram(
+        now,
+        c1_addr,
+        init1.payload.as_slice(),
+        init1.ecn.as_u8()
+    );
+    let (_, val1) = drain_incoming(&mut env.server).expect("incoming c1");
+    assert(!val1);
+
+    let (_, val2) = relay_one_retry(&mut c2, &mut env.server, now, c2_addr, srv_addr);
+    assert(val2);
+}
+
+fn test_always_retry_single() {
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 14434);
+    let c_addr = SocketAddr::v4(127, 0, 0, 1, 15003);
+    let now = Instant::now();
+    var env = make_server(srv_addr, 4, 0, true);
+    var c = make_client(c_addr, env.pin);
+    let (_, validated) = relay_one_retry(&mut c, &mut env.server, now, c_addr, srv_addr);
+    assert(validated);
+}
+
+fn test_always_retry_sharded() {
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 14435);
+    let c_addr = SocketAddr::v4(127, 0, 0, 1, 15004);
+    let now = Instant::now();
+    var env = make_server(srv_addr, 4, 0, true);
+    var shards = env.server.split(2).ok().expect("split");
+    var s0 = shards.remove(0);
+    var s1 = shards.remove(0);
+    var c0 = make_client(c_addr, env.pin);
+    let (_, v0) = relay_one_retry(&mut c0, &mut s0, now, c_addr, srv_addr);
+    assert(v0);
+    var c1 = make_client(SocketAddr::v4(127, 0, 0, 1, 15005), env.pin);
+    let (
+        _,
+        v1
+    ) = relay_one_retry(
+        &mut c1,
+        &mut s1,
+        now,
+        SocketAddr::v4(127, 0, 0, 1, 15005),
+        srv_addr
+    );
+    assert(v1);
+}
+
+fn must_close(eng: &mut quic::Engine, now: Instant, conn: quic::ConnId) {
+    match eng.close(now, conn, 1) {
+        ok() => {},
+        err(_) => {
+            assert(false);
+        },
+    }
+}
+
+fn assert_stale(eng: &quic::Engine, conn: quic::ConnId) {
+    match eng.conn_stats(conn) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == quic::ErrorKind::stale);
+        },
+    }
+}
+
+fn test_closing_pre_handshake_counts_and_retires() {
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 14436);
+    let c1_addr = SocketAddr::v4(127, 0, 0, 1, 15006);
+    let c2_addr = SocketAddr::v4(127, 0, 0, 1, 15007);
+    let now = Instant::now();
+    var env = make_server(srv_addr, 2, 1, false);
+    var c1 = make_client(c1_addr, env.pin);
+    var c2 = make_client(c2_addr, env.pin);
+
+    let init1 = client_first_flight(&mut c1, now, srv_addr);
+    env.server.handle_datagram(
+        now,
+        c1_addr,
+        init1.payload.as_slice(),
+        init1.ecn.as_u8()
+    );
+    let (conn1, val1) = drain_incoming(&mut env.server).expect("incoming c1");
+    assert(!val1);
+    must_close(&mut env.server, now, conn1);
+
+    // Pending close packet still holds a slot: Retry must still engage.
+    let init2 = client_first_flight(&mut c2, now, srv_addr);
+    env.server.handle_datagram(
+        now,
+        c2_addr,
+        init2.payload.as_slice(),
+        init2.ecn.as_u8()
+    );
+    var rtx = quic::Transmit::new();
+    assert(env.server.poll_transmit(now, &mut rtx));
+    assert(is_retry_packet(rtx.payload.as_slice()));
+    assert(drain_incoming(&mut env.server) == null);
+
+    // Flush c1's CONNECTION_CLOSE: pre-handshake closing slot retires immediately.
+    var close_tx = quic::Transmit::new();
+    assert(env.server.poll_transmit(now, &mut close_tx));
+    assert(close_tx.to == c1_addr);
+    assert_stale(&env.server, conn1);
+
+    // Slot is free now, so an unproven Initial is accepted below threshold.
+    env.server.handle_datagram(
+        now,
+        c2_addr,
+        init2.payload.as_slice(),
+        init2.ecn.as_u8()
+    );
+    let (_, val2) = drain_incoming(&mut env.server).expect("incoming c2 after retire");
+    assert(!val2);
+}
+
+fn test_failed_handshake_reuses_single_slot() {
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 14437);
+    let now = Instant::now();
+    var env = make_server(srv_addr, 1, 64, false);
+    var i: u16 = 0;
+    while (i < 3) {
+        let c_addr = SocketAddr::v4(127, 0, 0, 1, 15100 + i);
+        var c = make_client(c_addr, env.pin);
+        let init = client_first_flight(&mut c, now, srv_addr);
+        env.server.handle_datagram(
+            now,
+            c_addr,
+            init.payload.as_slice(),
+            init.ecn.as_u8()
+        );
+        let (conn, validated) = drain_incoming(&mut env.server).expect("incoming");
+        assert(!validated);
+        must_close(&mut env.server, now, conn);
+        var tx = quic::Transmit::new();
+        assert(env.server.poll_transmit(now, &mut tx));
+        assert(tx.to == c_addr);
+        assert_stale(&env.server, conn);
+        i += 1;
+    }
+}
+
+fn main(): i32 {
+    test_incoming_below_and_above_threshold();
+    test_always_retry_single();
+    test_always_retry_sharded();
+    test_closing_pre_handshake_counts_and_retires();
+    test_failed_handshake_reuses_single_slot();
+    return 0;
+}

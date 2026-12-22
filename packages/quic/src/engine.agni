@@ -1462,18 +1462,38 @@ fn free_conn_slot(st: &mut EngineState, idx: usize) {
     }
 }
 
+/// Counts slots occupying connection capacity before handshake completion, including
+/// closing/draining pre-handshake slots so failed handshakes cannot bypass `retry_threshold`
+/// while holding `max_connections`.
 fn count_half_open(st: &EngineState): u32 {
     var count: u32 = 0;
     var i: usize = 0;
     while (i < st.slots.len()) {
         if let slot = &st.slots[i].slot {
-            if (slot.active && !slot.handshake_done && !slot.closing) {
+            if (slot.active && !slot.handshake_done) {
                 count += 1;
             }
         }
         i += 1;
     }
     return count;
+}
+
+/// Discards server closing/draining state once the handshake never completed and no close
+/// packet remains queued, avoiding holding a `max_connections` slot for 3xPTO (RFC 9000 §10.2).
+fn retire_if_closing_pre_handshake(st: &mut EngineState, idx: usize): bool {
+    if (!st.is_server || idx >= st.slots.len()) {
+        return false;
+    }
+    var should_free = false;
+    if let slot = &st.slots[idx].slot {
+        should_free = slot.closing && !slot.handshake_done && slot.close_pkt.is_empty();
+    }
+    if (should_free) {
+        free_conn_slot(st, idx);
+        return true;
+    }
+    return false;
 }
 
 fn lookup_live_slot_idx(st: &EngineState, conn: ConnId): usize? {
@@ -1572,7 +1592,8 @@ pub fn Engine::client(config: ClientConfig): Self fails QuicError {
 /// (one thread per shard, no shared connection state). The shards share this engine's TLS
 /// context, retry and stateless-reset secrets (a token or reset from any shard verifies on all)
 /// and one `max_connections` budget. Dropping a shard returns its remaining connection slots
-/// to the shared budget. The `retry_threshold` applies per shard, divided by `count`.
+/// to the shared budget. The `retry_threshold` applies per shard, divided by `count`;
+/// `always_retry` propagates intact to every shard.
 /// `self` stays a template without connections whose `router()` reports the split. Fails with `invalid_input`
 /// on a client engine, an engine with connections, an already split engine or one of its
 /// shards, or `count` outside 2..=256 (one shard would issue untagged CIDs and could be split
@@ -1604,7 +1625,7 @@ pub mut fn Engine.split(count: usize): ArrayList<Engine> fails QuicError {
     let router = ShardRouter { k0: k0, k1: k1, n: shard_count };
     let budget = AtomicShared::new(Atomic<u32>::new(0));
     var limits = st.limits;
-    if (limits.retry_threshold > 0) {
+    if (!limits.always_retry && limits.retry_threshold > 0) {
         // Round up per shard without adding to a possibly maximal threshold.
         limits.retry_threshold = 1 + (limits.retry_threshold - 1) / shard_count;
     }
@@ -1848,7 +1869,10 @@ fn spawn_server_conn(
     register_cid(st, &hd.dcid, idx, ok_gen);
     register_cid(st, &scid, idx, ok_gen);
     sync_slot_timer(st, idx);
-    push_event(st, Event::incoming { conn: ok_id, remote: from });
+    push_event(
+        st,
+        Event::incoming { conn: ok_id, remote: from, address_validated: has_retry, }
+    );
     return idx;
 }
 
@@ -2114,6 +2138,8 @@ fn expire_connections(st: &mut EngineState, now: Instant) {
             if (drop_idle) {
                 free_conn_slot(st, idx);
                 still_active = false;
+            } else if (retire_if_closing_pre_handshake(st, idx)) {
+                still_active = false;
             }
         }
         if (still_active) {
@@ -2297,8 +2323,9 @@ pub mut fn Engine.handle_datagram(
             accept_rc = ngtcp2::ngtcp2_accept(&raw mut hd, &raw bytes[0], bytes.len());
         }
         if (accept_rc == 0) {
-            let need_retry = st.limits.retry_threshold > 0 &&
-                count_half_open(&*st) >= st.limits.retry_threshold;
+            let need_retry = st.limits.always_retry ||
+                (st.limits.retry_threshold > 0 &&
+                    count_half_open(&*st) >= st.limits.retry_threshold);
             if (hd.tokenlen > 0) {
                 var odcid = memory_core::c_zeroed<ngtcp2::ngtcp2_cid>();
                 var remote_u = memory_core::c_zeroed<ngtcp2::ngtcp2_sockaddr_union>();
@@ -2434,7 +2461,7 @@ pub mut fn Engine.handle_datagram(
                     read_rc == ngtcp2::NGTCP2_ERR_HANDSHAKE_TIMEOUT
             ) {
                 free_conn_slot(st, idx);
-            } else {
+            } else if (!retire_if_closing_pre_handshake(st, idx)) {
                 sync_slot_timer(st, idx);
             }
         } else {
@@ -2857,12 +2884,16 @@ pub mut fn Engine.poll_transmit(now: Instant, out: &mut Transmit): bool {
                 }
             }
             if (sent_close) {
-                sync_slot_timer(st, idx);
+                if (!retire_if_closing_pre_handshake(st, idx)) {
+                    sync_slot_timer(st, idx);
+                }
                 st.tx_cursor = (idx + 1) % total;
                 return true;
             }
         }
-        sync_slot_timer(st, idx);
+        if (!retire_if_closing_pre_handshake(st, idx)) {
+            sync_slot_timer(st, idx);
+        }
         if (ok_tx) {
             st.tx_cursor = (idx + 1) % total;
             return true;
@@ -3458,7 +3489,9 @@ pub mut fn Engine.close(now: Instant, conn: ConnId, code: u64) fails QuicError {
         push_event(st, Event::closed { conn: close_cid, reason: CloseReason::local, });
     }
     if (ok_close) {
-        sync_slot_timer(st, idx);
+        if (!retire_if_closing_pre_handshake(st, idx)) {
+            sync_slot_timer(st, idx);
+        }
         return ok();
     }
     return err(QuicError::new(.stale));

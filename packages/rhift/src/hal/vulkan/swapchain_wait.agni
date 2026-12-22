@@ -1,0 +1,355 @@
+// Vulkan swapchain frame pacing (`VK_KHR_present_wait` and pending-acquire fallback).
+module hal::vulkan::swapchain_wait;
+
+@target::os("windows")
+import rhift_vulkan::win32 as vk;
+@target::os("linux")
+import rhift_vulkan::linux as vk;
+import error::FeatureId;
+import error::GpuError;
+import error::InvalidKind;
+import error::LostReason;
+import hal::backend::RawAcquired;
+import hal::backend::RawSlot;
+import hal::vulkan::convert::map_vk;
+import hal::vulkan::state::DEFAULT_FENCE_TIMEOUT_NS;
+import hal::vulkan::state::VkDeviceShared;
+import hal::vulkan::state::VkSwapchain;
+import hal::vulkan::state::check_vk_dev;
+import hal::vulkan::state::vk_wait_timeline_value;
+import std::memory;
+import types::AcquireStatus;
+import types::DirtyRect;
+
+/// Outcome of an internal Vulkan image acquire attempt.
+pub enum VkAcquireOutcome: Copy {
+    /// An image was acquired and its acquire fence has signaled.
+    acquired { pub value: RawAcquired },
+    /// The wait timed out or returned `VK_NOT_READY`.
+    timeout,
+    /// The swapchain is out of date and requires recreation.
+    out_of_date,
+}
+
+fn drain_acquire_fence(dev: &VkDeviceShared, sc: &mut VkSwapchain) fails GpuError {
+    if (!sc.acquire_fence_pending) {
+        return ok();
+    }
+    /// SAFETY(sync): Swapchain access is serialized and `acquire_fence` remains live.
+    unsafe {
+        try check_vk_dev(
+            dev,
+            (dev.vkd.wait_for_fences)(
+                dev.device,
+                1,
+                &raw sc.acquire_fence,
+                vk::VK_TRUE,
+                DEFAULT_FENCE_TIMEOUT_NS,
+            ),
+            159,
+        );
+    }
+    sc.acquire_fence_pending = false;
+    return ok();
+}
+
+fn wait_acquire_slot_serial(
+    dev: &VkDeviceShared,
+    sc: &mut VkSwapchain,
+    slot: usize,
+    timeline: vk::VkSemaphore,
+    timeout_ns: u64,
+): bool fails GpuError {
+    let wait_ser = sc.acquire_serials[slot];
+    if (wait_ser == 0) {
+        return ok(true);
+    }
+    var ser_timeout = DEFAULT_FENCE_TIMEOUT_NS;
+    if (timeout_ns < ser_timeout) {
+        ser_timeout = timeout_ns;
+    }
+    match vk_wait_timeline_value(dev, timeline, wait_ser, ser_timeout) {
+        ok() => {
+            sc.acquire_serials[slot] = 0;
+            return ok(true);
+        },
+        err(e) => {
+            return match e {
+                .timeout => ok(false),
+                _ => err(e),
+            };
+        },
+    }
+}
+
+fn make_raw_acquired(sc: &VkSwapchain, idx: u32, r: vk::VkResult): RawAcquired {
+    var st = AcquireStatus::ready;
+    if (r == vk::VkResult::VK_SUBOPTIMAL_KHR) {
+        st = AcquireStatus::suboptimal;
+    }
+    let zero_slot = RawSlot { slot: 0, generation: 0 };
+    var tslot = zero_slot;
+    var vslot = zero_slot;
+    if ((idx as usize) < sc.tex_slots.len()) {
+        tslot = sc.tex_slots[idx as usize];
+    }
+    if ((idx as usize) < sc.view_slots.len()) {
+        vslot = sc.view_slots[idx as usize];
+    }
+    return RawAcquired {
+        status: st,
+        image_index: idx,
+        width: sc.extent.width,
+        height: sc.extent.height,
+        tex_slot: tslot,
+        view_slot: vslot,
+    };
+}
+
+fn map_acquire_error(
+    dev: &VkDeviceShared,
+    r: vk::VkResult
+): VkAcquireOutcome fails GpuError {
+    if (r == vk::VkResult::VK_ERROR_OUT_OF_DATE_KHR) {
+        return ok(VkAcquireOutcome::out_of_date);
+    }
+    if (r == vk::VkResult::VK_TIMEOUT || r == vk::VkResult::VK_NOT_READY) {
+        return ok(VkAcquireOutcome::timeout);
+    }
+    if (r == vk::VkResult::VK_ERROR_DEVICE_LOST) {
+        dev.lost_code.store(1);
+        return err(GpuError::device_lost { reason: LostReason::unknown });
+    }
+    return err(map_vk(r, 160));
+}
+
+/// Consume a prefetched pending-acquire image slot if present.
+pub fn vk_take_pending_acquire(sc: &mut VkSwapchain): RawAcquired? {
+    if (!sc.has_pending_acquire) {
+        return null;
+    }
+    let idx = sc.pending_acquire_index;
+    let st = sc.pending_acquire_status;
+    sc.has_pending_acquire = false;
+    sc.held_image = idx;
+    let zero_slot = RawSlot { slot: 0, generation: 0 };
+    var tslot = zero_slot;
+    var vslot = zero_slot;
+    if ((idx as usize) < sc.tex_slots.len()) {
+        tslot = sc.tex_slots[idx as usize];
+    }
+    if ((idx as usize) < sc.view_slots.len()) {
+        vslot = sc.view_slots[idx as usize];
+    }
+    return RawAcquired {
+        status: st,
+        image_index: idx,
+        width: sc.extent.width,
+        height: sc.extent.height,
+        tex_slot: tslot,
+        view_slot: vslot,
+    };
+}
+
+fn make_rect_layer(r: DirtyRect): vk::VkRectLayerKHR {
+    var x: i32 = 0;
+    var y: i32 = 0;
+    /// SAFETY(ffi): Reinterpreting pixel coordinates matches Vulkan's signed offset field.
+    unsafe {
+        x = memory::transmute<i32>(r.x);
+        y = memory::transmute<i32>(r.y);
+    }
+    return vk::VkRectLayerKHR {
+        offset: vk::VkOffset2D { x: x, y: y },
+        extent: vk::VkExtent2D { width: r.width, height: r.height },
+        layer: 0,
+    };
+}
+
+/// Convert up to 256 `DirtyRect` entries into `VkRectLayerKHR` entries.
+pub fn vk_fill_dirty_rects(
+    dirty_rects: Slice<DirtyRect>,
+    rect_layers: &mut vk::VkRectLayerKHR[256],
+): u32 {
+    let n = if (dirty_rects.len() > 256) { 256 } else { dirty_rects.len() };
+    let dst_ptr = (&raw mut *rect_layers).cast<vk::VkRectLayerKHR>();
+    var count_u32: u32 = 0;
+    /// SAFETY(parts): `n` is clamped to `<= 256` (bounding `rect_layers`) and `<= dirty_rects.len()`.
+    unsafe {
+        let src_ptr = dirty_rects.as_ptr();
+        for (var i: usize = 0; i < n; i = i +% 1) {
+            dst_ptr.add(i).write(make_rect_layer(src_ptr.add(i).read()));
+            count_u32 = count_u32 +% 1;
+        }
+    }
+    return count_u32;
+}
+
+/// Acquire the next swapchain image and wait for its acquire fence.
+/// Distinguishes timeout from `VK_ERROR_OUT_OF_DATE_KHR` so fallback pacing never stalls on resize.
+/// @fails invalid Swapchain has no acquisition semaphores configured.
+/// @fails device_lost The device reports a loss. Consult the retained reason before teardown.
+/// @fails unsupported Swapchain acquisition entry point is unavailable.
+/// @fails out_of_memory,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates a lower-level error if Vulkan cannot acquire a presentation image or wait on its synchronization.
+pub fn vk_acquire_image_internal(
+    dev: &VkDeviceShared,
+    sc: &mut VkSwapchain,
+    timeline: vk::VkSemaphore,
+    timeout_ns: u64,
+): VkAcquireOutcome fails GpuError {
+    if (sc.acquire_sems.len() == 0) {
+        return err(GpuError::invalid { what: InvalidKind::invalid_state });
+    }
+    try drain_acquire_fence(dev, sc);
+    let slot = sc.acquire_cursor % sc.acquire_sems.len();
+    if (!(try wait_acquire_slot_serial(dev, sc, slot, timeline, timeout_ns))) {
+        return ok(VkAcquireOutcome::timeout);
+    }
+    let fn_acq = sc.dev.get().vkd.acquire_next_image;
+    if let acq_fn = fn_acq {
+        var idx: u32 = 0;
+        var r = vk::VkResult::VK_SUCCESS;
+        /// SAFETY(sync): Caller serializes swapchain access and retains the device and semaphore slot.
+        unsafe {
+            try check_vk_dev(
+                dev,
+                (dev.vkd.reset_fences)(dev.device, 1, &raw sc.acquire_fence),
+                159,
+            );
+            r = acq_fn(
+                dev.device,
+                sc.swapchain,
+                timeout_ns,
+                sc.acquire_sems[slot],
+                sc.acquire_fence,
+                &raw mut idx,
+            );
+        }
+        if (r != vk::VkResult::VK_SUCCESS && r != vk::VkResult::VK_SUBOPTIMAL_KHR) {
+            return map_acquire_error(dev, r);
+        }
+        sc.active_acquire_slot = slot;
+        sc.acquire_cursor = (slot + 1) % sc.acquire_sems.len();
+        sc.held_image = idx;
+        sc.acquire_fence_pending = true;
+        try drain_acquire_fence(dev, sc);
+        return ok(VkAcquireOutcome::acquired { value: make_raw_acquired(sc, idx, r) });
+    }
+    return err(GpuError::unsupported { feature: FeatureId::swapchain });
+}
+
+fn make_out_of_date_acquired(sc: &VkSwapchain): RawAcquired {
+    return RawAcquired {
+        status: AcquireStatus::out_of_date,
+        image_index: 0,
+        width: sc.extent.width,
+        height: sc.extent.height,
+        tex_slot: RawSlot { slot: 0, generation: 0 },
+        view_slot: RawSlot { slot: 0, generation: 0 },
+    };
+}
+
+/// Perform an acquire and translate `VkAcquireOutcome` for `Backend.swapchain_acquire`.
+/// @fails device_lost The device reports a loss. Consult the retained reason before teardown.
+/// @fails timeout Required image availability did not occur before the deadline.
+/// @fails out_of_memory,unsupported,invalid,surface_lost,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates a lower-level error if Vulkan cannot acquire a presentation image.
+pub fn vk_acquire_for_backend(
+    dev: &VkDeviceShared,
+    sc: &mut VkSwapchain,
+    timeline: vk::VkSemaphore,
+    timeout_ns: u64,
+): RawAcquired fails GpuError {
+    return match try vk_acquire_image_internal(dev, sc, timeline, timeout_ns) {
+        .acquired { value } => ok(value),
+        .out_of_date => ok(make_out_of_date_acquired(sc)),
+        .timeout => err(GpuError::timeout),
+    };
+}
+
+fn call_wait_for_present(
+    dev: &VkDeviceShared,
+    sc: &VkSwapchain,
+    fn_wp: vk::PFN_vkWaitForPresentKHR,
+    target_id: u64,
+    timeout_ns: u64,
+): bool fails GpuError {
+    /// SAFETY(sync): Retained device owns the live swapchain and vkWaitForPresentKHR is thread-safe.
+    unsafe {
+        let wr = fn_wp(dev.device, sc.swapchain, target_id, timeout_ns);
+        if (wr == vk::VkResult::VK_TIMEOUT) {
+            return ok(false);
+        }
+        if (wr == vk::VkResult::VK_ERROR_DEVICE_LOST) {
+            dev.lost_code.store(1);
+            return err(GpuError::device_lost { reason: LostReason::unknown });
+        }
+        if (
+            wr == vk::VkResult::VK_SUCCESS || wr == vk::VkResult::VK_SUBOPTIMAL_KHR ||
+                wr == vk::VkResult::VK_ERROR_OUT_OF_DATE_KHR
+        ) {
+            return ok(true);
+        }
+        return err(map_vk(wr, 159));
+    }
+}
+
+/// Wait on `vkWaitForPresentKHR` according to `max_frame_latency`.
+/// @fails device_lost The device reports a loss. Consult the retained reason before teardown.
+/// @fails out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates a lower-level error if Vulkan cannot wait on the presentation ID.
+pub fn vk_wait_for_present_id(
+    dev: &VkDeviceShared,
+    sc: &VkSwapchain,
+    timeout_ns: u64,
+): bool fails GpuError {
+    var max_lat = sc.max_frame_latency;
+    if (max_lat == 0) {
+        max_lat = sc.req_buffer_count;
+    }
+    let lat_u64 = max_lat as u64;
+    if (sc.last_present_id < lat_u64 || lat_u64 == 0) {
+        return ok(true);
+    }
+    if let fn_wp = dev.vkd.wait_for_present {
+        let target_id = sc.last_present_id - (lat_u64 - 1);
+        return call_wait_for_present(dev, sc, fn_wp, target_id, timeout_ns);
+    }
+    return ok(true);
+}
+
+/// Pace frame submission before input read via `VK_KHR_present_wait` or pending-acquire fallback.
+/// Returns `true` without populating `pending_acquire` when `VK_ERROR_OUT_OF_DATE_KHR` is seen.
+/// @fails device_lost The device reports a loss. Consult the retained reason before teardown.
+/// @fails out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates a lower-level error if Vulkan cannot pace the frame or acquire an image.
+pub fn vk_wait_for_frame_impl(sc: &mut VkSwapchain, timeout_ns: u64): bool fails GpuError {
+    let dev_arc = sc.dev.clone();
+    let dev = dev_arc.get();
+    if (dev.lost_code.load() != 0) {
+        return err(GpuError::device_lost { reason: LostReason::unknown });
+    }
+    if (sc.minimized || sc.swapchain.repr() == 0) {
+        return ok(true);
+    }
+    if (dev.has_present_wait && dev.vkd.wait_for_present != null) {
+        return vk_wait_for_present_id(dev, sc, timeout_ns);
+    }
+    if (
+        sc.has_pending_acquire || sc.held_image != null || sc.needs_recreate ||
+            sc.acquire_sems.len() == 0
+    ) {
+        return ok(true);
+    }
+    match try vk_acquire_image_internal(dev, sc, dev.gfx_timeline, timeout_ns) {
+        .acquired { value } => {
+            sc.has_pending_acquire = true;
+            sc.pending_acquire_index = value.image_index;
+            sc.pending_acquire_status = value.status;
+            return ok(true);
+        },
+        .out_of_date => {
+            return ok(true);
+        },
+        .timeout => {
+            return ok(false);
+        },
+    }
+}

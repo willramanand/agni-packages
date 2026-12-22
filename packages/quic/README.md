@@ -88,7 +88,7 @@ fn inspect_types(): bool {
 | `ShardRouter` | Stateless CID-based datagram router (`single`, `count`, `route`, `first_flight_key`) |
 | `NextEvent` / `NextOutcome` | Async `task::Operation` returned by `Endpoint::next()` |
 | `Transmit` | Outbound UDP datagram / GSO-coalesced batch (`to`, `ecn`, `segment_size`, `payload`) |
-| `TransportLimits` | Connection, stream, flow-control, idle/handshake timeout, and datagram limits (`TransportLimits::default()`) |
+| `TransportLimits` | Connection, stream, flow-control, idle/handshake timeout, datagram, and Retry limits (`retry_threshold`, `always_retry`; defaults via `TransportLimits::default()`) |
 
 ### TLS 1.3 & Identifiers
 
@@ -99,8 +99,14 @@ fn inspect_types(): bool {
 | `ServerConfig` / `ClientConfig` | TLS + ALPN configuration (`ServerConfig::new`, `ClientConfig::new`) |
 | `ConnId` / `StreamId` | Generation-tagged connection handle and RFC 9000 stream ID (`from_raw`, `is_bidi`, `is_uni`, `is_client_initiated`, `is_server_initiated`) |
 | `ConnStats` | Zero-allocation snapshot of RTT, congestion window, bytes in flight, and packet/byte counters (`smoothed_rtt`, `latest_rtt`, `min_rtt`, `rtt_variance`, `congestion_window`, `bytes_in_flight`, `packets_lost`, `packets_sent`, `bytes_sent`, `packets_received`, `bytes_received`, `bytes_lost`) |
-| `Event` / `CloseReason` | Connection lifecycle & stream/datagram events (`connected`, `incoming`, `stream_opened`, `readable`, `writable`, `stream_acked`, `stream_reset`, `stop_sending`, `datagram`, `datagram_sent`, `datagram_acked`, `datagram_lost`, `closed`) |
+| `Event` / `CloseReason` | Connection lifecycle & stream/datagram events (`connected`, `incoming { conn, remote, address_validated }`, `stream_opened`, `readable`, `writable`, `stream_acked`, `stream_reset`, `stop_sending`, `datagram`, `datagram_sent`, `datagram_acked`, `datagram_lost`, `closed`) |
 | `QuicError` / `ErrorKind` | Error struct (`kind`, `code`, `new`, `with_code`, `from_io`, `description`) |
+
+### Retry & Half-Open Connection Accounting
+
+- `Event::incoming.address_validated` is `true` only when the server verified a Retry token before accepting the Initial packet, and `false` when accepted directly below `retry_threshold`.
+- `TransportLimits.always_retry = true` requires a valid Retry token on every unproven Initial packet (even when `retry_threshold == 0` and across every `Engine::split` shard).
+- Pre-handshake server slots that enter closing/draining state stay counted in half-open accounting until retired, and are freed as soon as no `CONNECTION_CLOSE` packet remains queued so failed handshakes cannot bypass `retry_threshold` or hold `max_connections` slots for 3×PTO (RFC 9000 §10.2).
 
 ## License
 

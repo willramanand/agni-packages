@@ -42,6 +42,10 @@ import hal::vulkan::state::check_vk_dev;
 import hal::vulkan::state::vk_reap_store;
 import hal::vulkan::state::vk_swapchain_clear_images;
 import hal::vulkan::state::vk_wait_timeline_value;
+import hal::vulkan::swapchain_wait::vk_acquire_for_backend;
+import hal::vulkan::swapchain_wait::vk_fill_dirty_rects;
+import hal::vulkan::swapchain_wait::vk_take_pending_acquire;
+import hal::vulkan::swapchain_wait::vk_wait_for_frame_impl;
 import hal::vulkan::sync::vk_count_owned_waits;
 import hal::vulkan::sync::vk_prepare_waits;
 import hal::vulkan::sync::vk_reserve_sems;
@@ -66,6 +70,7 @@ import types::SwapchainExDesc;
 import types::TextureAspect;
 import types::TextureDim;
 import types::TextureUsage;
+import types::swapchain::resolve_max_frame_latency;
 
 /// Create a Win32 surface using a live native window and instance. Destroy it before releasing the host window.
 /// @fails invalid Could not construct a compatible surface for this native window. Check the reported reason (invalid_state, null_handle).
@@ -404,6 +409,11 @@ pub fn clamp_u32_vk(v: u32, lo: u32, hi: u32): u32 {
 }
 
 /// Populate an empty swapchain from current surface capabilities. The outer rebuild owns partial failure cleanup.
+///
+/// On Win32 Vulkan, `caps.currentExtent` matches the window's client area in the calling
+/// thread's DPI coordinate space (not `0xFFFFFFFF`), so `VUID-VkSwapchainCreateInfoKHR-imageExtent-01274`
+/// requires creating the swapchain at `caps.currentExtent`. On platforms where `currentExtent`
+/// is `0xFFFFFFFF`, the requested dimensions are clamped to `[minImageExtent, maxImageExtent]`.
 /// @fails unsupported The requested feature or format is unavailable on this device.
 /// @fails surface_lost The requested surface is no longer usable. Recreate it before retrying.
 /// @fails alloc Host storage for the operation could not be allocated.
@@ -911,6 +921,15 @@ pub unsafe fn vk_create_swapchain(
             comp_alpha: vk::VkCompositeAlphaFlagBitsKHR::VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
             extent: Extent2D { width: 0, height: 0 },
             req_buffer_count: desc.buffer_count,
+            max_frame_latency: resolve_max_frame_latency(
+                desc.max_frame_latency,
+                desc.buffer_count
+            ),
+            next_present_id: 1,
+            last_present_id: 0,
+            has_pending_acquire: false,
+            pending_acquire_index: 0,
+            pending_acquire_status: AcquireStatus::ready,
             images: ArrayList<vk::VkImage>::new(),
             views: ArrayList<vk::VkImageView>::new(),
             tex_slots: ArrayList<RawSlot>::new(),
@@ -1094,15 +1113,18 @@ pub unsafe fn vk_swapchain_image_count(sc_raw: VulkanSwapchainRef): u32 {
 }
 
 /// Vulkan implementation of Backend.swapchain_wait_for_frame.
-/// Report ready immediately. Actual image availability is resolved by acquisition.
-/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native No wait is performed. Acquisition reports image availability and any underlying failure.
+/// Pace frame submission before input read using `VK_KHR_present_wait` when enabled,
+/// or by prefetching the next acquire slot into pending state as a fallback.
+/// @fails device_lost The device reports a loss. Consult the retained reason before teardown.
+/// @fails out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates a lower-level error if Vulkan cannot wait for frame presentation or image availability.
 pub unsafe fn vk_swapchain_wait_for_frame(
     sc_raw: VulkanSwapchainRef,
     timeout_ns: u64
 ): bool fails GpuError {
-    sc_raw;
-    timeout_ns;
-    return ok(true);
+    /// SAFETY(handle): Backend.swapchain_wait_for_frame requires the Vulkan swapchain to remain alive without concurrent resize or destruction.
+    unsafe {
+        return vk_wait_for_frame_impl(&mut *sc_raw.ptr, timeout_ns);
+    }
 }
 
 /// Vulkan implementation of Backend.swapchain_wait_handle.
@@ -1280,6 +1302,9 @@ pub unsafe fn vk_swapchain_acquire(
                 }
             );
         }
+        if let pending = vk_take_pending_acquire(&mut *sc) {
+            return ok(pending);
+        }
         let q = gfx_q_raw.ptr;
         // Backstop if caller abandoned a held image without presenting/skipping.
         if let held = (*sc).held_image {
@@ -1304,114 +1329,8 @@ pub unsafe fn vk_swapchain_acquire(
                 );
             }
         }
-        if ((*sc).acquire_sems.len() == 0) {
-            return err(GpuError::invalid { what: InvalidKind::invalid_state });
-        }
-        // Ensure `acquire_fence` is not still pending from a prior timed-out wait before resetting it.
-        if ((*sc).acquire_fence_pending) {
-            try check_vk_dev(
-                dev,
-                (dev.vkd.wait_for_fences)(
-                    dev.device,
-                    1,
-                    &raw (*sc).acquire_fence,
-                    vk::VK_TRUE,
-                    DEFAULT_FENCE_TIMEOUT_NS
-                ),
-                159,
-            );
-            (*sc).acquire_fence_pending = false;
-        }
-        let slot = (*sc).acquire_cursor % (*sc).acquire_sems.len();
-        let wait_ser = (*sc).acquire_serials[slot];
-        if (wait_ser > 0) {
-            try vk_wait_timeline_value(
-                dev,
-                (*q).timeline,
-                wait_ser,
-                DEFAULT_FENCE_TIMEOUT_NS
-            );
-            (*sc).acquire_serials[slot] = 0;
-        }
-        let acq_sem = (*sc).acquire_sems[slot];
-        try check_vk_dev(
-            dev,
-            (dev.vkd.reset_fences)(dev.device, 1, &raw (*sc).acquire_fence),
-            159
-        );
-        var idx: u32 = 0;
-        if let fn_acq = dev.vkd.acquire_next_image {
-            let r = fn_acq(
-                dev.device,
-                (*sc).swapchain,
-                timeout_ns,
-                acq_sem,
-                (*sc).acquire_fence,
-                &raw mut idx
-            );
-            if (r == vk::VkResult::VK_ERROR_OUT_OF_DATE_KHR) {
-                return ok(
-                    RawAcquired {
-                        status: AcquireStatus::out_of_date,
-                        image_index: 0,
-                        width: (*sc).extent.width,
-                        height: (*sc).extent.height,
-                        tex_slot: zero_slot,
-                        view_slot: zero_slot,
-                    }
-                );
-            }
-            if (r == vk::VkResult::VK_TIMEOUT || r == vk::VkResult::VK_NOT_READY) {
-                return err(GpuError::timeout);
-            }
-            if (r == vk::VkResult::VK_ERROR_DEVICE_LOST) {
-                dev.lost_code.store(1);
-                return err(GpuError::device_lost { reason: LostReason::unknown });
-            }
-            if (r != vk::VkResult::VK_SUCCESS && r != vk::VkResult::VK_SUBOPTIMAL_KHR) {
-                return err(map_vk(r, 160));
-            }
-            // Latch acquired slot/fence immediately BEFORE waiting so a wait timeout never corrupts state.
-            (*sc).active_acquire_slot = slot;
-            (*sc).acquire_cursor = (slot + 1) % (*sc).acquire_sems.len();
-            (*sc).held_image = idx;
-            (*sc).acquire_fence_pending = true;
-
-            let wr = (dev.vkd.wait_for_fences)(
-                dev.device,
-                1,
-                &raw (*sc).acquire_fence,
-                vk::VK_TRUE,
-                DEFAULT_FENCE_TIMEOUT_NS
-            );
-            try check_vk_dev(dev, wr, 161);
-            (*sc).acquire_fence_pending = false;
-
-            var st = AcquireStatus::ready;
-            if (r == vk::VkResult::VK_SUBOPTIMAL_KHR) {
-                st = AcquireStatus::suboptimal;
-            }
-            var tslot = zero_slot;
-            var vslot = zero_slot;
-            if ((idx as usize) < (*sc).tex_slots.len()) {
-                tslot = (*sc).tex_slots[idx as usize];
-            }
-            if ((idx as usize) < (*sc).view_slots.len()) {
-                vslot = (*sc).view_slots[idx as usize];
-            }
-            return ok(
-                RawAcquired {
-                    status: st,
-                    image_index: idx,
-                    width: (*sc).extent.width,
-                    height: (*sc).extent.height,
-                    tex_slot: tslot,
-                    view_slot: vslot,
-                }
-            );
-        }
+        return vk_acquire_for_backend(dev, &mut *sc, (*q).timeline, timeout_ns);
     }
-    return err(GpuError::unsupported { feature: FeatureId::swapchain });
 }
 
 /// Present a single acquired image, attaching incremental regions only when supported and within the rectangle limit.
@@ -1421,7 +1340,7 @@ pub unsafe fn vk_swapchain_acquire(
 pub(pkg) fn vk_queue_present_with_dirty(
     dev: &VkDeviceShared,
     q: &VkQueueHandle,
-    sc: &VkSwapchain,
+    sc: &mut VkSwapchain,
     psem: vk::VkSemaphore,
     image_index: u32,
     dirty_rects: Slice<DirtyRect>,
@@ -1446,28 +1365,8 @@ pub(pkg) fn vk_queue_present_with_dirty(
         var pres_pnext: (const void*)? = null;
         let n = dirty_rects.len();
         if (dev.has_incremental_present && n > 0 && n <= 256) {
+            let count_u32 = vk_fill_dirty_rects(dirty_rects, &mut rect_layers);
             let dst_ptr = (&raw mut rect_layers).cast<vk::VkRectLayerKHR>();
-            var count_u32: u32 = 0;
-            /// SAFETY(parts): The 256-entry bound covers every output write and the input slice bounds all source reads.
-            unsafe {
-                let src_ptr = dirty_rects.as_ptr();
-                for (var i: usize = 0; i < n; i = i +% 1) {
-                    let r = src_ptr.add(i).read();
-                    dst_ptr.add(
-                        i
-                    ).write(
-                        vk::VkRectLayerKHR {
-                            offset: vk::VkOffset2D {
-                                x: memory::transmute<i32>(r.x),
-                                y: memory::transmute<i32>(r.y),
-                            },
-                            extent: vk::VkExtent2D { width: r.width, height: r.height },
-                            layer: 0,
-                        }
-                    );
-                    count_u32 = count_u32 +% 1;
-                }
-            }
             region = vk::VkPresentRegionKHR { rectangleCount: count_u32, pRectangles: dst_ptr, };
             regions = vk::VkPresentRegionsKHR {
                 sType: vk::VkStructureType::VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR,
@@ -1476,6 +1375,23 @@ pub(pkg) fn vk_queue_present_with_dirty(
                 pRegions: &raw region,
             };
             pres_pnext = (&raw regions).cast<void>();
+        }
+        var pid_val: u64 = 0;
+        var pid_info = vk::VkPresentIdKHR {
+            sType: vk::VkStructureType::VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+            pNext: null,
+            swapchainCount: 1,
+            pPresentIds: null,
+        };
+        if (dev.has_present_id) {
+            pid_val = sc.next_present_id;
+            pid_info = vk::VkPresentIdKHR {
+                sType: vk::VkStructureType::VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+                pNext: pres_pnext,
+                swapchainCount: 1,
+                pPresentIds: &raw pid_val,
+            };
+            pres_pnext = (&raw pid_info).cast<void>();
         }
         let pres = vk::VkPresentInfoKHR {
             sType: vk::VkStructureType::VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -1487,7 +1403,7 @@ pub(pkg) fn vk_queue_present_with_dirty(
             pImageIndices: &raw p_idx,
             pResults: null,
         };
-        /// SAFETY(sync): The queue lock serializes presentation and the image index, semaphore and optional region chain remain live throughout the call.
+        /// SAFETY(sync): The queue lock serializes presentation and the image index, semaphore and optional pNext chains remain live throughout the call.
         unsafe {
             let _qg = dev.gfx_queue_lock.lock();
             let pr = fn_present(q.queue, &raw pres);
@@ -1500,6 +1416,13 @@ pub(pkg) fn vk_queue_present_with_dirty(
                     pr != vk::VkResult::VK_ERROR_OUT_OF_DATE_KHR
             ) {
                 return err(map_vk(pr, site));
+            }
+            if (
+                dev.has_present_id &&
+                    (pr == vk::VkResult::VK_SUCCESS || pr == vk::VkResult::VK_SUBOPTIMAL_KHR)
+            ) {
+                sc.last_present_id = pid_val;
+                sc.next_present_id = pid_val + 1;
             }
             return ok();
         }
@@ -1702,7 +1625,7 @@ pub unsafe fn vk_swapchain_present(
             try vk_queue_present_with_dirty(
                 dev,
                 &*q,
-                &*sc,
+                &mut *sc,
                 psem,
                 image_index,
                 dirty_rects,
@@ -1927,7 +1850,7 @@ pub unsafe fn vk_swapchain_submit_present(
             try vk_queue_present_with_dirty(
                 dev,
                 &*q,
-                &*sc,
+                &mut *sc,
                 psem,
                 image_index,
                 dirty_rects,
@@ -1961,8 +1884,10 @@ pub unsafe fn vk_swapchain_skip(
         let sc = sc_raw.ptr;
         if (dev.lost_code.load() != 0) {
             (*sc).held_image = null;
+            (*sc).has_pending_acquire = false;
             return err(GpuError::device_lost { reason: LostReason::unknown });
         }
+        (*sc).has_pending_acquire = false;
         if ((*sc).held_image == null) {
             return ok();
         }
