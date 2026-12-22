@@ -52,6 +52,10 @@ const MAX_TX_SEGMENTS: usize = 32;
 const GSO_MIN_SEGMENT: usize = 1200;
 const RETRY_TOKEN_LIFETIME_NS: u64 = 10000000000;
 const NONE_HEAP_IDX: usize = 18446744073709551615;
+const ONE_SEC_NS: u64 = 1000000000;
+const MIN_CLOSE_DEADLINE_NS: u64 = 50000000;
+const DEFAULT_INITIAL_RTT_NS: u64 = 100000000;
+const TIMER_GRANULARITY_NS: u64 = 1000000;
 
 struct TimerEntry {
     pub expiry: u64;
@@ -102,6 +106,85 @@ pub fn CidKey::Hash.hash(state: &mut SipHash13) {
     if (n > 0) {
         state.write(&self.bytes[0..n]);
     }
+}
+
+struct ResetTokenKey: Eq, Hash {
+    bytes: u8[16];
+}
+
+/// Two reset token keys are equal when all 16 bytes match in constant time.
+pub fn ResetTokenKey::Eq.eq(other: &Self): bool {
+    var a = self.bytes;
+    var b = other.bytes;
+    return crypto::constant_time_eq(&a[..], &b[..]);
+}
+
+/// Hashes all 16 bytes of the stateless reset token.
+pub fn ResetTokenKey::Hash.hash(state: &mut SipHash13) {
+    state.write(&self.bytes[0..16]);
+}
+
+fn reset_token_from_datagram(bytes: Slice<u8>): ResetTokenKey {
+    var k = ResetTokenKey { bytes: [0; 16] };
+    let start = bytes.len() - 16;
+    var i: usize = 0;
+    while (i < 16) {
+        k.bytes[i] = bytes[start + i];
+        i += 1;
+    }
+    return k;
+}
+
+fn saturating_add_u64(a: u64, b: u64): u64 {
+    if (U64_MAX - a < b) {
+        return U64_MAX;
+    }
+    return a + b;
+}
+
+fn close_interval_ns(limits: &TransportLimits): u64 {
+    return (limits.close_retransmit_interval_ms as u64) * 1000000;
+}
+
+fn compute_close_deadline_ts(
+    limits: &TransportLimits,
+    conn: ngtcp2::ngtcp2_conn*,
+    ts: u64
+): u64 {
+    var cinfo = memory_core::c_zeroed<ngtcp2::ngtcp2_conn_info>();
+    /// SAFETY(ffi): `conn` is a live `ngtcp2_conn*` and `&raw mut cinfo` matches `NGTCP2_CONN_INFO_VERSION`.
+    unsafe {
+        ngtcp2::ngtcp2_conn_get_conn_info2_versioned(
+            conn.cast_const(),
+            ngtcp2::NGTCP2_CONN_INFO_VERSION,
+            &raw mut cinfo
+        );
+    }
+    let srtt = if (cinfo.smoothed_rtt > 0) { cinfo.smoothed_rtt } else { DEFAULT_INITIAL_RTT_NS };
+    let rttvar = if (cinfo.smoothed_rtt > 0) { cinfo.rttvar } else { DEFAULT_INITIAL_RTT_NS / 2 };
+    let k_term = rttvar * 4;
+    let var_term = if (k_term > TIMER_GRANULARITY_NS) { k_term } else { TIMER_GRANULARITY_NS };
+    let pto = saturating_add_u64(srtt, var_term);
+    var drain = if (pto > U64_MAX / 3) { U64_MAX } else { pto * 3 };
+    if (drain < MIN_CLOSE_DEADLINE_NS) {
+        drain = MIN_CLOSE_DEADLINE_NS;
+    }
+    let interval_ns = close_interval_ns(limits);
+    if (limits.close_retransmit_count > 0 && interval_ns > 0) {
+        let count = limits.close_retransmit_count as u64;
+        if (count <= U64_MAX / interval_ns) {
+            let needed = saturating_add_u64(count * interval_ns, interval_ns / 2);
+            if (needed > drain) {
+                drain = needed;
+            }
+        }
+    }
+    if let idle_ns = limits.max_idle_timeout.as_nanos() {
+        if (idle_ns > 0 && idle_ns < drain) {
+            drain = idle_ns;
+        }
+    }
+    return saturating_add_u64(ts, drain);
 }
 
 struct SendChunk {
@@ -181,10 +264,54 @@ struct ConnSlot: unsafe Transfer {
     /// or below it that `stream_index` no longer holds was closed, drained and freed.
     pub max_stream_seq: i64[4];
     pub cids: ArrayList<CidKey>;
+    pub peer_reset_tokens: ArrayList<ResetTokenKey>;
     pub close_pkt: ArrayList<u8>;
+    pub close_tx_pending: bool;
+    pub close_repeats_left: u8;
+    pub close_next_tx_ts: u64;
+    pub close_last_tx_ts: u64;
+    pub close_deadline_ts: u64;
     pub dgram_out: ArrayList<DgramItem>;
     pub dgram_in: ArrayList<ArrayList<u8>>;
     pub max_recv_per_stream: usize;
+}
+
+fn release_slot_buffers(slot: &mut ConnSlot) {
+    slot.streams = ArrayList<own StreamState>::new();
+    slot.stream_index = Map<i64, usize>::new();
+    slot.dgram_out = ArrayList<DgramItem>::new();
+    slot.dgram_in = ArrayList<ArrayList<u8>>::new();
+    slot.next_dgram_id = 0;
+}
+
+fn arm_slot_close(
+    slot: &mut ConnSlot,
+    limits: &TransportLimits,
+    ts: u64,
+    has_close_pkt: bool
+) {
+    slot.closing = true;
+    release_slot_buffers(slot);
+    if (slot.close_deadline_ts == U64_MAX) {
+        if let conn = slot.conn {
+            slot.close_deadline_ts = compute_close_deadline_ts(limits, conn, ts);
+        } else {
+            slot.close_deadline_ts = saturating_add_u64(ts, MIN_CLOSE_DEADLINE_NS);
+        }
+    }
+    if (has_close_pkt) {
+        slot.close_tx_pending = true;
+        slot.close_repeats_left = limits.close_retransmit_count;
+        slot.close_next_tx_ts = U64_MAX;
+    }
+}
+
+fn consume_close_tx(slot: &mut ConnSlot, limits: &TransportLimits, ts: u64) {
+    slot.close_tx_pending = false;
+    slot.close_last_tx_ts = ts;
+    if (slot.close_repeats_left > 0 && slot.close_next_tx_ts == U64_MAX) {
+        slot.close_next_tx_ts = saturating_add_u64(ts, close_interval_ns(limits));
+    }
 }
 
 drop fn ConnSlot(self: &mut ConnSlot) {
@@ -230,6 +357,9 @@ struct EngineState {
     pub slots: ArrayList<SlotEntry>;
     pub timer_heap: ArrayList<TimerEntry>;
     pub cid_routes: Map<CidKey, u64>;
+    pub reset_tokens: Map<ResetTokenKey, u64>;
+    pub sr_rate_tokens: u64;
+    pub sr_rate_last_ts: u64;
     pub pending_raw_tx: ArrayList<RawTx>;
     pub events: ArrayList<Event>;
     pub event_head: usize;
@@ -850,6 +980,9 @@ extern C fn cb_recv_stream_data(
     unsafe {
         if let u = user_data {
             let slot = u.cast<ConnSlot>();
+            if ((*slot).closing) {
+                return 0;
+            }
             let s_idx = slot_ensure_stream(&mut *slot, stream_id);
             let strm = &mut **(*slot).streams.index_mut(s_idx);
             let n = datalen as usize;
@@ -1130,6 +1263,9 @@ extern C fn cb_recv_datagram(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
+            if ((*slot).closing) {
+                return 0;
+            }
             if ((*slot).dgram_in.len() >= MAX_INBOUND_DGRAMS) {
                 return 0;
             }
@@ -1215,6 +1351,7 @@ extern C fn cb_recv_stateless_reset2(
             if (!(*slot).close_emitted) {
                 (*slot).close_emitted = true;
                 (*slot).closing = true;
+                release_slot_buffers(&mut *slot);
                 if let eng = (*slot).engine_raw {
                     let st = eng.cast<EngineState>();
                     push_event(
@@ -1224,6 +1361,63 @@ extern C fn cb_recv_stateless_reset2(
                             reason: CloseReason::stateless_reset,
                         }
                     );
+                }
+            }
+        }
+        return 0;
+    }
+}
+
+extern C fn cb_dcid_status2(
+    conn: ngtcp2::ngtcp2_conn*?,
+    type_: ngtcp2::ngtcp2_connection_id_status_type,
+    seq: u64,
+    cid: (const ngtcp2::ngtcp2_cid*)?,
+    token: (const ngtcp2::ngtcp2_stateless_reset_token*)?,
+    user_data: void*?
+): c_int {
+    /// SAFETY(raw-rw): `token`, `user_data` (`ConnSlot*`), and `slot.engine_raw` (`EngineState*`) are live for the callback.
+    unsafe {
+        if let tok_ptr = token {
+            if let ud = user_data {
+                let slot = ud.cast<ConnSlot>();
+                if let eng = (*slot).engine_raw {
+                    let st = eng.cast<EngineState>();
+                    let rk = ResetTokenKey { bytes: (*tok_ptr).data };
+                    let packed = (((*slot).generation as u64) << 32) | ((*slot).slot_idx as u64);
+                    match type_ {
+                        .NGTCP2_CONNECTION_ID_STATUS_TYPE_ACTIVATE => {
+                            var found = false;
+                            var ti: usize = 0;
+                            while (ti < (*slot).peer_reset_tokens.len()) {
+                                if ((*slot).peer_reset_tokens[ti] == rk) {
+                                    found = true;
+                                    break;
+                                }
+                                ti += 1;
+                            }
+                            if (!found) {
+                                (*slot).peer_reset_tokens.push(rk);
+                            }
+                            (*st).reset_tokens.insert(rk, packed);
+                        },
+                        .NGTCP2_CONNECTION_ID_STATUS_TYPE_DEACTIVATE => {
+                            var ti: usize = 0;
+                            while (ti < (*slot).peer_reset_tokens.len()) {
+                                if ((*slot).peer_reset_tokens[ti] == rk) {
+                                    (*slot).peer_reset_tokens.swap_remove(ti);
+                                } else {
+                                    ti += 1;
+                                }
+                            }
+                            if let cur = (*st).reset_tokens.get(&rk) {
+                                if (*cur == packed) {
+                                    (*st).reset_tokens.remove(&rk);
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
                 }
             }
         }
@@ -1264,6 +1458,7 @@ fn fill_callbacks(cb: &mut ngtcp2::ngtcp2_callbacks, is_server: bool) {
     cb.rand = cb_rand;
     cb.get_new_connection_id2 = cb_get_new_cid2;
     cb.remove_connection_id = cb_remove_cid;
+    cb.dcid_status2 = cb_dcid_status2;
 }
 
 fn fill_settings_and_params(
@@ -1362,7 +1557,13 @@ fn alloc_conn_slot(
                 streams: ArrayList<own StreamState>::new(),
                 max_stream_seq: [-1; 4],
                 cids: ArrayList<CidKey>::new(),
+                peer_reset_tokens: ArrayList<ResetTokenKey>::new(),
                 close_pkt: ArrayList<u8>::new(),
+                close_tx_pending: false,
+                close_repeats_left: 0,
+                close_next_tx_ts: U64_MAX,
+                close_last_tx_ts: 0,
+                close_deadline_ts: U64_MAX,
                 dgram_out: ArrayList<DgramItem>::new(),
                 dgram_in: ArrayList<ArrayList<u8>>::new(),
                 max_recv_per_stream: st.limits.max_recv_buf_per_stream,
@@ -1391,7 +1592,13 @@ fn alloc_conn_slot(
         streams: ArrayList<own StreamState>::new(),
         max_stream_seq: [-1; 4],
         cids: ArrayList<CidKey>::new(),
+        peer_reset_tokens: ArrayList<ResetTokenKey>::new(),
         close_pkt: ArrayList<u8>::new(),
+        close_tx_pending: false,
+        close_repeats_left: 0,
+        close_next_tx_ts: U64_MAX,
+        close_last_tx_ts: 0,
+        close_deadline_ts: U64_MAX,
         dgram_out: ArrayList<DgramItem>::new(),
         dgram_in: ArrayList<ArrayList<u8>>::new(),
         max_recv_per_stream: st.limits.max_recv_buf_per_stream,
@@ -1432,11 +1639,17 @@ fn free_conn_slot(st: &mut EngineState, idx: usize) {
     if (idx < st.slots.len()) {
         timer_heap_remove(st, idx);
         var drop_keys = ArrayList<CidKey>::new();
+        var drop_tokens = ArrayList<ResetTokenKey>::new();
         if let slot = &st.slots[idx].slot {
             var ci: usize = 0;
             while (ci < slot.cids.len()) {
                 drop_keys.push(slot.cids[ci]);
                 ci += 1;
+            }
+            var ti: usize = 0;
+            while (ti < slot.peer_reset_tokens.len()) {
+                drop_tokens.push(slot.peer_reset_tokens[ti]);
+                ti += 1;
             }
         }
         let gen = st.slots[idx].generation;
@@ -1451,6 +1664,18 @@ fn free_conn_slot(st: &mut EngineState, idx: usize) {
                 }
             }
             ki += 1;
+        }
+        var tri: usize = 0;
+        while (tri < drop_tokens.len()) {
+            let tk = drop_tokens[tri];
+            if let packed_ref = st.reset_tokens.get(&tk) {
+                let p_idx = (*packed_ref & 0xFFFFFFFF) as usize;
+                let p_gen = (*packed_ref >> 32) as u32;
+                if (p_idx == idx && p_gen == gen) {
+                    st.reset_tokens.remove(&tk);
+                }
+            }
+            tri += 1;
         }
         if (st.slots[idx].slot != null) {
             st.slots[idx].slot = null;
@@ -1487,7 +1712,7 @@ fn retire_if_closing_pre_handshake(st: &mut EngineState, idx: usize): bool {
     }
     var should_free = false;
     if let slot = &st.slots[idx].slot {
-        should_free = slot.closing && !slot.handshake_done && slot.close_pkt.is_empty();
+        should_free = slot.closing && !slot.handshake_done && !slot.close_tx_pending;
     }
     if (should_free) {
         free_conn_slot(st, idx);
@@ -1555,6 +1780,9 @@ fn new_engine(
         slots: ArrayList<SlotEntry>::new(),
         timer_heap: ArrayList<TimerEntry>::new(),
         cid_routes: Map<CidKey, u64>::new(),
+        reset_tokens: Map<ResetTokenKey, u64>::new(),
+        sr_rate_tokens: limits.max_stateless_resets_per_sec as u64,
+        sr_rate_last_ts: 0,
         pending_raw_tx: ArrayList<RawTx>::new(),
         events: ArrayList<Event>::new(),
         event_head: 0,
@@ -1686,6 +1914,12 @@ mut fn Engine.connect_view(
     }
     if (st.active_count >= st.limits.max_connections) {
         return err(QuicError::new(.conn_limit));
+    }
+    if (
+        st.tls.get().requires_server_name() &&
+            (server_name.byte_len() == 0 || server_name.byte_len() > 255)
+    ) {
+        return err(QuicError::new(.invalid_input));
     }
     let ts = state_to_ts(st, now);
     let laddr = st.local_addr;
@@ -1887,6 +2121,7 @@ fn handle_conn_fatal(
     var close_reason = CloseReason::tls_error;
     if let slot = &mut st.slots[slot_idx].slot {
         if let conn = slot.conn {
+            var wrote_close_pkt = false;
             if (!slot.close_emitted) {
                 slot.close_emitted = true;
                 slot.closing = true;
@@ -1900,7 +2135,11 @@ fn handle_conn_fatal(
                     /// SAFETY(ffi): `conn` is a live `ngtcp2_conn*` queried for its last connection-close error.
                     unsafe {
                         if let cc = ngtcp2::ngtcp2_conn_get_ccerr2(conn.cast_const()) {
-                            close_reason = classify_close_reason(&*cc, &slot.binding);
+                            close_reason = classify_close_reason(
+                                &*cc,
+                                &slot.binding,
+                                slot.ssl
+                            );
                         }
                     }
                 }
@@ -1943,8 +2182,12 @@ fn handle_conn_fatal(
                         slot.close_pkt.clear();
                         let written = n as usize; // ffi: range checked for C ABI / wire boundary
                         slot.close_pkt.extend_from_slice((&tmp)[0..written]);
+                        wrote_close_pkt = true;
                     }
                 }
+            }
+            if (emit_close || wrote_close_pkt) {
+                arm_slot_close(&mut **slot, &st.limits, ts, wrote_close_pkt);
             }
         }
     }
@@ -2083,6 +2326,14 @@ fn sync_slot_timer(st: &mut EngineState, slot_idx: usize) {
                     exp = ngtcp2::ngtcp2_conn_get_expiry(conn);
                 }
             }
+            if (slot.closing) {
+                if (slot.close_deadline_ts < exp) {
+                    exp = slot.close_deadline_ts;
+                }
+                if (!slot.close_tx_pending && slot.close_next_tx_ts < exp) {
+                    exp = slot.close_next_tx_ts;
+                }
+            }
         }
     }
     if (exp == st.slots[slot_idx].expiry_ts) {
@@ -2112,21 +2363,33 @@ fn expire_connections(st: &mut EngineState, now: Instant) {
         if let slot = &mut st.slots[idx].slot {
             if (slot.active) {
                 still_active = true;
-                if let conn = slot.conn {
-                    /// SAFETY(ffi): `conn` is a live `ngtcp2_conn*` driven through `ngtcp2_conn_get_expiry` and `ngtcp2_conn_handle_expiry`.
-                    unsafe {
-                        let exp = ngtcp2::ngtcp2_conn_get_expiry(conn);
-                        if (exp <= ts) {
-                            let rc = ngtcp2::ngtcp2_conn_handle_expiry(conn, ts);
-                            if (
-                                rc == ngtcp2::NGTCP2_ERR_IDLE_CLOSE ||
-                                    rc == ngtcp2::NGTCP2_ERR_DROP_CONN ||
-                                    rc == ngtcp2::NGTCP2_ERR_HANDSHAKE_TIMEOUT
-                            ) {
-                                expired_rc = rc;
-                                drop_idle = true;
-                            } else if (rc != 0) {
-                                expired_rc = rc;
+                if (slot.closing && slot.close_deadline_ts <= ts) {
+                    drop_idle = true;
+                } else {
+                    if (
+                        slot.closing && !slot.close_tx_pending && slot.close_repeats_left > 0 &&
+                            slot.close_next_tx_ts <= ts && !slot.close_pkt.is_empty()
+                    ) {
+                        slot.close_repeats_left -= 1;
+                        slot.close_tx_pending = true;
+                        slot.close_next_tx_ts = U64_MAX;
+                    }
+                    if let conn = slot.conn {
+                        /// SAFETY(ffi): `conn` is a live `ngtcp2_conn*` driven through `ngtcp2_conn_get_expiry` and `ngtcp2_conn_handle_expiry`.
+                        unsafe {
+                            let exp = ngtcp2::ngtcp2_conn_get_expiry(conn);
+                            if (exp <= ts) {
+                                let rc = ngtcp2::ngtcp2_conn_handle_expiry(conn, ts);
+                                if (
+                                    rc == ngtcp2::NGTCP2_ERR_IDLE_CLOSE ||
+                                        rc == ngtcp2::NGTCP2_ERR_DROP_CONN ||
+                                        rc == ngtcp2::NGTCP2_ERR_HANDSHAKE_TIMEOUT
+                                ) {
+                                    expired_rc = rc;
+                                    drop_idle = true;
+                                } else if (rc != 0) {
+                                    expired_rc = rc;
+                                }
                             }
                         }
                     }
@@ -2141,6 +2404,9 @@ fn expire_connections(st: &mut EngineState, now: Instant) {
             } else if (retire_if_closing_pre_handshake(st, idx)) {
                 still_active = false;
             }
+        } else if (drop_idle) {
+            free_conn_slot(st, idx);
+            still_active = false;
         }
         if (still_active) {
             if (rearm_count < 16) {
@@ -2219,13 +2485,61 @@ fn queue_retry_packet(
     }
 }
 
+fn take_stateless_reset_budget(st: &mut EngineState, ts: u64): bool {
+    let rate = st.limits.max_stateless_resets_per_sec as u64;
+    if (rate == 0) {
+        return false;
+    }
+    if (st.sr_rate_last_ts == 0) {
+        st.sr_rate_last_ts = ts;
+        st.sr_rate_tokens = rate;
+    } else if (ts > st.sr_rate_last_ts) {
+        let elapsed = ts - st.sr_rate_last_ts;
+        if (elapsed >= ONE_SEC_NS) {
+            st.sr_rate_tokens = rate;
+            st.sr_rate_last_ts = ts;
+        } else {
+            let add = (elapsed * rate) / ONE_SEC_NS;
+            if (add > 0) {
+                var next_tok = st.sr_rate_tokens + add;
+                if (next_tok > rate) {
+                    next_tok = rate;
+                }
+                st.sr_rate_tokens = next_tok;
+                let consumed_ns = (add * ONE_SEC_NS) / rate;
+                st.sr_rate_last_ts += consumed_ns;
+            }
+        }
+    }
+    if (st.sr_rate_tokens == 0) {
+        return false;
+    }
+    st.sr_rate_tokens -= 1;
+    return true;
+}
+
+fn packed_live_slot_idx(st: &EngineState, packed: u64): usize? {
+    let idx = (packed & 0xFFFFFFFF) as usize;
+    let gen = (packed >> 32) as u32;
+    if (
+        idx < st.slots.len() && st.slots[idx].generation == gen && st.slots[idx].slot != null
+    ) {
+        return idx;
+    }
+    return null;
+}
+
 fn queue_stateless_reset_packet(
     st: &mut EngineState,
+    ts: u64,
     from: net::SocketAddr,
     dcid: &ngtcp2::ngtcp2_cid,
     in_len: usize
 ) {
     if (in_len < 22 || st.pending_raw_tx.len() >= MAX_RAW_TX_QUEUE) {
+        return;
+    }
+    if (!take_stateless_reset_budget(st, ts)) {
         return;
     }
     var out_len: usize = 41;
@@ -2259,6 +2573,58 @@ fn queue_stateless_reset_packet(
             queue_raw_tx(st, from, (&pkt)[0..n]);
         }
     }
+}
+
+/// Returns `true` if `datagram` matches a known connection ID or peer stateless reset token in
+/// O(1) time.
+pub fn Engine.knows(datagram: Slice<u8>): bool {
+    let st = &*self.state;
+    if (datagram.is_empty()) {
+        return false;
+    }
+    var vc = memory_core::c_zeroed<ngtcp2::ngtcp2_version_cid>();
+    /// SAFETY(ffi): `datagram` is a non-empty slice passed to `ngtcp2_pkt_decode_version_cid`.
+    unsafe {
+        if (ngtcp2::ngtcp2_pkt_decode_version_cid(
+            &raw mut vc,
+            &raw datagram[0],
+            datagram.len(),
+            SCID_LEN
+        ) != 0) {
+            return false;
+        }
+    }
+    let dlen = vc.dcidlen as usize;
+    if (dlen > 20) {
+        return false;
+    }
+    var dcid = memory_core::c_zeroed<ngtcp2::ngtcp2_cid>();
+    dcid.datalen = vc.dcidlen;
+    /// SAFETY(raw-rw): `dlen <= 20` is bounds-checked and `vc.dcid` points into `datagram`.
+    unsafe {
+        if let dp = vc.dcid {
+            var i: usize = 0;
+            while (i < dlen) {
+                dcid.data[i] = *dp.add(i);
+                i += 1;
+            }
+        }
+    }
+    let key = cid_key_from_ng(&dcid);
+    if let packed_ref = st.cid_routes.get(&key) {
+        if (packed_live_slot_idx(st, *packed_ref) != null) {
+            return true;
+        }
+    }
+    if ((datagram[0] & 0x80) == 0 && datagram.len() >= 21) {
+        let sr_key = reset_token_from_datagram(datagram);
+        if let packed_ref = st.reset_tokens.get(&sr_key) {
+            if (packed_live_slot_idx(st, *packed_ref) != null) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /// Feeds an inbound UDP datagram into the QUIC engine.
@@ -2306,14 +2672,7 @@ pub mut fn Engine.handle_datagram(
     let key = cid_key_from_ng(&dcid);
     var target_idx: usize? = null;
     if let packed_ref = st.cid_routes.get(&key) {
-        let packed = *packed_ref;
-        let idx = (packed & 0xFFFFFFFF) as usize;
-        let gen = (packed >> 32) as u32;
-        if (
-            idx < st.slots.len() && st.slots[idx].generation == gen && st.slots[idx].slot != null
-        ) {
-            target_idx = idx;
-        }
+        target_idx = packed_live_slot_idx(&*st, *packed_ref);
     }
     if (target_idx == null && st.is_server) {
         var hd = memory_core::c_zeroed<ngtcp2::ngtcp2_pkt_hd>();
@@ -2363,57 +2722,54 @@ pub mut fn Engine.handle_datagram(
     }
     if (target_idx == null && (bytes[0] & 0x80) == 0) {
         if (bytes.len() >= 21) {
-            var matched_sr_idx: usize? = null;
-            var si: usize = 0;
-            while (si < st.slots.len()) {
-                var did_read = false;
-                var sr_matched = false;
-                if let slot = &mut st.slots[si].slot {
-                    if (slot.active && !slot.closing && slot.remote == from) {
-                        if let conn = slot.conn {
-                            var local_u = memory_core::c_zeroed<ngtcp2::ngtcp2_sockaddr_union>();
-                            var remote_u = memory_core::c_zeroed<ngtcp2::ngtcp2_sockaddr_union>();
-                            let path = make_ng_path(
-                                slot.local,
-                                from,
-                                &mut local_u,
-                                &mut remote_u
-                            );
-                            let pi = ngtcp2::ngtcp2_pkt_info { ecn: ecn };
-                            /// SAFETY(ffi): `conn` is live `ngtcp2_conn*` and `bytes` is non-empty datagram passed to `ngtcp2_conn_read_pkt_versioned`.
-                            unsafe {
-                                ngtcp2::ngtcp2_conn_read_pkt_versioned(
-                                    conn,
-                                    &raw path,
-                                    ngtcp2::NGTCP2_PKT_INFO_VERSION,
-                                    &raw pi,
-                                    &raw bytes[0],
-                                    bytes.len(),
-                                    ts
+            let sr_key = reset_token_from_datagram(bytes);
+            if let packed_ref = st.reset_tokens.get(&sr_key) {
+                if let si = packed_live_slot_idx(&*st, *packed_ref) {
+                    var did_read = false;
+                    var sr_matched = false;
+                    if let slot = &mut st.slots[si].slot {
+                        if (slot.active && !slot.closing && slot.remote == from) {
+                            if let conn = slot.conn {
+                                var local_u = memory_core::c_zeroed<ngtcp2::ngtcp2_sockaddr_union>();
+                                var remote_u = memory_core::c_zeroed<ngtcp2::ngtcp2_sockaddr_union>();
+                                let path = make_ng_path(
+                                    slot.local,
+                                    from,
+                                    &mut local_u,
+                                    &mut remote_u
                                 );
-                            }
-                            did_read = true;
-                            if (slot.close_emitted && slot.closing) {
-                                sr_matched = true;
+                                let pi = ngtcp2::ngtcp2_pkt_info { ecn: ecn };
+                                /// SAFETY(ffi): `conn` is live `ngtcp2_conn*` and `bytes` is non-empty datagram passed to `ngtcp2_conn_read_pkt_versioned`.
+                                unsafe {
+                                    ngtcp2::ngtcp2_conn_read_pkt_versioned(
+                                        conn,
+                                        &raw path,
+                                        ngtcp2::NGTCP2_PKT_INFO_VERSION,
+                                        &raw pi,
+                                        &raw bytes[0],
+                                        bytes.len(),
+                                        ts
+                                    );
+                                }
+                                did_read = true;
+                                if (slot.close_emitted && slot.closing) {
+                                    sr_matched = true;
+                                }
                             }
                         }
                     }
+                    if (sr_matched) {
+                        free_conn_slot(st, si);
+                        return;
+                    }
+                    if (did_read) {
+                        sync_slot_timer(st, si);
+                        return;
+                    }
                 }
-                if (sr_matched) {
-                    matched_sr_idx = si;
-                    break;
-                }
-                if (did_read) {
-                    sync_slot_timer(st, si);
-                }
-                si += 1;
-            }
-            if let sr_i = matched_sr_idx {
-                free_conn_slot(st, sr_i);
-                return;
             }
         }
-        queue_stateless_reset_packet(st, from, &dcid, bytes.len());
+        queue_stateless_reset_packet(st, ts, from, &dcid, bytes.len());
         return;
     }
     if let idx = target_idx {
@@ -2454,6 +2810,18 @@ pub mut fn Engine.handle_datagram(
             }
         }
         if (read_rc != 0) {
+            if (read_rc == ngtcp2::NGTCP2_ERR_CLOSING) {
+                let cfg_ns = close_interval_ns(&st.limits);
+                let min_reply = if (cfg_ns > 0) { cfg_ns } else { MIN_CLOSE_DEADLINE_NS };
+                if let slot = &mut st.slots[idx].slot {
+                    if (
+                        slot.closing && !slot.close_pkt.is_empty() && !slot.close_tx_pending &&
+                            ts >= saturating_add_u64(slot.close_last_tx_ts, min_reply)
+                    ) {
+                        slot.close_tx_pending = true;
+                    }
+                }
+            }
             handle_conn_fatal(st, idx, read_rc, ts);
             if (
                 read_rc == ngtcp2::NGTCP2_ERR_DROP_CONN ||
@@ -2625,12 +2993,12 @@ fn try_poll_slot_packet(
         if (!slot.active || slot.conn == null) {
             return (0, 0);
         }
-        if (slot.close_pkt.len() > 0) {
+        if (slot.close_tx_pending && slot.close_pkt.len() > 0) {
             let n = slot.close_pkt.len();
             pkt[0..n].copy_from(slot.close_pkt.as_slice());
             seg.to = slot.remote;
             seg.ecn = 0;
-            slot.close_pkt.clear();
+            consume_close_tx(&mut **slot, &st.limits, ts);
             return (n, 0);
         }
         var local_u = memory_core::c_zeroed<ngtcp2::ngtcp2_sockaddr_union>();
@@ -2872,14 +3240,14 @@ pub mut fn Engine.poll_transmit(now: Instant, out: &mut Transmit): bool {
             handle_conn_fatal(st, idx, fatal_rc, ts);
             var sent_close = false;
             if let slot = &mut st.slots[idx].slot {
-                if (slot.close_pkt.len() > 0) {
+                if (slot.close_tx_pending && slot.close_pkt.len() > 0) {
                     fill_transmit_from_buf(
                         out,
                         slot.remote,
                         0,
                         slot.close_pkt.as_slice()
                     );
-                    slot.close_pkt.clear();
+                    consume_close_tx(&mut **slot, &st.limits, ts);
                     sent_close = true;
                 }
             }
@@ -3201,6 +3569,9 @@ pub mut fn Engine.read(
     var did_read = false;
     var want: usize = 0;
     if let slot = &mut st.slots[idx].slot {
+        if (slot.closing) {
+            return ok(0);
+        }
         var s_idx: usize = 0;
         if let found_s = slot_find_stream(&**slot, stream.raw) {
             s_idx = found_s;
@@ -3272,6 +3643,9 @@ pub fn Engine.stream_finished(conn: ConnId, stream: StreamId): bool fails QuicEr
         return err(QuicError::new(.stale));
     }
     if let slot = &st.slots[idx].slot {
+        if (slot.closing) {
+            return ok(false);
+        }
         var s_idx: usize = 0;
         if let found_s = slot_find_stream(&**slot, stream.raw) {
             s_idx = found_s;
@@ -3450,7 +3824,7 @@ pub mut fn Engine.close(now: Instant, conn: ConnId, code: u64) fails QuicError {
             return ok();
         }
         if let ngc = slot.conn {
-            slot.closing = true;
+            var wrote_close_pkt = false;
             if (!slot.close_emitted) {
                 slot.close_emitted = true;
                 close_cid = slot_conn_id(&**slot);
@@ -3480,8 +3854,10 @@ pub mut fn Engine.close(now: Instant, conn: ConnId, code: u64) fails QuicError {
                     slot.close_pkt.clear();
                     let written = n as usize; // ffi: range checked for C ABI / wire boundary
                     slot.close_pkt.extend_from_slice((&tmp)[0..written]);
+                    wrote_close_pkt = true;
                 }
             }
+            arm_slot_close(&mut **slot, &st.limits, ts, wrote_close_pkt);
             ok_close = true;
         }
     }

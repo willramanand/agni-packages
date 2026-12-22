@@ -39,6 +39,31 @@ const NID_KEY_USAGE: c_int = 83;
 const NID_EXT_KEY_USAGE: c_int = 126;
 const MBSTRING_ASC: c_int = 4097;
 const MAX_IDENTITY_BYTES: usize = 1048576;
+const X509_V_ERR_HOSTNAME_MISMATCH: c_long = 62;
+const X509_V_ERR_IP_ADDRESS_MISMATCH: c_long = 64;
+const X509_V_FLAG_PARTIAL_CHAIN: c_ulong = 0x80000;
+
+@target::os("windows")
+c struct WinCertContext {
+    pub encoding_type: u32;
+    pub cert_encoded: (const u8*)?;
+    pub cert_len: u32;
+    pub cert_info: void*?;
+    pub cert_store: usize;
+}
+
+@target::os("windows")
+@link::library("crypt32")
+extern C fn CertOpenSystemStoreW(h_prov: usize, subsystem: const u16*): usize;
+@target::os("windows")
+@link::library("crypt32")
+extern C fn CertEnumCertificatesInStore(
+    store: usize,
+    prev: WinCertContext*?
+): WinCertContext*?;
+@target::os("windows")
+@link::library("crypt32")
+extern C fn CertCloseStore(store: usize, flags: u32): c_int;
 
 /// Server TLS identity holding a P-256 key pair and self-signed or loaded X.509 certificate.
 /// Never implements `Eq`; `fmt::Describe` prints redacted output; secret key DER is scrubbed on drop.
@@ -618,9 +643,32 @@ pub fn Identity.key_pem(): ArrayList<u8> fails QuicError {
     }
 }
 
-/// Server verification policy for QUIC clients (`D-GX.60`: strict SHA-256 certificate pinning).
+/// Server certificate verification policy for QUIC clients.
 pub enum Trust {
-    pinned { pub hashes: ArrayList<u8[32]> },
+    /// Verify using the operating system's root certificate store.
+    system,
+    /// Verify against one or more PEM-encoded trusted CA certificates.
+    ca_pem {
+        /// Raw PEM CA certificate bundle bytes.
+        pub pem: ArrayList<u8>
+    },
+    /// Verify by constant-time leaf certificate SHA-256 fingerprint matching (`D-GX.60`).
+    pinned {
+        /// Accepted leaf certificate SHA-256 DER digests.
+        pub hashes: ArrayList<u8[32]>
+    },
+}
+
+/// Trust policy backed by the operating system's root certificate store.
+pub fn Trust::system(): Self {
+    return Trust::system;
+}
+
+/// Trust policy backed by a PEM-encoded CA certificate bundle.
+pub fn Trust::from_ca_pem(pem: Slice<u8>): Self {
+    var list = ArrayList<u8>::new();
+    list.extend_from_slice(pem);
+    return Trust::ca_pem { pem: move list };
 }
 
 /// Creates a `Trust::pinned` containing a single SHA-256 certificate hash.
@@ -729,6 +777,8 @@ pub(pkg) struct TlsBinding: unsafe Transfer, Copy {
     pub pin_failed: bool;
     /// Set when no application protocol could be negotiated.
     pub alpn_failed: bool;
+    /// Set when the connection uses SHA-256 certificate pinning rather than X.509 trust verification.
+    pub use_pins: bool;
     /// Callback record that lets ngtcp2 crypto find the connection from the SSL object.
     pub conn_ref: ngtcp2::ngtcp2_crypto_conn_ref;
 }
@@ -903,12 +953,151 @@ fn encode_alpn_wire(alpn: &ArrayList<String>): own AlpnWire fails QuicError {
     return ok(new AlpnWire { bytes: move wire });
 }
 
+fn make_cstr(s: StringView): ArrayList<u8>? {
+    let raw = s.bytes();
+    var i: usize = 0;
+    while (i < raw.len()) {
+        if (raw[i] == 0) {
+            return null;
+        }
+        i += 1;
+    }
+    var out = ArrayList<u8>::with_capacity(raw.len() + 1);
+    out.extend_from_slice(raw);
+    out.push(0);
+    return out;
+}
+
+fn load_system_roots(ctx: awslc::SSL_CTX*): bool {
+    @target::os("windows") {
+        var root_name: u16[5] = [82, 79, 79, 84, 0]; // "ROOT\0"
+        var h_store: usize = 0;
+        /// SAFETY(ffi): opens Windows `"ROOT"` cert store via `CertOpenSystemStoreW`, enumerates `CERT_CONTEXT` DER blobs into `SSL_CTX` `X509_STORE`, and closes store.
+        unsafe {
+            let store = awslc::SSL_CTX_get_cert_store(ctx.cast_const());
+            if (store == null) {
+                return false;
+            }
+            h_store = CertOpenSystemStoreW(0, &raw root_name[0]);
+            if (h_store == 0) {
+                return false;
+            }
+            var cur = CertEnumCertificatesInStore(h_store, null);
+            while (cur != null) {
+                if let ctx_p = cur {
+                    if (((*ctx_p).encoding_type & 1) != 0 && (*ctx_p).cert_len > 0) {
+                        if let der_p = (*ctx_p).cert_encoded {
+                            var cursor = der_p;
+                            if let x = awslc::d2i_X509(
+                                null,
+                                (&raw mut cursor).cast<(const u8*)>(),
+                                (*ctx_p).cert_len as c_long // ffi: range checked for C ABI / wire boundary
+                            ) {
+                                awslc::X509_STORE_add_cert(store, x);
+                                awslc::X509_free(x);
+                            }
+                        }
+                    }
+                }
+                cur = CertEnumCertificatesInStore(h_store, cur);
+            }
+            awslc::ERR_clear_error();
+            CertCloseStore(h_store, 0);
+        }
+        return true;
+    }
+    @target::family("posix") {
+        var loaded = false;
+        /// SAFETY(ffi): `ctx` is live `SSL_CTX*`; calls `SSL_CTX_set_default_verify_paths` and `SSL_CTX_load_verify_locations` with static NUL-terminated CA paths.
+        unsafe {
+            if (awslc::SSL_CTX_set_default_verify_paths(ctx) == 1) {
+                loaded = true;
+            }
+            awslc::ERR_clear_error();
+            if let p1 = make_cstr("/etc/ssl/certs/ca-certificates.crt") {
+                if (awslc::SSL_CTX_load_verify_locations(
+                    ctx,
+                    (&raw p1[0]).cast<c_char>(),
+                    null
+                ) == 1) {
+                    loaded = true;
+                }
+                awslc::ERR_clear_error();
+            }
+            if let p2 = make_cstr("/etc/pki/tls/certs/ca-bundle.crt") {
+                if (awslc::SSL_CTX_load_verify_locations(
+                    ctx,
+                    (&raw p2[0]).cast<c_char>(),
+                    null
+                ) == 1) {
+                    loaded = true;
+                }
+                awslc::ERR_clear_error();
+            }
+            if let p3 = make_cstr("/etc/ssl/cert.pem") {
+                if (awslc::SSL_CTX_load_verify_locations(
+                    ctx,
+                    (&raw p3[0]).cast<c_char>(),
+                    null
+                ) == 1) {
+                    loaded = true;
+                }
+                awslc::ERR_clear_error();
+            }
+        }
+        return loaded;
+    }
+}
+
+fn load_ca_pem_into_store(ctx: awslc::SSL_CTX*, pem: Slice<u8>): usize fails QuicError {
+    if (pem.len() == 0) {
+        return err(QuicError::new(.invalid_input));
+    }
+    /// SAFETY(ffi): `ctx` is live and `pem` is non-empty; parses X.509 certificates from `BIO_new_mem_buf` into `X509_STORE` and frees BIO/X509 handles.
+    unsafe {
+        let store = awslc::SSL_CTX_get_cert_store(ctx.cast_const());
+        if (store == null) {
+            return err(QuicError::new(.tls));
+        }
+        awslc::X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN);
+        let bio_opt = awslc::BIO_new_mem_buf(
+            (&raw pem[0]).cast<void>(),
+            pem.len() as awslc::ossl_ssize_t // ffi: range checked for C ABI / wire boundary
+        );
+        if (bio_opt == null) {
+            return err(QuicError::new(.tls));
+        }
+        var count: usize = 0;
+        if let bio = bio_opt {
+            while (true) {
+                let x_opt = awslc::PEM_read_bio_X509(bio, null, reject_pem_password, null);
+                if (x_opt == null) {
+                    awslc::ERR_clear_error();
+                    break;
+                }
+                if let x = x_opt {
+                    if (awslc::X509_STORE_add_cert(store, x) == 1) {
+                        count += 1;
+                    }
+                    awslc::X509_free(x);
+                }
+            }
+            awslc::BIO_free(bio);
+        }
+        if (count == 0) {
+            return err(QuicError::new(.invalid_input));
+        }
+        return ok(count);
+    }
+}
+
 /// Shared TLS 1.3 `SSL_CTX` wrapper for an `Engine`.
 /// SAFETY(owner): `TlsContext` exclusively owns its configured `SSL_CTX*` (freed in `drop fn`), `alpn_wire`, and `pins`.
 pub(pkg) struct TlsContext: unsafe Transfer {
     ctx: awslc::SSL_CTX*?;
     alpn_wire: own AlpnWire;
     pins: own PinList;
+    use_pins: bool;
 }
 
 /// SAFETY(immutable): after construction nothing mutates `TlsContext` (only `&self` methods exist); `SSL_new` on a configured `SSL_CTX` is thread-safe in aws-lc and `alpn_wire`/`pins` are immutable.
@@ -965,13 +1154,21 @@ pub(pkg) fn TlsContext::new_server(cfg: &ServerConfig): Self fails QuicError {
                 server_alpn_select_cb,
                 (&raw mut *wire_ptr).cast<void>()
             );
-            return ok(TlsContext { ctx: ctx, alpn_wire: move wire, pins: move pins });
+            return ok(
+                TlsContext {
+                    ctx: ctx,
+                    alpn_wire: move wire,
+                    pins: move pins,
+                    use_pins: false,
+                }
+            );
         }
         return err(QuicError::new(.tls));
     }
 }
 
-/// Constructs a client-side `TlsContext` enforcing TLS 1.3, ALPN, and strict SHA-256 pinning.
+/// Constructs a client-side `TlsContext` enforcing TLS 1.3, ALPN, and the configured `Trust`
+/// policy.
 /// @fails Propagates ALPN encoding failures and errors constructing the client TLS configuration.
 pub(pkg) fn TlsContext::new_client(cfg: &ClientConfig): Self fails QuicError {
     /// SAFETY(ffi): `CRYPTO_library_init()` is thread-safe and idempotent in aws-lc.
@@ -979,9 +1176,13 @@ pub(pkg) fn TlsContext::new_client(cfg: &ClientConfig): Self fails QuicError {
         awslc::CRYPTO_library_init();
     }
     var wire = try encode_alpn_wire(&cfg.alpn);
+    var use_pins = false;
     var pin_hashes = ArrayList<u8[32]>::new();
     match &cfg.trust {
+        .system => {},
+        .ca_pem { pem: _ } => {},
         .pinned { hashes } => {
+            use_pins = true;
             var i: usize = 0;
             while (i < hashes.len()) {
                 pin_hashes.push((*hashes)[i]);
@@ -990,7 +1191,7 @@ pub(pkg) fn TlsContext::new_client(cfg: &ClientConfig): Self fails QuicError {
         },
     }
     var pins = new PinList { hashes: move pin_hashes };
-    /// SAFETY(ffi): allocates client `SSL_CTX*`, configures it via `ngtcp2_crypto_boringssl_configure_client_context`, sets ALPN from `wslice` and custom verify callback, freeing on error.
+    /// SAFETY(ffi): allocates client `SSL_CTX*`, configures it via `ngtcp2_crypto_boringssl_configure_client_context`, sets ALPN from `wslice` and trust verification policy, freeing on error.
     unsafe {
         if let ctx = awslc::SSL_CTX_new(awslc::TLS_client_method()) {
             if (ngtcp2::ngtcp2_crypto_boringssl_configure_client_context(
@@ -1012,11 +1213,45 @@ pub(pkg) fn TlsContext::new_client(cfg: &ClientConfig): Self fails QuicError {
                 awslc::SSL_CTX_free(ctx);
                 return err(QuicError::new(.tls));
             }
-            awslc::SSL_CTX_set_custom_verify(ctx, SSL_VERIFY_PEER, client_pin_verify_cb);
-            return ok(TlsContext { ctx: ctx, alpn_wire: move wire, pins: move pins });
+            match &cfg.trust {
+                .system => {
+                    if (!load_system_roots(ctx)) {
+                        awslc::SSL_CTX_free(ctx);
+                        return err(QuicError::new(.tls));
+                    }
+                    awslc::SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null);
+                },
+                .ca_pem { pem } => {
+                    match load_ca_pem_into_store(ctx, (*pem).as_slice()) {
+                        ok(_cnt) => {},
+                        err(e) => {
+                            awslc::SSL_CTX_free(ctx);
+                            return err(e);
+                        },
+                    }
+                    awslc::SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null);
+                },
+                .pinned { hashes: _ } => {
+                    awslc::SSL_CTX_set_custom_verify(ctx, SSL_VERIFY_PEER, client_pin_verify_cb);
+                },
+            }
+            return ok(
+                TlsContext {
+                    ctx: ctx,
+                    alpn_wire: move wire,
+                    pins: move pins,
+                    use_pins: use_pins,
+                }
+            );
         }
         return err(QuicError::new(.tls));
     }
+}
+
+/// Returns `true` when client connections require a non-empty DNS hostname or IP address for
+/// X.509 peer verification.
+pub(pkg) fn TlsContext.requires_server_name(): bool {
+    return !self.use_pins;
 }
 
 /// Returns the configured minimum TLS protocol version (`0x0304` = TLS 1.3).
@@ -1053,9 +1288,31 @@ pub(pkg) fn TlsContext.new_ssl(
     binding.pin_list = &raw *pins_ptr;
     binding.pin_failed = false;
     binding.alpn_failed = false;
+    binding.use_pins = self.use_pins;
     binding.conn_ref.get_conn = binding_get_conn_cb;
     binding.conn_ref.user_data = (&raw mut *binding).cast<void>();
-    /// SAFETY(ffi): `self.ctx` is live; creates `SSL*` via `SSL_new`, binds `&mut binding.conn_ref` via `SSL_set_ex_data`, and sets NUL-terminated SNI if provided.
+    let sbytes = server_name.bytes();
+    let check_host = !is_server && !self.use_pins;
+    if (check_host && (sbytes.len() == 0 || sbytes.len() > 255)) {
+        return err(QuicError::new(.invalid_input));
+    }
+    var name_z = ArrayList<u8>::new();
+    if (!is_server && sbytes.len() > 0 && sbytes.len() <= 255) {
+        if let nz = make_cstr(server_name) {
+            name_z = move nz;
+        } else {
+            return err(QuicError::new(.invalid_input));
+        }
+    }
+    let is_ip = if (!is_server && sbytes.len() > 0) {
+        match net::IpAddr::parse(server_name) {
+            ok(_) => true,
+            err(_) => false, // fallback: non-IP input treated as DNS hostname
+        }
+    } else {
+        false
+    };
+    /// SAFETY(ffi): `self.ctx` is live; creates `SSL*` via `SSL_new`, binds `&mut binding.conn_ref` via `SSL_set_ex_data`, sets SNI for DNS names (skipping IP literals per RFC 6066), and configures host/IP verification.
     unsafe {
         if let ssl = awslc::SSL_new(self.ctx) {
             if (awslc::SSL_set_ex_data(
@@ -1070,15 +1327,35 @@ pub(pkg) fn TlsContext.new_ssl(
                 awslc::SSL_set_accept_state(ssl);
             } else {
                 awslc::SSL_set_connect_state(ssl);
-                let sbytes = server_name.bytes();
-                if (sbytes.len() > 0 && sbytes.len() <= 255) {
-                    var host_z = ArrayList<u8>::with_capacity(sbytes.len() + 1);
-                    host_z.extend_from_slice(sbytes);
-                    host_z.push(0);
+                if (name_z.len() > 1 && !is_ip) {
                     if (awslc::SSL_set_tlsext_host_name(
                         ssl,
-                        (&raw host_z[0]).cast<c_char>()
+                        (&raw name_z[0]).cast<c_char>()
                     ) != 1) {
+                        awslc::SSL_free(ssl);
+                        return err(QuicError::new(.tls));
+                    }
+                }
+                if (check_host) {
+                    if let vparam = awslc::SSL_get0_param(ssl) {
+                        var v_rc: c_int = 0;
+                        if (is_ip) {
+                            v_rc = awslc::X509_VERIFY_PARAM_set1_ip_asc(
+                                vparam,
+                                (&raw name_z[0]).cast<c_char>()
+                            );
+                        } else {
+                            v_rc = awslc::X509_VERIFY_PARAM_set1_host(
+                                vparam,
+                                (&raw name_z[0]).cast<c_char>(),
+                                sbytes.len()
+                            );
+                        }
+                        if (v_rc != 1) {
+                            awslc::SSL_free(ssl);
+                            return err(QuicError::new(.invalid_input));
+                        }
+                    } else {
                         awslc::SSL_free(ssl);
                         return err(QuicError::new(.tls));
                     }
@@ -1090,10 +1367,12 @@ pub(pkg) fn TlsContext.new_ssl(
     }
 }
 
-/// Translates `ngtcp2_ccerr` and `TlsBinding` failure flags into a typed `CloseReason`.
+/// Translates `ngtcp2_ccerr`, `TlsBinding` failure flags, and OpenSSL verify results into a typed
+/// `CloseReason`.
 pub(pkg) fn classify_close_reason(
     ccerr: &ngtcp2::ngtcp2_ccerr,
-    binding: &TlsBinding
+    binding: &TlsBinding,
+    ssl: awslc::SSL*?
 ): CloseReason {
     if (binding.pin_failed) {
         return CloseReason::pin_mismatch;
@@ -1109,11 +1388,36 @@ pub(pkg) fn classify_close_reason(
             return CloseReason::idle_timeout;
         },
         .NGTCP2_CCERR_TYPE_TRANSPORT => {
+            if (!binding.use_pins && ccerr.error_code != (0x0100 + 120)) {
+                if let s = ssl {
+                    var vr: c_long = 0;
+                    /// SAFETY(ffi): `s` is live `SSL*` queried for its X.509 verification status.
+                    unsafe {
+                        vr = awslc::SSL_get_verify_result(s.cast_const());
+                    }
+                    if (
+                        vr == X509_V_ERR_HOSTNAME_MISMATCH || vr == X509_V_ERR_IP_ADDRESS_MISMATCH
+                    ) {
+                        return CloseReason::hostname_mismatch;
+                    }
+                    if (vr != 0) {
+                        return CloseReason::certificate_invalid;
+                    }
+                }
+            }
             if (ccerr.error_code >= 0x0100 && ccerr.error_code <= 0x01ff) {
                 if (ccerr.error_code == (0x0100 + 120)) {
                     return CloseReason::alpn_mismatch;
                 }
-                if (ccerr.error_code == (0x0100 + 42)) {
+                if (!binding.use_pins) {
+                    if (
+                        ccerr.error_code == (0x0100 + 42) || ccerr.error_code == (0x0100 + 43) ||
+                            ccerr.error_code == (0x0100 + 44) ||
+                            ccerr.error_code == (0x0100 + 45) || ccerr.error_code == (0x0100 + 48)
+                    ) {
+                        return CloseReason::certificate_invalid;
+                    }
+                } else if (ccerr.error_code == (0x0100 + 42)) {
                     return CloseReason::pin_mismatch;
                 }
                 return CloseReason::tls_error;

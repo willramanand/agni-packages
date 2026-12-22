@@ -1,0 +1,604 @@
+module main;
+
+import quic;
+import std::net::addr::SocketAddr;
+import std::option;
+import std::result;
+import std::string::StringView;
+import std::time::Duration;
+import std::time::Instant;
+
+fn deliver(
+    now: Instant,
+    from: SocketAddr,
+    src: &mut quic::Engine,
+    dst: &mut quic::Engine
+): usize {
+    var tx = quic::Transmit::new();
+    var sent: usize = 0;
+    while (sent < 32 && src.poll_transmit(now, &mut tx)) {
+        dst.handle_datagram(now, from, tx.payload.as_slice(), tx.ecn.as_u8());
+        sent += 1;
+    }
+    return sent;
+}
+
+fn must_close(eng: &mut quic::Engine, now: Instant, conn: quic::ConnId, code: u64) {
+    match eng.close(now, conn, code) {
+        ok() => {},
+        err(_) => {
+            assert(false, "close failed");
+        },
+    }
+}
+
+fn make_server_with_names(
+    srv_addr: SocketAddr,
+    names: Slice<StringView>,
+    limits: quic::TransportLimits
+): (quic::Engine, quic::Identity) {
+    let id = quic::Identity::self_signed(
+        names,
+        Duration::from_secs(3600)
+    ).ok().expect("id");
+    var pem_copy = id.cert_pem().ok().expect("cert_pem");
+    let cert_der = id.cert_der();
+    let key_der = id.key_der();
+    let id_for_ret = quic::Identity::from_der(cert_der, key_der).ok().expect("id_copy");
+    let alpn: StringView[1] = ["h3"];
+    var cfg = quic::ServerConfig::new(move id, &alpn[..]).ok().expect("srv cfg");
+    cfg.limits = limits;
+    var server = quic::Engine::server(move cfg).ok().expect("server");
+    server.set_local_addr(srv_addr);
+    // Keep unused helper cleanly dropped
+    pem_copy.clear();
+    return (move server, move id_for_ret);
+}
+
+fn make_client_with_trust(
+    local: SocketAddr,
+    trust: quic::Trust,
+    limits: quic::TransportLimits
+): quic::Engine {
+    let alpn: StringView[1] = ["h3"];
+    var cfg = quic::ClientConfig::new(move trust, &alpn[..]).ok().expect("cli cfg");
+    cfg.limits = limits;
+    var client = quic::Engine::client(move cfg).ok().expect("client");
+    client.set_local_addr(local);
+    return client;
+}
+
+fn run_handshake(
+    now_ref: &mut Instant,
+    cli_addr: SocketAddr,
+    srv_addr: SocketAddr,
+    client: &mut quic::Engine,
+    server: &mut quic::Engine,
+    c: quic::ConnId
+): (bool, quic::ConnId?, quic::CloseReason?) {
+    var cli_connected = false;
+    var srv_conn: quic::ConnId? = null;
+    var cli_close: quic::CloseReason? = null;
+    var round: usize = 0;
+    while (round < 40) {
+        deliver(*now_ref, cli_addr, client, server);
+        deliver(*now_ref, srv_addr, server, client);
+        while let ev = client.poll_event() {
+            match ev {
+                .connected { conn } => {
+                    if (conn == c) {
+                        cli_connected = true;
+                    }
+                },
+                .closed { conn, reason } => {
+                    if (conn == c) {
+                        cli_close = reason;
+                    }
+                },
+                _ => {},
+            }
+        }
+        while let ev = server.poll_event() {
+            if let .connected { conn } = ev {
+                srv_conn = conn;
+            }
+        }
+        if (cli_connected && srv_conn != null) {
+            return (true, srv_conn, null);
+        }
+        if (cli_close != null) {
+            return (false, srv_conn, cli_close);
+        }
+        *now_ref = (*now_ref).checked_add(Duration::from_millis(5)).expect("time");
+        round += 1;
+    }
+    return (cli_connected, srv_conn, cli_close);
+}
+
+fn test_trust_ca_pem_and_system() {
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 19443);
+    let cli_addr = SocketAddr::v4(127, 0, 0, 1, 19500);
+    let names: StringView[2] = ["localhost", "127.0.0.1"];
+    let limits = quic::TransportLimits::default();
+
+    // Empty and garbage PEM must fail client construction with invalid_input.
+    let alpn: StringView[1] = ["h3"];
+    let empty_pem: u8[0] = [];
+    let empty_cfg = quic::ClientConfig::new(
+        quic::Trust::from_ca_pem(&empty_pem[..]),
+        &alpn[..]
+    ).ok().expect("empty_cfg");
+    match quic::Engine::client(move empty_cfg) {
+        ok(_) => {
+            assert(false, "empty ca_pem should fail");
+        },
+        err(e) => {
+            assert(e.kind == .invalid_input, "expected invalid_input for empty ca_pem");
+        },
+    }
+    let bad_pem = "not a pem certificate".bytes();
+    let bad_cfg = quic::ClientConfig::new(
+        quic::Trust::from_ca_pem(bad_pem),
+        &alpn[..]
+    ).ok().expect("bad_cfg");
+    match quic::Engine::client(move bad_cfg) {
+        ok(_) => {
+            assert(false, "invalid ca_pem should fail");
+        },
+        err(e) => {
+            assert(e.kind == .invalid_input, "expected invalid_input for bad ca_pem");
+        },
+    }
+
+    // 1. Valid DNS name against Trust::from_ca_pem.
+    {
+        var (server, id) = make_server_with_names(srv_addr, &names[..], limits);
+        let pem = id.cert_pem().ok().expect("pem");
+        var client = make_client_with_trust(
+            cli_addr,
+            quic::Trust::from_ca_pem(pem.as_slice()),
+            limits
+        );
+        var now = Instant::now();
+        // Empty server_name must be rejected for ca_pem.
+        match client.connect(now, srv_addr, "") {
+            ok(_) => {
+                assert(false, "empty server_name must fail for ca_pem");
+            },
+            err(e) => {
+                assert(e.kind == .invalid_input, "expected invalid_input for empty sni");
+            },
+        }
+        let c = client.connect(now, srv_addr, "localhost").ok().expect("dns connect");
+        let (
+            connected,
+            srv_c,
+            reason
+        ) = run_handshake(&mut now, cli_addr, srv_addr, &mut client, &mut server, c);
+        assert(connected && srv_c != null && reason == null, "ca_pem dns handshake");
+    }
+
+    // 2. Valid IPv4 literal against Trust::from_ca_pem (IP SAN check, no SNI).
+    {
+        var (server, id) = make_server_with_names(srv_addr, &names[..], limits);
+        let pem = id.cert_pem().ok().expect("pem");
+        var client = make_client_with_trust(
+            cli_addr,
+            quic::Trust::from_ca_pem(pem.as_slice()),
+            limits
+        );
+        var now = Instant::now();
+        let c = client.connect(now, srv_addr, "127.0.0.1").ok().expect("ip connect");
+        let (
+            connected,
+            srv_c,
+            reason
+        ) = run_handshake(&mut now, cli_addr, srv_addr, &mut client, &mut server, c);
+        assert(connected && srv_c != null && reason == null, "ca_pem ip handshake");
+    }
+
+    // 3. Wrong DNS hostname rejected with hostname_mismatch.
+    {
+        var (server, id) = make_server_with_names(srv_addr, &names[..], limits);
+        let pem = id.cert_pem().ok().expect("pem");
+        var client = make_client_with_trust(
+            cli_addr,
+            quic::Trust::from_ca_pem(pem.as_slice()),
+            limits
+        );
+        var now = Instant::now();
+        let c = client.connect(now, srv_addr, "wrong.example").ok().expect("wrong dns");
+        let (
+            connected,
+            _,
+            reason
+        ) = run_handshake(&mut now, cli_addr, srv_addr, &mut client, &mut server, c);
+        assert(!connected, "wrong hostname must fail");
+        assert(
+            reason.expect("reason") == quic::CloseReason::hostname_mismatch,
+            "expected hostname_mismatch for wrong dns"
+        );
+    }
+
+    // 4. Wrong IP literal rejected with hostname_mismatch.
+    {
+        var (server, id) = make_server_with_names(srv_addr, &names[..], limits);
+        let pem = id.cert_pem().ok().expect("pem");
+        var client = make_client_with_trust(
+            cli_addr,
+            quic::Trust::from_ca_pem(pem.as_slice()),
+            limits
+        );
+        var now = Instant::now();
+        let c = client.connect(now, srv_addr, "127.0.0.2").ok().expect("wrong ip");
+        let (
+            connected,
+            _,
+            reason
+        ) = run_handshake(&mut now, cli_addr, srv_addr, &mut client, &mut server, c);
+        assert(!connected, "wrong ip must fail");
+        assert(
+            reason.expect("reason") == quic::CloseReason::hostname_mismatch,
+            "expected hostname_mismatch for wrong ip"
+        );
+    }
+
+    // 5. Trust::system rejects self-signed server certificate with certificate_invalid.
+    {
+        var (server, _) = make_server_with_names(srv_addr, &names[..], limits);
+        var client = make_client_with_trust(cli_addr, quic::Trust::system(), limits);
+        var now = Instant::now();
+        match client.connect(now, srv_addr, "") {
+            ok(_) => {
+                assert(false, "empty server_name must fail for system trust");
+            },
+            err(e) => {
+                assert(e.kind == .invalid_input, "expected invalid_input for system empty");
+            },
+        }
+        let c = client.connect(now, srv_addr, "localhost").ok().expect("system connect");
+        let (
+            connected,
+            _,
+            reason
+        ) = run_handshake(&mut now, cli_addr, srv_addr, &mut client, &mut server, c);
+        assert(!connected, "system trust must reject self-signed cert");
+        assert(
+            reason.expect("reason") == quic::CloseReason::certificate_invalid,
+            "expected certificate_invalid for self-signed under system trust"
+        );
+    }
+}
+
+fn test_close_retransmits_and_deadline() {
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 20443);
+    let cli_addr = SocketAddr::v4(127, 0, 0, 1, 20500);
+    let names: StringView[1] = ["localhost"];
+    var limits = quic::TransportLimits::default();
+    limits.max_idle_timeout = Duration::from_secs(30);
+    limits.close_retransmit_count = 2;
+    limits.close_retransmit_interval_ms = 50;
+
+    var (server, id) = make_server_with_names(srv_addr, &names[..], limits);
+    var client = make_client_with_trust(
+        cli_addr,
+        quic::Trust::pinned_one(id.cert_hash()),
+        limits
+    );
+    var now = Instant::now();
+    let c = client.connect(now, srv_addr, "localhost").ok().expect("connect");
+    let (
+        connected,
+        srv_c_opt,
+        _
+    ) = run_handshake(&mut now, cli_addr, srv_addr, &mut client, &mut server, c);
+    assert(connected && srv_c_opt != null, "close test handshake");
+
+    // Capture a server short-header packet before closing so we can trigger a reactive reply later.
+    let srv_c = srv_c_opt.expect("srv_c");
+    let strm = server.open_uni_stream(srv_c).ok().expect("srv stream");
+    server.write(srv_c, strm, "ping".bytes(), true).ok().expect("srv write");
+    var probe_pkt = quic::Transmit::new();
+    assert(server.poll_transmit(now, &mut probe_pkt), "probe packet");
+
+    // Close client: expect 1 initial + 2 timed repeats = 3 packets, then slot freed at 3 * PTO
+    // (far earlier than max_idle_timeout = 30s).
+    let close_start = now;
+    must_close(&mut client, now, c, 42);
+    var tx = quic::Transmit::new();
+    var sent_close: usize = 0;
+    assert(client.poll_transmit(now, &mut tx), "initial close pkt");
+    sent_close += 1;
+    assert(!client.poll_transmit(now, &mut tx), "no immediate duplicate close pkt");
+
+    // 10ms later: still before 50ms repeat interval.
+    let early = now.checked_add(Duration::from_millis(10)).expect("early");
+    assert(!client.poll_transmit(early, &mut tx), "no early close repeat");
+
+    // First timed repeat (~50ms).
+    let t1 = client.next_timeout().expect("repeat 1 timeout");
+    let d1 = t1.duration_since(now);
+    assert(
+        d1 >= Duration::from_millis(45) && d1 <= Duration::from_millis(60),
+        "repeat 1 delay"
+    );
+    now = t1;
+    assert(client.poll_transmit(now, &mut tx), "repeat 1 pkt");
+    sent_close += 1;
+
+    // Second timed repeat (~50ms later).
+    let t2 = client.next_timeout().expect("repeat 2 timeout");
+    now = t2;
+    assert(client.poll_transmit(now, &mut tx), "repeat 2 pkt");
+    sent_close += 1;
+    assert(sent_close == 3, "expected 1 initial + 2 repeats");
+
+    // No further scheduled repeat: next timeout is the close deadline (3 * PTO << 30s).
+    let deadline = client.next_timeout().expect("close deadline");
+    let total_wait = deadline.duration_since(close_start);
+    assert(
+        total_wait < Duration::from_secs(5),
+        "close deadline must be 3*PTO, not 30s idle"
+    );
+
+    // Advance past close deadline: slot is freed immediately.
+    let expired = deadline.checked_add(Duration::from_millis(1)).expect("expired");
+    assert(!client.poll_transmit(expired, &mut tx), "no tx after deadline");
+    assert(client.next_timeout() == null, "no timer after close deadline");
+    match client.conn_stats(c) {
+        ok(_) => {
+            assert(false, "expected stale after close deadline");
+        },
+        err(e) => {
+            assert(e.kind == .stale, "expected stale kind");
+        },
+    }
+
+    // Reactive reply on incoming packet (RFC 9000 §10.2.1), rate-limited by interval.
+    var reactive_limits = limits;
+    reactive_limits.close_retransmit_count = 0;
+    reactive_limits.close_retransmit_interval_ms = 20;
+    var (r_server, r_id) = make_server_with_names(srv_addr, &names[..], reactive_limits);
+    var r_client = make_client_with_trust(
+        cli_addr,
+        quic::Trust::pinned_one(r_id.cert_hash()),
+        reactive_limits
+    );
+    var r_now = Instant::now();
+    let rc = r_client.connect(r_now, srv_addr, "localhost").ok().expect("r connect");
+    let (
+        r_ok,
+        rs_opt,
+        _
+    ) = run_handshake(&mut r_now, cli_addr, srv_addr, &mut r_client, &mut r_server, rc);
+    assert(r_ok && rs_opt != null, "reactive handshake");
+    let rs = rs_opt.expect("rs");
+    let r_strm = r_server.open_uni_stream(rs).ok().expect("r strm");
+    r_server.write(rs, r_strm, "ping".bytes(), true).ok().expect("r write");
+    var r_probe = quic::Transmit::new();
+    assert(r_server.poll_transmit(r_now, &mut r_probe), "r probe");
+    must_close(&mut r_client, r_now, rc, 7);
+    assert(r_client.poll_transmit(r_now, &mut tx), "r initial close");
+    // Inside rate-limit interval (5ms < 20ms): no reply emitted.
+    let too_soon = r_now.checked_add(Duration::from_millis(5)).expect("soon");
+    r_client.handle_datagram(
+        too_soon,
+        srv_addr,
+        r_probe.payload.as_slice(),
+        r_probe.ecn.as_u8()
+    );
+    assert(!r_client.poll_transmit(too_soon, &mut tx), "rate-limited close reply");
+    // Past rate-limit interval (25ms >= 20ms, < 50ms deadline): reactive reply emitted.
+    let after_gap = r_now.checked_add(Duration::from_millis(25)).expect("gap");
+    r_client.handle_datagram(
+        after_gap,
+        srv_addr,
+        r_probe.payload.as_slice(),
+        r_probe.ecn.as_u8()
+    );
+    assert(r_client.poll_transmit(after_gap, &mut tx), "reactive close reply");
+}
+
+fn test_close_frees_buffers_immediately() {
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 21443);
+    let cli_addr = SocketAddr::v4(127, 0, 0, 1, 21500);
+    let names: StringView[1] = ["localhost"];
+    var limits = quic::TransportLimits::default();
+    limits.max_datagram_frame_size = 1200;
+
+    var (server, id) = make_server_with_names(srv_addr, &names[..], limits);
+    var client = make_client_with_trust(
+        cli_addr,
+        quic::Trust::pinned_one(id.cert_hash()),
+        limits
+    );
+    var now = Instant::now();
+    let c = client.connect(now, srv_addr, "localhost").ok().expect("connect");
+    let (
+        connected,
+        srv_c_opt,
+        _
+    ) = run_handshake(&mut now, cli_addr, srv_addr, &mut client, &mut server, c);
+    assert(connected && srv_c_opt != null, "buffer test handshake");
+    let s = srv_c_opt.expect("srv_c");
+
+    // Deliver unread stream data and datagram to server, and leave outbound data queued on client.
+    let strm = client.open_uni_stream(c).ok().expect("open");
+    client.write(c, strm, "unread stream payload".bytes(), false).ok().expect("write");
+    client.send_datagram(c, "unread dgram".bytes()).ok().expect("dgram");
+    var round: usize = 0;
+    while (round < 4) {
+        deliver(now, cli_addr, &mut client, &mut server);
+        deliver(now, srv_addr, &mut server, &mut client);
+        now = now.checked_add(Duration::from_millis(5)).expect("time");
+        round += 1;
+    }
+
+    // Also queue unsent data and datagram on client.
+    let unsent_strm = client.open_uni_stream(c).ok().expect("open2");
+    client.write(c, unsent_strm, "unsent payload".bytes(), false).ok().expect("write2");
+    client.send_datagram(c, "unsent dgram".bytes()).ok().expect("dgram2");
+    let (srv_streams_pre, _) = server.tracked_counts(s).ok().expect("srv tracked pre");
+    assert(srv_streams_pre > 0, "server should hold unread stream before close");
+    assert(client.stream_queued_bytes(c, unsent_strm) > 0, "client queued bytes pre");
+
+    // Closing server frees its unread stream and datagram queues immediately.
+    must_close(&mut server, now, s, 9);
+    let (srv_streams_post, _) = server.tracked_counts(s).ok().expect("srv tracked post");
+    assert(srv_streams_post == 0, "server streams must be freed immediately on close");
+    var buf: u8[64] = [0; 64];
+    assert(
+        server.read(s, strm, &mut buf[..]).ok().expect("read post close") == 0,
+        "read == 0"
+    );
+    assert(
+        !server.stream_finished(s, strm).ok().expect("fin post close"),
+        "fin == false"
+    );
+    assert(
+        server.recv_datagram(s, &mut buf[..]).ok().expect("dgram post") == null,
+        "dgram null"
+    );
+
+    // Closing client frees its queued outbound stream and datagram queues immediately.
+    must_close(&mut client, now, c, 9);
+    let (cli_streams_post, _) = client.tracked_counts(c).ok().expect("cli tracked post");
+    assert(cli_streams_post == 0, "client streams must be freed immediately on close");
+    assert(
+        client.stream_queued_bytes(c, unsent_strm) == 0,
+        "client queued bytes must be 0 immediately on close"
+    );
+}
+
+fn make_unknown_short_packet(len: usize, seed: u8): u8[45] {
+    var pkt: u8[45] = [0; 45];
+    pkt[0] = 0x40; // short header, fixed bit set
+    var i: usize = 1;
+    var step: u8 = 1;
+    while (i < len && i < 45) {
+        pkt[i] = seed +% step;
+        step +%= 1;
+        i += 1;
+    }
+    return pkt;
+}
+
+fn test_knows_and_stateless_reset_rate_limit() {
+    let srv_addr = SocketAddr::v4(127, 0, 0, 1, 22443);
+    let cli_addr = SocketAddr::v4(127, 0, 0, 1, 22500);
+    let names: StringView[1] = ["localhost"];
+
+    // 1. max_stateless_resets_per_sec = 0 disables stateless reset emission.
+    {
+        var limits = quic::TransportLimits::default();
+        limits.max_stateless_resets_per_sec = 0;
+        var (server, _) = make_server_with_names(srv_addr, &names[..], limits);
+        let now = Instant::now();
+        let unk = make_unknown_short_packet(45, 7);
+        assert(!server.knows(&unk[..]), "unknown packet must not be known");
+        server.handle_datagram(now, cli_addr, &unk[..], 0);
+        var tx = quic::Transmit::new();
+        assert(
+            !server.poll_transmit(now, &mut tx),
+            "rate 0 must suppress stateless reset"
+        );
+    }
+
+    // 2. max_stateless_resets_per_sec = 3 caps burst to 3 and refills after 1 second.
+    {
+        var limits = quic::TransportLimits::default();
+        limits.max_stateless_resets_per_sec = 3;
+        var (server, id) = make_server_with_names(srv_addr, &names[..], limits);
+        var client = make_client_with_trust(
+            cli_addr,
+            quic::Trust::pinned_one(id.cert_hash()),
+            limits
+        );
+        var now = Instant::now();
+        let c = client.connect(now, srv_addr, "localhost").ok().expect("connect");
+        let (
+            connected,
+            srv_c_opt,
+            _
+        ) = run_handshake(&mut now, cli_addr, srv_addr, &mut client, &mut server, c);
+        assert(connected && srv_c_opt != null, "knows test handshake");
+
+        // Capture a real short-header packet from client to server and check Engine.knows().
+        let strm = client.open_uni_stream(c).ok().expect("open");
+        client.write(c, strm, "hello".bytes(), true).ok().expect("write");
+        var cli_pkt = quic::Transmit::new();
+        assert(client.poll_transmit(now, &mut cli_pkt), "cli short pkt");
+        assert(server.knows(cli_pkt.payload.as_slice()), "server knows live CID");
+
+        // Short packet < 22 bytes must not trigger stateless reset.
+        let tiny = make_unknown_short_packet(21, 9);
+        server.handle_datagram(now, cli_addr, &tiny[0..21], 0);
+        var tx = quic::Transmit::new();
+        assert(!server.poll_transmit(now, &mut tx), "tiny pkt must not trigger reset");
+
+        // Send 10 unknown 45-byte short-header packets: only 3 resets emitted.
+        var i: u8 = 0;
+        while (i < 10) {
+            let unk = make_unknown_short_packet(45, i +% 20);
+            assert(!server.knows(&unk[..]), "unknown dgram");
+            server.handle_datagram(now, cli_addr, &unk[..], 0);
+            i += 1;
+        }
+        var emitted: usize = 0;
+        while (server.poll_transmit(now, &mut tx)) {
+            assert(
+                tx.payload.len() < 45 && tx.payload.len() >= 21,
+                "rfc 9000 reset len"
+            );
+            emitted += 1;
+        }
+        assert(emitted == 3, "expected exactly 3 stateless resets in burst");
+
+        // Advance 1 second: drain any live-connection PTO probe first, or check a dedicated
+        // rate-limit server without active connections for exact reset packet count.
+        // Closing server and advancing past deadline removes CID routes so knows() returns false.
+        let srv_c = srv_c_opt.expect("srv_c");
+        must_close(&mut server, now, srv_c, 0);
+        var step: usize = 0;
+        var t = now;
+        while (step < 16) {
+            while (server.poll_transmit(t, &mut tx)) {}
+            if let dl = server.next_timeout() {
+                t = dl.checked_add(Duration::from_millis(1)).expect("dl");
+            } else {
+                break;
+            }
+            step += 1;
+        }
+        assert(
+            !server.knows(cli_pkt.payload.as_slice()),
+            "closed CID must not be known"
+        );
+
+        // Advance 1 second from the burst timestamp: token bucket refills to 3 exact resets.
+        let later = now.checked_add(Duration::from_secs(1)).expect("later");
+        i = 0;
+        while (i < 5) {
+            let unk = make_unknown_short_packet(45, i +% 80);
+            server.handle_datagram(later, cli_addr, &unk[..], 0);
+            i += 1;
+        }
+        emitted = 0;
+        while (server.poll_transmit(later, &mut tx)) {
+            assert(
+                tx.payload.len() < 45 && tx.payload.len() >= 21,
+                "refill reset len"
+            );
+            emitted += 1;
+        }
+        assert(emitted == 3, "expected 3 stateless resets after 1s refill");
+    }
+}
+
+fn main(): i32 {
+    test_trust_ca_pem_and_system();
+    test_close_retransmits_and_deadline();
+    test_close_frees_buffers_immediately();
+    test_knows_and_stateless_reset_rate_limit();
+    return 0;
+}

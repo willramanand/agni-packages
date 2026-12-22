@@ -14,6 +14,7 @@ import render::rhift_cache::TransientBgPool;
 import render::rhift_graph::GraphScratch;
 import render::rhift_graph::render_layered_scene;
 import render::rhift_resources::DEFAULT_WAIT_NS;
+pub import render::rhift_resources::FrameTargetDesc;
 import render::rhift_resources::GLYPH_ATLAS_SLOT_ID;
 import render::rhift_resources::GpuTelemetry;
 import render::rhift_resources::RenderFrameResult;
@@ -39,6 +40,7 @@ import rhift::Buffer;
 import rhift::BufferDesc;
 import rhift::BufferUsage;
 import rhift::CLEAR_COLOR_UNSPECIFIED;
+import rhift::ColorTarget;
 import rhift::CommandList;
 import rhift::Device;
 import rhift::DeviceCore;
@@ -58,6 +60,7 @@ import rhift::InvalidKind;
 import rhift::LoadOp;
 import rhift::MemoryUsage;
 import rhift::PipelineCache;
+import rhift::Queue;
 import rhift::QueueRequest;
 import rhift::ResourceKey;
 import rhift::ResourceState;
@@ -79,12 +82,51 @@ import std::memory;
 import text::atlas::AtlasDirtyRect;
 import text::atlas::GlyphAtlas;
 
-/// Owns the Rhift device, frame ring, pipelines and caches used to render Veyl paint lists.
-pub struct RhiftRenderer<B: Backend> {
-    /// Owns the graphics device and queues used for UI work.
-    pub dev: Device<B>;
-    /// Per-frame recording and upload resources.
-    pub frame_ring: FrameRing<B>;
+/// Describes a single-channel coverage page upload into a glyph atlas slot.
+pub ref struct GlyphAtlasA8Upload {
+    /// Destination glyph atlas slot identifier. Zero selects the default atlas slot.
+    pub atlas_id: u32;
+    /// Page width in pixels.
+    pub width: u32;
+    /// Page height in pixels.
+    pub height: u32;
+    /// Row-major A8 coverage pixel data.
+    pub alpha: Slice<u8>;
+}
+
+/// Describes an RGBA8 image or glyph atlas page upload into a slot identifier.
+pub ref struct RgbaTextureUpload {
+    /// Destination image or glyph atlas slot identifier. Zero selects the default glyph atlas slot.
+    pub id: u32;
+    /// Texture width in pixels.
+    pub width: u32;
+    /// Texture height in pixels.
+    pub height: u32;
+    /// Row-major RGBA8 pixel bytes.
+    pub rgba: Slice<u8>;
+}
+
+/// Borrows the device core, graphics queue and frame ring for synchronous UI uploads.
+pub ref struct UiUploadContext<B: Backend> {
+    /// Borrowed graphics device core.
+    pub core: &DeviceCore<B>;
+    /// Graphics queue submitting upload work.
+    pub queue: &mut Queue<B>;
+    /// Frame ring supplying upload staging memory.
+    pub ring: &mut FrameRing<B>;
+}
+
+/// Pairs a borrowed `ColorTarget` with its transition states and load policy for `draw_into`.
+pub ref struct UiDrawTarget {
+    /// Render target texture and view receiving UI output.
+    pub target: &ColorTarget;
+    /// Resource state transitions, load operation and clear color for the pass.
+    pub desc: FrameTargetDesc;
+}
+
+/// Device-agnostic UI renderer holding pipelines, caches and frame-graph scratch buffers without
+/// owning a `Device<B>`, matching `rhift::FrameRing` and `rhift::ColorTarget`.
+pub struct UiRenderer<B: Backend> {
     /// Shared pipelines, caches and fallback texture.
     pub res: RendererResources;
     /// Frame-local storage buffers for quads and paint data.
@@ -109,6 +151,167 @@ pub struct RhiftRenderer<B: Backend> {
     pub last_graph_culled: u32;
     /// Partial glyph uploads recorded for the latest atlas update.
     pub last_atlas_subrect_uploads: u32;
+}
+
+/// Owns the Rhift device, frame ring and inner `UiRenderer<B>` used to render Veyl paint lists.
+pub struct RhiftRenderer<B: Backend> {
+    /// Owns the graphics device and queues used for UI work.
+    pub dev: Device<B>;
+    /// Per-frame recording and upload resources.
+    pub frame_ring: FrameRing<B>;
+    /// Device-agnostic UI pipelines, caches and frame state.
+    pub inner: UiRenderer<B>;
+}
+
+/// Creates a borrowed/core-backed UI renderer without taking ownership of `Device<B>`.
+/// Call `retire(core, after)` before closing the host device.
+/// @fails invalid Check the renderer configuration and resource descriptors against `core`.
+/// @fails alloc,out_of_memory Host storage or device memory for pipelines, layouts or the initial
+/// white texture is unavailable.
+/// @fails unsupported,library_unavailable,no_suitable_adapter Rhift cannot supply the requested
+/// device features or backend.
+/// @fails validation_messages,validation_unavailable Inspect the backend validation configuration
+/// and message count.
+/// @fails device_lost,native,timeout Device setup or the initial white texture upload failed,
+/// including a wait that did not complete.
+/// @fails surface_lost Renderer setup creates no presentation surface.
+pub fn UiRenderer::from_core(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    cfg: RendererConfig,
+): UiRenderer<B> fails GpuError {
+    let zsub = empty_submission(queue.id());
+    var init_ring = try FrameRing<B>::new(core, 1, 512 * 1024);
+    let layouts = match create_layouts<B>(core, zsub) {
+        ok(l) => move l,
+        err(e) => {
+            discard (move init_ring).retire(core, zsub);
+            discard core.collect_retired(queue.id());
+            return err(e);
+        },
+    };
+    var pc_opt: PipelineCache? = null;
+    var cache_key: ResourceKey? = null;
+    if (!cfg.pipeline_cache_path.view().bytes().is_empty()) {
+        let lpc = match core.create_pipeline_cache_from_file(
+            cfg.pipeline_cache_path.view()
+        ) {
+            ok(l) => move l,
+            err(e) => {
+                (move layouts).retire<B>(core, zsub);
+                discard (move init_ring).retire(core, zsub);
+                discard core.collect_retired(queue.id());
+                return err(e);
+            },
+        };
+        let pc = (move lpc).into_cache();
+        cache_key = pc.key();
+        pc_opt = move pc;
+    }
+    let pipelines = match create_pipelines<B>(
+        core,
+        &layouts,
+        cfg.target_format,
+        zsub,
+        cache_key
+    ) {
+        ok(p) => move p,
+        err(e) => {
+            retire_opt_pipeline_cache<B>(core, move pc_opt, zsub);
+            (move layouts).retire<B>(core, zsub);
+            discard (move init_ring).retire(core, zsub);
+            discard core.collect_retired(queue.id());
+            return err(e);
+        },
+    };
+    let sampler = match core.create_sampler(
+        SamplerDesc {
+            min_filter: FilterMode::linear,
+            mag_filter: FilterMode::linear,
+            address_u: AddressMode::clamp_to_edge,
+            address_v: AddressMode::clamp_to_edge,
+        }
+    ) {
+        ok(s) => move s,
+        err(e) => {
+            (move pipelines).retire<B>(core, zsub);
+            retire_opt_pipeline_cache<B>(core, move pc_opt, zsub);
+            (move layouts).retire<B>(core, zsub);
+            discard (move init_ring).retire(core, zsub);
+            discard core.collect_retired(queue.id());
+            return err(e);
+        },
+    };
+    let white_pair = match create_default_white<B>(core, queue, &mut init_ring, zsub) {
+        ok(w) => move w,
+        err(e) => {
+            discard core.retire_sampler(move sampler, zsub);
+            (move pipelines).retire<B>(core, zsub);
+            retire_opt_pipeline_cache<B>(core, move pc_opt, zsub);
+            (move layouts).retire<B>(core, zsub);
+            discard (move init_ring).retire(core, zsub);
+            discard core.collect_retired(queue.id());
+            return err(e);
+        },
+    };
+    let init_sub = white_pair.init_sub;
+    discard (move init_ring).retire(core, init_sub);
+    discard core.collect_retired(queue.id());
+    let res = (move white_pair).into_resources(
+        move layouts,
+        move pipelines,
+        move sampler,
+        move pc_opt
+    );
+    return ok(
+        UiRenderer<B> {
+            res: move res,
+            ssbo_ring: SsboRing::new(),
+            graph_scratch: GraphScratch::new(),
+            cfg: move cfg,
+            damage: DamageTracker::new(),
+            total_presents: 0,
+            idle_present_skips: 0,
+            last_sub: init_sub,
+            last_dirty_rects_sent: 0,
+            last_graph_passes: 0,
+            last_graph_culled: 0,
+            last_atlas_subrect_uploads: 0,
+        }
+    );
+}
+
+/// Consumes the renderer and retires all GPU resources after `after`.
+pub move fn UiRenderer.retire(core: &DeviceCore<B>, after: Submission) {
+    let UiRenderer { res, ssbo_ring, cfg, .. } = move self;
+    let RendererResources {
+        layouts,
+        pipelines,
+        sampler,
+        default_tex,
+        default_view,
+        images,
+        glyph_atlas,
+        pipeline_cache,
+        ..
+    } = move res;
+    var imgs = move images;
+    var glys = move glyph_atlas;
+    var ssbos = move ssbo_ring;
+    discard imgs.retire_all<B>(core, after);
+    discard glys.retire_all<B>(core, after);
+    ssbos.retire_all<B>(core, after);
+    if let pc = move pipeline_cache {
+        if (!cfg.pipeline_cache_path.view().bytes().is_empty()) {
+            discard core.save_pipeline_cache_to_file(&pc, cfg.pipeline_cache_path.view());
+        }
+        discard core.retire_pipeline_cache(move pc, after);
+    }
+    (move pipelines).retire<B>(core, after);
+    (move layouts).retire<B>(core, after);
+    discard core.retire_sampler(move sampler, after);
+    discard core.retire_texture_view(move default_view, after);
+    discard core.retire_texture(move default_tex, after);
 }
 
 /// Opens a renderer on the selected adapter. An invalid adapter index fails before device creation.
@@ -201,8 +404,8 @@ pub fn RhiftRenderer::from_device(
             return err(e);
         },
     };
-    let layouts = match create_layouts<B>(&dev.core, zsub) {
-        ok(l) => move l,
+    let inner = match UiRenderer<B>::from_core(&dev.core, &mut dev.graphics, move cfg) {
+        ok(u) => move u,
         err(e) => {
             discard (move ring).retire(&dev.core, zsub);
             discard dev.core.collect_retired(dev.graphics.id());
@@ -210,103 +413,8 @@ pub fn RhiftRenderer::from_device(
             return err(e);
         },
     };
-    var pc_opt: PipelineCache? = null;
-    var cache_key: ResourceKey? = null;
-    if (!cfg.pipeline_cache_path.view().bytes().is_empty()) {
-        let lpc = match dev.core.create_pipeline_cache_from_file(
-            cfg.pipeline_cache_path.view()
-        ) {
-            ok(l) => move l,
-            err(e) => {
-                (move layouts).retire<B>(&dev.core, zsub);
-                discard (move ring).retire(&dev.core, zsub);
-                discard dev.core.collect_retired(dev.graphics.id());
-                (move dev).close();
-                return err(e);
-            },
-        };
-        let pc = (move lpc).into_cache();
-        cache_key = pc.key();
-        pc_opt = move pc;
-    }
-    let pipelines = match create_pipelines<B>(
-        &dev.core,
-        &layouts,
-        cfg.target_format,
-        zsub,
-        cache_key
-    ) {
-        ok(p) => move p,
-        err(e) => {
-            retire_opt_pipeline_cache<B>(&dev.core, move pc_opt, zsub);
-            (move layouts).retire<B>(&dev.core, zsub);
-            discard (move ring).retire(&dev.core, zsub);
-            discard dev.core.collect_retired(dev.graphics.id());
-            (move dev).close();
-            return err(e);
-        },
-    };
-    let sampler = match dev.core.create_sampler(
-        SamplerDesc {
-            min_filter: FilterMode::linear,
-            mag_filter: FilterMode::linear,
-            address_u: AddressMode::clamp_to_edge,
-            address_v: AddressMode::clamp_to_edge,
-        }
-    ) {
-        ok(s) => move s,
-        err(e) => {
-            (move pipelines).retire<B>(&dev.core, zsub);
-            retire_opt_pipeline_cache<B>(&dev.core, move pc_opt, zsub);
-            (move layouts).retire<B>(&dev.core, zsub);
-            discard (move ring).retire(&dev.core, zsub);
-            discard dev.core.collect_retired(dev.graphics.id());
-            (move dev).close();
-            return err(e);
-        },
-    };
-    let white_pair = match create_default_white<B>(
-        &dev.core,
-        &mut dev.graphics,
-        &mut ring,
-        zsub
-    ) {
-        ok(w) => move w,
-        err(e) => {
-            discard dev.core.retire_sampler(move sampler, zsub);
-            (move pipelines).retire<B>(&dev.core, zsub);
-            retire_opt_pipeline_cache<B>(&dev.core, move pc_opt, zsub);
-            (move layouts).retire<B>(&dev.core, zsub);
-            discard (move ring).retire(&dev.core, zsub);
-            discard dev.core.collect_retired(dev.graphics.id());
-            (move dev).close();
-            return err(e);
-        },
-    };
-    let init_sub = white_pair.init_sub;
-    let res = (move white_pair).into_resources(
-        move layouts,
-        move pipelines,
-        move sampler,
-        move pc_opt
-    );
     return ok(
-        RhiftRenderer<B> {
-            dev: move dev,
-            frame_ring: move ring,
-            res: move res,
-            ssbo_ring: SsboRing::new(),
-            graph_scratch: GraphScratch::new(),
-            cfg: move cfg,
-            damage: DamageTracker::new(),
-            total_presents: 0,
-            idle_present_skips: 0,
-            last_sub: init_sub,
-            last_dirty_rects_sent: 0,
-            last_graph_passes: 0,
-            last_graph_culled: 0,
-            last_atlas_subrect_uploads: 0,
-        }
+        RhiftRenderer<B> { dev: move dev, frame_ring: move ring, inner: move inner, }
     );
 }
 
@@ -323,17 +431,17 @@ pub fn RhiftRenderer.debug_message_count(): u64 {
 /// Snapshots frame, presentation, cache, upload and graph statistics for diagnostics.
 pub fn RhiftRenderer.telemetry(): GpuTelemetry {
     return GpuTelemetry {
-        total_frames: self.res.frame_counter,
-        total_presents: self.total_presents,
-        idle_present_skips: self.idle_present_skips,
-        cached_image_count: self.res.images.live_count(),
-        cached_image_bytes: self.res.images.estimated_bytes(),
-        glyph_atlas_bytes: self.res.glyph_atlas.estimated_bytes(),
+        total_frames: self.inner.res.frame_counter,
+        total_presents: self.inner.total_presents,
+        idle_present_skips: self.inner.idle_present_skips,
+        cached_image_count: self.inner.res.images.live_count(),
+        cached_image_bytes: self.inner.res.images.estimated_bytes(),
+        glyph_atlas_bytes: self.inner.res.glyph_atlas.estimated_bytes(),
         upload_ring_bytes: self.frame_ring.upload_capacity() * (self.frame_ring.frame_count() as u64),
-        last_dirty_rects_sent: self.last_dirty_rects_sent,
-        last_graph_passes: self.last_graph_passes,
-        last_graph_culled: self.last_graph_culled,
-        last_atlas_subrect_uploads: self.last_atlas_subrect_uploads,
+        last_dirty_rects_sent: self.inner.last_dirty_rects_sent,
+        last_graph_passes: self.inner.last_graph_passes,
+        last_graph_culled: self.inner.last_graph_culled,
+        last_atlas_subrect_uploads: self.inner.last_atlas_subrect_uploads,
         debug_messages: self.dev.core.debug_message_count(),
     };
 }
@@ -366,7 +474,7 @@ pub fn RhiftRenderer.create_exportable_dmabuf(
             depth: 1,
             mip_levels: 1,
             sample_count: 1,
-            format: self.cfg.target_format,
+            format: self.inner.cfg.target_format,
             usage: usage,
             clear_color: CLEAR_COLOR_UNSPECIFIED,
             clear_depth: 1.0,
@@ -436,38 +544,8 @@ pub move fn RhiftRenderer.close() {
         queue: r.dev.graphics.id(),
         serial: r.dev.graphics.last_submitted()
     };
-    let RhiftRenderer { dev, frame_ring, res, ssbo_ring, cfg, .. } = move r;
-    let RendererResources {
-        layouts,
-        pipelines,
-        sampler,
-        default_tex,
-        default_view,
-        images,
-        glyph_atlas,
-        pipeline_cache,
-        ..
-    } = move res;
-    var imgs = move images;
-    var glys = move glyph_atlas;
-    var ssbos = move ssbo_ring;
-    discard imgs.retire_all<B>(&dev.core, sub);
-    discard glys.retire_all<B>(&dev.core, sub);
-    ssbos.retire_all<B>(&dev.core, sub);
-    if let pc = move pipeline_cache {
-        if (!cfg.pipeline_cache_path.view().bytes().is_empty()) {
-            discard dev.core.save_pipeline_cache_to_file(
-                &pc,
-                cfg.pipeline_cache_path.view()
-            );
-        }
-        discard dev.core.retire_pipeline_cache(move pc, sub);
-    }
-    (move pipelines).retire<B>(&dev.core, sub);
-    (move layouts).retire<B>(&dev.core, sub);
-    discard dev.core.retire_sampler(move sampler, sub);
-    discard dev.core.retire_texture_view(move default_view, sub);
-    discard dev.core.retire_texture(move default_tex, sub);
+    let RhiftRenderer { dev, frame_ring, inner } = move r;
+    (move inner).retire(&dev.core, sub);
     discard (move frame_ring).retire(&dev.core, sub);
     discard dev.core.collect_retired(dev.graphics.id());
     (move dev).close();
@@ -480,12 +558,14 @@ enum TextureTableKind: u32 {
     glyph_atlas = 1,
 }
 
-mut fn RhiftRenderer.submit_frame_texture(
-
+mut fn UiRenderer.submit_frame_texture(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
     tex: &Texture,
     pixels: Slice<u8>,
 ) fails GpuError {
-    var ctx = try self.frame_ring.begin(&self.dev.core, DEFAULT_WAIT_NS);
+    var ctx = try ring.begin(core, DEFAULT_WAIT_NS);
     match ctx.upload_texture(tex, pixels, .undefined, .shader_read) {
         ok() => {},
         err(e) => {
@@ -493,29 +573,33 @@ mut fn RhiftRenderer.submit_frame_texture(
             return err(e);
         },
     }
-    self.last_sub = try (move ctx).submit(&mut self.dev.graphics);
+    self.last_sub = try (move ctx).submit(queue);
     return ok();
 }
 
-mut fn RhiftRenderer.submit_texture_upload(
-
+mut fn UiRenderer.submit_texture_upload(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
     stage: &Buffer,
     tex: &Texture,
     width: u32,
     height: u32,
     pitch: u32,
 ) fails GpuError {
-    var ctx = try self.frame_ring.begin(&self.dev.core, DEFAULT_WAIT_NS);
+    var ctx = try ring.begin(core, DEFAULT_WAIT_NS);
     let (cl, _) = ctx.recording();
     cl.texture_barrier(tex, ResourceState::undefined, ResourceState::copy_dst);
     cl.copy_buffer_to_texture(stage, tex, width, height, pitch, 0);
     cl.texture_barrier(tex, ResourceState::copy_dst, ResourceState::shader_read);
-    self.last_sub = try (move ctx).submit(&mut self.dev.graphics);
+    self.last_sub = try (move ctx).submit(queue);
     return ok();
 }
 
-mut fn RhiftRenderer.upload_texture_bytes(
-
+mut fn UiRenderer.upload_texture_bytes(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
     table_kind: TextureTableKind,
     id: u32,
     width: u32,
@@ -540,7 +624,7 @@ mut fn RhiftRenderer.upload_texture_bytes(
     var tu = Flags<TextureUsage>::empty();
     tu.insert(.sampled);
     tu.insert(.copy_dst);
-    let tex = try self.dev.core.create_texture(
+    let tex = try core.create_texture(
         TextureDesc {
             width: width,
             height: height,
@@ -553,22 +637,22 @@ mut fn RhiftRenderer.upload_texture_bytes(
             clear_depth: 1.0,
         }
     );
-    let view = match self.dev.core.create_view(&tex) {
+    let view = match core.create_view(&tex) {
         ok(v) => move v,
         err(e) => {
-            discard self.dev.core.retire_texture(move tex, self.last_sub);
+            discard core.retire_texture(move tex, self.last_sub);
             return err(e);
         },
     };
-    let upload = if (total_bytes <= self.frame_ring.upload_capacity()) {
-        self.submit_frame_texture(&tex, prefix)
+    let upload = if (total_bytes <= ring.upload_capacity()) {
+        self.submit_frame_texture(core, queue, ring, &tex, prefix)
     } else {
-        self.submit_large_texture(&tex, prefix, pitch, total_bytes)
+        self.submit_large_texture(core, queue, ring, &tex, prefix, pitch, total_bytes)
     };
     match upload {
         ok() => {},
         err(e) => {
-            if (self.frame_ring.requires_device_close()) {
+            if (ring.requires_device_close()) {
                 // No reliable receipt. The device retains both tracked resources
                 // until its close-only drain after the queue is idle.
                 (move view).abandon();
@@ -577,11 +661,11 @@ mut fn RhiftRenderer.upload_texture_bytes(
                 // Also covers a successful large submit followed by staging
                 // retirement failure. Only this graphics queue uses the pair.
                 let after = Submission {
-                    queue: self.dev.graphics.id(),
-                    serial: self.dev.graphics.last_submitted()
+                    queue: queue.id(),
+                    serial: queue.last_submitted()
                 };
-                discard self.dev.core.retire_texture_view(move view, after);
-                discard self.dev.core.retire_texture(move tex, after);
+                discard core.retire_texture_view(move view, after);
+                discard core.retire_texture(move tex, after);
             }
             return err(e);
         },
@@ -589,7 +673,7 @@ mut fn RhiftRenderer.upload_texture_bytes(
     match table_kind {
         .image => {
             return self.res.images.insert<B>(
-                &self.dev.core,
+                core,
                 id,
                 move tex,
                 move view,
@@ -600,8 +684,8 @@ mut fn RhiftRenderer.upload_texture_bytes(
         },
         .glyph_atlas => {
             return self.res.glyph_atlas.insert<B>(
-                &self.dev.core,
-                GLYPH_ATLAS_SLOT_ID,
+                core,
+                id,
                 move tex,
                 move view,
                 .shader_read,
@@ -614,8 +698,10 @@ mut fn RhiftRenderer.upload_texture_bytes(
 
 // Deliberate fallback for a full image larger than a fresh slot. The same
 // caller-owned graphics queue submits once, without acquiring a second slot.
-mut fn RhiftRenderer.submit_large_texture(
-
+mut fn UiRenderer.submit_large_texture(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
     tex: &Texture,
     pixels: Slice<u8>,
     pitch: u32,
@@ -626,17 +712,14 @@ mut fn RhiftRenderer.submit_large_texture(
     let bpp = tex.format().byte_size();
     var bu = Flags<BufferUsage>::empty();
     bu.insert(.copy_src);
-    var stage = try self.dev.core.create_buffer(
+    var stage = try core.create_buffer(
         BufferDesc { size: total_bytes, usage: bu, memory: MemoryUsage::upload, }
     );
     var padded = ArrayList<u8>::new();
     match padded.try_resize_zeroed(total_bytes as usize) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(
-                move stage,
-                empty_submission(self.dev.graphics.id())
-            );
+            discard core.retire_buffer(move stage, empty_submission(queue.id()));
             return err(GpuError::alloc { cause: e });
         },
     }
@@ -648,33 +731,525 @@ mut fn RhiftRenderer.submit_large_texture(
             padded[dst_off + i] = pixels[src_off + i];
         }
     }
-    match self.dev.core.write_buffer(&mut stage, 0, padded.as_slice()) {
+    match core.write_buffer(&mut stage, 0, padded.as_slice()) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(
-                move stage,
-                empty_submission(self.dev.graphics.id())
-            );
+            discard core.retire_buffer(move stage, empty_submission(queue.id()));
             return err(e);
         },
     }
 
-    match self.submit_texture_upload(&stage, tex, width, height, pitch) {
+    match self.submit_texture_upload(
+        core,
+        queue,
+        ring,
+        &stage,
+        tex,
+        width,
+        height,
+        pitch
+    ) {
         ok() => {},
         err(e) => {
-            if (self.frame_ring.requires_device_close()) {
+            if (ring.requires_device_close()) {
                 (move stage).abandon();
             } else {
-                discard self.dev.core.retire_buffer(
-                    move stage,
-                    empty_submission(self.dev.graphics.id())
-                );
+                discard core.retire_buffer(move stage, empty_submission(queue.id()));
             }
             return err(e);
         },
     }
 
-    return self.dev.core.retire_buffer(move stage, self.last_sub);
+    return core.retire_buffer(move stage, self.last_sub);
+}
+
+/// Uploads RGBA8 pixels under an image ID using caller-owned device resources.
+/// @fails invalid Dimensions and pixel size must be nonzero. Each full row must fit the pitch
+/// limit and the supplied slice.
+/// @fails alloc,out_of_memory Host or device allocation failed during texture creation, staging
+/// or upload.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from texture creation, staging or upload.
+/// @fails unsupported Check the device capabilities required for texture creation, staging or
+/// upload.
+/// @fails timeout A frame needed for the upload did not become available in time.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn UiRenderer.upload_image_rgba(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
+    upload: &RgbaTextureUpload,
+) fails GpuError {
+    return self.upload_texture_bytes(
+        core,
+        queue,
+        ring,
+        .image,
+        upload.id,
+        upload.width,
+        upload.height,
+        Format::rgba8_unorm,
+        upload.rgba
+    );
+}
+
+/// Borrows decoded RGBA pixels and dimensions for upload using caller-owned device resources.
+/// @fails invalid Dimensions and pixel size must be nonzero. Each full row must fit the pitch
+/// limit and the supplied slice.
+/// @fails alloc,out_of_memory Host or device allocation failed during texture creation, staging
+/// or upload.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from texture creation, staging or upload.
+/// @fails unsupported Check the device capabilities required for texture creation, staging or
+/// upload.
+/// @fails timeout A frame needed for the upload did not become available in time.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn UiRenderer.upload_decoded_image(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
+    image_id: ImageId,
+    img: &DecodedImage,
+) fails GpuError {
+    return self.upload_texture_bytes(
+        core,
+        queue,
+        ring,
+        .image,
+        image_id.raw(),
+        img.width,
+        img.height,
+        Format::rgba8_unorm,
+        img.rgba.as_slice()
+    );
+}
+
+/// Records the queue `Submission` receipt after submitting commands recorded by `draw_into` or
+/// `record_into_command_list` so subsequent `evict_image`, `evict_glyph_atlas` and upload calls
+/// wait on the newest GPU use.
+pub mut fn UiRenderer.note_submission(sub: Submission) {
+    if (
+        sub.queue != self.last_sub.queue || sub.serial.repr() > self.last_sub.serial.repr()
+    ) {
+        self.last_sub = sub;
+    }
+}
+
+/// Retires the image after the renderer's latest submission. An absent ID has no effect.
+/// @fails alloc,out_of_memory Rhift could not reserve storage for deferred destruction.
+/// @fails invalid,device_lost,native,timeout,unsupported Retiring the cached view or texture
+/// failed. Preserve the last-use submission for diagnosis.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable Resource retirement uses the
+/// existing device without acquiring a surface.
+/// @fails validation_messages,validation_unavailable Validation errors are forwarded from device
+/// retirement.
+pub mut fn UiRenderer.evict_image(core: &DeviceCore<B>, image_id: u32) fails GpuError {
+    return self.res.images.retire_id<B>(core, image_id, self.last_sub);
+}
+
+/// Retires the glyph atlas texture stored under `atlas_id` after the renderer's latest submission.
+/// An absent ID has no effect.
+/// @fails alloc,out_of_memory Rhift could not reserve storage for deferred destruction.
+/// @fails invalid,device_lost,native,timeout,unsupported Retiring the cached view or texture
+/// failed. Preserve the last-use submission for diagnosis.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable Resource retirement uses the
+/// existing device without acquiring a surface.
+/// @fails validation_messages,validation_unavailable Validation errors are forwarded from device
+/// retirement.
+pub mut fn UiRenderer.evict_glyph_atlas(
+    core: &DeviceCore<B>,
+    atlas_id: u32
+) fails GpuError {
+    return self.res.glyph_atlas.retire_id<B>(core, atlas_id, self.last_sub);
+}
+
+/// Registers a borrowed external texture and view under `id` using caller-owned device core.
+/// @fails invalid `id`, texture width or texture height must be nonzero.
+/// @fails alloc Reserving a new table slot failed.
+/// @fails out_of_memory,device_lost,native,timeout,unsupported Retiring a replaced owned entry
+/// failed.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable Registration uses an open device
+/// without acquiring a surface.
+/// @fails validation_messages,validation_unavailable Validation errors originate from retiring
+/// a replaced owned entry.
+pub mut fn UiRenderer.register_external_texture(
+    core: &DeviceCore<B>,
+    id: u32,
+    tex: &Texture,
+    view: &TextureView,
+) fails GpuError {
+    return self.res.images.register_external<B>(
+        core,
+        ExternalTextureDesc {
+            id: id,
+            width: tex.width(),
+            height: tex.height(),
+            tex_key: tex.key(),
+            view_key: view.key(),
+            state: ResourceState::shader_read,
+        },
+        self.last_sub,
+    );
+}
+
+/// Unregisters a previously registered external texture ID without retiring or destroying the
+/// caller's texture or view.
+pub mut fn UiRenderer.unregister_external_texture(id: u32): bool {
+    return self.res.images.unregister_external(id);
+}
+
+/// Replaces the glyph atlas entry under `atlas_id` with an RGBA8 page.
+/// @fails invalid Dimensions and pixel size must be nonzero. Each full row must fit the pitch
+/// limit and the supplied slice.
+/// @fails alloc,out_of_memory Host or device allocation failed during texture creation, staging
+/// or upload.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from texture creation, staging or upload.
+/// @fails unsupported Check the device capabilities required for texture creation, staging or
+/// upload.
+/// @fails timeout A frame needed for the upload did not become available in time.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn UiRenderer.upload_glyph_atlas_rgba_for(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
+    upload: &RgbaTextureUpload,
+) fails GpuError {
+    let slot_id = if (upload.id != 0) { upload.id } else { GLYPH_ATLAS_SLOT_ID };
+    return self.upload_texture_bytes(
+        core,
+        queue,
+        ring,
+        .glyph_atlas,
+        slot_id,
+        upload.width,
+        upload.height,
+        Format::rgba8_unorm,
+        upload.rgba
+    );
+}
+
+/// Replaces the glyph atlas entry under `page.atlas_id` with a single-channel coverage page.
+/// @fails invalid Dimensions and pixel size must be nonzero. Each full row must fit the pitch
+/// limit and the supplied slice.
+/// @fails alloc,out_of_memory Host or device allocation failed during texture creation, staging
+/// or upload.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from texture creation, staging or upload.
+/// @fails unsupported Check the device capabilities required for texture creation, staging or
+/// upload.
+/// @fails timeout A frame needed for the upload did not become available in time.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn UiRenderer.upload_glyph_atlas_a8_for(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
+    page: &GlyphAtlasA8Upload,
+) fails GpuError {
+    let slot_id = if (page.atlas_id != 0) { page.atlas_id } else { GLYPH_ATLAS_SLOT_ID };
+    return self.upload_texture_bytes(
+        core,
+        queue,
+        ring,
+        .glyph_atlas,
+        slot_id,
+        page.width,
+        page.height,
+        Format::r8_unorm,
+        page.alpha
+    );
+}
+
+/// Uploads dirty alpha rectangles for `page.atlas_id`, falling back to full upload if format or
+/// extent differs.
+/// @fails invalid Check atlas dimensions, dirty rectangles, byte bounds and the live destination
+/// page.
+/// @fails alloc,out_of_memory Host or device allocation failed during glyph atlas transfer.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from glyph atlas transfer.
+/// @fails unsupported Check the device capabilities required for glyph atlas transfer.
+/// @fails timeout The transfer could not obtain frame resources within the wait budget.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn UiRenderer.upload_glyph_atlas_a8_regions_for(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
+    page: &GlyphAtlasA8Upload,
+    rects: Slice<AtlasDirtyRect>,
+) fails GpuError {
+    if (rects.len() == 0) {
+        return ok();
+    }
+    let page_w = page.width;
+    let page_h = page.height;
+    let alpha = page.alpha;
+    let slot_id = if (page.atlas_id != 0) { page.atlas_id } else { GLYPH_ATLAS_SLOT_ID };
+    if (!self.res.glyph_atlas.is_alpha_page(slot_id, page_w, page_h)) {
+        return self.upload_glyph_atlas_a8_for(
+            core,
+            queue,
+            ring,
+            &GlyphAtlasA8Upload {
+                atlas_id: slot_id,
+                width: page_w,
+                height: page_h,
+                alpha: alpha,
+            }
+        );
+    }
+
+    var total_bytes: u64 = 0;
+    for (i in 0..rects.len()) {
+        let r = rects[i];
+        if (r.w == 0 || r.h == 0) {
+            continue;
+        }
+        let rx = r.x as u32;
+        let ry = r.y as u32;
+        let rw = r.w as u32;
+        let rh = r.h as u32;
+        // Rect coordinates are u16. Only the last copied byte must exist,
+        // including when the final row lacks the rest of the page stride.
+        if (
+            rx + rw > page_w || ry + rh > page_h ||
+                ((ry + rh - 1) as u64) * (page_w as u64) + ((rx + rw) as u64) > (alpha.len() as u64)
+        ) {
+            return err(GpuError::invalid { what: InvalidKind::out_of_bounds });
+        }
+        let bytes = (align_up_u32(rw, 256) as u64) * (rh as u64);
+        let off = align_up_u64(total_bytes, 512);
+        let limit = ((~(0 as usize)) >> 1) as u64;
+        if (off > limit || bytes > limit - off) {
+            return err(GpuError::invalid { what: InvalidKind::out_of_bounds });
+        }
+        total_bytes = off + bytes;
+    }
+    if (total_bytes == 0) {
+        return ok();
+    }
+    if (total_bytes <= ring.upload_capacity()) {
+        return self.submit_glyph_regions(
+            core,
+            queue,
+            ring,
+            slot_id,
+            page_w,
+            alpha,
+            rects,
+            null
+        );
+    }
+
+    // A group too large for a fresh slot still uses a single submission.
+    var staging = ArrayList<u8>::new();
+    match staging.try_resize_zeroed(total_bytes as usize) {
+        ok() => {},
+        err(e) => {
+            return err(GpuError::alloc { cause: e });
+        },
+    }
+    var cur_off: u64 = 0;
+    for (i in 0..rects.len()) {
+        let r = rects[i];
+        if (r.w == 0 || r.h == 0) {
+            continue;
+        }
+        let rx = r.x as usize;
+        let ry = r.y as usize;
+        let rw = r.w as usize;
+        let rh = r.h as usize;
+        let pitch = align_up_u32(r.w, 256);
+        for (row in 0..rh) {
+            let src_off = (ry + row) * (page_w as usize) + rx;
+            let dst_off = (cur_off as usize) + row * (pitch as usize);
+            for (col in 0..rw) {
+                staging[dst_off + col] = alpha[src_off + col];
+            }
+        }
+        cur_off += align_up_u64((pitch as u64) * (r.h as u64), 512);
+    }
+
+    var bu = Flags<BufferUsage>::empty();
+    bu.insert(.copy_src);
+    var stg_buf = try core.create_buffer(
+        BufferDesc { size: total_bytes, usage: bu, memory: MemoryUsage::upload, }
+    );
+    match core.write_buffer(&mut stg_buf, 0, staging.as_slice()) {
+        ok() => {},
+        err(e) => {
+            if (ring.requires_device_close()) {
+                (move stg_buf).abandon();
+            } else {
+                discard core.retire_buffer(move stg_buf, empty_submission(queue.id()));
+            }
+            return err(e);
+        },
+    }
+
+    match self.submit_glyph_regions(
+        core,
+        queue,
+        ring,
+        slot_id,
+        page_w,
+        alpha,
+        rects,
+        &stg_buf
+    ) {
+        ok() => {
+            return core.retire_buffer(move stg_buf, self.last_sub);
+        },
+        err(e) => {
+            if (ring.requires_device_close()) {
+                (move stg_buf).abandon();
+            } else {
+                discard core.retire_buffer(move stg_buf, empty_submission(queue.id()));
+            }
+            return err(e);
+        },
+    }
+}
+
+mut fn UiRenderer.submit_glyph_regions(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
+    slot_id: u32,
+    page_w: u32,
+    alpha: Slice<u8>,
+    rects: Slice<AtlasDirtyRect>,
+    staging: (&Buffer)?,
+) fails GpuError {
+    var before = ResourceState::shader_read;
+    if let info = self.res.glyph_atlas.info(slot_id) {
+        before = info.state;
+    } else {
+        return err(GpuError::invalid { what: InvalidKind::invalid_state });
+    }
+    var ctx = try ring.begin(core, DEFAULT_WAIT_NS);
+    var submitted: u32 = 0;
+    var off: u64 = 0;
+    for (i in 0..rects.len()) {
+        let r = rects[i];
+        if (r.w == 0 || r.h == 0) {
+            continue;
+        }
+        {
+            let (cl, _) = ctx.recording();
+            if (submitted == 0 && before != ResourceState::copy_dst) {
+                self.res.glyph_atlas.barrier<B>(slot_id, cl, .copy_dst);
+            } else {
+                self.res.glyph_atlas.barrier_same<B>(slot_id, cl, .copy_dst);
+            }
+        }
+        let region = TextureUpload {
+            x: r.x as u32,
+            y: r.y as u32,
+            width: r.w as u32,
+            height: r.h as u32,
+            offset: (r.y as u64) * (page_w as u64) + (r.x as u64),
+            stride: page_w as u64,
+        };
+        var failed: GpuError? = null;
+        if let buf = staging {
+            let (cl, _) = ctx.recording();
+            let pitch = align_up_u32(region.width, 256);
+            match self.res.glyph_atlas.copy_region_from_buffer<B>(
+                slot_id,
+                cl,
+                buf,
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+                pitch,
+                off,
+            ) {
+                ok() => {},
+                err(e) => {
+                    failed = e;
+                },
+            }
+            off += align_up_u64((pitch as u64) * (region.height as u64), 512);
+        } else {
+            match self.res.glyph_atlas.copy_region<B>(slot_id, &mut ctx, region, alpha) {
+                ok() => {},
+                err(e) => {
+                    failed = e;
+                },
+            }
+        }
+        if let e = failed {
+            (move ctx).abandon();
+            self.res.glyph_atlas.restore_recording_state(slot_id, before);
+            return err(e);
+        }
+        submitted += 1;
+    }
+    {
+        let (cl, _) = ctx.recording();
+        self.res.glyph_atlas.barrier<B>(slot_id, cl, .shader_read);
+    }
+    match (move ctx).submit(queue) {
+        ok(receipt) => {
+            self.last_sub = receipt;
+        },
+        err(e) => {
+            self.res.glyph_atlas.restore_recording_state(slot_id, before);
+            return err(e);
+        },
+    }
+    self.last_atlas_subrect_uploads += submitted;
+    return ok();
+}
+
+/// Uploads page 0 of `atlas` into its per-atlas GPU slot (`atlas.id`), using sub-rect updates
+/// when the backing texture already matches dimensions and format, then marks page 0 clean.
+/// @fails invalid Check atlas dimensions, dirty rectangles, byte bounds and the live destination
+/// page.
+/// @fails alloc,out_of_memory Host or device allocation failed during glyph atlas transfer.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from glyph atlas transfer.
+/// @fails unsupported Check the device capabilities required for glyph atlas transfer.
+/// @fails timeout The transfer could not obtain frame resources within the wait budget.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn UiRenderer.sync_glyph_atlas(
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
+    atlas: &mut GlyphAtlas,
+) fails GpuError {
+    if (atlas.page_count() == 0 || !atlas.page_is_dirty(0)) {
+        return ok();
+    }
+    let pw = atlas.page_width as u32;
+    let ph = atlas.page_height as u32;
+    let slot_id = if (atlas.id != 0) { atlas.id } else { GLYPH_ATLAS_SLOT_ID };
+    let page = GlyphAtlasA8Upload {
+        atlas_id: slot_id,
+        width: pw,
+        height: ph,
+        alpha: atlas.page_pixels_a8(0),
+    };
+    let has_matching_tex = self.res.glyph_atlas.is_alpha_page(slot_id, pw, ph);
+    if (!has_matching_tex || atlas.page_needs_full_upload(0)) {
+        try self.upload_glyph_atlas_a8_for(core, queue, ring, &page);
+    } else {
+        let rects = atlas.page_dirty_rects(0);
+        if (rects.len() > 0) {
+            try self.upload_glyph_atlas_a8_regions_for(core, queue, ring, &page, rects);
+        } else {
+            try self.upload_glyph_atlas_a8_for(core, queue, ring, &page);
+        }
+    }
+    atlas.mark_page_clean(0);
+    return ok();
 }
 
 /// Uploads RGBA pixels to image `id` when `table_kind` is zero, otherwise to the shared glyph
@@ -723,13 +1298,17 @@ pub mut fn RhiftRenderer.upload_image_rgba(
     height: u32,
     rgba: Slice<u8>,
 ) fails GpuError {
-    return self.upload_texture_bytes(
-        .image,
-        image_id,
-        width,
-        height,
-        Format::rgba8_unorm,
-        rgba
+    let upload = RgbaTextureUpload {
+        id: image_id,
+        width: width,
+        height: height,
+        rgba: rgba,
+    };
+    return self.inner.upload_image_rgba(
+        &self.dev.core,
+        &mut self.dev.graphics,
+        &mut self.frame_ring,
+        &upload
     );
 }
 
@@ -750,13 +1329,12 @@ pub mut fn RhiftRenderer.upload_decoded_image(
     image_id: ImageId,
     img: &DecodedImage,
 ) fails GpuError {
-    return self.upload_texture_bytes(
-        .image,
-        image_id.raw(),
-        img.width,
-        img.height,
-        Format::rgba8_unorm,
-        img.rgba.as_slice()
+    return self.inner.upload_decoded_image(
+        &self.dev.core,
+        &mut self.dev.graphics,
+        &mut self.frame_ring,
+        image_id,
+        img
     );
 }
 
@@ -769,7 +1347,20 @@ pub mut fn RhiftRenderer.upload_decoded_image(
 /// @fails validation_messages,validation_unavailable Validation errors are forwarded from device
 /// retirement.
 pub mut fn RhiftRenderer.evict_image(image_id: u32) fails GpuError {
-    return self.res.images.retire_id<B>(&self.dev.core, image_id, self.last_sub);
+    return self.inner.evict_image(&self.dev.core, image_id);
+}
+
+/// Retires the glyph atlas texture stored under `atlas_id` after the renderer's latest submission.
+/// An absent ID has no effect.
+/// @fails alloc,out_of_memory Rhift could not reserve storage for deferred destruction.
+/// @fails invalid,device_lost,native,timeout,unsupported Retiring the cached view or texture
+/// failed. Preserve the last-use submission for diagnosis.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable Resource retirement uses the
+/// existing device without acquiring a surface.
+/// @fails validation_messages,validation_unavailable Validation errors are forwarded from device
+/// retirement.
+pub mut fn RhiftRenderer.evict_glyph_atlas(atlas_id: u32) fails GpuError {
+    return self.inner.evict_glyph_atlas(&self.dev.core, atlas_id);
 }
 
 /// Registers a borrowed external Rhift texture and view under `id` for zero-copy sampling without
@@ -800,24 +1391,13 @@ pub mut fn RhiftRenderer.register_external_texture(
     tex: &Texture,
     view: &TextureView,
 ) fails GpuError {
-    return self.res.images.register_external<B>(
-        &self.dev.core,
-        ExternalTextureDesc {
-            id: id,
-            width: tex.width(),
-            height: tex.height(),
-            tex_key: tex.key(),
-            view_key: view.key(),
-            state: ResourceState::shader_read,
-        },
-        self.last_sub,
-    );
+    return self.inner.register_external_texture(&self.dev.core, id, tex, view);
 }
 
 /// Unregisters a previously registered external texture ID without retiring or destroying the
 /// caller's texture or view. Returns `false` if `id` is absent or refers to an owned cache entry.
 pub mut fn RhiftRenderer.unregister_external_texture(id: u32): bool {
-    return self.res.images.unregister_external(id);
+    return self.inner.unregister_external_texture(id);
 }
 
 /// Replaces the shared glyph atlas with an RGBA8 page.
@@ -838,13 +1418,17 @@ pub mut fn RhiftRenderer.upload_glyph_atlas_rgba(
     height: u32,
     rgba: Slice<u8>,
 ) fails GpuError {
-    return self.upload_texture_bytes(
-        .glyph_atlas,
-        GLYPH_ATLAS_SLOT_ID,
-        width,
-        height,
-        Format::rgba8_unorm,
-        rgba
+    let upload = RgbaTextureUpload {
+        id: GLYPH_ATLAS_SLOT_ID,
+        width: width,
+        height: height,
+        rgba: rgba,
+    };
+    return self.inner.upload_glyph_atlas_rgba_for(
+        &self.dev.core,
+        &mut self.dev.graphics,
+        &mut self.frame_ring,
+        &upload
     );
 }
 
@@ -866,13 +1450,38 @@ pub mut fn RhiftRenderer.upload_glyph_atlas_a8(
     height: u32,
     alpha: Slice<u8>,
 ) fails GpuError {
-    return self.upload_texture_bytes(
-        .glyph_atlas,
-        GLYPH_ATLAS_SLOT_ID,
-        width,
-        height,
-        Format::r8_unorm,
-        alpha
+    return self.upload_glyph_atlas_a8_for(GLYPH_ATLAS_SLOT_ID, width, height, alpha);
+}
+
+/// Replaces the glyph atlas entry under `atlas_id` with a single-channel coverage page.
+/// @fails invalid Dimensions and pixel size must be nonzero. Each full row must fit the pitch
+/// limit and the supplied slice.
+/// @fails alloc,out_of_memory Host or device allocation failed during texture creation, staging
+/// or upload.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from texture creation, staging or upload.
+/// @fails unsupported Check the device capabilities required for texture creation, staging or
+/// upload.
+/// @fails timeout A frame needed for the upload did not become available in time.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn RhiftRenderer.upload_glyph_atlas_a8_for(
+    atlas_id: u32,
+    width: u32,
+    height: u32,
+    alpha: Slice<u8>,
+) fails GpuError {
+    let page = GlyphAtlasA8Upload {
+        atlas_id: atlas_id,
+        width: width,
+        height: height,
+        alpha: alpha,
+    };
+    return self.inner.upload_glyph_atlas_a8_for(
+        &self.dev.core,
+        &mut self.dev.graphics,
+        &mut self.frame_ring,
+        &page
     );
 }
 
@@ -894,212 +1503,49 @@ pub mut fn RhiftRenderer.upload_glyph_atlas_a8_regions(
     alpha: Slice<u8>,
     rects: Slice<AtlasDirtyRect>,
 ) fails GpuError {
-    if (rects.len() == 0) {
-        return ok();
-    }
-    if (!self.res.glyph_atlas.is_alpha_page(GLYPH_ATLAS_SLOT_ID, page_w, page_h)) {
-        return self.upload_glyph_atlas_a8(page_w, page_h, alpha);
-    }
-
-    var total_bytes: u64 = 0;
-    for (i in 0..rects.len()) {
-        let r = rects[i];
-        if (r.w == 0 || r.h == 0) {
-            continue;
-        }
-        let rx = r.x as u32;
-        let ry = r.y as u32;
-        let rw = r.w as u32;
-        let rh = r.h as u32;
-        // Rect coordinates are u16. Only the last copied byte must exist,
-        // including when the final row lacks the rest of the page stride.
-        if (
-            rx + rw > page_w || ry + rh > page_h ||
-                ((ry + rh - 1) as u64) * (page_w as u64) + ((rx + rw) as u64) > (alpha.len() as u64)
-        ) {
-            return err(GpuError::invalid { what: InvalidKind::out_of_bounds });
-        }
-        let bytes = (align_up_u32(rw, 256) as u64) * (rh as u64);
-        let off = align_up_u64(total_bytes, 512);
-        let limit = ((~(0 as usize)) >> 1) as u64;
-        if (off > limit || bytes > limit - off) {
-            return err(GpuError::invalid { what: InvalidKind::out_of_bounds });
-        }
-        total_bytes = off + bytes;
-    }
-    if (total_bytes == 0) {
-        return ok();
-    }
-    if (total_bytes <= self.frame_ring.upload_capacity()) {
-        return self.submit_glyph_regions(page_w, alpha, rects, null);
-    }
-
-    // A group too large for a fresh slot still uses a single submission.
-    var staging = ArrayList<u8>::new();
-    match staging.try_resize_zeroed(total_bytes as usize) {
-        ok() => {},
-        err(e) => {
-            return err(GpuError::alloc { cause: e });
-        },
-    }
-    var cur_off: u64 = 0;
-    for (i in 0..rects.len()) {
-        let r = rects[i];
-        if (r.w == 0 || r.h == 0) {
-            continue;
-        }
-        let rx = r.x as usize;
-        let ry = r.y as usize;
-        let rw = r.w as usize;
-        let rh = r.h as usize;
-        let pitch = align_up_u32(r.w, 256);
-        for (row in 0..rh) {
-            let src_off = (ry + row) * (page_w as usize) + rx;
-            let dst_off = (cur_off as usize) + row * (pitch as usize);
-            for (col in 0..rw) {
-                staging[dst_off + col] = alpha[src_off + col];
-            }
-        }
-        cur_off += align_up_u64((pitch as u64) * (r.h as u64), 512);
-    }
-
-    var bu = Flags<BufferUsage>::empty();
-    bu.insert(.copy_src);
-    var stg_buf = try self.dev.core.create_buffer(
-        BufferDesc { size: total_bytes, usage: bu, memory: MemoryUsage::upload, }
+    return self.upload_glyph_atlas_a8_regions_for(
+        GLYPH_ATLAS_SLOT_ID,
+        page_w,
+        page_h,
+        alpha,
+        rects
     );
-    match self.dev.core.write_buffer(&mut stg_buf, 0, staging.as_slice()) {
-        ok() => {},
-        err(e) => {
-            if (self.frame_ring.requires_device_close()) {
-                (move stg_buf).abandon();
-            } else {
-                discard self.dev.core.retire_buffer(
-                    move stg_buf,
-                    empty_submission(self.dev.graphics.id())
-                );
-            }
-            return err(e);
-        },
-    }
-
-    match self.submit_glyph_regions(page_w, alpha, rects, &stg_buf) {
-        ok() => {
-            return self.dev.core.retire_buffer(move stg_buf, self.last_sub);
-        },
-        err(e) => {
-            if (self.frame_ring.requires_device_close()) {
-                (move stg_buf).abandon();
-            } else {
-                discard self.dev.core.retire_buffer(
-                    move stg_buf,
-                    empty_submission(self.dev.graphics.id())
-                );
-            }
-            return err(e);
-        },
-    }
 }
 
-// Both storage choices record the same barriers, preserve source order
-// and publish counters only after obtaining a real queue receipt.
-mut fn RhiftRenderer.submit_glyph_regions(
-
+/// Uploads dirty alpha rectangles into `atlas_id`, falling back to full upload if format or extent differs.
+/// @fails invalid Check atlas dimensions, dirty rectangles, byte bounds and the live destination
+/// page.
+/// @fails alloc,out_of_memory Host or device allocation failed during glyph atlas transfer.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from glyph atlas transfer.
+/// @fails unsupported Check the device capabilities required for glyph atlas transfer.
+/// @fails timeout The transfer could not obtain frame resources within the wait budget.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn RhiftRenderer.upload_glyph_atlas_a8_regions_for(
+    atlas_id: u32,
     page_w: u32,
+    page_h: u32,
     alpha: Slice<u8>,
     rects: Slice<AtlasDirtyRect>,
-    staging: (&Buffer)?,
 ) fails GpuError {
-    var before = ResourceState::shader_read;
-    if let info = self.res.glyph_atlas.info(GLYPH_ATLAS_SLOT_ID) {
-        before = info.state;
-    } else {
-        return err(GpuError::invalid { what: InvalidKind::invalid_state });
-    }
-    var ctx = try self.frame_ring.begin(&self.dev.core, DEFAULT_WAIT_NS);
-    var submitted: u32 = 0;
-    var off: u64 = 0;
-    for (i in 0..rects.len()) {
-        let r = rects[i];
-        if (r.w == 0 || r.h == 0) {
-            continue;
-        }
-        {
-            let (cl, _) = ctx.recording();
-            if (submitted == 0 && before != ResourceState::copy_dst) {
-                self.res.glyph_atlas.barrier<B>(GLYPH_ATLAS_SLOT_ID, cl, .copy_dst);
-            } else {
-                self.res.glyph_atlas.barrier_same<B>(GLYPH_ATLAS_SLOT_ID, cl, .copy_dst);
-            }
-        }
-        let region = TextureUpload {
-            x: r.x as u32,
-            y: r.y as u32,
-            width: r.w as u32,
-            height: r.h as u32,
-            offset: (r.y as u64) * (page_w as u64) + (r.x as u64),
-            stride: page_w as u64,
-        };
-        var failed: GpuError? = null;
-        if let buf = staging {
-            let (cl, _) = ctx.recording();
-            let pitch = align_up_u32(region.width, 256);
-            match self.res.glyph_atlas.copy_region_from_buffer<B>(
-                GLYPH_ATLAS_SLOT_ID,
-                cl,
-                buf,
-                region.x,
-                region.y,
-                region.width,
-                region.height,
-                pitch,
-                off,
-            ) {
-                ok() => {},
-                err(e) => {
-                    failed = e;
-                },
-            }
-            off += align_up_u64((pitch as u64) * (region.height as u64), 512);
-        } else {
-            match self.res.glyph_atlas.copy_region<B>(
-                GLYPH_ATLAS_SLOT_ID,
-                &mut ctx,
-                region,
-                alpha
-            ) {
-                ok() => {},
-                err(e) => {
-                    failed = e;
-                },
-            }
-        }
-        if let e = failed {
-            (move ctx).abandon();
-            self.res.glyph_atlas.restore_recording_state(GLYPH_ATLAS_SLOT_ID, before);
-            return err(e);
-        }
-        submitted += 1;
-    }
-    {
-        let (cl, _) = ctx.recording();
-        self.res.glyph_atlas.barrier<B>(GLYPH_ATLAS_SLOT_ID, cl, .shader_read);
-    }
-    match (move ctx).submit(&mut self.dev.graphics) {
-        ok(receipt) => {
-            self.last_sub = receipt;
-        },
-        err(e) => {
-            self.res.glyph_atlas.restore_recording_state(GLYPH_ATLAS_SLOT_ID, before);
-            return err(e);
-        },
-    }
-    self.last_atlas_subrect_uploads += submitted;
-    return ok();
+    let page = GlyphAtlasA8Upload {
+        atlas_id: atlas_id,
+        width: page_w,
+        height: page_h,
+        alpha: alpha,
+    };
+    return self.inner.upload_glyph_atlas_a8_regions_for(
+        &self.dev.core,
+        &mut self.dev.graphics,
+        &mut self.frame_ring,
+        &page,
+        rects
+    );
 }
 
-/// Uploads page 0 of a CPU `GlyphAtlas` as `Format.r8_unorm` (full page on first creation/reset,
-/// incremental `copy_buffer_to_texture_region` sub-rect updates thereafter), then marks page 0 clean.
+/// Uploads page 0 of a CPU `GlyphAtlas` as `Format.r8_unorm` into its per-atlas slot (`atlas.id`),
+/// using incremental sub-rect updates thereafter, then marks page 0 clean.
 /// @fails invalid Check atlas dimensions, dirty rectangles, byte bounds and the live destination
 /// page.
 /// @fails alloc,out_of_memory Host or device allocation failed during glyph atlas transfer.
@@ -1110,24 +1556,12 @@ mut fn RhiftRenderer.submit_glyph_regions(
 /// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
 /// without acquiring a surface.
 pub mut fn RhiftRenderer.sync_glyph_atlas(atlas: &mut GlyphAtlas,) fails GpuError {
-    if (atlas.page_count() == 0 || !atlas.page_is_dirty(0)) {
-        return ok();
-    }
-    let pw = atlas.page_width as u32;
-    let ph = atlas.page_height as u32;
-    let has_matching_tex = self.res.glyph_atlas.is_alpha_page(GLYPH_ATLAS_SLOT_ID, pw, ph);
-    if (!has_matching_tex || atlas.page_needs_full_upload(0)) {
-        try self.upload_glyph_atlas_a8(pw, ph, atlas.page_pixels_a8(0));
-    } else {
-        let rects = atlas.page_dirty_rects(0);
-        if (rects.len() > 0) {
-            try self.upload_glyph_atlas_a8_regions(pw, ph, atlas.page_pixels_a8(0), rects);
-        } else {
-            try self.upload_glyph_atlas_a8(pw, ph, atlas.page_pixels_a8(0));
-        }
-    }
-    atlas.mark_page_clean(0);
-    return ok();
+    return self.inner.sync_glyph_atlas(
+        &self.dev.core,
+        &mut self.dev.graphics,
+        &mut self.frame_ring,
+        atlas
+    );
 }
 
 /// Owns transient graph execution resources until retired with the actual submission or explicitly
@@ -1221,7 +1655,7 @@ pub unsafe fn AdoptedTarget::adopt<B: Backend>(
         let v = match r.dev.core.create_texture_view(&tex, TextureViewDesc { .. }) {
             ok(vw) => move vw,
             err(e) => {
-                discard r.dev.core.retire_texture(move tex, r.last_sub);
+                discard r.dev.core.retire_texture(move tex, r.inner.last_sub);
                 return err(e);
             },
         };
@@ -1240,7 +1674,7 @@ pub fn AdoptedTarget.view(): &TextureView => &self.tex_view;
 /// Consumes the adopted target and schedules cleanup against the renderer's latest submission.
 pub move fn AdoptedTarget.retire<B: Backend>(r: &mut RhiftRenderer<B>) {
     let AdoptedTarget { tex, tex_view, .. } = move self;
-    let rsub = r.last_sub;
+    let rsub = r.inner.last_sub;
     discard r.dev.core.wait(rsub, DEFAULT_WAIT_NS);
     discard r.dev.core.retire_texture_view(move tex_view, rsub);
     discard r.dev.core.retire_texture(move tex, rsub);
@@ -1248,7 +1682,7 @@ pub move fn AdoptedTarget.retire<B: Backend>(r: &mut RhiftRenderer<B>) {
 }
 
 fn record_into_cl_impl<B: Backend>(
-    dev: &Device<B>,
+    core: &DeviceCore<B>,
     gpu_res: &RendererResources,
     ssbo_ring: &mut SsboRing,
     graph_scratch: &mut GraphScratch,
@@ -1283,13 +1717,13 @@ fn record_into_cl_impl<B: Backend>(
         layer_passes: 0,
         backdrop_passes: 0,
         draw_calls: 0,
-        submission: empty_submission(dev.graphics.id()),
+        submission: empty_submission(last_sub.queue),
     };
 
     var fg_exec: GraphExecution? = null;
     if (has_effects) {
         let tr = try render_layered_scene<B>(
-            &dev.core,
+            core,
             gpu_res,
             ssbo_ring,
             graph_scratch,
@@ -1317,7 +1751,7 @@ fn record_into_cl_impl<B: Backend>(
         *last_graph_passes = 0;
         *last_graph_culled = 0;
         let sb = try ssbo_ring.upload<B>(
-            &dev.core,
+            core,
             fc,
             last_sub,
             list.quads.as_slice(),
@@ -1325,7 +1759,7 @@ fn record_into_cl_impl<B: Backend>(
         );
         cl.texture_barrier(target_tex, initial_state, ResourceState::render_target);
         try render_quad_range<B>(
-            &dev.core,
+            core,
             gpu_res,
             sb,
             cl,
@@ -1344,6 +1778,108 @@ fn record_into_cl_impl<B: Backend>(
         cl.texture_barrier(target_tex, ResourceState::render_target, final_state);
     }
     return ok(RecordedUiFrame { stats: res, fg_exec: move fg_exec });
+}
+
+/// Records UI quad/path batches or FrameGraph<B> effects into a caller-owned `CommandList<B>`
+/// targeting a `rhift::ColorTarget` without owning or blocking on a `Device<B>`.
+/// After submitting the command list, call `note_submission(sub)` with the returned queue receipt
+/// before subsequent `evict_image`, `evict_glyph_atlas` or replacement uploads.
+/// @fails invalid Check the paint list, target and active command list before recording.
+/// @fails alloc,out_of_memory Host or device allocation failed during UI command recording.
+/// @fails device_lost,native,validation_messages,validation_unavailable,timeout Preserve the
+/// backend diagnostics from UI command recording.
+/// @fails unsupported Check the device capabilities required for UI command recording.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn UiRenderer.draw_into(
+    core: &DeviceCore<B>,
+    cl: &mut CommandList<B>,
+    upload: &mut UploadRing,
+    bgs: &mut TransientBgPool,
+    target: &UiDrawTarget,
+    list: &PaintList,
+): RecordedUiFrame fails GpuError {
+    return self.record_into_command_list(
+        core,
+        cl,
+        upload,
+        bgs,
+        target.target.texture(),
+        target.target.view(),
+        target.desc.initial_state,
+        target.desc.final_state,
+        list,
+        target.desc.load_op,
+        target.desc.clear_color,
+    );
+}
+
+/// Records UI quad/path batches or FrameGraph<B> effects into a caller-owned `CommandList<B>`
+/// using caller-borrowed `DeviceCore<B>`.
+/// @fails invalid Check the paint list, target and active command list before recording.
+/// @fails alloc,out_of_memory Host or device allocation failed during UI command recording.
+/// @fails device_lost,native,validation_messages,validation_unavailable,timeout Preserve the
+/// backend diagnostics from UI command recording.
+/// @fails unsupported Check the device capabilities required for UI command recording.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+// agni:allow(public_excessive_parameters) - external command-list recording seam keeps flat zero-copy draw arguments
+pub mut fn UiRenderer.record_into_command_list(
+    core: &DeviceCore<B>,
+    cl: &mut CommandList<B>,
+    upload: &mut UploadRing,
+    bgs: &mut TransientBgPool,
+    target_tex: &Texture,
+    target_view: &TextureView,
+    initial_state: ResourceState,
+    final_state: ResourceState,
+    list: &PaintList,
+    load_op: LoadOp,
+    clear_color: f32[4],
+): RecordedUiFrame fails GpuError {
+    let rf = try record_into_cl_impl<B>(
+        core,
+        &self.res,
+        &mut self.ssbo_ring,
+        &mut self.graph_scratch,
+        &mut self.last_graph_passes,
+        &mut self.last_graph_culled,
+        self.last_sub,
+        self.cfg.reduce_transparency,
+        cl,
+        upload,
+        bgs,
+        target_tex,
+        target_view,
+        initial_state,
+        final_state,
+        list,
+        load_op,
+        clear_color,
+    );
+    self.res.frame_counter += 1;
+    return ok(rf);
+}
+
+/// Records UI quad/path batches or FrameGraph<B> effects into a caller-owned `CommandList<B>`
+/// targeting a `rhift::ColorTarget`.
+/// @fails invalid Check the paint list, target and active command list before recording.
+/// @fails alloc,out_of_memory Host or device allocation failed during UI command recording.
+/// @fails device_lost,native,validation_messages,validation_unavailable,timeout Preserve the
+/// backend diagnostics from UI command recording.
+/// @fails unsupported Check the device capabilities required for UI command recording.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub mut fn RhiftRenderer.draw_into(
+    cl: &mut CommandList<B>,
+    upload: &mut UploadRing,
+    bgs: &mut TransientBgPool,
+    target: &ColorTarget,
+    desc: FrameTargetDesc,
+    list: &PaintList,
+): RecordedUiFrame fails GpuError {
+    let draw_target = UiDrawTarget { target: target, desc: desc };
+    return self.inner.draw_into(&self.dev.core, cl, upload, bgs, &draw_target, list);
 }
 
 /// Records UI quad/path batches or FrameGraph<B> effects into a caller-owned `CommandList<B>`
@@ -1369,15 +1905,8 @@ pub mut fn RhiftRenderer.record_into_command_list(
     load_op: LoadOp,
     clear_color: f32[4],
 ): RecordedUiFrame fails GpuError {
-    let rf = try record_into_cl_impl<B>(
-        &self.dev,
-        &self.res,
-        &mut self.ssbo_ring,
-        &mut self.graph_scratch,
-        &mut self.last_graph_passes,
-        &mut self.last_graph_culled,
-        self.last_sub,
-        self.cfg.reduce_transparency,
+    return self.inner.record_into_command_list(
+        &self.dev.core,
         cl,
         upload,
         bgs,
@@ -1389,8 +1918,6 @@ pub mut fn RhiftRenderer.record_into_command_list(
         load_op,
         clear_color,
     );
-    self.res.frame_counter += 1;
-    return ok(rf);
 }
 
 /// Non-blocking single-frame UI render into `target_tex` supporting `LoadOp.clear` and `LoadOp.load`.
@@ -1429,18 +1956,18 @@ pub mut fn RhiftRenderer.render_into_texture_ex(
     ) {
         ok(f) => move f,
         err(e) => {
-            discard bgs.retire_all<B>(&self.dev.core, self.last_sub);
+            discard bgs.retire_all<B>(&self.dev.core, self.inner.last_sub);
             return err(e);
         },
     };
-    let sub = self.last_sub;
+    let sub = self.inner.last_sub;
     var res = recorded.stats;
     res.submission = sub;
     match (move recorded).retire<B>(&self.dev.core, sub) {
         ok(stats) => {
             if let st = stats {
-                self.last_graph_passes = st.executed_passes;
-                self.last_graph_culled = st.culled_passes;
+                self.inner.last_graph_passes = st.executed_passes;
+                self.inner.last_graph_culled = st.culled_passes;
             }
         },
         err(e) => {
@@ -1466,14 +1993,14 @@ mut fn RhiftRenderer.submit_texture_frame(
     var ctx = try self.frame_ring.begin(&self.dev.core, DEFAULT_WAIT_NS);
     let (cl, upload) = ctx.recording();
     let recorded = try record_into_cl_impl<B>(
-        &self.dev,
-        &self.res,
-        &mut self.ssbo_ring,
-        &mut self.graph_scratch,
-        &mut self.last_graph_passes,
-        &mut self.last_graph_culled,
-        self.last_sub,
-        self.cfg.reduce_transparency,
+        &self.dev.core,
+        &self.inner.res,
+        &mut self.inner.ssbo_ring,
+        &mut self.inner.graph_scratch,
+        &mut self.inner.last_graph_passes,
+        &mut self.inner.last_graph_culled,
+        self.inner.last_sub,
+        self.inner.cfg.reduce_transparency,
         cl,
         upload,
         bgs,
@@ -1492,8 +2019,8 @@ mut fn RhiftRenderer.submit_texture_frame(
             return err(e);
         },
     };
-    self.last_sub = sub;
-    self.res.frame_counter += 1;
+    self.inner.last_sub = sub;
+    self.inner.res.frame_counter += 1;
     return ok(recorded);
 }
 
@@ -1576,7 +2103,7 @@ pub unsafe mut fn RhiftRenderer.render_into_adopted_texture(
         let aview = match self.dev.core.create_texture_view(&atex, TextureViewDesc { .. }) {
             ok(v) => move v,
             err(e) => {
-                discard self.dev.core.retire_texture(move atex, self.last_sub);
+                discard self.dev.core.retire_texture(move atex, self.inner.last_sub);
                 return err(e);
             },
         };
@@ -1597,7 +2124,7 @@ pub unsafe mut fn RhiftRenderer.render_into_adopted_texture(
                 step_err = e;
             },
         }
-        let rsub = self.last_sub;
+        let rsub = self.inner.last_sub;
         discard self.dev.core.wait(rsub, DEFAULT_WAIT_NS);
         discard self.dev.core.retire_texture_view(move aview, rsub);
         discard self.dev.core.retire_texture(move atex, rsub);
@@ -1646,7 +2173,7 @@ pub mut fn RhiftRenderer.render_offscreen_rgba(
             depth: 1,
             mip_levels: 1,
             sample_count: 1,
-            format: self.cfg.target_format,
+            format: self.inner.cfg.target_format,
             usage: rtu,
             clear_color: CLEAR_COLOR_UNSPECIFIED,
             clear_depth: 1.0,
@@ -1655,7 +2182,7 @@ pub mut fn RhiftRenderer.render_offscreen_rgba(
     let rtv = match self.dev.core.create_texture_view(&rt, TextureViewDesc { .. }) {
         ok(v) => move v,
         err(e) => {
-            discard self.dev.core.retire_texture(move rt, self.last_sub);
+            discard self.dev.core.retire_texture(move rt, self.inner.last_sub);
             return err(e);
         },
     };
@@ -1668,8 +2195,8 @@ pub mut fn RhiftRenderer.render_offscreen_rgba(
     ) {
         ok(b) => move b,
         err(e) => {
-            discard self.dev.core.retire_texture_view(move rtv, self.last_sub);
-            discard self.dev.core.retire_texture(move rt, self.last_sub);
+            discard self.dev.core.retire_texture_view(move rtv, self.inner.last_sub);
+            discard self.dev.core.retire_texture(move rt, self.inner.last_sub);
             return err(e);
         },
     };
@@ -1683,35 +2210,35 @@ pub mut fn RhiftRenderer.render_offscreen_rgba(
     ) {
         ok(r) => r,
         err(e) => {
-            discard self.dev.core.retire_buffer(move rb, self.last_sub);
-            discard self.dev.core.retire_texture_view(move rtv, self.last_sub);
-            discard self.dev.core.retire_texture(move rt, self.last_sub);
+            discard self.dev.core.retire_buffer(move rb, self.inner.last_sub);
+            discard self.dev.core.retire_texture_view(move rtv, self.inner.last_sub);
+            discard self.dev.core.retire_texture(move rt, self.inner.last_sub);
             return err(e);
         },
     };
     match self.submit_readback(&rt, &rb, width, height, pitch) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(move rb, self.last_sub);
-            discard self.dev.core.retire_texture_view(move rtv, self.last_sub);
-            discard self.dev.core.retire_texture(move rt, self.last_sub);
+            discard self.dev.core.retire_buffer(move rb, self.inner.last_sub);
+            discard self.dev.core.retire_texture_view(move rtv, self.inner.last_sub);
+            discard self.dev.core.retire_texture(move rt, self.inner.last_sub);
             return err(e);
         },
     }
 
-    match self.dev.core.wait(self.last_sub, DEFAULT_WAIT_NS) {
+    match self.dev.core.wait(self.inner.last_sub, DEFAULT_WAIT_NS) {
         ok(done) => {
             if (!done) {
-                discard self.dev.core.retire_buffer(move rb, self.last_sub);
-                discard self.dev.core.retire_texture_view(move rtv, self.last_sub);
-                discard self.dev.core.retire_texture(move rt, self.last_sub);
+                discard self.dev.core.retire_buffer(move rb, self.inner.last_sub);
+                discard self.dev.core.retire_texture_view(move rtv, self.inner.last_sub);
+                discard self.dev.core.retire_texture(move rt, self.inner.last_sub);
                 return err(GpuError::timeout);
             }
         },
         err(e) => {
-            discard self.dev.core.retire_buffer(move rb, self.last_sub);
-            discard self.dev.core.retire_texture_view(move rtv, self.last_sub);
-            discard self.dev.core.retire_texture(move rt, self.last_sub);
+            discard self.dev.core.retire_buffer(move rb, self.inner.last_sub);
+            discard self.dev.core.retire_texture_view(move rtv, self.inner.last_sub);
+            discard self.dev.core.retire_texture(move rt, self.inner.last_sub);
             return err(e);
         },
     }
@@ -1720,18 +2247,18 @@ pub mut fn RhiftRenderer.render_offscreen_rgba(
     match raw.try_resize_zeroed(rb_bytes as usize) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(move rb, self.last_sub);
-            discard self.dev.core.retire_texture_view(move rtv, self.last_sub);
-            discard self.dev.core.retire_texture(move rt, self.last_sub);
+            discard self.dev.core.retire_buffer(move rb, self.inner.last_sub);
+            discard self.dev.core.retire_texture_view(move rtv, self.inner.last_sub);
+            discard self.dev.core.retire_texture(move rt, self.inner.last_sub);
             return err(GpuError::alloc { cause: e });
         },
     }
     match self.dev.core.read_buffer(&rb, 0, raw.as_mut_slice()) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(move rb, self.last_sub);
-            discard self.dev.core.retire_texture_view(move rtv, self.last_sub);
-            discard self.dev.core.retire_texture(move rt, self.last_sub);
+            discard self.dev.core.retire_buffer(move rb, self.inner.last_sub);
+            discard self.dev.core.retire_texture_view(move rtv, self.inner.last_sub);
+            discard self.dev.core.retire_texture(move rt, self.inner.last_sub);
             return err(e);
         },
     }
@@ -1741,9 +2268,9 @@ pub mut fn RhiftRenderer.render_offscreen_rgba(
     match pixels_out.try_reserve(row_b * (height as usize)) {
         ok() => {},
         err(e) => {
-            discard self.dev.core.retire_buffer(move rb, self.last_sub);
-            discard self.dev.core.retire_texture_view(move rtv, self.last_sub);
-            discard self.dev.core.retire_texture(move rt, self.last_sub);
+            discard self.dev.core.retire_buffer(move rb, self.inner.last_sub);
+            discard self.dev.core.retire_texture_view(move rtv, self.inner.last_sub);
+            discard self.dev.core.retire_texture(move rt, self.inner.last_sub);
             return err(GpuError::alloc { cause: e });
         },
     }
@@ -1755,13 +2282,13 @@ pub mut fn RhiftRenderer.render_offscreen_rgba(
     }
 
     var fin_err: GpuError? = null;
-    match self.dev.core.retire_buffer(move rb, self.last_sub) {
+    match self.dev.core.retire_buffer(move rb, self.inner.last_sub) {
         ok() => {},
         err(e) => {
             fin_err = e;
         },
     }
-    match self.dev.core.retire_texture_view(move rtv, self.last_sub) {
+    match self.dev.core.retire_texture_view(move rtv, self.inner.last_sub) {
         ok() => {},
         err(e) => {
             if (fin_err == null) {
@@ -1769,7 +2296,7 @@ pub mut fn RhiftRenderer.render_offscreen_rgba(
             }
         },
     }
-    match self.dev.core.retire_texture(move rt, self.last_sub) {
+    match self.dev.core.retire_texture(move rt, self.inner.last_sub) {
         ok() => {},
         err(e) => {
             if (fin_err == null) {
@@ -1831,6 +2358,6 @@ mut fn RhiftRenderer.submit_readback(
     cl.buffer_barrier(rb, ResourceState::common, ResourceState::copy_dst);
     cl.copy_texture_to_buffer(rt, rb, width, height, pitch, 0);
     cl.buffer_barrier(rb, ResourceState::copy_dst, ResourceState::common);
-    self.last_sub = try (move ctx).submit(&mut self.dev.graphics);
+    self.inner.last_sub = try (move ctx).submit(&mut self.dev.graphics);
     return ok();
 }

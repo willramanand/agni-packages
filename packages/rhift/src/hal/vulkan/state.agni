@@ -32,6 +32,8 @@ import types::BindingKind;
 import types::BufferUsageFlags;
 import types::CacheFingerprint;
 import types::ColorSpace;
+import types::DebugMessage;
+import types::DebugSeverity;
 import types::Extent2D;
 import types::ExternalInteropCaps;
 import types::Format;
@@ -47,6 +49,8 @@ import types::TextureAspect;
 import types::TextureDim;
 import types::TextureUsageFlags;
 import types::Viewport;
+import types::device::c_str_view_anchored;
+import types::device::emit_debug_message;
 
 /// Upper limit checked before allocating the next queue timeline value.
 pub const MAX_SERIAL: u64 = 0xFFFFFFFFFFFFFFFE;
@@ -130,40 +134,70 @@ drop fn VkDeviceInitGuard(self: &mut VkDeviceInitGuard) {
     }
 }
 
-/// Separates validation diagnostics from other loader warnings and errors without locking in the callback.
-pub struct DebugCounters {
+/// Separates validation diagnostics from other loader warnings and errors and holds the optional callback.
+pub struct DebugSinkState {
     /// Warning and error count carrying the validation message bit.
     pub validation_messages: Atomic<u64>;
     /// Warning and error count without the validation message bit.
     pub loader_messages: Atomic<u64>;
+    /// Optional user callback invoked with decoded message metadata and text.
+    pub callback: (fn(&DebugMessage))?;
 }
 
-// Strictly lock-free and panic-free (atomic counter only, no stdlib I/O).
-/// Count warning and error callbacks without copying message data. A non-null user pointer must identify the retained DebugCounters allocation.
+// Atomic counters are lock-free; callback runs synchronously with borrowed C strings.
+/// Count warning and error callbacks and forward decoded message text when a callback is installed.
+/// A non-null user pointer must identify the retained DebugSinkState allocation.
 pub extern C fn rhift_core_vk_debug_cb(
     severity: vk::VkDebugUtilsMessageSeverityFlagBitsEXT,
     msg_types: vk::VkDebugUtilsMessageTypeFlagsEXT,
     callback_data: (const vk::VkDebugUtilsMessengerCallbackDataEXT*)?,
     user_data: void*?,
 ): vk::VkBool32 {
-    callback_data;
-    let warn_or_err = memory::bitcast<u32>(
-        (vk::VkDebugUtilsMessageSeverityFlagBitsEXT::VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | vk::VkDebugUtilsMessageSeverityFlagBitsEXT::VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT).raw()
+    let err_bit = memory::bitcast<u32>(
+        vk::VkDebugUtilsMessageSeverityFlagBitsEXT::VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT.raw()
     );
-    if (((memory::bitcast<u32>(severity.raw())) & warn_or_err) == 0) {
-        return vk::VK_FALSE;
-    }
+    let warn_bit = memory::bitcast<u32>(
+        vk::VkDebugUtilsMessageSeverityFlagBitsEXT::VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT.raw()
+    );
+    let sev_raw = memory::bitcast<u32>(severity.raw());
+    let is_err = (sev_raw & err_bit) != 0;
+    let is_warn = (sev_raw & warn_bit) != 0;
+    let is_warn_or_err = is_err || is_warn;
     let is_validation = (msg_types & (memory::bitcast<u32>(
         vk::VkDebugUtilsMessageTypeFlagBitsEXT::VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT.raw()
     ))) != 0;
     if let ud = user_data {
-        let counters = ud.cast<DebugCounters>();
-        /// SAFETY(sync): The registered user pointer is the retained DebugCounters allocation. The instance outlives its messenger and callback updates use atomics.
+        let sink = ud.cast<DebugSinkState>();
+        /// SAFETY(sync): The registered user pointer is the retained DebugSinkState allocation. The instance outlives its messenger and callback updates use atomics.
         unsafe {
-            if (is_validation) {
-                (*counters).validation_messages.fetch_add_wrapping(1);
-            } else {
-                (*counters).loader_messages.fetch_add_wrapping(1);
+            if (is_warn_or_err) {
+                if (is_validation) {
+                    (*sink).validation_messages.fetch_add_wrapping(1);
+                } else {
+                    (*sink).loader_messages.fetch_add_wrapping(1);
+                }
+            }
+            if let cb = (*sink).callback {
+                let mapped_sev = if (is_err) {
+                    DebugSeverity::error
+                } else if (is_warn) {
+                    DebugSeverity::warning
+                } else {
+                    DebugSeverity::info
+                };
+                if let data = callback_data {
+                    let anchor: u8 = 0;
+                    let id = (*data).messageIdNumber;
+                    let id_name = c_str_view_anchored(
+                        &anchor,
+                        (*data).pMessageIdName,
+                        256
+                    );
+                    let text = c_str_view_anchored(&anchor, (*data).pMessage, 65536);
+                    emit_debug_message(cb, mapped_sev, id, id_name, text);
+                } else {
+                    emit_debug_message(cb, mapped_sev, 0, "", "");
+                }
             }
         }
     }
@@ -535,11 +569,11 @@ pub fn load_linux_ext_fns(
 
 /// Keeps the loader and debug counters alive through messenger teardown and any owned instance destruction.
 pub struct VkInstanceShared {
-    // Declared FIRST so `counters` and `lib` drop LAST after `drop fn` destroys messenger + instance.
+    // Declared FIRST so `debug_sink` and `lib` drop LAST after `drop fn` destroys messenger + instance.
     /// Loader retained through the final dispatch lookup and instance teardown.
     pub lib: Library;
-    /// Heap-stable atomic counters shared with the diagnostic callback.
-    pub counters: own DebugCounters;
+    /// Heap-stable atomic counters and callback shared with the diagnostic callback.
+    pub debug_sink: own DebugSinkState;
     /// Loader entry for resolving instance-level commands.
     pub gipa: vk::PFN_vkGetInstanceProcAddr;
     /// Resolved operations scoped to this instance.
@@ -879,6 +913,10 @@ pub struct VkBufFast: Copy {
     pub buffer: vk::VkBuffer;
     /// Accessible byte length for recording range checks.
     pub size: u64;
+    /// True when the buffer uses host readback memory and requires a HOST_READ barrier after GPU writes.
+    pub is_readback: bool;
+    /// True when placed inside a heap (fresh transient/aliased resource).
+    pub is_placed: bool;
 }
 
 /// Tracks acceleration structure storage and the native handle released before its backing buffer.
@@ -933,6 +971,8 @@ pub struct VkTexFast: Copy {
     pub format: Format;
     /// Whether barrier or view setup must account for a depth format.
     pub is_depth: bool;
+    /// True when placed inside a heap (fresh transient/aliased resource).
+    pub is_placed: bool;
 }
 
 /// Descriptor and attachment handles borrowed from a live view generation.
@@ -1251,6 +1291,8 @@ pub struct VkCommandListHandle {
     pub blend_const_set: bool;
     /// Whether a dynamic shading rate has been specified.
     pub shading_rate_set: bool;
+    /// Whether any copy or resolve wrote into a readback buffer on this list.
+    pub has_readback_write: bool;
     /// Whether this list has finished accepting recording commands.
     pub closed: bool;
     /// First deferred recording failure, reported when the list is submitted.

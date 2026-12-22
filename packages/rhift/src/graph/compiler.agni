@@ -4,6 +4,7 @@ module graph::compiler;
 
 import allocator::AllocHandle;
 import allocator::OffsetAllocator;
+import core::BindGroup;
 import core::Buffer;
 import core::CommandList;
 import core::DeviceCore;
@@ -14,6 +15,9 @@ import error::GpuError;
 import error::InvalidKind;
 import graph::types::BufUse;
 import graph::types::GraphAliasingReport;
+import graph::types::GraphBindEntry;
+import graph::types::GraphBindGroupNode;
+import graph::types::GraphBindResource;
 import graph::types::GraphBufNode;
 import graph::types::GraphCompileResult;
 import graph::types::GraphError;
@@ -27,9 +31,14 @@ import graph::types::TexUse;
 import graph::types::push_ascii;
 import graph::types::push_escaped_slice;
 import graph::types::push_u64_ascii;
+import graph::types::state_is_write;
 import hal::backend::Backend;
 import std::collection::ArrayList;
 import std::memory;
+import types::BindGroupDesc;
+import types::BindGroupEntry;
+import types::BindResource;
+import types::BufferUsageFlags;
 import types::DeviceId;
 import types::Extent2D;
 import types::Format;
@@ -37,9 +46,14 @@ import types::GpuHeapDesc;
 import types::HeapKind;
 import types::LoadOp;
 import types::MemoryUsage;
+import types::QueueId;
 import types::QueueKind;
 import types::ResourceKey;
+import types::Serial;
+import types::Submission;
 import types::TextureCopySubresource;
+import types::TextureDim;
+import types::TextureUsageFlags;
 
 /// Resolved image and view identities and their metadata for a single texture node.
 pub struct ResolvedTexEntry {
@@ -49,10 +63,18 @@ pub struct ResolvedTexEntry {
     pub view_key: ResourceKey;
     /// Dimensions available to this graph pass.
     pub extent: Extent2D;
+    /// Dimension of the resolved texture.
+    pub dim: TextureDim;
+    /// Volume depth or array layer count.
+    pub depth_or_layers: u32;
+    /// Number of mip levels in the resolved texture.
+    pub mip_levels: u32;
     /// Format of the resolved texture.
     pub format: Format;
     /// Samples per texel in the resolved texture.
     pub sample_count: u32;
+    /// Permitted texture usage flags.
+    pub usage: TextureUsageFlags;
     /// Whether this entry currently names an available graph texture.
     pub valid: bool;
 }
@@ -61,7 +83,19 @@ pub struct ResolvedTexEntry {
 pub struct ResolvedBufEntry {
     /// Buffer identity available to the pass.
     pub buf_key: ResourceKey;
+    /// Accessible byte length of the resolved buffer.
+    pub size: u64;
+    /// Permitted buffer usage flags.
+    pub usage: BufferUsageFlags;
     /// Whether the graph has resolved this buffer.
+    pub valid: bool;
+}
+
+/// Resolved bind group identity for a single graph-managed bind group declaration.
+pub struct ResolvedBindGroupEntry {
+    /// Bind group identity valid through this execution.
+    pub key: ResourceKey;
+    /// Whether the bind group was created for this execution.
     pub valid: bool;
 }
 
@@ -277,7 +311,8 @@ fn reset_tex_nodes(
             );
         }
         (*textures)[t].current_state = (*textures)[t].initial_state;
-        (*textures)[t].was_written = false;
+        (*textures)[t].was_written = (*textures)[t].imported &&
+            state_is_write((*textures)[t].initial_state);
         (*textures)[t].first_pass = -1;
         (*textures)[t].last_pass = -1;
         (*textures)[t].req_size = 0;
@@ -308,7 +343,8 @@ fn reset_resources(
             );
         }
         (*buffers)[b].current_state = (*buffers)[b].initial_state;
-        (*buffers)[b].was_written = false;
+        (*buffers)[b].was_written = (*buffers)[b].imported &&
+            state_is_write((*buffers)[b].initial_state);
         (*buffers)[b].first_pass = -1;
         (*buffers)[b].last_pass = -1;
         (*buffers)[b].req_size = 0;
@@ -977,16 +1013,19 @@ fn resolve_graph_resources(
     let buf_count = (*buffers).len();
     for (t in 0..tex_count) {
         if ((*textures)[t].imported || (*textures)[t].first_pass >= 0) {
+            let td = &(*textures)[t].desc;
+            let dim = if (td.depth > 1) { TextureDim::d3 } else { TextureDim::d2 };
             resolved_textures.push_within_capacity(
                 ResolvedTexEntry {
                     tex_key: (*textures)[t].tex_key,
                     view_key: (*textures)[t].view_key,
-                    extent: Extent2D {
-                        width: (*textures)[t].desc.width,
-                        height: (*textures)[t].desc.height
-                    },
-                    format: (*textures)[t].desc.format,
-                    sample_count: (*textures)[t].desc.sample_count,
+                    extent: Extent2D { width: td.width, height: td.height },
+                    dim: dim,
+                    depth_or_layers: td.depth,
+                    mip_levels: td.mip_levels,
+                    format: td.format,
+                    sample_count: td.sample_count,
+                    usage: td.usage,
                     valid: true,
                 }
             );
@@ -996,8 +1035,12 @@ fn resolve_graph_resources(
                     tex_key: zero_key,
                     view_key: zero_key,
                     extent: Extent2D { width: 0, height: 0 },
+                    dim: TextureDim::d2,
+                    depth_or_layers: 1,
+                    mip_levels: 1,
                     format: Format::unknown,
                     sample_count: 1,
+                    usage: TextureUsageFlags { bits: 0 },
                     valid: false,
                 }
             );
@@ -1006,14 +1049,159 @@ fn resolve_graph_resources(
     for (b in 0..buf_count) {
         if ((*buffers)[b].imported || (*buffers)[b].first_pass >= 0) {
             resolved_buffers.push_within_capacity(
-                ResolvedBufEntry { buf_key: (*buffers)[b].buf_key, valid: true, }
+                ResolvedBufEntry {
+                    buf_key: (*buffers)[b].buf_key,
+                    size: (*buffers)[b].desc.size,
+                    usage: (*buffers)[b].desc.usage,
+                    valid: true,
+                }
             );
         } else {
             resolved_buffers.push_within_capacity(
-                ResolvedBufEntry { buf_key: zero_key, valid: false, }
+                ResolvedBufEntry {
+                    buf_key: zero_key,
+                    size: 0,
+                    usage: BufferUsageFlags { bits: 0 },
+                    valid: false,
+                }
             );
         }
     }
+}
+
+/// Roll back transient bind groups created for an aborted execution.
+pub(pkg) fn rollback_bind_groups<B: Backend>(
+    core: &DeviceCore<B>,
+    groups: &mut ArrayList<BindGroup>,
+) {
+    let zero_sub = Submission {
+        queue: QueueId::from_repr(0),
+        serial: Serial::from_repr(0),
+    };
+    while let bg = groups.pop() {
+        discard core.retire_bind_group(move bg, zero_sub);
+    }
+    discard core.collect_retired(QueueId::from_repr(0));
+}
+
+/// Create graph-managed bind groups after transient heap placement and resource resolution.
+pub(pkg) fn create_graph_bind_groups<B: Backend>(
+    core: &DeviceCore<B>,
+    nodes: &ArrayList<GraphBindGroupNode>,
+    entries: &ArrayList<GraphBindEntry>,
+    resolved_textures: &ArrayList<ResolvedTexEntry>,
+    resolved_buffers: &ArrayList<ResolvedBufEntry>,
+    out_groups: &mut ArrayList<BindGroup>,
+    out_resolved: &mut ArrayList<ResolvedBindGroupEntry>,
+) fails GraphError {
+    if (nodes.len() == 0) {
+        return ok();
+    }
+    let zero_key = ResourceKey {
+        device_id: DeviceId::from_repr(0),
+        slot: 0,
+        generation: 0,
+    };
+    match out_resolved.try_reserve(nodes.len()) {
+        ok() => {},
+        err(e) => {
+            return err(GraphError::gpu { cause: GpuError::alloc { cause: e } });
+        },
+    }
+    match out_groups.try_reserve(nodes.len()) {
+        ok() => {},
+        err(e) => {
+            return err(GraphError::gpu { cause: GpuError::alloc { cause: e } });
+        },
+    }
+    var tmp = ArrayList<BindGroupEntry>::new();
+    for (i in 0..nodes.len()) {
+        let node = nodes[i];
+        tmp.clear();
+        match tmp.try_reserve(node.entry_count) {
+            ok() => {},
+            err(e) => {
+                rollback_bind_groups(core, out_groups);
+                return err(GraphError::gpu { cause: GpuError::alloc { cause: e } });
+            },
+        }
+        var all_valid = true;
+        for (j in 0..node.entry_count) {
+            let e = entries[node.entry_start + j];
+            match e.resource {
+                .static_res { resource } => {
+                    tmp.push_within_capacity(
+                        BindGroupEntry { binding: e.binding, resource: resource }
+                    );
+                },
+                .graph_texture { id } => {
+                    let tid = id.repr() as usize;
+                    if (tid < resolved_textures.len() && resolved_textures[tid].valid) {
+                        tmp.push_within_capacity(
+                            BindGroupEntry {
+                                binding: e.binding,
+                                resource: BindResource::texture_view {
+                                    key: resolved_textures[tid].view_key,
+                                },
+                            }
+                        );
+                    } else {
+                        all_valid = false;
+                        break;
+                    }
+                },
+                .graph_buffer { id, offset, size } => {
+                    let bid = id.repr() as usize;
+                    if (bid < resolved_buffers.len() && resolved_buffers[bid].valid) {
+                        let bsz = resolved_buffers[bid].size;
+                        if (offset > bsz) {
+                            rollback_bind_groups(core, out_groups);
+                            return err(
+                                GraphError::gpu {
+                                    cause: GpuError::invalid { what: InvalidKind::out_of_bounds },
+                                }
+                            );
+                        }
+                        let resolved_sz = if (size == 0) { bsz - offset } else { size };
+                        tmp.push_within_capacity(
+                            BindGroupEntry {
+                                binding: e.binding,
+                                resource: BindResource::buffer {
+                                    key: resolved_buffers[bid].buf_key,
+                                    offset: offset,
+                                    size: resolved_sz,
+                                },
+                            }
+                        );
+                    } else {
+                        all_valid = false;
+                        break;
+                    }
+                },
+            }
+        }
+        if (!all_valid) {
+            out_resolved.push_within_capacity(
+                ResolvedBindGroupEntry { key: zero_key, valid: false }
+            );
+            continue;
+        }
+        let desc = BindGroupDesc { layout: node.layout, entries: tmp.as_slice(), };
+        match core.create_bind_group(&desc) {
+            ok(bg) => {
+                let k = bg.key();
+                out_groups.push_within_capacity(move bg);
+                out_resolved.push_within_capacity(
+                    ResolvedBindGroupEntry { key: k, valid: true }
+                );
+            },
+            err(ge) => {
+                rollback_bind_groups(core, out_groups);
+                return err(GraphError::gpu { cause: ge });
+            },
+        }
+    }
+    return ok();
 }
 
 /// Order live passes and plan compatible transient placements for this execution.

@@ -23,9 +23,15 @@ import render::desktop_host::ensure_media_decoded;
 import render::desktop_host::find_node_by_element_id_rec;
 import render::path::PathMeshTable;
 import render::path::compile_svg_icon_mesh;
+import render::rhift_renderer::RgbaTextureUpload;
 import render::rhift_renderer::RhiftRenderer;
+import render::rhift_renderer::UiRenderer;
+import render::rhift_renderer::UiUploadContext;
 import rhift::Backend;
+import rhift::DeviceCore;
+import rhift::FrameRing;
 import rhift::GpuError;
+import rhift::Queue;
 import std::collection::ArrayList;
 import std::string::String;
 import std::string::StringView;
@@ -133,6 +139,107 @@ pub mut fn NoopTextSyncSink.pack_glyphs_at(
     dpi_scale;
     origin_x;
     atlas.page_count();
+}
+
+/// Safe, portable adapter wrapping any `TextBackend` as both a `TextSyncSink` and `LeafMeasurer`
+/// without raw pointers. Shapes and measures via `T`; for platform glyph rasterization use
+/// `Win32TextSync` or `LinuxTextSync`.
+pub struct BackendTextSync<T: TextBackend>: TextSyncSink, LeafMeasurer {
+    /// Underlying text shaping backend.
+    inner: T;
+    /// Logical-to-physical scale passed when measuring layout leaves.
+    pub dpi_scale: f32;
+}
+
+/// Wraps `backend` with a unit DPI scale.
+pub fn BackendTextSync::new(backend: T): BackendTextSync<T> {
+    return { inner: move backend, dpi_scale: 1.0 };
+}
+
+/// Wraps `backend` with an explicit DPI scale.
+pub fn BackendTextSync::from_backend(backend: T, dpi_scale: f32): BackendTextSync<T> {
+    let scale = if (dpi_scale > 0.0) { dpi_scale } else { 1.0 };
+    return { inner: move backend, dpi_scale: scale };
+}
+
+/// Consumes this wrapper and returns the owned text backend.
+pub move fn BackendTextSync.into_backend(): T {
+    let BackendTextSync { inner, .. } = move self;
+    return inner;
+}
+
+/// Borrows the underlying text backend.
+pub fn BackendTextSync.backend(): &T => &self.inner;
+
+/// Mutably borrows the underlying text backend.
+pub mut fn BackendTextSync.backend_mut(): &mut T => &mut self.inner;
+
+/// Shapes a paragraph into `out` using the wrapped text backend.
+pub mut fn BackendTextSync.shape_text(
+    text: StringView,
+    font_id: FontId,
+    font_family: StringView,
+    font_size: f32,
+    font_weight: u16,
+    max_w: f32?,
+    nowrap: bool,
+    tabular_nums: bool,
+    lining_nums: bool,
+    font_italic: bool,
+    letter_spacing: f32,
+    dpi_scale: f32,
+    out: &mut ShapedParagraph,
+) {
+    let req = ParagraphReq {
+        text: text,
+        font_id: font_id,
+        font_family: font_family,
+        font_size: font_size,
+        font_weight: font_weight,
+        max_width: max_w,
+        nowrap: nowrap,
+        tabular_nums: tabular_nums,
+        lining_nums: lining_nums,
+        font_italic: font_italic,
+        letter_spacing: letter_spacing,
+        dpi_scale: dpi_scale,
+    };
+    self.inner.shape_paragraph(&req, out);
+}
+
+/// No-op for generic `TextBackend` values that do not expose rasterization.
+/// Use `Win32TextSync` or `LinuxTextSync` for full platform glyph packing.
+pub mut fn BackendTextSync.pack_glyphs_at(
+    para: &ShapedParagraph,
+    font_size: f32,
+    dpi_scale: f32,
+    origin_x: f32,
+    atlas: &mut GlyphAtlas,
+) {
+    discard para;
+    font_size;
+    dpi_scale;
+    origin_x;
+    atlas.page_count();
+}
+
+/// Measures a text leaf node at `self.dpi_scale` using the wrapped backend.
+pub mut fn BackendTextSync.measure(
+    store: &NodeStore,
+    node: NodeId,
+    known_w: f32?,
+    known_h: f32?,
+    avail: AvailableSpace,
+): MeasuredSize {
+    return measure_text_with_backend_dpi<T>(
+        &mut self.inner,
+        store,
+        node,
+        known_w,
+        known_h,
+        avail,
+        self.dpi_scale,
+    );
 }
 
 fn resolve_inherited_font_family(store: &NodeStore, slot: u32): StringView {
@@ -1575,22 +1682,7 @@ pub fn position_anchored_overlays_rec(
 /// @fails timeout The upload could not obtain a frame within the renderer wait budget.
 /// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
 /// without acquiring a surface.
-pub fn prepare_scene_with_text<
-    S: TextSyncSink,
-    M: LeafMeasurer,
-    B: Backend
->(
-    scene: &mut SceneHost,
-    renderer: &mut RhiftRenderer<B>,
-    sink: &mut S,
-    meas: &mut M,
-) fails GpuError {
-    if (scene.width == 0 || scene.height == 0) {
-        return ok();
-    }
-    if (!scene.needs_layout && !scene.needs_paint) {
-        return ok();
-    }
+fn prepare_scene_layout<M: LeafMeasurer>(scene: &mut SceneHost, meas: &mut M,): bool {
     var layout_ran = false;
     if (scene.needs_layout && scene.store.is_alive(scene.root)) {
         scene.layout.compute(
@@ -1619,6 +1711,21 @@ pub fn prepare_scene_with_text<
         scene.needs_layout = false;
         layout_ran = true;
     }
+    return layout_ran;
+}
+
+fn prepare_scene_media_and_paint<
+    S: TextSyncSink,
+    B: Backend
+>(
+    scene: &mut SceneHost,
+    ui: &mut UiRenderer<B>,
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
+    sink: &mut S,
+    layout_ran: bool,
+) fails GpuError {
     if (scene.store.is_alive(scene.root)) {
         for (var mi: usize = 0; mi < scene.media_items.len(); mi += 1) {
             scene.media_items[mi].used_in_scene = false;
@@ -1640,19 +1747,21 @@ pub fn prepare_scene_with_text<
         if (m.needs_upload && m.decoded) {
             if (!m.anim.frames.is_empty()) {
                 let fi = m.frame_idx % m.anim.frames.len();
-                try renderer.upload_image_rgba(
-                    m.gpu_id,
-                    m.width,
-                    m.height,
-                    m.anim.frames[fi].rgba.as_slice()
-                );
+                let img = RgbaTextureUpload {
+                    id: m.gpu_id,
+                    width: m.width,
+                    height: m.height,
+                    rgba: m.anim.frames[fi].rgba.as_slice(),
+                };
+                try ui.upload_image_rgba(core, queue, ring, &img);
             } else if (!m.static_rgba.is_empty()) {
-                try renderer.upload_image_rgba(
-                    m.gpu_id,
-                    m.width,
-                    m.height,
-                    m.static_rgba.as_slice()
-                );
+                let img = RgbaTextureUpload {
+                    id: m.gpu_id,
+                    width: m.width,
+                    height: m.height,
+                    rgba: m.static_rgba.as_slice(),
+                };
+                try ui.upload_image_rgba(core, queue, ring, &img);
             }
             m.needs_upload = false;
         }
@@ -1740,7 +1849,7 @@ pub fn prepare_scene_with_text<
             &scene.paths,
             &mut painter,
             &mut scene.damage,
-            renderer.cfg.reduce_transparency,
+            ui.cfg.reduce_transparency,
         );
         if (scene.atlas.epoch != atlas_epoch_before) {
             scene.paint.build_from_tree_with_text<
@@ -1754,7 +1863,7 @@ pub fn prepare_scene_with_text<
                 &scene.paths,
                 &mut painter,
                 &mut scene.damage,
-                renderer.cfg.reduce_transparency,
+                ui.cfg.reduce_transparency,
             );
         }
         if (scene.dnd.is_dragging()) {
@@ -1841,8 +1950,143 @@ pub fn prepare_scene_with_text<
         }
         clear_dirty_recursive(&mut scene.store, scene.root.index());
     }
-    try renderer.sync_glyph_atlas(&mut scene.atlas);
+    try ui.sync_glyph_atlas(core, queue, ring, &mut scene.atlas);
     return ok();
+}
+
+/// Prepares scene layout, media, paint list and per-atlas glyph uploads against a borrowed
+/// `UiRenderer<B>` and caller-owned device resources.
+/// @fails invalid Check image dimensions, atlas rectangles and available pixel bytes.
+/// @fails alloc,out_of_memory Host or device allocation failed during scene image or glyph
+/// upload.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from scene image or glyph upload.
+/// @fails unsupported Check the device capabilities required for scene image or glyph upload.
+/// @fails timeout The upload could not obtain a frame within the renderer wait budget.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub fn prepare_scene_with_text_core<
+    S: TextSyncSink,
+    M: LeafMeasurer,
+    B: Backend
+>(
+    scene: &mut SceneHost,
+    ui: &mut UiRenderer<B>,
+    gpu: &mut UiUploadContext<B>,
+    sink: &mut S,
+    meas: &mut M,
+) fails GpuError {
+    if (scene.width == 0 || scene.height == 0) {
+        return ok();
+    }
+    if (!scene.needs_layout && !scene.needs_paint) {
+        return ok();
+    }
+    let layout_ran = prepare_scene_layout<M>(scene, meas);
+    return prepare_scene_media_and_paint<
+        S,
+        B
+    >(scene, ui, gpu.core, gpu.queue, gpu.ring, sink, layout_ran,);
+}
+
+/// Prepares scene layout, media, paint list and glyph atlas uploads using a single value implementing
+/// both `TextSyncSink` and `LeafMeasurer`, borrowing `&mut service` sequentially with no raw pointers.
+/// @fails invalid Check image dimensions, atlas rectangles and available pixel bytes.
+/// @fails alloc,out_of_memory Host or device allocation failed during scene image or glyph
+/// upload.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from scene image or glyph upload.
+/// @fails unsupported Check the device capabilities required for scene image or glyph upload.
+/// @fails timeout The upload could not obtain a frame within the renderer wait budget.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub fn prepare_scene_with_text_service_core<
+    S: TextSyncSink + LeafMeasurer,
+    B: Backend
+>(
+    scene: &mut SceneHost,
+    ui: &mut UiRenderer<B>,
+    core: &DeviceCore<B>,
+    queue: &mut Queue<B>,
+    ring: &mut FrameRing<B>,
+    service: &mut S,
+) fails GpuError {
+    if (scene.width == 0 || scene.height == 0) {
+        return ok();
+    }
+    if (!scene.needs_layout && !scene.needs_paint) {
+        return ok();
+    }
+    let layout_ran = prepare_scene_layout<S>(scene, service);
+    return prepare_scene_media_and_paint<
+        S,
+        B
+    >(scene, ui, core, queue, ring, service, layout_ran);
+}
+
+/// Prepares scene layout, media, paint list and glyph atlas uploads using a single value implementing
+/// both `TextSyncSink` and `LeafMeasurer` on an owning `RhiftRenderer<B>`.
+/// @fails invalid Check image dimensions, atlas rectangles and available pixel bytes.
+/// @fails alloc,out_of_memory Host or device allocation failed during scene image or glyph
+/// upload.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from scene image or glyph upload.
+/// @fails unsupported Check the device capabilities required for scene image or glyph upload.
+/// @fails timeout The upload could not obtain a frame within the renderer wait budget.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub fn prepare_scene_with_text_service<
+    S: TextSyncSink + LeafMeasurer,
+    B: Backend
+>(
+    scene: &mut SceneHost,
+    renderer: &mut RhiftRenderer<B>,
+    service: &mut S,
+) fails GpuError {
+    return prepare_scene_with_text_service_core<
+        S,
+        B
+    >(
+        scene,
+        &mut renderer.inner,
+        &renderer.dev.core,
+        &mut renderer.dev.graphics,
+        &mut renderer.frame_ring,
+        service,
+    );
+}
+
+/// Prepares scene layout, media, paint list and per-atlas glyph uploads against an owning
+/// `RhiftRenderer<B>` using separate text shaping/packing and layout measurement sinks.
+/// @fails invalid Check image dimensions, atlas rectangles and available pixel bytes.
+/// @fails alloc,out_of_memory Host or device allocation failed during scene image or glyph
+/// upload.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from scene image or glyph upload.
+/// @fails unsupported Check the device capabilities required for scene image or glyph upload.
+/// @fails timeout The upload could not obtain a frame within the renderer wait budget.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+pub fn prepare_scene_with_text<
+    S: TextSyncSink,
+    M: LeafMeasurer,
+    B: Backend
+>(
+    scene: &mut SceneHost,
+    renderer: &mut RhiftRenderer<B>,
+    sink: &mut S,
+    meas: &mut M,
+) fails GpuError {
+    var gpu = UiUploadContext<B> {
+        core: &renderer.dev.core,
+        queue: &mut renderer.dev.graphics,
+        ring: &mut renderer.frame_ring,
+    };
+    return prepare_scene_with_text_core<
+        S,
+        M,
+        B
+    >(scene, &mut renderer.inner, &mut gpu, sink, meas,);
 }
 
 /// Returns the embedded UIX source for the desktop host demonstration.

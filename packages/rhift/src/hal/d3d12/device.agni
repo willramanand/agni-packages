@@ -21,14 +21,17 @@ import hal::d3d12::state::D3d12BindlessSlot;
 import hal::d3d12::state::D3d12BufFast;
 import hal::d3d12::state::D3d12BufferSlot;
 import hal::d3d12::state::D3d12CustomSig;
+import hal::d3d12::state::D3d12DebugSink;
 import hal::d3d12::state::D3d12Device;
 import hal::d3d12::state::D3d12DeviceRef;
 import hal::d3d12::state::D3d12DeviceShared;
 import hal::d3d12::state::D3d12Dlls;
+import hal::d3d12::state::D3d12DxgiDrainGuard;
 import hal::d3d12::state::D3d12GroupFast;
 import hal::d3d12::state::D3d12GroupSlot;
 import hal::d3d12::state::D3d12HeapSlot;
 import hal::d3d12::state::D3d12InFlightCmd;
+import hal::d3d12::state::D3d12InfoQueueGuard;
 import hal::d3d12::state::D3d12Instance;
 import hal::d3d12::state::D3d12InstanceRef;
 import hal::d3d12::state::D3d12LayoutSlot;
@@ -57,6 +60,7 @@ import hal::d3d12::state::FnD3D12CreateDevice;
 import hal::d3d12::state::FnD3D12GetDebugInterface;
 import hal::d3d12::state::FnD3D12SerializeRootSignature;
 import hal::d3d12::state::FnD3D12SerializeVersionedRootSignature;
+import hal::d3d12::state::FnDXGIGetDebugInterface1;
 import hal::d3d12::state::FnResetEvent;
 import hal::d3d12::state::PendingFenceEvent;
 import hal::d3d12::state::RTV_HEAP_CAPACITY;
@@ -68,6 +72,8 @@ import hal::d3d12::state::d3d12_probe_gpu_upload;
 import hal::d3d12::state::d3d12_probe_p4;
 import hal::d3d12::state::d3d12_reap_store;
 import hal::d3d12::state::device_lost_err_for;
+import hal::d3d12::state::drain_d3d12_info_queue;
+import hal::d3d12::state::drain_dxgi_info_queue;
 import hal::d3d12::state::fence_slot_for;
 import hal::d3d12::state::latch_lost_from_hr;
 import hal::d3d12::state::load_sym;
@@ -75,6 +81,7 @@ import hal::d3d12::state::lost_reason_from_code;
 import hal::d3d12::state::make_fence_slot;
 import hal::d3d12::state::map_hr;
 import hal::d3d12::state::open_dll;
+import hal::d3d12::state::rhift_core_d3d12_debug_cb;
 import hal::d3d12::state::wait_fence_slot;
 import rhift_d3d12::d3d12 as d3d;
 import slot_table::ChunkedSlots;
@@ -139,6 +146,10 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
     );
     let fn_create_event = try load_sym<FnCreateEventW>(&kernel32_dll, "CreateEventW");
     let fn_reset_event = try load_sym<FnResetEvent>(&kernel32_dll, "ResetEvent");
+    let fn_dxgi_debug: FnDXGIGetDebugInterface1? = load_sym<FnDXGIGetDebugInterface1>(
+        &dxgi_dll,
+        "DXGIGetDebugInterface1",
+    ).ok();
 
     let debug_enabled = match desc.debug {
         .off => false,
@@ -568,12 +579,30 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                 fn_serialize_ver_rs: fn_serialize_ver_rs,
                 fn_create_event: fn_create_event,
                 fn_reset_event: fn_reset_event,
+                fn_dxgi_debug: fn_dxgi_debug,
             }
         );
 
+        let debug_sink = AtomicShared<D3d12DebugSink>::new(
+            D3d12DebugSink {
+                callback: desc.debug_callback,
+                messages: Atomic<u64>::new(0),
+                dxgi_cursor: Atomic<u64>::new(0),
+            }
+        );
+        if (debug_enabled) {
+            drain_dxgi_info_queue(dlls.get(), debug_sink.get());
+        }
+
         let raw = try box_raw<D3d12Instance>(
             D3d12Instance {
-                dlls: move dlls,
+                dlls: dlls.clone(),
+                debug_sink: debug_sink.clone(),
+                dxgi_drain: D3d12DxgiDrainGuard {
+                    enabled: debug_enabled,
+                    dlls: move dlls,
+                    sink: move debug_sink,
+                },
                 factory: move factory,
                 entries: move entries,
                 infos: move infos,
@@ -667,12 +696,21 @@ pub unsafe fn d3d12_open_device(
                     dev_opt = move d;
                 },
                 err(hre) => {
+                    if ((*inst).debug_enabled) {
+                        drain_dxgi_info_queue(dlls.get(), (*inst).debug_sink.get());
+                    }
                     return err(map_hr(hre, 7));
                 },
             }
         }
 
         if let device = move dev_opt {
+            let open_sink = (*inst).debug_sink.clone();
+            var iq_opt: Com<d3d::ID3D12InfoQueue>? = null;
+            var iq1_opt: Com<d3d::ID3D12InfoQueue1>? = null;
+            var cb_cookie: u32 = 0;
+            var has_cb = false;
+            var open_d3d12_cursor = Atomic<u64>::new(0);
             if ((*inst).debug_enabled) {
                 match device.cast<d3d::ID3D12InfoQueue>() {
                     ok(iq) => {
@@ -688,11 +726,51 @@ pub unsafe fn d3d12_open_device(
                             // Keep the unfiltered debug stream when the driver rejects this diagnostic filter.
                             err(_) => {},
                         }
+                        iq_opt = move iq;
                     },
                     // Continue without filtering if the debug information queue is unavailable.
                     err(_) => {},
                 }
+                match device.cast<d3d::ID3D12InfoQueue1>() {
+                    ok(iq1) => {
+                        let ctx_ptr: void* = (&raw *open_sink.get()).cast_mut().cast<void>();
+                        /// SAFETY(ffi): `open_sink` is retained by D3d12InfoQueueGuard until after UnregisterMessageCallback completes.
+                        unsafe {
+                            match iq1.get().RegisterMessageCallback(
+                                rhift_core_d3d12_debug_cb,
+                                d3d::D3D12_MESSAGE_CALLBACK_FLAGS::D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+                                ctx_ptr,
+                                &mut cb_cookie,
+                            ) {
+                                ok() => {
+                                    has_cb = true;
+                                },
+                                // Fall back to polling ID3D12InfoQueue when callback registration fails.
+                                err(_) => {},
+                            }
+                        }
+                        iq1_opt = move iq1;
+                    },
+                    // Fall back to polling ID3D12InfoQueue when ID3D12InfoQueue1 is unavailable.
+                    err(_) => {},
+                }
+                if (!has_cb) {
+                    if let iq = &iq_opt {
+                        drain_d3d12_info_queue(iq, open_sink.get(), &open_d3d12_cursor);
+                    }
+                }
+                drain_dxgi_info_queue(dlls.get(), open_sink.get());
             }
+            var iq_guard_opt: D3d12InfoQueueGuard? = D3d12InfoQueueGuard {
+                enabled: (*inst).debug_enabled,
+                dlls: dlls.clone(),
+                sink: open_sink.clone(),
+                info_queue: move iq_opt,
+                info_queue1: move iq1_opt,
+                callback_cookie: cb_cookie,
+                has_callback: has_cb,
+                d3d12_cursor: move open_d3d12_cursor,
+            };
             let gfx_q_desc = d3d::D3D12_COMMAND_QUEUE_DESC {
                 Type: d3d::D3D12_COMMAND_LIST_TYPE::D3D12_COMMAND_LIST_TYPE_DIRECT,
                 Priority: 0,
@@ -989,145 +1067,151 @@ pub unsafe fn d3d12_open_device(
                                             if (desc.request.contains(.vrs)) {
                                                 open_vrs_tier = p4.vrs_tier;
                                             }
-                                            let dev_shared = AtomicShared<D3d12DeviceShared>::new(
-                                                D3d12DeviceShared {
-                                                    dlls: move dlls,
-                                                    factory: (*inst).factory.clone(),
-                                                    device: move device,
-                                                    sig_draw: move sig_draw,
-                                                    sig_draw_indexed: move sig_draw_indexed,
-                                                    sig_dispatch: move sig_dispatch,
-                                                    csu_heap_raw: csu_heap_raw,
-                                                    smp_heap_raw: smp_heap_raw,
-                                                    bindless_tex_base: bindless_tex_base,
-                                                    bindless_buf_base: bindless_buf_base,
-                                                    bindless_samp_base: bindless_samp_base,
-                                                    bindless_tex_gpu: bindless_tex_gpu,
-                                                    bindless_buf_gpu: bindless_buf_gpu,
-                                                    bindless_samp_gpu: bindless_samp_gpu,
-                                                    gpu_upload_supported: gpu_upload_ok,
-                                                    enhanced_barriers_supported: enhanced_barriers_ok,
-                                                    mesh_shader_supported: p4.mesh_shader && desc.request.contains(
-                                                        .mesh_shader
-                                                    ),
-                                                    ray_query_supported: p4.ray_query && desc.request.contains(
-                                                        .ray_query
-                                                    ),
-                                                    vrs_tier: open_vrs_tier,
-                                                    timestamp_period_ns: ts_period,
-                                                    cache_fp: cache_fp,
-                                                    gfx_fence: move gfx_fence,
-                                                    compute_fence: move compute_fence,
-                                                    copy_fence: move copy_fence,
-                                                    debug_enabled: (*inst).debug_enabled,
-                                                    crash_info_enabled: (*inst).crash_info_enabled,
-                                                    lost_code: Atomic<u32>::new(0),
-                                                    fast_buffers: ChunkedSlots<D3d12BufFast>::new(),
-                                                    fast_textures: ChunkedSlots<D3d12TexFast>::new(),
-                                                    fast_views: ChunkedSlots<D3d12ViewFast>::new(),
-                                                    fast_groups: ChunkedSlots<D3d12GroupFast>::new(),
-                                                    fast_gfx_pipelines: ChunkedSlots<D3d12PipeFast>::new(),
-                                                    fast_comp_pipelines: ChunkedSlots<D3d12PipeFast>::new(),
-                                                    fast_mesh_pipelines: ChunkedSlots<D3d12PipeFast>::new(),
-                                                    fast_accels: ChunkedSlots<D3d12AccelFast>::new(),
-                                                    store: Mutex<D3d12Store>::new(
-                                                        D3d12Store {
-                                                            rtv_heap: move rtv_heap,
-                                                            dsv_heap: move dsv_heap,
-                                                            cbv_srv_uav_heap: move cbv_srv_uav_heap,
-                                                            sampler_heap: move sampler_heap,
-                                                            rtv_stride: rtv_stride,
-                                                            dsv_stride: dsv_stride,
-                                                            cbv_srv_uav_stride: csu_stride,
-                                                            sampler_stride: smp_stride,
-                                                            rtv_used: [false; 1024],
-                                                            dsv_used: [false; 256],
-                                                            rtv_cursor: 0,
-                                                            dsv_cursor: 0,
-                                                            free_rtv_slots: ArrayList<u32>::new(),
-                                                            free_dsv_slots: ArrayList<u32>::new(),
-                                                            cbv_srv_uav_alloc: move csu_alloc,
-                                                            sampler_alloc: move smp_alloc,
-                                                            heaps: ArrayList<D3d12HeapSlot>::new(),
-                                                            free_heaps: ArrayList<u32>::new(),
-                                                            buffers: ArrayList<D3d12BufferSlot>::new(),
-                                                            free_buffers: ArrayList<u32>::new(),
-                                                            textures: ArrayList<D3d12TextureSlot>::new(),
-                                                            free_textures: ArrayList<u32>::new(),
-                                                            views: ArrayList<D3d12ViewSlot>::new(),
-                                                            free_views: ArrayList<u32>::new(),
-                                                            samplers: ArrayList<D3d12SamplerSlot>::new(),
-                                                            free_samplers: ArrayList<u32>::new(),
-                                                            layouts: ArrayList<D3d12LayoutSlot>::new(),
-                                                            free_layouts: ArrayList<u32>::new(),
-                                                            groups: ArrayList<D3d12GroupSlot>::new(),
-                                                            free_groups: ArrayList<u32>::new(),
-                                                            gfx_pipelines: ArrayList<D3d12PipelineSlot>::new(),
-                                                            free_gfx_pipelines: ArrayList<u32>::new(),
-                                                            compute_pipelines: ArrayList<D3d12PipelineSlot>::new(),
-                                                            free_compute_pipelines: ArrayList<u32>::new(),
-                                                            mesh_pipelines: ArrayList<D3d12PipelineSlot>::new(),
-                                                            free_mesh_pipelines: ArrayList<u32>::new(),
-                                                            accels: ArrayList<D3d12AccelSlot>::new(),
-                                                            free_accels: ArrayList<u32>::new(),
-                                                            query_pools: ArrayList<D3d12QueryPoolSlot>::new(),
-                                                            free_query_pools: ArrayList<u32>::new(),
-                                                            pipeline_caches: ArrayList<D3d12PipelineCacheSlot>::new(),
-                                                            free_pipeline_caches: ArrayList<u32>::new(),
-                                                            in_flight: ArrayList<D3d12InFlightCmd>::new(),
-                                                            in_flight_reserved: 0,
-                                                            free_gfx_cmds: ArrayList<D3d12RecycledCmd>::new(),
-                                                            free_comp_cmds: ArrayList<D3d12RecycledCmd>::new(),
-                                                            free_copy_cmds: ArrayList<D3d12RecycledCmd>::new(),
-                                                            custom_draw_sigs: ArrayList<D3d12CustomSig>::new(),
-                                                            bindless_tex_slots: ArrayList<D3d12BindlessSlot>::new(),
-                                                            free_bindless_tex: ArrayList<u32>::new(),
-                                                            bindless_buf_slots: ArrayList<D3d12BindlessSlot>::new(),
-                                                            free_bindless_buf: ArrayList<u32>::new(),
-                                                            bindless_samp_slots: ArrayList<D3d12BindlessSlot>::new(),
-                                                            free_bindless_samp: ArrayList<u32>::new(),
-                                                        }
-                                                    ),
-                                                }
-                                            );
-                                            var dev_guard = try RawBoxGuard<D3d12Device>::new(
-                                                D3d12Device { shared: move dev_shared, }
-                                            );
-                                            var gfx_guard = try RawBoxGuard<D3d12Queue>::new(
-                                                D3d12Queue {
-                                                    id: QueueId::from_repr(0),
-                                                    kind: QueueKind::graphics,
-                                                    queue: move gfx_com,
-                                                    next_serial: 1,
-                                                }
-                                            );
+                                            if let iq_guard = move iq_guard_opt {
+                                                let dev_shared = AtomicShared<D3d12DeviceShared>::new(
+                                                    D3d12DeviceShared {
+                                                        dlls: move dlls,
+                                                        debug_sink: move open_sink,
+                                                        factory: (*inst).factory.clone(),
+                                                        device: move device,
+                                                        info_queue_guard: move iq_guard,
+                                                        sig_draw: move sig_draw,
+                                                        sig_draw_indexed: move sig_draw_indexed,
+                                                        sig_dispatch: move sig_dispatch,
+                                                        csu_heap_raw: csu_heap_raw,
+                                                        smp_heap_raw: smp_heap_raw,
+                                                        bindless_tex_base: bindless_tex_base,
+                                                        bindless_buf_base: bindless_buf_base,
+                                                        bindless_samp_base: bindless_samp_base,
+                                                        bindless_tex_gpu: bindless_tex_gpu,
+                                                        bindless_buf_gpu: bindless_buf_gpu,
+                                                        bindless_samp_gpu: bindless_samp_gpu,
+                                                        gpu_upload_supported: gpu_upload_ok,
+                                                        enhanced_barriers_supported: enhanced_barriers_ok,
+                                                        mesh_shader_supported: p4.mesh_shader && desc.request.contains(
+                                                            .mesh_shader
+                                                        ),
+                                                        ray_query_supported: p4.ray_query && desc.request.contains(
+                                                            .ray_query
+                                                        ),
+                                                        vrs_tier: open_vrs_tier,
+                                                        timestamp_period_ns: ts_period,
+                                                        cache_fp: cache_fp,
+                                                        gfx_fence: move gfx_fence,
+                                                        compute_fence: move compute_fence,
+                                                        copy_fence: move copy_fence,
+                                                        debug_enabled: (*inst).debug_enabled,
+                                                        crash_info_enabled: (*inst).crash_info_enabled,
+                                                        lost_code: Atomic<u32>::new(0),
+                                                        fast_buffers: ChunkedSlots<D3d12BufFast>::new(),
+                                                        fast_textures: ChunkedSlots<D3d12TexFast>::new(),
+                                                        fast_views: ChunkedSlots<D3d12ViewFast>::new(),
+                                                        fast_groups: ChunkedSlots<D3d12GroupFast>::new(),
+                                                        fast_gfx_pipelines: ChunkedSlots<D3d12PipeFast>::new(),
+                                                        fast_comp_pipelines: ChunkedSlots<D3d12PipeFast>::new(),
+                                                        fast_mesh_pipelines: ChunkedSlots<D3d12PipeFast>::new(),
+                                                        fast_accels: ChunkedSlots<D3d12AccelFast>::new(),
+                                                        store: Mutex<D3d12Store>::new(
+                                                            D3d12Store {
+                                                                rtv_heap: move rtv_heap,
+                                                                dsv_heap: move dsv_heap,
+                                                                cbv_srv_uav_heap: move cbv_srv_uav_heap,
+                                                                sampler_heap: move sampler_heap,
+                                                                rtv_stride: rtv_stride,
+                                                                dsv_stride: dsv_stride,
+                                                                cbv_srv_uav_stride: csu_stride,
+                                                                sampler_stride: smp_stride,
+                                                                rtv_used: [false; 1024],
+                                                                dsv_used: [false; 256],
+                                                                rtv_cursor: 0,
+                                                                dsv_cursor: 0,
+                                                                free_rtv_slots: ArrayList<u32>::new(),
+                                                                free_dsv_slots: ArrayList<u32>::new(),
+                                                                cbv_srv_uav_alloc: move csu_alloc,
+                                                                sampler_alloc: move smp_alloc,
+                                                                heaps: ArrayList<D3d12HeapSlot>::new(),
+                                                                free_heaps: ArrayList<u32>::new(),
+                                                                buffers: ArrayList<D3d12BufferSlot>::new(),
+                                                                free_buffers: ArrayList<u32>::new(),
+                                                                textures: ArrayList<D3d12TextureSlot>::new(),
+                                                                free_textures: ArrayList<u32>::new(),
+                                                                views: ArrayList<D3d12ViewSlot>::new(),
+                                                                free_views: ArrayList<u32>::new(),
+                                                                samplers: ArrayList<D3d12SamplerSlot>::new(),
+                                                                free_samplers: ArrayList<u32>::new(),
+                                                                layouts: ArrayList<D3d12LayoutSlot>::new(),
+                                                                free_layouts: ArrayList<u32>::new(),
+                                                                groups: ArrayList<D3d12GroupSlot>::new(),
+                                                                free_groups: ArrayList<u32>::new(),
+                                                                gfx_pipelines: ArrayList<D3d12PipelineSlot>::new(),
+                                                                free_gfx_pipelines: ArrayList<u32>::new(),
+                                                                compute_pipelines: ArrayList<D3d12PipelineSlot>::new(),
+                                                                free_compute_pipelines: ArrayList<u32>::new(),
+                                                                mesh_pipelines: ArrayList<D3d12PipelineSlot>::new(),
+                                                                free_mesh_pipelines: ArrayList<u32>::new(),
+                                                                accels: ArrayList<D3d12AccelSlot>::new(),
+                                                                free_accels: ArrayList<u32>::new(),
+                                                                query_pools: ArrayList<D3d12QueryPoolSlot>::new(),
+                                                                free_query_pools: ArrayList<u32>::new(),
+                                                                pipeline_caches: ArrayList<D3d12PipelineCacheSlot>::new(),
+                                                                free_pipeline_caches: ArrayList<u32>::new(),
+                                                                in_flight: ArrayList<D3d12InFlightCmd>::new(),
+                                                                in_flight_reserved: 0,
+                                                                free_gfx_cmds: ArrayList<D3d12RecycledCmd>::new(),
+                                                                free_comp_cmds: ArrayList<D3d12RecycledCmd>::new(),
+                                                                free_copy_cmds: ArrayList<D3d12RecycledCmd>::new(),
+                                                                custom_draw_sigs: ArrayList<D3d12CustomSig>::new(),
+                                                                bindless_tex_slots: ArrayList<D3d12BindlessSlot>::new(),
+                                                                free_bindless_tex: ArrayList<u32>::new(),
+                                                                bindless_buf_slots: ArrayList<D3d12BindlessSlot>::new(),
+                                                                free_bindless_buf: ArrayList<u32>::new(),
+                                                                bindless_samp_slots: ArrayList<D3d12BindlessSlot>::new(),
+                                                                free_bindless_samp: ArrayList<u32>::new(),
+                                                            }
+                                                        ),
+                                                    }
+                                                );
+                                                var dev_guard = try RawBoxGuard<D3d12Device>::new(
+                                                    D3d12Device { shared: move dev_shared, }
+                                                );
+                                                var gfx_guard = try RawBoxGuard<D3d12Queue>::new(
+                                                    D3d12Queue {
+                                                        id: QueueId::from_repr(0),
+                                                        kind: QueueKind::graphics,
+                                                        queue: move gfx_com,
+                                                        next_serial: 1,
+                                                    }
+                                                );
 
-                                            var compute_q: D3d12QueueRef? = null;
-                                            if let cp = comp_guard.take_ptr() {
-                                                compute_q = D3d12QueueRef { ptr: cp };
-                                            }
-                                            var copy_q: D3d12QueueRef? = null;
-                                            if let xp = copy_guard.take_ptr() {
-                                                copy_q = D3d12QueueRef { ptr: xp };
-                                            }
+                                                var compute_q: D3d12QueueRef? = null;
+                                                if let cp = comp_guard.take_ptr() {
+                                                    compute_q = D3d12QueueRef { ptr: cp };
+                                                }
+                                                var copy_q: D3d12QueueRef? = null;
+                                                if let xp = copy_guard.take_ptr() {
+                                                    copy_q = D3d12QueueRef { ptr: xp };
+                                                }
 
-                                            let granted = desc.request & entry.info.supported;
-                                            if let dev_ptr = dev_guard.take_ptr() {
-                                                if let gfx_ptr = gfx_guard.take_ptr() {
-                                                    return ok(
-                                                        OpenedDevice<
-                                                            D3d12DeviceRef,
-                                                            D3d12QueueRef
-                                                        > {
-                                                            device: D3d12DeviceRef { ptr: dev_ptr },
-                                                            graphics: D3d12QueueRef {
-                                                                ptr: gfx_ptr
-                                                            },
-                                                            compute: compute_q,
-                                                            copy: copy_q,
-                                                            granted: granted,
-                                                        }
-                                                    );
+                                                let granted = desc.request & entry.info.supported;
+                                                if let dev_ptr = dev_guard.take_ptr() {
+                                                    if let gfx_ptr = gfx_guard.take_ptr() {
+                                                        return ok(
+                                                            OpenedDevice<
+                                                                D3d12DeviceRef,
+                                                                D3d12QueueRef
+                                                            > {
+                                                                device: D3d12DeviceRef {
+                                                                    ptr: dev_ptr
+                                                                },
+                                                                graphics: D3d12QueueRef {
+                                                                    ptr: gfx_ptr
+                                                                },
+                                                                compute: compute_q,
+                                                                copy: copy_q,
+                                                                granted: granted,
+                                                            }
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -1138,6 +1222,13 @@ pub unsafe fn d3d12_open_device(
                     }
                 }
             }
+        }
+    }
+    /// SAFETY(handle): Instance remains live while draining DXGI diagnostics on failed open.
+    unsafe {
+        let inst = inst_raw.ptr;
+        if ((*inst).debug_enabled) {
+            drain_dxgi_info_queue((*inst).dlls.get(), (*inst).debug_sink.get());
         }
     }
     return err(NativeBackend::d3d12.failure(com::E_FAIL, 13));
@@ -1400,10 +1491,17 @@ pub unsafe fn d3d12_device_debug_messages(dev_raw: D3d12DeviceRef): u64 {
         }
         match dev.device.cast<d3d::ID3D12InfoQueue>() {
             ok(iq) => {
+                if (!dev.info_queue_guard.has_callback) {
+                    drain_d3d12_info_queue(
+                        &iq,
+                        dev.debug_sink.get(),
+                        &dev.info_queue_guard.d3d12_cursor,
+                    );
+                }
                 return iq.get().GetNumStoredMessages();
             },
             err(_) => {
-                return 0;
+                return dev.debug_sink.get().messages.load();
             },
         }
     }
@@ -1483,6 +1581,10 @@ pub unsafe fn d3d12_adopt_device(
     );
     let fn_create_event = try load_sym<FnCreateEventW>(&kernel32_dll, "CreateEventW");
     let fn_reset_event = try load_sym<FnResetEvent>(&kernel32_dll, "ResetEvent");
+    let fn_dxgi_debug: FnDXGIGetDebugInterface1? = load_sym<FnDXGIGetDebugInterface1>(
+        &dxgi_dll,
+        "DXGIGetDebugInterface1",
+    ).ok();
 
     let debug_enabled = desc.debug != DebugLevel::off;
     var factory_flags: u32 = 0;
@@ -1709,6 +1811,7 @@ pub unsafe fn d3d12_adopt_device(
                                                 fn_serialize_ver_rs: fn_serialize_ver_rs,
                                                 fn_create_event: fn_create_event,
                                                 fn_reset_event: fn_reset_event,
+                                                fn_dxgi_debug: fn_dxgi_debug,
                                             }
                                         );
                                         var fp_vendor: u32 = 0;
@@ -1751,11 +1854,30 @@ pub unsafe fn d3d12_adopt_device(
                                             driver_version: fp_drv,
                                             uuid: fp_uuid,
                                         };
+                                        let adopt_sink = AtomicShared<D3d12DebugSink>::new(
+                                            D3d12DebugSink {
+                                                callback: null,
+                                                messages: Atomic<u64>::new(0),
+                                                dxgi_cursor: Atomic<u64>::new(0),
+                                            }
+                                        );
+                                        let adopt_iq_guard = D3d12InfoQueueGuard {
+                                            enabled: false,
+                                            dlls: dlls.clone(),
+                                            sink: adopt_sink.clone(),
+                                            info_queue: null,
+                                            info_queue1: null,
+                                            callback_cookie: 0,
+                                            has_callback: false,
+                                            d3d12_cursor: Atomic<u64>::new(0),
+                                        };
                                         let dev_shared = AtomicShared<D3d12DeviceShared>::new(
                                             D3d12DeviceShared {
                                                 dlls: move dlls,
+                                                debug_sink: move adopt_sink,
                                                 factory: move factory,
                                                 device: move device,
+                                                info_queue_guard: move adopt_iq_guard,
                                                 sig_draw: move sig_draw,
                                                 sig_draw_indexed: move sig_draw_indexed,
                                                 sig_dispatch: move sig_dispatch,

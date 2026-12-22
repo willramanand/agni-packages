@@ -38,6 +38,8 @@ import types::BufferUsageFlags;
 import types::CacheFingerprint;
 import types::ColorSpace;
 import types::CompareOp;
+import types::DebugMessage;
+import types::DebugSeverity;
 import types::FilterMode;
 import types::Format;
 import types::HeapKind;
@@ -56,6 +58,8 @@ import types::TextureDim;
 import types::TextureUsageFlags;
 import types::TextureViewDim;
 import types::Viewport;
+import types::device::c_str_view_anchored;
+import types::device::emit_debug_message;
 
 /// D3D12 parameter ordinals are unsigned. An absent table uses all ones
 /// (the original -1 bit pattern), beyond every valid root signature slot.
@@ -128,6 +132,263 @@ pub type FnD3D12SerializeVersionedRootSignature = extern C fn(
 pub type FnCreateEventW = extern C fn(void*?, i32, i32, (const u16*)?): void*?;
 /// Clear a previous signal on a live event before rearming a fence wait.
 pub type FnResetEvent = extern C fn(void*): i32;
+/// Optional DXGI debug interface lookup from `dxgi.dll`.
+pub type FnDXGIGetDebugInterface1 = extern C fn(u32, const com::Guid*, void**?): i32;
+
+/// Shared debug callback sink and message cursors retained across instance and device teardown.
+pub struct D3d12DebugSink {
+    /// Optional user callback invoked with decoded message metadata and text.
+    pub callback: (fn(&DebugMessage))?;
+    /// Total messages observed by the callback or fallback drains.
+    pub messages: Atomic<u64>;
+    /// Next DXGI InfoQueue message index not yet drained.
+    pub dxgi_cursor: Atomic<u64>;
+}
+
+/// Map a D3D12 message severity enum to the portable DebugSeverity.
+pub fn map_d3d12_severity(sev: d3d::D3D12_MESSAGE_SEVERITY): DebugSeverity {
+    return match sev {
+        .D3D12_MESSAGE_SEVERITY_CORRUPTION => DebugSeverity::error,
+        .D3D12_MESSAGE_SEVERITY_ERROR => DebugSeverity::error,
+        .D3D12_MESSAGE_SEVERITY_WARNING => DebugSeverity::warning,
+        .D3D12_MESSAGE_SEVERITY_INFO => DebugSeverity::info,
+        .D3D12_MESSAGE_SEVERITY_MESSAGE => DebugSeverity::info,
+        _ => DebugSeverity::info,
+    };
+}
+
+/// Map a DXGI InfoQueue severity enum to the portable DebugSeverity.
+pub fn map_dxgi_severity(sev: d3d::DXGI_INFO_QUEUE_MESSAGE_SEVERITY): DebugSeverity {
+    return match sev {
+        .DXGI_INFO_QUEUE_MESSAGE_SEVERITY_CORRUPTION => DebugSeverity::error,
+        .DXGI_INFO_QUEUE_MESSAGE_SEVERITY_ERROR => DebugSeverity::error,
+        .DXGI_INFO_QUEUE_MESSAGE_SEVERITY_WARNING => DebugSeverity::warning,
+        .DXGI_INFO_QUEUE_MESSAGE_SEVERITY_INFO => DebugSeverity::info,
+        .DXGI_INFO_QUEUE_MESSAGE_SEVERITY_MESSAGE => DebugSeverity::info,
+        _ => DebugSeverity::info,
+    };
+}
+
+/// C callback registered on `ID3D12InfoQueue1` when supported.
+pub extern C fn rhift_core_d3d12_debug_cb(
+    category: d3d::D3D12_MESSAGE_CATEGORY,
+    severity: d3d::D3D12_MESSAGE_SEVERITY,
+    id: d3d::D3D12_MESSAGE_ID,
+    description: (const c_char*)?,
+    context: void*?,
+) {
+    category;
+    if let ctx = context {
+        let sink = ctx.cast<D3d12DebugSink>();
+        /// SAFETY(sync): The context pointer targets the AtomicShared<D3d12DebugSink> retained by D3d12InfoQueueGuard until after UnregisterMessageCallback completes.
+        unsafe {
+            (*sink).messages.fetch_add_wrapping(1);
+            if let cb = (*sink).callback {
+                let anchor: u8 = 0;
+                let text = c_str_view_anchored(&anchor, description, 65536);
+                emit_debug_message(
+                    cb,
+                    map_d3d12_severity(severity),
+                    id.raw(),
+                    "",
+                    text
+                );
+            }
+        }
+    }
+}
+
+/// Drain unread messages from an `ID3D12InfoQueue` into the debug sink without clearing stored messages.
+pub fn drain_d3d12_info_queue(
+    iq: &Com<d3d::ID3D12InfoQueue>,
+    sink: &D3d12DebugSink,
+    cursor: &Atomic<u64>,
+) {
+    let total = iq.get().GetNumStoredMessages();
+    var start = cursor.load();
+    if (total <= start) {
+        return;
+    }
+    var buf = ArrayList<u8>::new();
+    for (idx in start..total) {
+        var byte_len: u64 = 0;
+        /// SAFETY(ffi): Querying the message size with a null output pointer writes only byte_len.
+        unsafe {
+            match iq.get().GetMessageW(idx, null, &mut byte_len) {
+                ok() => {},
+                // Skip unreadable message entries while draining diagnostics.
+                err(_) => {},
+            }
+        }
+        if (byte_len == 0) {
+            continue;
+        }
+        buf.clear();
+        if (buf.try_reserve(byte_len as usize).err() != null) {
+            break;
+        }
+        for (var k: usize = 0; k < (byte_len as usize); k += 1) {
+            buf.push_within_capacity(0);
+        }
+        let msg_ptr = buf.as_mut_slice().as_mut_ptr().cast<d3d::D3D12_MESSAGE>();
+        /// SAFETY(ffi): `buf` is sized to byte_len bytes reported by GetMessageW and remains live while reading the returned message fields.
+        unsafe {
+            match iq.get().GetMessageW(idx, msg_ptr, &mut byte_len) {
+                ok() => {
+                    sink.messages.fetch_add_wrapping(1);
+                    if let cb = sink.callback {
+                        let anchor: u8 = 0;
+                        let text = c_str_view_anchored(
+                            &anchor,
+                            (*msg_ptr).pDescription,
+                            65536
+                        );
+                        emit_debug_message(
+                            cb,
+                            map_d3d12_severity((*msg_ptr).Severity),
+                            (*msg_ptr).ID.raw(),
+                            "",
+                            text,
+                        );
+                    }
+                },
+                // Skip message entries whose second-pass read fails.
+                err(_) => {},
+            }
+        }
+        start = idx + 1;
+    }
+    cursor.store(start);
+}
+
+/// Drain unread messages from the process `IDXGIInfoQueue` (if `DXGIGetDebugInterface1` is available).
+pub fn drain_dxgi_info_queue(dlls: &D3d12Dlls, sink: &D3d12DebugSink) {
+    if let fn_dxgi_dbg = dlls.fn_dxgi_debug {
+        let iid = d3d::IDXGIInfoQueue::iid();
+        var out_ptr: void*? = null;
+        var hr: i32 = 0;
+        /// SAFETY(ffi): The DXGI info queue IID determines the interface returned in the writable slot.
+        unsafe {
+            hr = fn_dxgi_dbg(0, &raw iid, com::void_slot(&mut out_ptr));
+            match Com<d3d::IDXGIInfoQueue>::adopt_out(hr, out_ptr) {
+                ok(iq) => {
+                    // DXGI_DEBUG_ALL: {e48ae283-da80-490b-87e6-43e9a9cfda08}
+                    let all_id = com::Guid {
+                        data1: 0xe48ae283,
+                        data2: 0xda80,
+                        data3: 0x490b,
+                        data4: [0x87, 0xe6, 0x43, 0xe9, 0xa9, 0xcf, 0xda, 0x08],
+                    };
+                    let total = iq.get().GetNumStoredMessages(all_id);
+                    var start = sink.dxgi_cursor.load();
+                    if (total <= start) {
+                        return;
+                    }
+                    var buf = ArrayList<u8>::new();
+                    for (idx in start..total) {
+                        var byte_len: u64 = 0;
+                        match iq.get().GetMessageW(all_id, idx, null, &mut byte_len) {
+                            ok() => {},
+                            // Skip unreadable DXGI message entries while draining diagnostics.
+                            err(_) => {},
+                        }
+                        if (byte_len == 0) {
+                            continue;
+                        }
+                        buf.clear();
+                        if (buf.try_reserve(byte_len as usize).err() != null) {
+                            break;
+                        }
+                        for (var k: usize = 0; k < (byte_len as usize); k += 1) {
+                            buf.push_within_capacity(0);
+                        }
+                        let msg_ptr = buf.as_mut_slice().as_mut_ptr().cast<d3d::DXGI_INFO_QUEUE_MESSAGE>();
+                        match iq.get().GetMessageW(all_id, idx, msg_ptr, &mut byte_len) {
+                            ok() => {
+                                sink.messages.fetch_add_wrapping(1);
+                                if let cb = sink.callback {
+                                    let anchor: u8 = 0;
+                                    let text = c_str_view_anchored(
+                                        &anchor,
+                                        (*msg_ptr).pDescription,
+                                        65536
+                                    );
+                                    emit_debug_message(
+                                        cb,
+                                        map_dxgi_severity((*msg_ptr).Severity),
+                                        (*msg_ptr).ID,
+                                        "",
+                                        text,
+                                    );
+                                }
+                            },
+                            // Skip DXGI message entries whose second-pass read fails.
+                            err(_) => {},
+                        }
+                        start = idx + 1;
+                    }
+                    sink.dxgi_cursor.store(start);
+                },
+                // DXGI debug queue is optional when the debug layer or dxgidebug.dll is absent.
+                err(_) => {},
+            }
+        }
+    }
+}
+
+/// Keeps the debug sink and InfoQueue1 callback alive through child teardown, then drains and unregisters.
+pub struct D3d12InfoQueueGuard {
+    /// Whether diagnostics were enabled for this device.
+    pub enabled: bool;
+    /// Loaded DLL table providing optional DXGI debug lookup.
+    pub dlls: AtomicShared<D3d12Dlls>;
+    /// Shared sink outliving callback unregistration.
+    pub sink: AtomicShared<D3d12DebugSink>;
+    /// Fallback queue drained when `ID3D12InfoQueue1` is unavailable.
+    pub info_queue: Com<d3d::ID3D12InfoQueue>?;
+    /// Callback-capable queue unregistered after child teardown.
+    pub info_queue1: Com<d3d::ID3D12InfoQueue1>?;
+    /// Registration cookie returned by `RegisterMessageCallback`.
+    pub callback_cookie: u32;
+    /// True when `info_queue1` has a live callback registered.
+    pub has_callback: bool;
+    /// Per-device D3D12 InfoQueue drain cursor used when `ID3D12InfoQueue1` is unavailable.
+    pub d3d12_cursor: Atomic<u64>;
+}
+
+drop fn D3d12InfoQueueGuard(self: &mut D3d12InfoQueueGuard) {
+    if (!self.enabled) {
+        return;
+    }
+    if (!self.has_callback) {
+        if let iq = &self.info_queue {
+            drain_d3d12_info_queue(iq, self.sink.get(), &self.d3d12_cursor);
+        }
+    }
+    drain_dxgi_info_queue(self.dlls.get(), self.sink.get());
+    if (self.has_callback) {
+        if let iq1 = &self.info_queue1 {
+            discard iq1.get().UnregisterMessageCallback(self.callback_cookie);
+        }
+        self.has_callback = false;
+    }
+}
+
+/// Drains DXGI teardown diagnostics after the instance factory has been released.
+pub struct D3d12DxgiDrainGuard {
+    /// Whether diagnostics were enabled on the instance.
+    pub enabled: bool;
+    /// Loaded DLL table providing optional DXGI debug lookup.
+    pub dlls: AtomicShared<D3d12Dlls>;
+    /// Shared sink receiving teardown messages.
+    pub sink: AtomicShared<D3d12DebugSink>;
+}
+
+drop fn D3d12DxgiDrainGuard(self: &mut D3d12DxgiDrainGuard) {
+    if (self.enabled) {
+        drain_dxgi_info_queue(self.dlls.get(), self.sink.get());
+    }
+}
 
 /// Typed D3d12 instance handle; immutable adapters/state, safe to share and transfer via `Instance<D3d12>`.
 /// SAFETY(sync): Published adapter entries are read-only. The owner keeps the factory and shared DLLs alive until all instance users finish.
@@ -184,6 +445,8 @@ pub struct D3d12Dlls {
     pub fn_create_event: FnCreateEventW;
     /// Clear any previous signal before rearming a wait.
     pub fn_reset_event: FnResetEvent;
+    /// Optional DXGI debug interface lookup for draining DXGI info queue messages.
+    pub fn_dxgi_debug: FnDXGIGetDebugInterface1?;
 }
 
 /// Pairs enumerated adapter metadata with the DXGI index or software selection needed to reopen it.
@@ -204,6 +467,10 @@ pub struct AdapterEntry: Copy {
 pub struct D3d12Instance {
     /// Runtime libraries shared with devices opened from this instance.
     pub dlls: AtomicShared<D3d12Dlls>;
+    /// Shared debug sink outliving factory release and child devices.
+    pub debug_sink: AtomicShared<D3d12DebugSink>;
+    /// Declared before factory so reverse drop order drains DXGI messages after factory release.
+    pub dxgi_drain: D3d12DxgiDrainGuard;
     /// Factory owning native enumeration and presentation operations.
     pub factory: Com<d3d::IDXGIFactory4>;
     /// Internal mapping from enumeration indices to native adapters.
@@ -509,6 +776,8 @@ pub struct D3d12BufFast: Copy {
     pub mapped: void*?;
     /// Whether CPU writes are allowed through the mapping.
     pub writable: bool;
+    /// True when placed inside a heap (fresh transient/aliased resource).
+    pub is_placed: bool;
 }
 
 /// Recording snapshot of a live texture. Its raw pointer does not extend image lifetime.
@@ -535,6 +804,8 @@ pub struct D3d12TexFast: Copy {
     pub is_depth: bool;
     /// Whether the resource belongs to a presentation buffer instead of independent storage.
     pub is_swapchain: bool;
+    /// True when placed inside a heap (fresh transient/aliased resource).
+    pub is_placed: bool;
 }
 
 /// Recording snapshot of a view and descriptor. Invalidate it before recycling the slot.
@@ -703,6 +974,10 @@ pub struct D3d12CommandList {
     pub list7: Com<d3d::ID3D12GraphicsCommandList7>?;
     /// Queue class governing compatible recordings and submissions.
     pub kind: QueueKind;
+    /// True after a graphics or mesh pipeline has been bound on this recording.
+    pub bound_gfx_pipeline: bool;
+    /// True after a compute pipeline has been bound on this recording.
+    pub bound_comp_pipeline: bool;
     /// Maximum byte count accepted by the bound graphics push range.
     pub bound_gfx_push_bytes: u32;
     /// Maximum byte count accepted by the bound compute push range.
@@ -931,10 +1206,14 @@ pub struct D3d12DeviceShared {
     // `store` declared LAST so all resources & in-flight command lists drop BEFORE device/fences.
     /// Libraries retained until all device interfaces are released.
     pub dlls: AtomicShared<D3d12Dlls>;
+    /// Shared debug sink outliving callback teardown and device release.
+    pub debug_sink: AtomicShared<D3d12DebugSink>;
     /// Factory retained for swapchain creation.
     pub factory: Com<d3d::IDXGIFactory4>;
     /// Logical device used for resource and pipeline creation.
     pub device: Com<d3d::ID3D12Device>;
+    /// Declared before child stores and queues so reverse drop unregisters after child teardown.
+    pub info_queue_guard: D3d12InfoQueueGuard;
     /// Signature for tightly packed non-indexed indirect draws.
     pub sig_draw: Com<d3d::ID3D12CommandSignature>;
     /// Signature for tightly packed indexed indirect draws.
