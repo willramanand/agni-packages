@@ -190,6 +190,10 @@ fn run_host() fails LoomError {
 | `HealthRegistry` | `new()`, `register`, `register_fn`, `check_liveness()`, `check_readiness()`, `check_all()`, `mark_draining()`, `clear_draining()`, `is_draining()`; `HealthCheckResult::healthy()` / `.degraded(...)` / `.unhealthy(...)` |
 | Error type | `LoomError` (`kind: LoomErrorKind`, `path: String`, `detail: String`, `description()`) |
 
+### Post-Quantum Policy Configuration
+
+`loom` keeps zero cryptographic dependencies. Typed configuration sections can bind TLS policy values (`provider_default`, `prefer_hybrid`, `require_hybrid`, `require_ml_dsa`) from TOML/JSON/env/CLI layers and redact `@Secret` passphrases in `dump_redacted()` and validation errors.
+
 ## License
 
 MIT

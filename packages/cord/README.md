@@ -186,3 +186,8 @@ pb.render(&mut next, Rect::new(0, 8, 40, 1));
 
 let ansi_patch = next.diff_to_string(&prev, cord::should_color());
 ```
+
+### Post-Quantum CLI Policy Flags
+
+`cord` keeps zero cryptographic dependencies. CLI commands can parse typed policy flags (`--tls-kex`, `--tls-peer-sig`) using standard `FlagSpec` choices and validate allowed values without pulling in any crypto archive.
+

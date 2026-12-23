@@ -359,6 +359,11 @@ agni check --target linux-x64 --test --lint
 agni test --test-jobs 4
 ```
 
+### Post-Quantum Authentication & Transport Policy
+
+- **ML-DSA JWT / JWKS auth (`weft::auth`)**: `JwtVerifyKey::ml_dsa(mldsa::VerifyingKey)` verifies `ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87` bearer tokens alongside RFC 9964 AKP `JwksCache` issuers (enforcing explicit algorithm allow-lists and failing closed on tampered signatures, algorithm confusion, or `"priv"` JWKs).
+- **Hybrid TLS & HTTP/3 (`weft::host`)**: HTTPS and WebSocket listeners preserve `std::net::tls::ServerConfig` `KeyExchangePolicy` and `PeerSignaturePolicy` across hot certificate reloads; `HostBuilder.bind_h3_config(addr, quic::ServerConfig)` binds HTTP/3 with explicit QUIC key-exchange and peer-signature policy enforcement.
+
 ## License
 
 MIT

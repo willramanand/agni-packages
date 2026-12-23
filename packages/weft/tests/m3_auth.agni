@@ -1,11 +1,15 @@
 module test_m3_auth;
 
+import knot::jws as knot_jws;
+import knot;
+import std::atomic::Atomic;
 import std::collection::ArrayList;
 import std::context::Context;
 import std::crypto::aead;
 import std::crypto::ecdsa;
 import std::crypto::ed25519;
 import std::crypto::hmac;
+import std::crypto::mldsa;
 import std::crypto::rsa;
 import std::encoding::base64;
 import std::http::message::Request;
@@ -2844,6 +2848,497 @@ fn test_basic_realm_validation() {
     }
 }
 
+fn bearer_header(token: StringView): String {
+    var s = String::from("Bearer ");
+    s.push_str(token);
+    return s;
+}
+
+fn dispatch_bearer(app: &weft::App, path: StringView, token: StringView): Response {
+    let hdr = bearer_header(token);
+    match Request::new(.get, path) {
+        ok(r) => {
+            var req = move r;
+            discard req.headers.set("Authorization", hdr.view());
+            return app.dispatch(move req);
+        },
+        err(_) => {
+            fail("Request::new");
+            return Response::text(500, "err");
+        },
+    }
+}
+
+fn test_mldsa_all_sets_and_header_budget() {
+    check(
+        JwtVerifyConfig::new().max_token_bytes == 16384,
+        "default max_token_bytes stays 16384"
+    );
+    let now = SystemTime::now().unix_secs();
+    let sets: mldsa::ParameterSet[3] = [.ml_dsa_44, .ml_dsa_65, .ml_dsa_87];
+    let expected_sig_chars: usize[3] = [3227, 4412, 6170];
+    var i: usize = 0;
+    while (i < 3) {
+        let sk = match mldsa::SigningKey::generate(sets[i]) {
+            ok(k) => move k,
+            err(_) => {
+                fail("mldsa keygen");
+                return;
+            },
+        };
+        let vk = sk.verifying_key();
+        let signer = knot::JwtSigner::ml_dsa("pq-kid", move sk);
+        let claims = knot::JwtClaims::new(
+            "pq-sub"
+        ).with_issuer(
+            "https://issuer-pq.example"
+        ).with_audience("https://api.example").with_role("reader");
+        let tok = match signer.sign_at(&claims, now - 5, now + 300, null) {
+            ok(t) => move t,
+            err(_) => {
+                fail("mldsa sign_at");
+                return;
+            },
+        };
+        if let segs = knot_jws::split_compact_jws(tok.view()) {
+            check(
+                segs.2.byte_len() == expected_sig_chars[i],
+                "mldsa signature b64url length"
+            );
+        } else {
+            fail("mldsa split_compact_jws");
+            return;
+        }
+        let auth_hdr = bearer_header(tok.view());
+        check(
+            auth_hdr.view().byte_len() <= 16384,
+            "mldsa Authorization header fits 16384B default"
+        );
+
+        let cfg = JwtVerifyConfig::new().with_key(
+            "pq-kid",
+            JwtVerifyKey::ml_dsa(move vk)
+        ).with_issuer("https://issuer-pq.example").with_audience("https://api.example");
+        let ver = match JwtVerifier::new(move cfg) {
+            ok(v) => move v,
+            err(_) => {
+                fail("mldsa JwtVerifier::new");
+                return;
+            },
+        };
+        match ver.verify_at(tok.view(), now) {
+            ok(p) => {
+                check(p.subject.view() == "pq-sub", "mldsa subject");
+            },
+            err(_) => {
+                fail("mldsa verify");
+                return;
+            },
+        }
+
+        // Wrong algorithm allowlist rejects.
+        let other_alg: JwsAlg = if (i == 0) { .ml_dsa_65 } else { .ml_dsa_44 };
+        let mismatch_cfg = JwtVerifyConfig::new().allow_alg(
+            other_alg
+        ).with_key_resolver(
+            fn(_kid: StringView?, _alg: JwsAlg): JwtVerifyKey? {
+                return null;
+            }
+        ).with_issuer("https://issuer-pq.example").with_audience("https://api.example");
+        let mismatch_ver = match JwtVerifier::new(move mismatch_cfg) {
+            ok(v) => move v,
+            err(_) => {
+                fail("mldsa mismatch verifier");
+                return;
+            },
+        };
+        match mismatch_ver.verify_at(tok.view(), now) {
+            ok(_) => fail("mldsa disallowed parameter set accepted"),
+            err(e) => check(
+                e.kind == .unsupported_algorithm,
+                "mldsa disallowed set -> unsupported_algorithm"
+            ),
+        }
+        i += 1;
+    }
+}
+
+fn test_mixed_jwks_and_alg_confusion() {
+    let now = SystemTime::now().unix_secs();
+    let sk_pq = match mldsa::SigningKey::generate(.ml_dsa_65) {
+        ok(k) => move k,
+        err(_) => {
+            fail("mixed jwks mldsa65 keygen");
+            return;
+        },
+    };
+    let vk_pq = sk_pq.verifying_key();
+    let jwk_pq = match knot::VerifyKey::ml_dsa(move vk_pq).to_jwk_json("shared-kid") {
+        ok(j) => move j,
+        err(_) => {
+            fail("mixed jwks export AKP JWK");
+            return;
+        },
+    };
+    let ed_seed = b64u(RFC8037_D);
+    var ed_seed_arr: u8[32] = [0; 32];
+    var ei: usize = 0;
+    while (ei < 32) {
+        ed_seed_arr[ei] = ed_seed[ei];
+        ei += 1;
+    }
+    let sk_ed = ed25519::SigningKey::from_seed(&ed_seed_arr);
+    let vk_ed = sk_ed.verifying_key();
+    let ed_x = base64::encode_url_nopad(&vk_ed.as_bytes()[..]);
+    var mixed_jwks = String::from("{\"keys\":[");
+    mixed_jwks.push_str(jwk_pq.view());
+    mixed_jwks.push_str(
+        ",{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"ed-kid\",\"alg\":\"EdDSA\",\"x\":\""
+    );
+    mixed_jwks.push_str(ed_x.view());
+    mixed_jwks.push_str("\"}]}");
+
+    // 1. Mixed JWKS loads cleanly and preserves per-algorithm isolation.
+    let pq_cache = auth::JwksCache::new(
+        Duration::from_secs(300),
+        Duration::from_secs(30)
+    ).with_issuer("https://issuer-mix.example").allow_alg(.ml_dsa_65);
+    match pq_cache.update_from_json(mixed_jwks.view(), now) {
+        ok() => {},
+        err(_) => {
+            fail("mixed jwks update_from_json (pq-only)");
+            return;
+        },
+    }
+    let ed_cache = auth::JwksCache::new(
+        Duration::from_secs(300),
+        Duration::from_secs(30)
+    ).with_issuer("https://issuer-mix.example").allow_alg(.eddsa);
+    match ed_cache.update_from_json(mixed_jwks.view(), now) {
+        ok() => {},
+        err(_) => {
+            fail("mixed jwks update_from_json (ed-only)");
+            return;
+        },
+    }
+
+    // 2. AKP JWK containing "priv" must be rejected by JwksCache.
+    var bad_priv_jwks = String::from("{\"keys\":[");
+    let pq_prefix = jwk_pq.view().slice(0, jwk_pq.view().byte_len() - 1);
+    bad_priv_jwks.push_str(pq_prefix);
+    bad_priv_jwks.push_str(",\"priv\":\"\"}]}");
+    let priv_cache = auth::JwksCache::new(
+        Duration::from_secs(300),
+        Duration::from_secs(30)
+    ).with_issuer("https://issuer-mix.example").allow_alg(.ml_dsa_65);
+    match priv_cache.update_from_json(bad_priv_jwks.view(), now) {
+        ok() => fail("AKP JWK with priv member must be rejected"),
+        // ignore: expected rejection for private AKP member in public JWKS
+        err(_) => {},
+    }
+
+    let pq_signer = knot::JwtSigner::ml_dsa("shared-kid", move sk_pq);
+    let ed_signer = JwtSigner::ed25519("ed-kid", move sk_ed);
+    let ed_signer_same_kid = JwtSigner::ed25519(
+        "shared-kid",
+        ed25519::SigningKey::from_seed(&ed_seed_arr)
+    );
+
+    let claims_pq = knot::JwtClaims::new(
+        "mix-user"
+    ).with_issuer("https://issuer-mix.example").with_audience("https://weft.example");
+    let tok_pq = match pq_signer.sign_at(&claims_pq, now - 5, now + 300, null) {
+        ok(t) => move t,
+        err(_) => {
+            fail("mixed jwks sign pq");
+            return;
+        },
+    };
+    let p_ed = Principal::new(
+        "mix-user",
+        "Bearer"
+    ).with_issuer("https://issuer-mix.example").with_audience("https://weft.example");
+    let tok_ed = match ed_signer.sign_at(&p_ed, now - 5, now + 300, null) {
+        ok(t) => move t,
+        err(_) => {
+            fail("mixed jwks sign ed");
+            return;
+        },
+    };
+    let tok_ed_confused = match ed_signer_same_kid.sign_at(&p_ed, now - 5, now + 300, null) {
+        ok(t) => move t,
+        err(_) => {
+            fail("mixed jwks sign ed same kid");
+            return;
+        },
+    };
+
+    let pq_ver = match JwtVerifier::new(
+        JwtVerifyConfig::new().allow_alg(
+            .ml_dsa_65
+        ).with_jwks_cache(
+            move pq_cache
+        ).with_issuer("https://issuer-mix.example").with_audience("https://weft.example")
+    ) {
+        ok(v) => move v,
+        err(_) => {
+            fail("mixed jwks pq verifier");
+            return;
+        },
+    };
+    let ed_ver = match JwtVerifier::new(
+        JwtVerifyConfig::new().allow_alg(
+            .eddsa
+        ).with_jwks_cache(
+            move ed_cache
+        ).with_issuer("https://issuer-mix.example").with_audience("https://weft.example")
+    ) {
+        ok(v) => move v,
+        err(_) => {
+            fail("mixed jwks ed verifier");
+            return;
+        },
+    };
+
+    // Valid tokens pass their matching verifiers.
+    match pq_ver.verify_at(tok_pq.view(), now) {
+        ok(p) => check(p.subject.view() == "mix-user", "mixed pq ok"),
+        err(_) => fail("mixed pq valid rejected"),
+    }
+    match ed_ver.verify_at(tok_ed.view(), now) {
+        ok(p) => check(p.subject.view() == "mix-user", "mixed ed ok"),
+        err(_) => fail("mixed ed valid rejected"),
+    }
+    // Cross-algorithm & shared-kid confusion rejected.
+    match pq_ver.verify_at(tok_ed.view(), now) {
+        ok(_) => fail("EdDSA token accepted by ML-DSA-65 verifier"),
+        // ignore: expected alg rejection
+        err(_) => {},
+    }
+    match pq_ver.verify_at(tok_ed_confused.view(), now) {
+        ok(_) => fail("EdDSA token targeting ML-DSA-65 kid accepted"),
+        // ignore: expected alg confusion rejection
+        err(_) => {},
+    }
+    match ed_ver.verify_at(tok_pq.view(), now) {
+        ok(_) => fail("ML-DSA-65 token accepted by EdDSA verifier"),
+        // ignore: expected alg rejection
+        err(_) => {},
+    }
+}
+
+fn test_mldsa65_weft_acceptance_scenario() {
+    let now = SystemTime::now().unix_secs();
+    let sk_a = match mldsa::SigningKey::generate(.ml_dsa_65) {
+        ok(k) => move k,
+        err(_) => {
+            fail("mldsa65 issuer A keygen");
+            return;
+        },
+    };
+    let vk_a = sk_a.verifying_key();
+    let jwk_a = match knot::VerifyKey::ml_dsa(move vk_a).to_jwk_json("shared-kid") {
+        ok(j) => move j,
+        err(_) => {
+            fail("mldsa65 export AKP JWK");
+            return;
+        },
+    };
+    var jwks_json = String::from("{\"keys\":[");
+    jwks_json.push_str(jwk_a.view());
+    jwks_json.push_str("]}");
+
+    let cache = auth::JwksCache::new(
+        Duration::from_secs(300),
+        Duration::from_secs(30)
+    ).with_issuer("https://issuer-a.example").allow_alg(.ml_dsa_65);
+    match cache.update_from_json(jwks_json.view(), now) {
+        ok() => {},
+        err(_) => {
+            fail("mldsa65 cache update_from_json");
+            return;
+        },
+    }
+
+    // Unrelated ML-DSA-65 key with the SAME kid in issuer B, plus ML-DSA-44 key for disallowed set check.
+    let sk_b = match mldsa::SigningKey::generate(.ml_dsa_65) {
+        ok(k) => move k,
+        err(_) => {
+            fail("mldsa65 issuer B keygen");
+            return;
+        },
+    };
+    let sk_44 = match mldsa::SigningKey::generate(.ml_dsa_44) {
+        ok(k) => move k,
+        err(_) => {
+            fail("mldsa44 keygen");
+            return;
+        },
+    };
+    let signer_a = knot::JwtSigner::ml_dsa("shared-kid", move sk_a);
+    let signer_b = knot::JwtSigner::ml_dsa("shared-kid", move sk_b);
+    let signer_44 = knot::JwtSigner::ml_dsa("shared-kid", move sk_44);
+
+    let valid_claims = knot::JwtClaims::new(
+        "alice"
+    ).with_issuer(
+        "https://issuer-a.example"
+    ).with_audience("https://weft.example").with_role("reader");
+    let valid_tok = match signer_a.sign_at(&valid_claims, now - 5, now + 300, null) {
+        ok(t) => move t,
+        err(_) => {
+            fail("sign valid ML-DSA-65 JWT");
+            return;
+        },
+    };
+    let bad_iss_claims = knot::JwtClaims::new(
+        "alice"
+    ).with_issuer(
+        "https://issuer-evil.example"
+    ).with_audience("https://weft.example").with_role("reader");
+    let bad_iss_tok = match signer_a.sign_at(&bad_iss_claims, now - 5, now + 300, null) {
+        ok(t) => move t,
+        err(_) => {
+            fail("sign bad iss JWT");
+            return;
+        },
+    };
+    let expired_tok = match signer_a.sign_at(&valid_claims, now - 600, now - 120, null) {
+        ok(t) => move t,
+        err(_) => {
+            fail("sign expired JWT");
+            return;
+        },
+    };
+    let bad_aud_claims = knot::JwtClaims::new(
+        "alice"
+    ).with_issuer(
+        "https://issuer-a.example"
+    ).with_audience("https://other.example").with_role("reader");
+    let bad_aud_tok = match signer_a.sign_at(&bad_aud_claims, now - 5, now + 300, null) {
+        ok(t) => move t,
+        err(_) => {
+            fail("sign bad aud JWT");
+            return;
+        },
+    };
+    let issuer_b_tok = match signer_b.sign_at(&valid_claims, now - 5, now + 300, null) {
+        ok(t) => move t,
+        err(_) => {
+            fail("sign issuer B JWT");
+            return;
+        },
+    };
+    let disallowed_44_tok = match signer_44.sign_at(&valid_claims, now - 5, now + 300, null) {
+        ok(t) => move t,
+        err(_) => {
+            fail("sign ML-DSA-44 JWT");
+            return;
+        },
+    };
+    var oversized_tok = String::with_capacity(17000);
+    oversized_tok.push_str(valid_tok.view());
+    while (oversized_tok.view().byte_len() <= 16384) {
+        oversized_tok.push_str("A");
+    }
+
+    let hits = AtomicShared::new(Atomic<i32>::new(0));
+    let hits_route = hits.clone();
+    var hb = weft::Host::builder();
+    hb.add_jwt_auth(
+        JwtVerifyConfig::new().allow_alg(
+            .ml_dsa_65
+        ).with_jwks_cache(
+            move cache
+        ).with_issuer("https://issuer-a.example").with_audience("https://weft.example")
+    );
+    var meta = RouteMeta::new();
+    auth::require_role(&mut meta, "reader");
+    match hb.app().route_with_meta(
+        .get,
+        "/pq-protected",
+        move meta,
+        fn [move hits_route](ctx: &mut RequestContext): Response {
+            hits_route.get().fetch_add_wrapping_explicit(1, .acq_rel);
+            if let p = auth::principal(ctx) {
+                return Response::text(200, p.subject.view());
+            }
+            return Response::text(500, "missing principal");
+        }
+    ) {
+        ok() => {},
+        err(_) => {
+            fail("route_with_meta /pq-protected");
+            return;
+        },
+    }
+    let host = match hb.build() {
+        ok(h) => move h,
+        err(_) => {
+            fail("host build for mldsa65 acceptance");
+            return;
+        },
+    };
+    let app = host.app().get();
+
+    // Positive: valid ML-DSA-65 JWT via JwksCache -> 200 OK, handler entered once.
+    let r_ok = dispatch_bearer(app, "/pq-protected", valid_tok.view());
+    check(r_ok.status.code == 200, "mldsa65 valid -> 200");
+    check(body_has(&r_ok, "alice"), "mldsa65 valid subject");
+    check(
+        hits.get().load_explicit(.acquire) == 1,
+        "mldsa65 valid entered handler once"
+    );
+
+    // Negatives: every rejection returns 401, does not enter handler, and redacts token.
+    let r_iss = dispatch_bearer(app, "/pq-protected", bad_iss_tok.view());
+    check(r_iss.status.code == 401, "mldsa65 bad issuer -> 401");
+    check(!body_has(&r_iss, bad_iss_tok.view()), "mldsa65 bad issuer redacts token");
+
+    let r_exp = dispatch_bearer(app, "/pq-protected", expired_tok.view());
+    check(r_exp.status.code == 401, "mldsa65 expired -> 401");
+    check(!body_has(&r_exp, expired_tok.view()), "mldsa65 expired redacts token");
+
+    let r_aud = dispatch_bearer(app, "/pq-protected", bad_aud_tok.view());
+    check(r_aud.status.code == 401, "mldsa65 wrong audience -> 401");
+    check(
+        !body_has(&r_aud, bad_aud_tok.view()),
+        "mldsa65 wrong audience redacts token"
+    );
+
+    let r_kid = dispatch_bearer(app, "/pq-protected", issuer_b_tok.view());
+    check(r_kid.status.code == 401, "mldsa65 unrelated same-kid -> 401");
+    check(!body_has(&r_kid, issuer_b_tok.view()), "mldsa65 same-kid redacts token");
+
+    let r_alg = dispatch_bearer(app, "/pq-protected", disallowed_44_tok.view());
+    check(r_alg.status.code == 401, "mldsa65 disallowed set (44) -> 401");
+    check(
+        !body_has(&r_alg, disallowed_44_tok.view()),
+        "mldsa65 disallowed set redacts token"
+    );
+
+    let r_big = dispatch_bearer(app, "/pq-protected", oversized_tok.view());
+    check(r_big.status.code == 401, "mldsa65 oversized >16384B -> 401");
+    check(!body_has(&r_big, oversized_tok.view()), "mldsa65 oversized redacts token");
+
+    let valid_sv = valid_tok.view();
+    let vlen = valid_sv.byte_len();
+    var tampered_tok = String::from(valid_sv.slice(0, vlen - 1));
+    let last_byte = valid_sv.bytes()[vlen - 1];
+    tampered_tok.push_str(if (last_byte == b'A') { "B" } else { "A" });
+    let r_sig = dispatch_bearer(app, "/pq-protected", tampered_tok.view());
+    check(r_sig.status.code == 401, "mldsa65 tampered signature -> 401");
+    check(
+        !body_has(&r_sig, tampered_tok.view()),
+        "mldsa65 tampered signature redacts token"
+    );
+
+    check(
+        hits.get().load_explicit(.acquire) == 1,
+        "mldsa65 rejected requests never entered handler"
+    );
+}
+
 fn main(): i32 {
     test_rfc7515_hs256_vector();
     test_rfc7515_es256_vector();
@@ -2879,5 +3374,8 @@ fn main(): i32 {
     test_server_csrf_method_allowlist();
     test_cookie_plaintext_utf8();
     test_basic_realm_validation();
+    test_mldsa_all_sets_and_header_budget();
+    test_mixed_jwks_and_alg_confusion();
+    test_mldsa65_weft_acceptance_scenario();
     return 0;
 }
