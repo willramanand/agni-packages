@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0
+
+- docs(rhift): document &#64;fails cases on create\_graph\_bind\_groups ([a2e473319](https://github.com/willramanand/agni-packages/commit/a2e4733192f86ba7a7e7b596584d3391ff4e22a1))
+- fix(veyl,ci): update policy test counts, Linux host cfg access, fmt, and doc comment ([d5e954100](https://github.com/willramanand/agni-packages/commit/d5e954100a37661b123cd30ecf9692dcf47be83e))
+- ci(publish): pin Agni v0.12.0 ([8b0672fce](https://github.com/willramanand/agni-packages/commit/8b0672fce2ded2df136f8d8ad3be60965147fca7))
+- feat(rhift,quic,veyl): Kiln batch 3 validation, barriers, graph, TLS trust, close/reset, UiRenderer, multi-scene, input ([43cbf329a](https://github.com/willramanand/agni-packages/commit/43cbf329ae9bd180af0aaa4975f21aa75195977f))
+- fix(veyl): remove unused std::option/std::result imports flagged by Agni 0.11 lint ([e19500130](https://github.com/willramanand/agni-packages/commit/e19500130a17aed2351372f804328ddc58af96c3))
+- style(seam): reformat test spawn() calls for Agni 0.11 formatter ([47d6aebae](https://github.com/willramanand/agni-packages/commit/47d6aebae8cd1f8e83c9b7a946d340c7e376c492))
+- style(seam): reformat method spawn() calls for Agni 0.11 formatter ([dd9581f27](https://github.com/willramanand/agni-packages/commit/dd9581f274cd6b312ceb1715f4baf752f9bd8843))
+- ci(publish): pin Agni v0.11.1 (-fPIC embedded runtime) ([2aab0afdc](https://github.com/willramanand/agni-packages/commit/2aab0afdc1e93b35b5aa44ccff26ad32d50fbc23))
+- ci: pin Agni v0.11.0 (951df9be3) ([a9c2722ef](https://github.com/willramanand/agni-packages/commit/a9c2722ef9a9a96636f32a2b4f3443ab8202a3be))
+- feat(quic,rhift): Kiln batch 2 retry validation, always-retry, swapchain latency, Vulkan wait/LUID/VRAM, and D3D12 minimized detection ([73354a344](https://github.com/willramanand/agni-packages/commit/73354a34430535605ea41d803e04454a4e63daea))
+
 ## 0.7.0
 
 - docs(veyl): document pub(pkg) canvas command and external texture descriptor items ([808308992](https://github.com/willramanand/agni-packages/commit/8083089927dae9154950af68f08d8f29f3d0bd12))

@@ -36,7 +36,7 @@ To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-sql-wire = "0.7.0"
+sql-wire = "0.8.0"
 ```
 
 For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
