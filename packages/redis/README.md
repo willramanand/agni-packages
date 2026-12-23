@@ -100,3 +100,7 @@ fn pool_and_pubsub() fails redis::RedisError {
     return ok();
 }
 ```
+
+### Post-Quantum TLS Policy
+
+Configure `tls::ClientConfig.with_key_exchange(...)` / `.with_peer_signature(...)` on `RedisConfig.tls` (propagated through sync/async connections, `PubSub`, and `Pool`). Under strict policies (`.require_hybrid`, `.require_ml_dsa`), plaintext `redis://` URLs (`use_tls = false`) fail validation (`RedisErrorKind::invalid_argument`) before opening a socket.

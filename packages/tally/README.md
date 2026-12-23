@@ -146,6 +146,7 @@ fn main() fails tally::TallyError {
 - **OTLP/HTTP JSON (`OtlpExporter` / `OtlpConfig`)**
   - Encodes `ExportTraceServiceRequest` (`/v1/traces`) and `ExportMetricsServiceRequest` (`/v1/metrics`) using `std::json::Writer` and pushes over `std::http::Client`.
   - Custom headers / bearer auth, `service.name` + `service.version` + custom resource attributes, span batching, `std::context::Context` cancellation/timeouts, and automatic span re-queueing on transient HTTP failures.
+  - `Builder.tls(tls::ClientConfig)`, `OtlpExporter::with_tls(...)`, and `OtlpExporter::from_collector_with_tls(...)` propagate `KeyExchangePolicy` and `PeerSignaturePolicy` to the OTLP HTTP exporter (rejecting `http://` collector endpoints under strict policies).
 
 ## License
 

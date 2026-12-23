@@ -133,6 +133,10 @@ When upgrading direct field access, use `.expose()` for a short-lived text borro
 
 Signing borrows configuration secrets and clears each intermediate signing key after use, including on provider errors. Callers of the low-level `derive_signing_key` function own the returned 32-byte key and must clear it after use. Treat signed requests, session headers and presigned URLs as sensitive. Their serialized copies are ordinary transport data outside the configuration owner's lifetime.
 
+### Post-Quantum TLS Policy
+
+Construct `S3Client` with `S3Client::with_tls(config, tls::ClientConfig)` to apply `KeyExchangePolicy` and `PeerSignaturePolicy` on the underlying HTTP client. Under strict policies, `http://` endpoints fail closed before opening a connection.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

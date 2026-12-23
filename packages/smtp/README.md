@@ -112,6 +112,10 @@ Authentication failures now retain the reply code and enhanced status while
 omitting the server's free-form text from error details and descriptions.
 Use the structured codes to classify these failures.
 
+### Post-Quantum TLS Policy
+
+Configure `tls::ClientConfig.with_key_exchange(...)` / `.with_peer_signature(...)` on `SmtpConfig.tls`. Under strict policies (`.require_hybrid`, `.require_ml_dsa`), `.plaintext` and `.starttls_opportunistic` modes fail closed before connecting; use implicit TLS or `.starttls_required`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

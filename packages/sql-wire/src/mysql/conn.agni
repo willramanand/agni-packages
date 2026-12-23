@@ -31,11 +31,14 @@ import std::io::error as io_error_;
 import std::io::stream as io_stream;
 import std::memory::core as memory;
 import std::net::tcp::TcpStream;
+import std::net::tls::ClientConfig;
 import std::net::tls::ClientContext;
 import std::net::tls::Identity;
 import std::net::tls::TlsStream;
 import std::net::tls::Trust;
 import std::net::tls;
+import std::net::tls_policy::KeyExchangePolicy;
+import std::net::tls_policy::PeerSignaturePolicy;
 import std::net::unix::UnixAddr;
 import std::net::unix::UnixStream;
 import std::net::wait::Interest;
@@ -186,6 +189,10 @@ pub struct MySqlConfig: WireConfig {
     pub max_packet: usize;
     /// LRU prepared-statement cache capacity (`64` by default, `0` disables caching).
     pub stmt_cache_capacity: usize;
+    /// TLS post-quantum key-exchange policy (default `.provider_default`).
+    pub key_exchange: KeyExchangePolicy;
+    /// TLS peer `CertificateVerify` signature policy (default `.provider_default`).
+    pub peer_signature: PeerSignaturePolicy;
 }
 
 /// Returns default `MySqlConfig` targeting `127.0.0.1:3306`.
@@ -211,7 +218,23 @@ pub fn MySqlConfig::default(): MySqlConfig {
         compress_codec: null,
         max_packet: packet::DEFAULT_MAX_PACKET,
         stmt_cache_capacity: DEFAULT_STMT_CACHE_CAPACITY,
+        key_exchange: .provider_default,
+        peer_signature: .provider_default,
     };
+}
+
+/// Configures the TLS key-exchange policy (consuming builder).
+pub move fn MySqlConfig.with_key_exchange(policy: KeyExchangePolicy): MySqlConfig {
+    var next = move self;
+    next.key_exchange = policy;
+    return next;
+}
+
+/// Configures the TLS peer `CertificateVerify` signature policy (consuming builder).
+pub move fn MySqlConfig.with_peer_signature(policy: PeerSignaturePolicy): MySqlConfig {
+    var next = move self;
+    next.peer_signature = policy;
+    return next;
 }
 
 /// Attaches a boxed wire compression codec to `self` (used by `std::sql::mysql::compress` so
@@ -274,6 +297,8 @@ pub fn MySqlConfig.clone(): MySqlConfig {
         compress_codec: move codec_copy,
         max_packet: self.max_packet,
         stmt_cache_capacity: self.stmt_cache_capacity,
+        key_exchange: self.key_exchange,
+        peer_signature: self.peer_signature,
     };
 }
 
@@ -607,15 +632,48 @@ fn validate_config(cfg: &MySqlConfig) fails SqlError {
             )
         );
     }
+    try validate_mysql_tls_policy(cfg);
+    return ok();
+}
+
+/// Rejects MySQL TLS modes incompatible with strict post-quantum TLS policies.
+/// @fails Returns `SqlErrorKind::invalid_argument` if strict policy is combined with Unix sockets
+/// or any `ssl-mode` weaker than `verify_identity`.
+pub(pkg) fn validate_mysql_tls_policy(cfg: &MySqlConfig) fails SqlError {
+    let strict_tls = cfg.key_exchange == .require_hybrid || cfg.peer_signature == .require_ml_dsa;
+    if (!strict_tls) {
+        return ok();
+    }
+    if (cfg.unix_socket_path() != null) {
+        return err(
+            SqlError::with_detail(
+                .invalid_argument,
+                0,
+                "strict TLS policy is not supported on MySQL Unix domain sockets"
+            )
+        );
+    }
+    let mode = effective_ssl_mode(cfg);
+    if (mode != MySqlSslMode::verify_identity) {
+        return err(
+            SqlError::with_detail(
+                .invalid_argument,
+                0,
+                "strict TLS policy requires ssl-mode=verify_identity"
+            )
+        );
+    }
     return ok();
 }
 
 fn is_loopback_host(host: StringView): bool {
-    return host.byte_len() == 0 || host == "127.0.0.1" || host == "::1" ||
+    return host.byte_len() == 0 || host == "127.0.0.1" || host == "::1" || host == "[::1]" ||
         host.eq_ignore_ascii_case("localhost");
 }
 
-fn effective_ssl_mode(cfg: &MySqlConfig): MySqlSslMode {
+/// Resolves the effective MySQL TLS mode, defaulting loopback and Unix socket endpoints to
+/// `preferred` and remote hosts to `verify_identity`.
+pub(pkg) fn effective_ssl_mode(cfg: &MySqlConfig): MySqlSslMode {
     if let m = cfg.ssl_mode {
         return m;
     }
@@ -1259,12 +1317,23 @@ pub fn MySqlConn::connect(cfg: &MySqlConfig): MySqlConn fails SqlError {
         let verify_peer = eff_ssl == MySqlSslMode::verify_ca ||
             eff_ssl == MySqlSslMode::verify_identity;
         let verify_host = eff_ssl == MySqlSslMode::verify_identity;
-        let ctx_res = if let cid = &client_id {
-            ClientContext::new_sql(move trust, verify_peer, cid)
+        let cc0 = ClientConfig::new(move trust);
+        let cc1 = if (!verify_peer) {
+            (move cc0).without_cert_verify()
+        } else if (!verify_host) {
+            (move cc0).without_hostname_check()
         } else {
-            ClientContext::new_sql(move trust, verify_peer, null)
+            move cc0
         };
-        let ctx = match move ctx_res {
+        let cc2 = if let cid = move client_id {
+            (move cc1).with_identity(move cid)
+        } else {
+            move cc1
+        };
+        let cc3 = (move cc2).with_key_exchange(
+            cfg.key_exchange
+        ).with_peer_signature(cfg.peer_signature);
+        let ctx = match ClientContext::new(move cc3) {
             ok(c) => move c,
             err(e) => {
                 return err(tls_err_to_sql(move e));

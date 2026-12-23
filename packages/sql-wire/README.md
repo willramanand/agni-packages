@@ -153,6 +153,10 @@ fn parse_configs() fails SqlError {
 
 All fallible operations return `std::sql::error::SqlError`.
 
+### Post-Quantum TLS Policy
+
+`PgConfig`, `MySqlConfig`, and `TdsConfig` expose `with_key_exchange(KeyExchangePolicy)` and `with_peer_signature(PeerSignaturePolicy)` across sync and async connectors. Under strict policies (`.require_hybrid`, `.require_ml_dsa`), plaintext/disabled/preferred SSL modes (including loopback / `[::1]` implicit defaults) fail closed before transmitting credentials.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

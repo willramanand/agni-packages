@@ -124,3 +124,7 @@ assert(sql_odbc::stmt_cache_allowed(.transaction, .explicit_tx));
 A driver that cannot report both commit and rollback behavior is treated as
 transaction-scoped. In that mode, the connection clears cached statements when
 the transaction ends. Failed statements are never reused.
+
+### Post-Quantum TLS Policy Note
+
+`sql-odbc` delegates TLS transport to the external OS ODBC driver manager and native driver, so Agni cannot enforce or observe negotiated key-exchange groups or peer handshake signatures. `check_tls_policy(KeyExchangePolicy, PeerSignaturePolicy)` and `connect_with_tls_policy(...)` explicitly fail closed (`SqlErrorKind::invalid_argument`, `"unsupported: ..."`) when `.require_hybrid` or `.require_ml_dsa` is requested.
