@@ -22,6 +22,8 @@ import error::Event;
 import error::StreamId;
 import error::Transmit;
 import error::TransportLimits;
+import std::net::tls_policy::HandshakeInfo;
+import std::net::tls_policy;
 import std::net::udp as udp;
 import std::ops::Eq;
 import std::random::os as os_rand;
@@ -36,6 +38,7 @@ import tls::ServerConfig;
 import tls::TlsBinding;
 import tls::TlsContext;
 import tls::classify_close_reason;
+import tls::observe_handshake_info;
 import vendor::ngtcp2 as ngtcp2;
 
 const SCID_LEN: usize = 16;
@@ -214,6 +217,12 @@ struct StreamState {
     pub reset_code: u64;
     pub closed: bool;
     pub needs_writable: bool;
+    pub pending_open_event: bool;
+    pub pending_readable_event: bool;
+    pub pending_reset_event: bool;
+    pub pending_reset_code: u64;
+    pub pending_stop_sending_event: bool;
+    pub pending_stop_sending_code: u64;
 }
 
 fn new_stream_state(id: i64): own StreamState {
@@ -234,6 +243,12 @@ fn new_stream_state(id: i64): own StreamState {
         reset_code: 0,
         closed: false,
         needs_writable: false,
+        pending_open_event: false,
+        pending_readable_event: false,
+        pending_reset_event: false,
+        pending_reset_code: 0,
+        pending_stop_sending_event: false,
+        pending_stop_sending_code: 0,
     };
 }
 
@@ -255,9 +270,11 @@ struct ConnSlot: unsafe Transfer {
     pub conn: ngtcp2::ngtcp2_conn*?;
     pub ssl: awslc::SSL*?;
     pub handshake_done: bool;
+    pub handshake_info: HandshakeInfo?;
     pub closing: bool;
     pub close_emitted: bool;
     pub next_dgram_id: u64;
+    pub pending_dgram_events: usize;
     pub stream_index: Map<i64, usize>;
     pub streams: ArrayList<own StreamState>;
     /// Highest stream sequence (`id >> 2`) seen per stream type (`id & 3`), -1 = none: an id at
@@ -282,6 +299,7 @@ fn release_slot_buffers(slot: &mut ConnSlot) {
     slot.dgram_out = ArrayList<DgramItem>::new();
     slot.dgram_in = ArrayList<ArrayList<u8>>::new();
     slot.next_dgram_id = 0;
+    slot.pending_dgram_events = 0;
 }
 
 fn arm_slot_close(
@@ -568,6 +586,9 @@ fn slot_stream_retired(slot: &ConnSlot, stream_id: i64): bool {
 /// cannot open streams faster than the app drains them. Call outside ngtcp2 callbacks (the
 /// list is compacted by swap-remove).
 fn reap_closed_streams(slot: &mut ConnSlot) {
+    if (!slot.handshake_done) {
+        return;
+    }
     var i: usize = 0;
     while (i < slot.streams.len()) {
         let strm = &*slot.streams[i];
@@ -926,14 +947,86 @@ extern C fn cb_handshake_completed(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
+            if ((*slot).closing || (*slot).binding.policy_failed) {
+                return ngtcp2::NGTCP2_ERR_CALLBACK_FAILURE;
+            }
             if (!(*slot).handshake_done) {
+                let info = observe_handshake_info((*slot).ssl);
+                let verdict = tls_policy::evaluate_handshake_policy(
+                    (*slot).binding.key_exchange,
+                    (*slot).binding.peer_signature,
+                    &info
+                );
+                if (verdict != .allow) {
+                    (*slot).binding.policy_failed = true;
+                    (*slot).handshake_info = null;
+                    (*slot).closing = true;
+                    release_slot_buffers(&mut *slot);
+                    return ngtcp2::NGTCP2_ERR_CALLBACK_FAILURE;
+                }
+                (*slot).handshake_info = info;
                 (*slot).handshake_done = true;
                 if let eng = (*slot).engine_raw {
                     let st = eng.cast<EngineState>();
-                    push_event(
-                        &mut *st,
-                        Event::connected { conn: slot_conn_id(&*slot) }
-                    );
+                    let cid = slot_conn_id(&*slot);
+                    push_event(&mut *st, Event::connected { conn: cid });
+                    var si: usize = 0;
+                    while (si < (*slot).streams.len()) {
+                        let strm = &mut **(*slot).streams.index_mut(si);
+                        if (strm.pending_open_event) {
+                            strm.pending_open_event = false;
+                            push_event(
+                                &mut *st,
+                                Event::stream_opened {
+                                    conn: cid,
+                                    stream: StreamId::from_raw(strm.id),
+                                }
+                            );
+                        }
+                        if (strm.pending_readable_event) {
+                            strm.pending_readable_event = false;
+                            push_event(
+                                &mut *st,
+                                Event::readable {
+                                    conn: cid,
+                                    stream: StreamId::from_raw(strm.id),
+                                }
+                            );
+                        }
+                        if (strm.pending_reset_event) {
+                            strm.pending_reset_event = false;
+                            let rcode = strm.pending_reset_code;
+                            strm.pending_reset_code = 0;
+                            push_event(
+                                &mut *st,
+                                Event::stream_reset {
+                                    conn: cid,
+                                    stream: StreamId::from_raw(strm.id),
+                                    code: rcode,
+                                }
+                            );
+                        }
+                        if (strm.pending_stop_sending_event) {
+                            strm.pending_stop_sending_event = false;
+                            let scode = strm.pending_stop_sending_code;
+                            strm.pending_stop_sending_code = 0;
+                            push_event(
+                                &mut *st,
+                                Event::stop_sending {
+                                    conn: cid,
+                                    stream: StreamId::from_raw(strm.id),
+                                    code: scode,
+                                }
+                            );
+                        }
+                        si += 1;
+                    }
+                    var di: usize = 0;
+                    while (di < (*slot).pending_dgram_events) {
+                        push_event(&mut *st, Event::datagram { conn: cid });
+                        di += 1;
+                    }
+                    (*slot).pending_dgram_events = 0;
                 }
             }
         }
@@ -950,7 +1043,14 @@ extern C fn cb_stream_open(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
-            slot_ensure_stream(&mut *slot, stream_id);
+            if ((*slot).closing || (*slot).binding.policy_failed) {
+                return 0;
+            }
+            let s_idx = slot_ensure_stream(&mut *slot, stream_id);
+            if (!(*slot).handshake_done) {
+                (*slot).streams.index_mut(s_idx).pending_open_event = true;
+                return 0;
+            }
             if let eng = (*slot).engine_raw {
                 let st = eng.cast<EngineState>();
                 push_event(
@@ -980,7 +1080,7 @@ extern C fn cb_recv_stream_data(
     unsafe {
         if let u = user_data {
             let slot = u.cast<ConnSlot>();
-            if ((*slot).closing) {
+            if ((*slot).closing || (*slot).binding.policy_failed) {
                 return 0;
             }
             let s_idx = slot_ensure_stream(&mut *slot, stream_id);
@@ -1016,7 +1116,9 @@ extern C fn cb_recv_stream_data(
                 strm.peer_fin = true;
             }
             if ((was_empty && (n > 0 || is_fin)) || is_fin) {
-                if let eng = (*slot).engine_raw {
+                if (!(*slot).handshake_done) {
+                    strm.pending_readable_event = true;
+                } else if let eng = (*slot).engine_raw {
                     let st = eng.cast<EngineState>();
                     push_event(
                         &mut *st,
@@ -1044,6 +1146,9 @@ extern C fn cb_acked_stream_data_offset(
     unsafe {
         if let u = user_data {
             let slot = u.cast<ConnSlot>();
+            if ((*slot).closing || (*slot).binding.policy_failed) {
+                return 0;
+            }
             if let s_idx = slot_find_stream(&*slot, stream_id) {
                 let strm = &mut **(*slot).streams.index_mut(s_idx);
                 let ack_end = if (offset > U64_MAX - datalen) { U64_MAX } else { offset + datalen };
@@ -1068,7 +1173,7 @@ extern C fn cb_acked_stream_data_offset(
                         break;
                     }
                 }
-                if (datalen > 0) {
+                if (datalen > 0 && (*slot).handshake_done) {
                     if let eng = (*slot).engine_raw {
                         let st = eng.cast<EngineState>();
                         push_event(
@@ -1123,12 +1228,18 @@ extern C fn cb_stream_reset(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
+            if ((*slot).closing || (*slot).binding.policy_failed) {
+                return 0;
+            }
             let s_idx = slot_ensure_stream(&mut *slot, stream_id);
             let strm = &mut **(*slot).streams.index_mut(s_idx);
             strm.reset_by_peer = true;
             strm.reset_code = app_error_code;
             strm.peer_fin = true;
-            if let eng = (*slot).engine_raw {
+            if (!(*slot).handshake_done) {
+                strm.pending_reset_event = true;
+                strm.pending_reset_code = app_error_code;
+            } else if let eng = (*slot).engine_raw {
                 let st = eng.cast<EngineState>();
                 push_event(
                     &mut *st,
@@ -1169,10 +1280,18 @@ extern C fn cb_recv_stop_sending(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
+            if ((*slot).closing || (*slot).binding.policy_failed) {
+                return 0;
+            }
             if let idx = slot_find_stream(&*slot, stream_id) {
                 stop_writes(&mut **(*slot).streams.index_mut(idx));
             }
-            if let eng = (*slot).engine_raw {
+            if (!(*slot).handshake_done) {
+                let s_idx = slot_ensure_stream(&mut *slot, stream_id);
+                let strm = &mut **(*slot).streams.index_mut(s_idx);
+                strm.pending_stop_sending_event = true;
+                strm.pending_stop_sending_code = app_error_code;
+            } else if let eng = (*slot).engine_raw {
                 let st = eng.cast<EngineState>();
                 push_event(
                     &mut *st,
@@ -1199,6 +1318,11 @@ extern C fn cb_extend_max_stream_data(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
+            if (
+                (*slot).closing || (*slot).binding.policy_failed || !(*slot).handshake_done
+            ) {
+                return 0;
+            }
             if let s_idx = slot_find_stream(&*slot, stream_id) {
                 let strm = &mut **(*slot).streams.index_mut(s_idx);
                 if (strm.needs_writable) {
@@ -1229,6 +1353,11 @@ extern C fn cb_extend_max_data(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
+            if (
+                (*slot).closing || (*slot).binding.policy_failed || !(*slot).handshake_done
+            ) {
+                return 0;
+            }
             var i: usize = 0;
             while (i < (*slot).streams.len()) {
                 let strm = &mut **(*slot).streams.index_mut(i);
@@ -1263,7 +1392,7 @@ extern C fn cb_recv_datagram(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
-            if ((*slot).closing) {
+            if ((*slot).closing || (*slot).binding.policy_failed) {
                 return 0;
             }
             if ((*slot).dgram_in.len() >= MAX_INBOUND_DGRAMS) {
@@ -1282,6 +1411,10 @@ extern C fn cb_recv_datagram(
                 }
             }
             (*slot).dgram_in.push(move buf);
+            if (!(*slot).handshake_done) {
+                (*slot).pending_dgram_events += 1;
+                return 0;
+            }
             if let eng = (*slot).engine_raw {
                 let st = eng.cast<EngineState>();
                 push_event(&mut *st, Event::datagram { conn: slot_conn_id(&*slot) });
@@ -1304,6 +1437,11 @@ extern C fn cb_ack_datagram(
     /// SAFETY(raw-rw): `user_data` (`ConnSlot*`) and `slot.engine_raw` (`EngineState*`) are live for the `ack_datagram` callback.
     unsafe {
         let slot = ud.cast<ConnSlot>();
+        if (
+            (*slot).closing || (*slot).binding.policy_failed || !(*slot).handshake_done
+        ) {
+            return 0;
+        }
         let eng = if let p = (*slot).engine_raw {
             p
         } else {
@@ -1327,6 +1465,11 @@ extern C fn cb_lost_datagram(
     unsafe {
         if let ud = user_data {
             let slot = ud.cast<ConnSlot>();
+            if (
+                (*slot).closing || (*slot).binding.policy_failed || !(*slot).handshake_done
+            ) {
+                return 0;
+            }
             if let eng = (*slot).engine_raw {
                 let st = eng.cast<EngineState>();
                 push_event(
@@ -1546,13 +1689,15 @@ fn alloc_conn_slot(
                 active: true,
                 remote: remote,
                 local: local,
-                binding: memory_core::c_zeroed<TlsBinding>(),
+                binding: TlsBinding::new(),
                 conn: null,
                 ssl: null,
                 handshake_done: false,
+                handshake_info: null,
                 closing: false,
                 close_emitted: false,
                 next_dgram_id: 1,
+                pending_dgram_events: 0,
                 stream_index: Map<i64, usize>::new(),
                 streams: ArrayList<own StreamState>::new(),
                 max_stream_seq: [-1; 4],
@@ -1581,13 +1726,15 @@ fn alloc_conn_slot(
         active: true,
         remote: remote,
         local: local,
-        binding: memory_core::c_zeroed<TlsBinding>(),
+        binding: TlsBinding::new(),
         conn: null,
         ssl: null,
         handshake_done: false,
+        handshake_info: null,
         closing: false,
         close_emitted: false,
         next_dgram_id: 1,
+        pending_dgram_events: 0,
         stream_index: Map<i64, usize>::new(),
         streams: ArrayList<own StreamState>::new(),
         max_stream_seq: [-1; 4],
@@ -2142,6 +2289,14 @@ fn handle_conn_fatal(
                             );
                         }
                     }
+                    if (
+                        close_reason == CloseReason::transport { code: 0 } &&
+                            !slot.handshake_done &&
+                            (rc == ngtcp2::NGTCP2_ERR_CRYPTO || rc == ngtcp2::NGTCP2_ERR_DRAINING ||
+                                rc == ngtcp2::NGTCP2_ERR_CALLBACK_FAILURE)
+                    ) {
+                        close_reason = CloseReason::tls_error;
+                    }
                 }
                 emit_close = true;
             }
@@ -2165,7 +2320,11 @@ fn handle_conn_fatal(
                     var pi = ngtcp2::ngtcp2_pkt_info { ecn: 0 };
                     var tmp: u8[TX_PACKET_CAP] = [0; TX_PACKET_CAP];
                     var ccerr = memory_core::c_zeroed<ngtcp2::ngtcp2_ccerr>();
-                    if let cc = ngtcp2::ngtcp2_conn_get_ccerr2(conn.cast_const()) {
+                    if (slot.binding.policy_failed) {
+                        ccerr.type_ = ngtcp2::ngtcp2_ccerr_type::NGTCP2_CCERR_TYPE_TRANSPORT;
+                        // RFC 8446 insufficient_security (71) mapped to QUIC CRYPTO_ERROR.
+                        ccerr.error_code = 0x0100 + 71;
+                    } else if let cc = ngtcp2::ngtcp2_conn_get_ccerr2(conn.cast_const()) {
                         ccerr = *cc;
                     }
                     let n = ngtcp2::ngtcp2_conn_write_connection_close_versioned(
@@ -3569,7 +3728,7 @@ pub mut fn Engine.read(
     var did_read = false;
     var want: usize = 0;
     if let slot = &mut st.slots[idx].slot {
-        if (slot.closing) {
+        if (slot.closing || slot.binding.policy_failed || !slot.handshake_done) {
             return ok(0);
         }
         var s_idx: usize = 0;
@@ -3919,7 +4078,10 @@ pub mut fn Engine.recv_datagram(conn: ConnId, out: SliceMut<u8>): usize? fails Q
         return err(QuicError::new(.stale));
     }
     if let slot = &mut st.slots[idx].slot {
-        if (slot.dgram_in.len() == 0) {
+        if (
+            slot.closing || slot.binding.policy_failed || !slot.handshake_done ||
+                slot.dgram_in.len() == 0
+        ) {
             return ok(null);
         }
         if (slot.dgram_in[0].len() > out.len()) {
@@ -3942,4 +4104,17 @@ pub fn Engine.tls_version_bounds(): (u16, u16) {
         self.state.tls.get().min_proto_version(),
         self.state.tls.get().max_proto_version()
     );
+}
+
+/// Returns the negotiated TLS handshake snapshot for `conn` once policy-accepted, or `null`.
+pub fn Engine.handshake_info(conn: ConnId): HandshakeInfo? {
+    let st = &*self.state;
+    if let idx = lookup_live_slot_idx(st, conn) {
+        if let slot = &st.slots[idx].slot {
+            if (slot.handshake_done && !slot.binding.policy_failed) {
+                return slot.handshake_info;
+            }
+        }
+    }
+    return null;
 }

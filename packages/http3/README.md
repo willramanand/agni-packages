@@ -122,6 +122,10 @@ fn fetch_h3(ctx: &Context, remote: net::SocketAddr, trust: quic::Trust) fails qu
 
 For callers upgrading from a version that returned `.io` with code zero for both context outcomes, match the named constants to distinguish the two. These local codes are outside the range of OS error codes and never appear on the wire. A cancelled or timed-out response wait abandons the stream and releases its buffered response. Start a new request if a retry is appropriate.
 
+### Post-Quantum TLS Policy
+
+`H3Client::connect_with_config(addr, host, ClientConfig)` and `H3Client.handshake_info()` preserve and expose `quic::ClientConfig` key-exchange and peer-signature policies (`std::net::tls_policy`) on HTTP/3 connections without dropping queued initial stream/datagram events.
+
 ### Response limits
 
 Each stream captures its byte limit when the client starts or first tracks it. If your application needs larger responses, call `client.set_max_response_bytes(32 * 1024 * 1024)` before starting those requests for a 32 MiB limit. A limit of zero permits only empty bodies. The default matches `std::http::client::ClientConfig` without requiring the HTTP/1.1 and HTTP/2 transports. Callers using `track_stream` for an externally opened stream must finish its send side themselves.

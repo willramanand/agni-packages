@@ -102,6 +102,10 @@ fn inspect_types(): bool {
 | `Event` / `CloseReason` | Connection lifecycle & stream/datagram events (`connected`, `incoming { conn, remote, address_validated }`, `stream_opened`, `readable`, `writable`, `stream_acked`, `stream_reset`, `stop_sending`, `datagram`, `datagram_sent`, `datagram_acked`, `datagram_lost`, `closed`) |
 | `QuicError` / `ErrorKind` | Error struct (`kind`, `code`, `new`, `with_code`, `from_io`, `description`) |
 
+### Post-Quantum Hybrid Key Exchange & ML-DSA Peer Authentication
+
+`ClientConfig` and `ServerConfig` expose `with_key_exchange(std::net::tls_policy::KeyExchangePolicy)` and `with_peer_signature(std::net::tls_policy::PeerSignaturePolicy)`. Strict modes (`.require_hybrid`, `.require_ml_dsa`) disable session tickets/0-RTT, enforce the shared `std::net::tls_policy::evaluate_handshake_policy` gate before delivering `Event::connected`/`Event::incoming` or any stream/datagram events, and close rejected peers with `ErrorKind::policy_mismatch`. Inspect negotiated handshake metadata via `Engine.handshake_info(conn)` / `Endpoint.handshake_info(conn)`.
+
 ### Retry & Half-Open Connection Accounting
 
 - `Event::incoming.address_validated` is `true` only when the server verified a Retry token before accepting the Initial packet, and `false` when accepted directly below `retry_threshold`.
