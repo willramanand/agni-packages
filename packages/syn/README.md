@@ -118,6 +118,10 @@ fn test_in_memory() fails syn::Error {
 | Names & secrets | `key_for(scope, account)`, `encode_key_segment(raw)`, `validate_namespace`, `validate_key`, `validate_leaf`, `strip_final_newline(&mut SecretBytes)`, `SecretBytes`, `SecretString` |
 | Error type | `syn::Error` (`kind: syn::ErrorKind`, `code: i64`, `description()`) |
 
+### Post-Quantum Key Custody (Seed-Only PKCS#8)
+
+`syn` keeps zero cryptographic dependencies. Store ML-KEM-512/768/1024 and ML-DSA-44/65/87 private keys as RFC 9935 / RFC 9881 seed-form PKCS#8 DER bytes (`SecretBytes`) via `Store.put` / `Store.require` (86 B for ML-KEM, 54 B for ML-DSA), and rotate key versions without exposing expanded private keys or unredacted `String` buffers.
+
 ## Checks
 
 ```text

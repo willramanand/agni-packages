@@ -189,14 +189,20 @@ Formatting a secret yields `SecretString(redacted)`. Dropping or explicitly wipi
 | Type / Function | Key Methods / Purpose |
 | --- | --- |
 | `JwtClaims` | `new(sub)`, `with_issuer`, `with_audience`, `with_token_id`, `with_nonce`, `with_at_hash`, `with_authorized_party`, `with_role`, `with_scope`, `with_claim`, `with_issued_at`, `with_not_before`, `with_expires_at`, `has_role`, `has_scope`, `has_audience`, `claim` |
-| `JwtSigner` | `new(SigningKey)`, `hs256`/`hs384`/`hs512(kid, secret)`, `ed25519(kid, key)`, `verify_key()`, `sign(&claims, ttl)`, `sign_at(&claims, iat, exp, nbf)` |
+| `JwtSigner` | `new(SigningKey)`, `hs256`/`hs384`/`hs512(kid, secret)`, `ed25519(kid, key)`, `ml_dsa(kid, key)`, `verify_key()`, `sign(&claims, ttl)`, `sign_at(&claims, iat, exp, nbf)` |
 | `JwtVerifyOptions` / `JwtVerifier` | `JwtVerifyOptions::new()`, `with_key`, `allow_alg`, `with_issuer`, `with_audience`, `with_clock_skew`, `with_jwks_cache`, `with_key_resolver`, `with_require_exp`, `with_require_sub`; `JwtVerifier::new(opts)`, `verify(tok)`, `verify_at(tok, now)` |
 | `VerifiedJwt` / `UnverifiedJwt` | `VerifiedJwt.claims`, `VerifiedJwt::decode<T>()`; `decode_unverified(tok)` (non-authoritative inspection only) |
-| `SigningKey` / `VerifyKey` / `JwsAlg` | `SigningKey::hs256`/`hs384`/`hs512`/`ed25519`; `VerifyKey::hs*`/`ed25519`/`p256`/`rsa`; `JwsAlg` (`hs256`, `hs384`, `hs512`, `eddsa`, `es256`, `rs256`, `rs384`, `rs512`) |
-| `Jwks` / `JwksCache` | `Jwks::from_json(json)`, `find(kid, alg)`, `to_key_entries()`, `parse_jwk(json)`; `JwksCache::new(ttl, cooldown)`, `JwksCache::remote(ttl, cooldown, fetcher)`, `with_max_stale(dur)`, `update`, `update_from_json`, `resolve`, `resolve_at`, `lookup_at`, `lookup_cached` |
+| `SigningKey` / `VerifyKey` / `JwsAlg` | `SigningKey::hs256`/`hs384`/`hs512`/`ed25519`/`ml_dsa`; `VerifyKey::hs*`/`ed25519`/`p256`/`rsa`/`ml_dsa`; `JwsAlg` (`hs256`, `hs384`, `hs512`, `eddsa`, `es256`, `rs256`, `rs384`, `rs512`, `ml_dsa_44`, `ml_dsa_65`, `ml_dsa_87`) |
+| `Jwks` / `JwksCache` | `Jwks::from_json(json)`, `find(kid, alg)`, `to_key_entries()`, `parse_jwk(json)` (incl. RFC 9964 `kty: "AKP"` ML-DSA public keys, rejecting `priv` and computing §6 canonical thumbprints); `JwksCache::new(ttl, cooldown)`, `JwksCache::remote(ttl, cooldown, fetcher)`, `with_max_stale(dur)`, `update`, `update_from_json`, `resolve`, `resolve_at`, `lookup_at`, `lookup_cached` |
 | OAuth 2.0 + PKCE | `PkceChallenge::generate()`, `from_verifier(v)`, `verify_pkce_s256`, `random_state()`, `random_nonce()`, `verify_state`, `OAuth2Config`, `AuthorizationUrlRequest`, `build_authorization_url`, `TokenRequest` (`authorization_code`, `refresh`, `client_credentials`, `to_form_body`), `TokenResponse::from_json`, `OAuth2ErrorResponse` |
 | OIDC | `OidcDiscovery::from_json`, `from_json_for_issuer`, `to_oauth2_config`, `supports_signing_alg`; `OidcIdTokenVerifier::new(opts, iss, client_id)`, `verify`, `verify_at`; `compute_at_hash`, `verify_at_hash` |
 | Error type | `KnotError` (`kind: KnotErrorKind`, `detail: String`, `description()`, `is_token_rejection()`) |
+
+### Post-Quantum JWS / JWT & RFC 9964 AKP JWKS
+
+- Supports FIPS 204 ML-DSA JOSE algorithms `ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87` (`JwsAlg::{ml_dsa_44, ml_dsa_65, ml_dsa_87}`).
+- `Jwks::from_json` and `parse_jwk` accept RFC 9964 Asymmetric Key Pair (`"kty": "AKP"`) public keys with explicit `"alg"` and base64url `"pub"`, reject any JWK carrying `"priv"`, enforce `MAX_JWKS_BYTES` / `MAX_JWKS_KEYS`, and compute canonical RFC 9964 §6 JWK thumbprints (`{"alg":...,"kty":"AKP","pub":...}`).
+- `JwksCache` supports issuer/algorithm allow-lists (`with_allowed_algs`, `resolve_for_issuer_at`) that fail closed before remote fetches. `compute_at_hash` explicitly rejects ML-DSA (`unsupported`) because OIDC `at_hash` is not standardized for ML-DSA.
 
 ## License
 

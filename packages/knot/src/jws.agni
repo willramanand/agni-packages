@@ -6,7 +6,9 @@ import std::collection::ArrayList;
 import std::crypto::ecdsa;
 import std::crypto::ed25519;
 import std::crypto::hmac;
+import std::crypto::mldsa;
 import std::crypto::rsa;
+import std::crypto::sha2;
 import std::crypto;
 import std::encoding::base64;
 import std::fmt;
@@ -37,6 +39,9 @@ pub enum JwsAlg: u8 impl Copy, Eq, fmt::Describe {
     rs256 = 5,
     rs384 = 6,
     rs512 = 7,
+    ml_dsa_44 = 8,
+    ml_dsa_65 = 9,
+    ml_dsa_87 = 10,
 }
 
 /// Value equality for `JwsAlg`.
@@ -55,6 +60,9 @@ pub fn JwsAlg.as_str(): StringView {
         .rs256 => "RS256",
         .rs384 => "RS384",
         .rs512 => "RS512",
+        .ml_dsa_44 => "ML-DSA-44",
+        .ml_dsa_65 => "ML-DSA-65",
+        .ml_dsa_87 => "ML-DSA-87",
     };
 }
 
@@ -89,6 +97,15 @@ pub fn JwsAlg::parse(raw: StringView): Self? {
     if (raw == "RS512") {
         return .rs512;
     }
+    if (raw == "ML-DSA-44") {
+        return .ml_dsa_44;
+    }
+    if (raw == "ML-DSA-65") {
+        return .ml_dsa_65;
+    }
+    if (raw == "ML-DSA-87") {
+        return .ml_dsa_87;
+    }
     return null;
 }
 
@@ -99,6 +116,34 @@ pub fn JwsAlg.is_hmac(): bool {
         .hs384 => true,
         .hs512 => true,
         _ => false,
+    };
+}
+
+/// Returns `true` when `self` is an ML-DSA algorithm (`ML-DSA-44`/`ML-DSA-65`/`ML-DSA-87`).
+pub fn JwsAlg.is_ml_dsa(): bool {
+    return match *self {
+        .ml_dsa_44 => true,
+        .ml_dsa_65 => true,
+        .ml_dsa_87 => true,
+        _ => false,
+    };
+}
+
+fn jws_alg_from_mldsa_set(set: mldsa::ParameterSet): JwsAlg {
+    return match set {
+        .ml_dsa_44 => .ml_dsa_44,
+        .ml_dsa_65 => .ml_dsa_65,
+        .ml_dsa_87 => .ml_dsa_87,
+    };
+}
+
+/// Maps an ML-DSA `JwsAlg` variant to its `std::crypto::mldsa::ParameterSet`, returning `null` for non-ML-DSA algorithms.
+pub(pkg) fn mldsa_set_for_jws_alg(alg: JwsAlg): mldsa::ParameterSet? {
+    return match alg {
+        .ml_dsa_44 => .ml_dsa_44,
+        .ml_dsa_65 => .ml_dsa_65,
+        .ml_dsa_87 => .ml_dsa_87,
+        _ => null,
     };
 }
 
@@ -150,6 +195,7 @@ enum VerifyKeyInner {
     ed25519 { key: ed25519::VerifyingKey },
     p256 { key: ecdsa::P256PublicKey },
     rsa { alg: JwsAlg, key: rsa::RsaPublicKey },
+    ml_dsa { set: mldsa::ParameterSet, pub_bytes: ArrayList<u8> },
 }
 
 /// Algorithm-pinned JWS verification key (prevents key-type / algorithm confusion).
@@ -256,6 +302,21 @@ pub fn VerifyKey::rsa(alg: JwsAlg, key: rsa::RsaPublicKey): Self fails KnotError
     );
 }
 
+/// Constructs an `ML-DSA-44`/`ML-DSA-65`/`ML-DSA-87` verifying key from an ML-DSA public key.
+/// Stores validated immutable public bytes so the key is safely shareable across threads
+/// and verifies with a fresh provider context per call.
+pub fn VerifyKey::ml_dsa(key: mldsa::VerifyingKey): Self {
+    let set = key.parameter_set();
+    let src = key.as_bytes();
+    var copy = ArrayList<u8>::with_capacity(src.len());
+    copy.extend_from_slice(src);
+    return VerifyKey {
+        inner: AtomicShared<VerifyKeyInner>::new(
+            VerifyKeyInner::ml_dsa { set: set, pub_bytes: move copy }
+        ),
+    };
+}
+
 /// Returns the single `JwsAlg` bound to this verifying key.
 pub fn VerifyKey.alg(): JwsAlg {
     return match self.inner.get() {
@@ -263,7 +324,106 @@ pub fn VerifyKey.alg(): JwsAlg {
         .ed25519 { key: _ } => .eddsa,
         .p256 { key: _ } => .es256,
         .rsa { alg, key: _ } => *alg,
+        .ml_dsa { set, pub_bytes: _ } => jws_alg_from_mldsa_set(*set),
     };
+}
+
+/// Exports this key as a public RFC 9964 AKP JWK JSON object (with optional `kid` and `"use":"sig"`).
+/// @fails Returns unsupported_algorithm for non-AKP keys or invalid_key if JSON encoding fails.
+pub fn VerifyKey.to_jwk_json(kid: StringView?): String fails KnotError {
+    var alg_val = JwsAlg::ml_dsa_65;
+    var pub_b64 = String::new();
+    match self.inner.get() {
+        .ml_dsa { set, pub_bytes } => {
+            alg_val = jws_alg_from_mldsa_set(*set);
+            pub_b64 = base64::encode_url_nopad(pub_bytes.as_slice());
+        },
+        _ => {
+            return err(
+                KnotError::of(
+                    .unsupported_algorithm,
+                    "public AKP JWK export requires an ML-DSA verifying key"
+                )
+            );
+        },
+    }
+    let alg_sv = alg_val.as_str();
+    var sink = ByteWriter::new();
+    var ok_write = true;
+    {
+        var w = Writer::new(&mut sink, Format::compact());
+        let res: Result<
+            void,
+            JsonError
+        > = (
+            fn(
+                wr: &mut Writer,
+                a: StringView,
+                k: StringView?,
+                p: StringView,
+            ): void fails JsonError {
+                try wr.begin_object();
+                try wr.key_view("alg");
+                try wr.string_view(a);
+                if let kv = k {
+                    try wr.key_view("kid");
+                    try wr.string_view(kv);
+                }
+                try wr.key_view("kty");
+                try wr.string_view("AKP");
+                try wr.key_view("pub");
+                try wr.string_view(p);
+                try wr.key_view("use");
+                try wr.string_view("sig");
+                try wr.end_object();
+                return wr.finish();
+            }
+        )(&mut w, alg_sv, kid, pub_b64.view());
+        // ignore: mapped to KnotError.invalid_key below via ok_write
+        if let err(_) = res {
+            ok_write = false;
+        }
+    }
+    if (!ok_write) {
+        return err(KnotError::of(.invalid_key, "failed to serialize AKP JWK"));
+    }
+    match String::from_utf8((move sink).into_bytes()) {
+        ok(s) => {
+            return ok(s);
+        },
+        // ignore: mapped to KnotError.invalid_key
+        err(_) => {
+            return err(
+                KnotError::of(.invalid_key, "AKP JWK serialization produced invalid UTF-8")
+            );
+        },
+    }
+}
+
+/// Computes the RFC 9964 §6 / RFC 7638 SHA-256 JWK thumbprint (unpadded base64url)
+/// over canonical member order `{"alg":"...","kty":"AKP","pub":"..."}`.
+/// @fails Returns unsupported_algorithm for non-AKP keys.
+pub fn VerifyKey.jwk_thumbprint(): String fails KnotError {
+    match self.inner.get() {
+        .ml_dsa { set, pub_bytes } => {
+            let alg_val = jws_alg_from_mldsa_set(*set);
+            let alg_sv = alg_val.as_str();
+            let pub_b64 = base64::encode_url_nopad(pub_bytes.as_slice());
+            let canonical = String::format(
+                $"{{\"alg\":\"{alg_sv}\",\"kty\":\"AKP\",\"pub\":\"{pub_b64}\"}}"
+            );
+            let digest = sha2::sha256(canonical.view().bytes());
+            return ok(base64::encode_url_nopad(&digest[..]));
+        },
+        _ => {
+            return err(
+                KnotError::of(
+                    .unsupported_algorithm,
+                    "AKP JWK thumbprint requires an ML-DSA verifying key"
+                )
+            );
+        },
+    }
 }
 
 /// Verifies `sig` over `signing_input` (`header_b64 || "." || payload_b64`).
@@ -318,15 +478,44 @@ pub fn VerifyKey.verify_signature(signing_input: Slice<u8>, sig: Slice<u8>): boo
                 },
             }
         },
+        .ml_dsa { set, pub_bytes } => {
+            if (sig.len() != (*set).signature_len()) {
+                return false;
+            }
+            let vk = match mldsa::VerifyingKey::from_bytes(*set, pub_bytes.as_slice()) {
+                ok(k) => move k,
+                // ignore: invalid public key material returns bool false
+                err(_) => {
+                    return false;
+                },
+            };
+            let signature = match mldsa::Signature::from_bytes(*set, sig) {
+                ok(s) => move s,
+                // ignore: invalid signature shape returns bool false
+                err(_) => {
+                    return false;
+                },
+            };
+            match vk.verify(signing_input, &signature) {
+                ok() => {
+                    return true;
+                },
+                // ignore: signature mismatch returns bool false
+                err(_) => {
+                    return false;
+                },
+            }
+        },
     }
 }
 
 enum SigningKeyInner {
     hmac { alg: JwsAlg, secret: SecretBytes },
     ed25519 { key: ed25519::SigningKey },
+    ml_dsa { key: mldsa::SigningKey, pub_key: VerifyKey },
 }
 
-/// JWS compact signing key (`HS256`, `HS384`, `HS512`, or `EdDSA`).
+/// JWS compact signing key (`HS256`, `HS384`, `HS512`, `EdDSA`, or `ML-DSA-44`/`ML-DSA-65`/`ML-DSA-87`).
 pub struct SigningKey {
     key_id: String?;
     inner: SigningKeyInner;
@@ -392,11 +581,23 @@ pub fn SigningKey::ed25519(kid: StringView?, key: ed25519::SigningKey): Self {
     };
 }
 
+/// Constructs an ML-DSA signing key consuming `key`, deriving `JwsAlg` from `key.parameter_set()`,
+/// and caching its `VerifyKey` for infallible `verify_key()`.
+pub fn SigningKey::ml_dsa(kid: StringView?, key: mldsa::SigningKey): Self {
+    let kid_owned: String? = if let k = kid { String::from(k) } else { null };
+    let cached = VerifyKey::ml_dsa(key.verifying_key());
+    return SigningKey {
+        key_id: move kid_owned,
+        inner: SigningKeyInner::ml_dsa { key: move key, pub_key: move cached },
+    };
+}
+
 /// Returns the `JwsAlg` produced by `self`.
 pub fn SigningKey.alg(): JwsAlg {
     return match &self.inner {
         .hmac { alg, secret: _ } => *alg,
         .ed25519 { key: _ } => .eddsa,
+        .ml_dsa { key, pub_key: _ } => jws_alg_from_mldsa_set(key.parameter_set()),
     };
 }
 
@@ -408,7 +609,7 @@ pub fn SigningKey.kid(): StringView? {
     return null;
 }
 
-/// Produces the matching `VerifyKey` for symmetric or Ed25519 signing keys.
+/// Produces the matching `VerifyKey` for symmetric, Ed25519, or ML-DSA signing keys.
 pub fn SigningKey.verify_key(): VerifyKey {
     return match &self.inner {
         .hmac {
@@ -423,6 +624,7 @@ pub fn SigningKey.verify_key(): VerifyKey {
             ),
         },
         .ed25519 { key } => VerifyKey::ed25519(key.verifying_key()),
+        .ml_dsa { key: _, pub_key } => pub_key.clone(),
     };
 }
 
@@ -519,6 +721,16 @@ pub fn SigningKey.sign_compact(
         .ed25519 { key } => {
             let sig = key.sign(signing.view().bytes());
             sig_bytes.extend_from_slice(&sig.as_bytes()[..]);
+        },
+        .ml_dsa { key, pub_key: _ } => {
+            let sig = match key.sign(signing.view().bytes()) {
+                ok(s) => move s,
+                // ignore: mapped to KnotError.crypto_error
+                err(_) => {
+                    return err(KnotError::of(.crypto_error, "ML-DSA signing failed"));
+                },
+            };
+            sig_bytes.extend_from_slice(sig.as_bytes());
         },
     }
     let sig_b64 = base64::encode_url_nopad(&sig_bytes);

@@ -10,11 +10,15 @@ import knot::KnotErrorKind;
 import knot::SecretBytes;
 import knot::SigningKey;
 import knot::VerifyKey;
+import knot::compute_at_hash;
 import knot::decode_unverified;
+import knot::verify_at_hash;
 import std::collection::ArrayList;
 import std::crypto::ecdsa;
 import std::crypto::ed25519;
+import std::crypto::mldsa;
 import std::crypto::rsa;
+import std::crypto::sha2;
 import std::encoding::base64;
 import std::json::typed as jtyped;
 import std::string::String;
@@ -715,11 +719,416 @@ fn test_typed_claims_missing_exp_and_signer_timestamps() {
     }
 }
 
+fn check_mldsa_set(
+    set: mldsa::ParameterSet,
+    want_alg: JwsAlg,
+    want_raw_alg: u8,
+    want_name: StringView,
+    want_sig_bytes: usize,
+    want_sig_b64_len: usize,
+    kid: StringView,
+) {
+    assert(want_alg.raw() == want_raw_alg);
+    assert(want_alg.as_str() == want_name);
+    assert(want_alg.is_ml_dsa());
+    assert(!want_alg.is_hmac());
+    if let parsed = JwsAlg::parse(want_name) {
+        assert(parsed == want_alg);
+    } else {
+        assert(false);
+        return;
+    }
+
+    let sk = match mldsa::SigningKey::generate(set) {
+        ok(k) => move k,
+        // ignore: test fails on keygen error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let vk_raw = sk.verifying_key();
+    let pub_b64 = base64::encode_url_nopad(vk_raw.as_bytes());
+    let vk_explicit = VerifyKey::ml_dsa(vk_raw.clone());
+    assert(vk_explicit.alg() == want_alg);
+
+    // Independent RFC 9964 §6 / RFC 7638 thumbprint check: exact lexicographic order alg, kty, pub.
+    let canonical = String::format(
+        $"{{\"alg\":\"{want_name}\",\"kty\":\"AKP\",\"pub\":\"{pub_b64}\"}}"
+    );
+    let digest = sha2::sha256(canonical.view().bytes());
+    let want_thumb = base64::encode_url_nopad(&digest[..]);
+    let got_thumb = match vk_explicit.jwk_thumbprint() {
+        ok(t) => move t,
+        // ignore: test fails on thumbprint error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(got_thumb.view() == want_thumb.view());
+
+    // Compact JWS round-trip via SigningKey::ml_dsa.
+    let jws_signer = SigningKey::ml_dsa(kid, move sk);
+    assert(jws_signer.alg() == want_alg);
+    let cached_vk = jws_signer.verify_key();
+    assert(cached_vk.alg() == want_alg);
+
+    let tok = match jws_signer.sign_compact("JWT", "{\"sub\":\"pq-user\"}".bytes()) {
+        ok(t) => move t,
+        // ignore: test fails on sign error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var dot1: usize = 0;
+    var dot2: usize = 0;
+    var dots: usize = 0;
+    let tb = tok.view().bytes();
+    for (i in 0..tb.len()) {
+        if (tb[i] == b'.') {
+            if (dots == 0) {
+                dot1 = i;
+            } else if (dots == 1) {
+                dot2 = i;
+            }
+            dots += 1;
+        }
+    }
+    assert(dots == 2);
+    let sig_seg_len = tb.len() - (dot2 + 1);
+    assert(sig_seg_len == want_sig_b64_len);
+    let signing_input = &tb[0..dot2];
+    var sig_seg_bytes = ArrayList<u8>::with_capacity(sig_seg_len);
+    sig_seg_bytes.extend_from_slice(&tb[(dot2 + 1)..tb.len()]);
+    let sig_b64_owned = match String::from_utf8(move sig_seg_bytes) {
+        ok(s) => move s,
+        // ignore: test fails on non-utf8 sig segment
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let sig_raw = match base64::decode_url_nopad(sig_b64_owned.view()) {
+        ok(b) => move b,
+        // ignore: test fails on invalid sig encoding
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(sig_raw.len() == want_sig_bytes);
+    assert(cached_vk.verify_signature(signing_input, sig_raw.as_slice()));
+    assert(vk_explicit.verify_signature(signing_input, sig_raw.as_slice()));
+
+    // Tampered signature byte must fail verification.
+    var bad_sig = sig_raw.clone();
+    bad_sig[0] = bad_sig[0] ^ 0x01;
+    assert(!cached_vk.verify_signature(signing_input, bad_sig.as_slice()));
+
+    // Wrong-length signature must fail cleanly.
+    assert(
+        !cached_vk.verify_signature(signing_input, &sig_raw.as_slice()[0..64])
+    );
+
+    // JwtSigner::ml_dsa round-trip and claim validation.
+    let sk2 = match mldsa::SigningKey::generate(set) {
+        ok(k) => move k,
+        // ignore: test fails on keygen error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let signer2 = JwtSigner::ml_dsa(kid, move sk2);
+    let claims = JwtClaims::new("alice").with_issuer("https://pq.example").with_audience("api");
+    let jwt_tok = match signer2.sign_at(&claims, 1000, 1600, 990) {
+        ok(t) => move t,
+        // ignore: test fails on jwt sign error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let ver = match JwtVerifier::new(
+        JwtVerifyOptions::new().with_key(
+            kid,
+            signer2.verify_key()
+        ).with_issuer("https://pq.example").with_audience("api")
+    ) {
+        ok(v) => move v,
+        // ignore: test fails on verifier setup
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let verified = match ver.verify_at(jwt_tok.view(), 1200) {
+        ok(v) => move v,
+        // ignore: test fails on valid jwt verify
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(verified.claims.subject.view() == "alice");
+    assert_alg(verified.claims.alg, want_alg);
+
+    // Wrong key for same algorithm fails with invalid_signature.
+    let wrong_ver = match JwtVerifier::new(
+        JwtVerifyOptions::new().with_key(
+            kid,
+            vk_explicit.clone()
+        ).with_issuer("https://pq.example").with_audience("api")
+    ) {
+        ok(v) => move v,
+        // ignore: test fails on verifier setup
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    match wrong_ver.verify_at(jwt_tok.view(), 1200) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == KnotErrorKind::invalid_signature);
+        },
+    }
+
+    // OIDC at_hash must explicitly reject ML-DSA instead of falling through to SHA-512.
+    match compute_at_hash(want_alg, "access-token-value") {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == KnotErrorKind::unsupported_algorithm);
+        },
+    }
+    assert(!verify_at_hash(want_alg, "access-token-value", "anything"));
+    assert(dot1 > 0);
+}
+
+fn test_mldsa_all_sets_roundtrip_and_rejections() {
+    // Classical discriminants 0..7 remain unchanged.
+    assert(JwsAlg::hs256.raw() == 0);
+    assert(JwsAlg::hs384.raw() == 1);
+    assert(JwsAlg::hs512.raw() == 2);
+    assert(JwsAlg::eddsa.raw() == 3);
+    assert(JwsAlg::es256.raw() == 4);
+    assert(JwsAlg::rs256.raw() == 5);
+    assert(JwsAlg::rs384.raw() == 6);
+    assert(JwsAlg::rs512.raw() == 7);
+
+    // Exact case-sensitive parsing.
+    assert(JwsAlg::parse("ml-dsa-44") == null);
+    assert(JwsAlg::parse("ml-dsa-65") == null);
+    assert(JwsAlg::parse("ml-dsa-87") == null);
+    assert(JwsAlg::parse("ML-DSA-99") == null);
+    assert(JwsAlg::parse("none") == null);
+
+    check_mldsa_set(.ml_dsa_44, .ml_dsa_44, 8, "ML-DSA-44", 2420, 3227, "pq-44");
+    check_mldsa_set(.ml_dsa_65, .ml_dsa_65, 9, "ML-DSA-65", 3309, 4412, "pq-65");
+    check_mldsa_set(.ml_dsa_87, .ml_dsa_87, 10, "ML-DSA-87", 4627, 6170, "pq-87");
+
+    // Cross-set mismatch, empty-context enforcement, duplicate header members, noncanonical base64url, bad segments.
+    let sk65 = match mldsa::SigningKey::generate(.ml_dsa_65) {
+        ok(k) => move k,
+        // ignore: test fails on keygen error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let vk65 = VerifyKey::ml_dsa(sk65.verifying_key());
+    let sk44 = match mldsa::SigningKey::generate(.ml_dsa_44) {
+        ok(k) => move k,
+        // ignore: test fails on keygen error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let vk44 = VerifyKey::ml_dsa(sk44.verifying_key());
+
+    // Signature with non-empty context MUST NOT verify under JWS (pure empty context).
+    let hdr_b64 = base64::encode_url_nopad("{\"alg\":\"ML-DSA-65\",\"kid\":\"k65\"}".bytes());
+    let pay_b64 = base64::encode_url_nopad("{\"sub\":\"u1\",\"exp\":9999}".bytes());
+    let input = String::format($"{hdr_b64}.{pay_b64}");
+    let ctx_sig = match sk65.sign_with_context(
+        input.view().bytes(),
+        "wrong-ctx".bytes()
+    ) {
+        ok(s) => move s,
+        // ignore: test fails on sign error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(!vk65.verify_signature(input.view().bytes(), ctx_sig.as_bytes()));
+
+    let good_sig = match sk65.sign(input.view().bytes()) {
+        ok(s) => move s,
+        // ignore: test fails on sign error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let good_tok = String::format($"{input}.{base64::encode_url_nopad(good_sig.as_bytes())}");
+
+    // Cross-set verifier rejects ML-DSA-65 token.
+    let ver44 = match JwtVerifier::new(
+        JwtVerifyOptions::new().with_key("k65", move vk44).with_allow_unvalidated_audience(true)
+    ) {
+        ok(v) => move v,
+        // ignore: test fails on verifier setup
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    match ver44.verify_at(good_tok.view(), 100) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == KnotErrorKind::unsupported_algorithm);
+        },
+    }
+
+    // Duplicate security-sensitive header members rejected.
+    let ver65 = match JwtVerifier::new(
+        JwtVerifyOptions::new().with_key(
+            "k65",
+            vk65.clone()
+        ).with_allow_unvalidated_audience(true)
+    ) {
+        ok(v) => move v,
+        // ignore: test fails on verifier setup
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let dup_hdr = base64::encode_url_nopad(
+        "{\"alg\":\"ML-DSA-65\",\"alg\":\"ML-DSA-65\",\"kid\":\"k65\"}".bytes()
+    );
+    let dup_tok = String::format(
+        $"{dup_hdr}.{pay_b64}.{base64::encode_url_nopad(good_sig.as_bytes())}"
+    );
+    match ver65.verify_at(dup_tok.view(), 100) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == KnotErrorKind::invalid_header);
+        },
+    }
+
+    // Unsupported crit header rejected.
+    let crit_hdr = base64::encode_url_nopad(
+        "{\"alg\":\"ML-DSA-65\",\"crit\":[\"exp\"],\"kid\":\"k65\"}".bytes()
+    );
+    let crit_tok = String::format(
+        $"{crit_hdr}.{pay_b64}.{base64::encode_url_nopad(good_sig.as_bytes())}"
+    );
+    match ver65.verify_at(crit_tok.view(), 100) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == KnotErrorKind::critical_header_unsupported);
+        },
+    }
+
+    // Noncanonical padded signature rejected.
+    let padded_tok = String::format($"{input}.{base64::encode_url(good_sig.as_bytes())}");
+    if (padded_tok.view().ends_with("=")) {
+        match ver65.verify_at(padded_tok.view(), 100) {
+            ok(_) => {
+                assert(false);
+            },
+            err(e) => {
+                assert(e.kind == KnotErrorKind::invalid_signature);
+            },
+        }
+    } else {
+        let extra_pad = String::format($"{good_tok}=");
+        match ver65.verify_at(extra_pad.view(), 100) {
+            ok(_) => {
+                assert(false);
+            },
+            err(e) => {
+                assert(e.kind == KnotErrorKind::invalid_signature);
+            },
+        }
+    }
+
+    // Non-zero trailing bits in unpadded ML-DSA-44 signature (3227 chars -> rem 3, low 2 bits must be 0).
+    let sig44 = match sk44.sign(input.view().bytes()) {
+        ok(s) => move s,
+        // ignore: test fails on sign error
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    var b64_44 = base64::encode_url_nopad(sig44.as_bytes());
+    let last_idx = b64_44.len() - 1;
+    let last_ch = b64_44.view().bytes()[last_idx];
+    // Flip a canonical trailing bit: 'A'/'Q'/'g'/'w' -> 'B' sets lowest bit 1.
+    let bad_last: u8 = if (last_ch == b'B') { b'C' } else { b'B' };
+    var nc_bytes = ArrayList<u8>::with_capacity(b64_44.len());
+    nc_bytes.extend_from_slice(&b64_44.view().bytes()[0..last_idx]);
+    nc_bytes.push(bad_last);
+    let nc_sig_str = match String::from_utf8(move nc_bytes) {
+        ok(s) => move s,
+        // ignore: test fails on non-ascii sig bytes
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    let nc_tok = String::format($"{input}.{nc_sig_str}");
+    match ver65.verify_at(nc_tok.view(), 100) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == KnotErrorKind::invalid_signature);
+        },
+    }
+
+    // Malformed segment counts (2 and 4 segments).
+    match ver65.verify_at(&input, 100) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == KnotErrorKind::invalid_token);
+        },
+    }
+    let four_seg = String::format($"{good_tok}.extra");
+    match ver65.verify_at(&four_seg, 100) {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == KnotErrorKind::invalid_token);
+        },
+    }
+}
+
 fn main(): i32 {
     test_hs384_hs512_and_eddsa_roundtrip();
     test_es256_and_rs256_verification_plus_tamper();
     test_security_rejections();
     test_claims_clock_skew_and_audience_enforcement();
     test_typed_claims_missing_exp_and_signer_timestamps();
+    test_mldsa_all_sets_roundtrip_and_rejections();
     return 0;
 }

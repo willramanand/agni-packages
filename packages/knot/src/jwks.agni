@@ -5,14 +5,17 @@ import error::KnotError;
 import jws::JwsAlg;
 import jws::JwtKeyEntry;
 import jws::VerifyKey;
+import jws::mldsa_set_for_jws_alg;
 import std::collection::ArrayList;
 import std::crypto::ecdsa;
 import std::crypto::ed25519;
+import std::crypto::mldsa;
 import std::crypto::rsa;
 import std::encoding::base64;
 import std::json::document::Value;
 import std::json::document::ValueKind as JKind;
 import std::json::document as jdoc;
+import std::json::error::Options as JsonOptions;
 import std::string::String;
 import std::string::StringView;
 import std::sync::AtomicShared;
@@ -20,6 +23,21 @@ import std::sync::Mutex;
 import std::sync::RwLock;
 import std::time::duration::Duration;
 import std::time::system::SystemTime;
+
+/// Maximum JWKS JSON document size accepted by `Jwks::from_json` (1 MiB).
+pub const MAX_JWKS_BYTES: usize = 1048576;
+
+/// Maximum number of JWK entries accepted in a single JWKS document.
+pub const MAX_JWKS_KEYS: usize = 256;
+
+const MAX_JWKS_JSON_DEPTH: u32 = 16;
+
+fn jwks_json_options(): JsonOptions {
+    var opt = JsonOptions::default();
+    opt.limits.max_input_bytes = MAX_JWKS_BYTES;
+    opt.limits.max_depth = MAX_JWKS_JSON_DEPTH;
+    return opt;
+}
 
 /// Parsed JWK entry binding optional metadata (`kid`, `use`, `alg`) to an algorithm-pinned `VerifyKey`.
 pub struct JwkEntry {
@@ -53,6 +71,22 @@ pub fn JwkEntry.clone(): Self {
     };
 }
 
+/// Exports this public entry as an RFC 9964 AKP JWK JSON object (preserving `kid`).
+/// @fails Returns unsupported_algorithm for non-AKP entries or invalid_key if JSON encoding fails.
+pub fn JwkEntry.to_jwk_json(): String fails KnotError {
+    var kid_sv: StringView? = null;
+    if let k = &self.kid {
+        kid_sv = (*k).view();
+    }
+    return self.key.to_jwk_json(kid_sv);
+}
+
+/// Computes the RFC 9964 §6 / RFC 7638 SHA-256 JWK thumbprint for this entry.
+/// @fails Returns unsupported_algorithm for non-AKP entries.
+pub fn JwkEntry.jwk_thumbprint(): String fails KnotError {
+    return self.key.jwk_thumbprint();
+}
+
 fn parse_jwk_value(node: &Value): JwkEntry fails KnotError {
     if (node.kind() != JKind::object) {
         return err(KnotError::of(.invalid_jwks, "JWK entry must be a JSON object"));
@@ -66,6 +100,11 @@ fn parse_jwk_value(node: &Value): JwkEntry fails KnotError {
     if (kty == "oct") {
         return err(
             KnotError::of(.invalid_jwks, "symmetric 'oct' keys are not permitted in public JWKS")
+        );
+    }
+    if (node.get("priv").kind() != JKind::missing) {
+        return err(
+            KnotError::of(.invalid_jwks, "private 'priv' member is not permitted in public JWK")
         );
     }
 
@@ -327,13 +366,98 @@ fn parse_jwk_value(node: &Value): JwkEntry fails KnotError {
         );
     }
 
+    if (kty == "AKP") {
+        if (ops_node.kind() != JKind::missing) {
+            for (op_item in ops_node.items()) {
+                if let op = op_item.as_str() {
+                    if (op != "verify") {
+                        return err(
+                            KnotError::of(
+                                .invalid_jwks,
+                                "public AKP JWK 'key_ops' must only contain 'verify'"
+                            )
+                        );
+                    }
+                }
+            }
+        }
+        var akp_alg = JwsAlg::ml_dsa_65;
+        if let a = alg_opt {
+            if (!a.is_ml_dsa()) {
+                return err(
+                    KnotError::of(
+                        .algorithm_mismatch,
+                        "AKP JWK 'alg' must be ML-DSA-44, ML-DSA-65, or ML-DSA-87"
+                    )
+                );
+            }
+            akp_alg = a;
+        } else {
+            return err(
+                KnotError::of(.invalid_jwks, "AKP JWK requires explicit string 'alg'")
+            );
+        }
+        var set = mldsa::ParameterSet::ml_dsa_65;
+        if let parsed_set = mldsa_set_for_jws_alg(akp_alg) {
+            set = parsed_set;
+        } else {
+            return err(KnotError::of(.unsupported_algorithm, "unsupported AKP JWK 'alg'"));
+        }
+        var pub_b64 = "";
+        if let s = node.get("pub").as_str() {
+            pub_b64 = s;
+        } else {
+            return err(KnotError::of(.invalid_jwks, "AKP JWK missing string 'pub'"));
+        }
+        let pub_bytes = match base64::decode_url_nopad(pub_b64) {
+            ok(v) => move v,
+            // ignore: mapped to KnotError.invalid_jwks
+            err(_) => {
+                return err(
+                    KnotError::of(
+                        .invalid_jwks,
+                        "AKP JWK 'pub' must be canonical unpadded base64url"
+                    )
+                );
+            },
+        };
+        if (pub_bytes.len() != set.public_key_len()) {
+            return err(
+                KnotError::of(
+                    .invalid_key,
+                    "AKP JWK 'pub' byte length does not match declared ML-DSA parameter set"
+                )
+            );
+        }
+        let vk = match mldsa::VerifyingKey::from_bytes(set, pub_bytes.as_slice()) {
+            ok(k) => move k,
+            // ignore: mapped to KnotError.invalid_key
+            err(_) => {
+                return err(
+                    KnotError::of(.invalid_key, "invalid ML-DSA public key bytes in AKP JWK")
+                );
+            },
+        };
+        return ok(
+            JwkEntry {
+                kid: move kid_opt,
+                kty: String::from(kty),
+                key_use: move use_opt,
+                key: VerifyKey::ml_dsa(move vk),
+            }
+        );
+    }
+
     return err(KnotError::of(.unsupported_algorithm, "unsupported JWK 'kty'"));
 }
 
 /// Parses a single public JWK JSON document.
 /// @fails Reports invalid JSON or a key record rejected by the JWK parser.
 pub fn parse_jwk(json: StringView): JwkEntry fails KnotError {
-    let doc = match jdoc::parse(json) {
+    if (json.byte_len() > MAX_JWKS_BYTES) {
+        return err(KnotError::of(.invalid_jwks, "JWK exceeds maximum allowed byte length"));
+    }
+    let doc = match jdoc::parse_with(json, &jwks_json_options()) {
         ok(d) => move d,
         // ignore: mapped to KnotError.invalid_jwks
         err(_) => {
@@ -355,10 +479,34 @@ pub fn Jwks::empty(): Self {
     return Jwks { keys: ArrayList<JwkEntry>::new() };
 }
 
+fn has_duplicate_kid_alg(entries: &ArrayList<JwkEntry>, candidate: &JwkEntry): bool {
+    let cand_alg = candidate.key.alg();
+    if let cand_kid = &candidate.kid {
+        for (i in 0..entries.len()) {
+            let e = &entries[i];
+            if (e.key.alg() != cand_alg) {
+                continue;
+            }
+            if let ek = &e.kid {
+                if ((*ek).view() == (*cand_kid).view()) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 /// Parses a JWKS JSON object (`{"keys": [...]}`). Rejects non-signature (`use != "sig"`) entries cleanly by skipping `"enc"` keys.
+/// Enforces byte, key count, JSON depth, duplicate-member, public-only (`priv` forbidden), and unique `(kid, alg)` invariants.
 /// @fails Reports invalid JWKS structure or a key the set parser cannot accept.
 pub fn Jwks::from_json(json: StringView): Self fails KnotError {
-    let doc = match jdoc::parse(json) {
+    if (json.byte_len() > MAX_JWKS_BYTES) {
+        return err(
+            KnotError::of(.invalid_jwks, "JWKS exceeds maximum allowed byte length")
+        );
+    }
+    let doc = match jdoc::parse_with(json, &jwks_json_options()) {
         ok(d) => move d,
         // ignore: mapped to KnotError.invalid_jwks
         err(_) => {
@@ -374,7 +522,24 @@ pub fn Jwks::from_json(json: StringView): Self fails KnotError {
         return err(KnotError::of(.invalid_jwks, "JWKS document missing 'keys' array"));
     }
     var out = ArrayList<JwkEntry>::new();
+    var seen_count: usize = 0;
     for (item in keys_node.items()) {
+        seen_count += 1;
+        if (seen_count > MAX_JWKS_KEYS) {
+            return err(
+                KnotError::of(.invalid_jwks, "JWKS document exceeds maximum key count")
+            );
+        }
+        if (
+            item.kind() == JKind::object && item.get("priv").kind() != JKind::missing
+        ) {
+            return err(
+                KnotError::of(
+                    .invalid_jwks,
+                    "private 'priv' member is not permitted in public JWKS"
+                )
+            );
+        }
         // RFC 7517 §4.2-4.3: skip encryption/non-verification keys (`use != "sig"` or `key_ops` without `"verify"`).
         if let u = item.get("use").as_str() {
             if (u != "sig") {
@@ -398,6 +563,14 @@ pub fn Jwks::from_json(json: StringView): Self fails KnotError {
         }
         match parse_jwk_value(&item) {
             ok(parsed) => {
+                if (has_duplicate_kid_alg(&out, &parsed)) {
+                    return err(
+                        KnotError::of(
+                            .invalid_jwks,
+                            "JWKS contains duplicate key identifier for the same algorithm"
+                        )
+                    );
+                }
                 out.push(move parsed);
             },
             err(e) => {
@@ -425,10 +598,12 @@ pub fn Jwks.len(): usize {
     return self.keys.len();
 }
 
-/// Finds a verifying key matching `(kid, alg)`.
-/// When `kid` is non-null, requires exact `kid` match; when `kid` is null, selects only an un-kidded matching key or single-key set match.
+/// Finds a unique verifying key matching `(kid, alg)`.
+/// Rejects ambiguous duplicate matches by returning `null`.
 pub fn Jwks.find(kid: StringView?, alg: JwsAlg): VerifyKey? {
     if let want_kid = kid {
+        var candidate_idx: usize? = null;
+        var matches: usize = 0;
         for (i in 0..self.keys.len()) {
             let e = &self.keys[i];
             if (e.key.alg() != alg) {
@@ -436,8 +611,14 @@ pub fn Jwks.find(kid: StringView?, alg: JwsAlg): VerifyKey? {
             }
             if let ek = &e.kid {
                 if ((*ek).view() == want_kid) {
-                    return e.key.clone();
+                    candidate_idx = i;
+                    matches += 1;
                 }
+            }
+        }
+        if (matches == 1) {
+            if let idx = candidate_idx {
+                return self.keys[idx].key.clone();
             }
         }
         return null;
@@ -448,9 +629,6 @@ pub fn Jwks.find(kid: StringView?, alg: JwsAlg): VerifyKey? {
     for (i in 0..self.keys.len()) {
         let e = &self.keys[i];
         if (e.key.alg() == alg) {
-            if (e.kid == null) {
-                return e.key.clone();
-            }
             candidate_idx = i;
             matches += 1;
         }
@@ -488,14 +666,66 @@ struct JwksCacheState {
 type JwksFetcherFn = own Fn(): Result<String, KnotError>;
 
 /// SAFETY(sync): `fetcher` is immutable and enforced `Share + Transfer` at construction;
+/// `allowed_algs` and `issuer` are immutable after construction;
 /// `state` is protected by `RwLock` and single-flight refresh by `refresh_lock`.
 struct JwksCacheInner: unsafe Share, unsafe Transfer {
     ttl_secs: u64;
     min_refresh_secs: u64;
     max_stale_secs: u64;
+    restrict_algs: bool;
+    allowed_algs: ArrayList<JwsAlg>;
+    issuer: String?;
     fetcher: JwksFetcherFn?;
     refresh_lock: Mutex<u8>;
     state: RwLock<JwksCacheState>;
+}
+
+fn contains_alg(algs: &ArrayList<JwsAlg>, alg: JwsAlg): bool {
+    for (i in 0..algs.len()) {
+        if ((*algs)[i] == alg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_alg_allowed(restrict_algs: bool, allowed: &ArrayList<JwsAlg>, alg: JwsAlg): bool {
+    if (!restrict_algs) {
+        return true;
+    }
+    return contains_alg(allowed, alg);
+}
+
+fn filter_jwks_by_allowed(
+    jwks: Jwks,
+    restrict_algs: bool,
+    allowed: &ArrayList<JwsAlg>,
+): Jwks {
+    if (!restrict_algs) {
+        return jwks;
+    }
+    var kept = ArrayList<JwkEntry>::new();
+    for (i in 0..jwks.keys.len()) {
+        if (is_alg_allowed(restrict_algs, allowed, jwks.keys[i].key.alg())) {
+            kept.push(jwks.keys[i].clone());
+        }
+    }
+    return Jwks { keys: move kept };
+}
+
+fn clone_alg_list(src: &ArrayList<JwsAlg>): ArrayList<JwsAlg> {
+    var out = ArrayList<JwsAlg>::with_capacity(src.len());
+    for (i in 0..src.len()) {
+        out.push((*src)[i]);
+    }
+    return out;
+}
+
+fn clone_cache_issuer(inner: &JwksCacheInner): String? {
+    if let v = &inner.issuer {
+        return String::from((*v).view());
+    }
+    return null;
 }
 
 /// Thread-safe rotated JWKS cache suitable for sharing across worker threads and `JwtVerifyOptions::with_jwks_cache`.
@@ -520,6 +750,9 @@ pub fn JwksCache::new(ttl: Duration, min_refresh_interval: Duration): Self {
                 ttl_secs: ttl.as_secs(),
                 min_refresh_secs: min_refresh_interval.as_secs(),
                 max_stale_secs: 0,
+                restrict_algs: false,
+                allowed_algs: ArrayList<JwsAlg>::new(),
+                issuer: null,
                 fetcher: null,
                 refresh_lock: Mutex<u8>::new(0),
                 state: RwLock<JwksCacheState>::new(
@@ -549,6 +782,9 @@ pub fn JwksCache::remote<F: Fn(): Result<String, KnotError> + Share + Transfer>(
                 ttl_secs: ttl.as_secs(),
                 min_refresh_secs: refresh_cooldown.as_secs(),
                 max_stale_secs: 0,
+                restrict_algs: false,
+                allowed_algs: ArrayList<JwsAlg>::new(),
+                issuer: null,
                 fetcher: move boxed,
                 refresh_lock: Mutex<u8>::new(0),
                 state: RwLock<JwksCacheState>::new(
@@ -563,23 +799,30 @@ pub fn JwksCache::remote<F: Fn(): Result<String, KnotError> + Share + Transfer>(
     };
 }
 
-/// Configures maximum grace duration past TTL where cached keys remain usable if remote refresh fails.
-/// Must be called while configuring the cache before sharing across threads.
-pub move fn JwksCache.with_max_stale(max_stale: Duration): Self {
-    var inner = self.inner.get();
+fn rebuild_cache(
+    base: &JwksCache,
+    max_stale_secs: u64,
+    restrict_algs: bool,
+    allowed_algs: ArrayList<JwsAlg>,
+    issuer: String?,
+): JwksCache {
+    let inner = base.inner.get();
     var stale_snapshot = Jwks::empty();
     var fetched_at: i64? = null;
     var last_attempt: i64? = null;
     {
         let g = inner.state.read();
         let st = g.get();
-        stale_snapshot = st.jwks.clone();
+        stale_snapshot = filter_jwks_by_allowed(
+            st.jwks.clone(),
+            restrict_algs,
+            &allowed_algs
+        );
         fetched_at = st.fetched_at;
         last_attempt = st.last_refresh_attempt;
     }
     if (inner.fetcher != null) {
-        // Re-wrap immutable remote fetcher handle alongside max_stale configuration.
-        let inner_ref = self.inner.clone();
+        let inner_ref = base.inner.clone();
         let wrapper: JwksFetcherFn = new fn [move inner_ref](): Result<String, KnotError> {
             if let orig = &inner_ref.get().fetcher {
                 return orig();
@@ -591,7 +834,10 @@ pub move fn JwksCache.with_max_stale(max_stale: Duration): Self {
                 JwksCacheInner {
                     ttl_secs: inner.ttl_secs,
                     min_refresh_secs: inner.min_refresh_secs,
-                    max_stale_secs: max_stale.as_secs(),
+                    max_stale_secs: max_stale_secs,
+                    restrict_algs: restrict_algs,
+                    allowed_algs: move allowed_algs,
+                    issuer: move issuer,
                     fetcher: move wrapper,
                     refresh_lock: Mutex<u8>::new(0),
                     state: RwLock<JwksCacheState>::new(
@@ -610,7 +856,10 @@ pub move fn JwksCache.with_max_stale(max_stale: Duration): Self {
             JwksCacheInner {
                 ttl_secs: inner.ttl_secs,
                 min_refresh_secs: inner.min_refresh_secs,
-                max_stale_secs: max_stale.as_secs(),
+                max_stale_secs: max_stale_secs,
+                restrict_algs: restrict_algs,
+                allowed_algs: move allowed_algs,
+                issuer: move issuer,
                 fetcher: null,
                 refresh_lock: Mutex<u8>::new(0),
                 state: RwLock<JwksCacheState>::new(
@@ -625,16 +874,86 @@ pub move fn JwksCache.with_max_stale(max_stale: Duration): Self {
     };
 }
 
+/// Configures maximum grace duration past TTL where cached keys remain usable if remote refresh fails.
+/// Must be called while configuring the cache before sharing across threads.
+pub move fn JwksCache.with_max_stale(max_stale: Duration): Self {
+    let inner = self.inner.get();
+    let algs = clone_alg_list(&inner.allowed_algs);
+    let iss = clone_cache_issuer(inner);
+    return rebuild_cache(
+        &self,
+        max_stale.as_secs(),
+        inner.restrict_algs,
+        move algs,
+        move iss
+    );
+}
+
+/// Restricts this cache to an explicit algorithm allowlist enforced BEFORE any remote refresh
+/// and when publishing or reading cached keys. Passing an empty slice fails closed (denies all algorithms).
+/// Must be called while configuring the cache before sharing across threads.
+pub move fn JwksCache.with_allowed_algs(algs: Slice<JwsAlg>): Self {
+    var next_algs = ArrayList<JwsAlg>::with_capacity(algs.len());
+    for (i in 0..algs.len()) {
+        if (!contains_alg(&next_algs, algs[i])) {
+            next_algs.push(algs[i]);
+        }
+    }
+    let inner = self.inner.get();
+    let iss = clone_cache_issuer(inner);
+    return rebuild_cache(&self, inner.max_stale_secs, true, move next_algs, move iss);
+}
+
+/// Adds a single allowed algorithm to this cache's pre-refresh allowlist.
+/// Must be called while configuring the cache before sharing across threads.
+pub move fn JwksCache.allow_alg(alg: JwsAlg): Self {
+    let inner = self.inner.get();
+    var next_algs = clone_alg_list(&inner.allowed_algs);
+    if (!contains_alg(&next_algs, alg)) {
+        next_algs.push(alg);
+    }
+    let iss = clone_cache_issuer(inner);
+    return rebuild_cache(&self, inner.max_stale_secs, true, move next_algs, move iss);
+}
+
+/// Binds this cache to a single trusted issuer string for issuer isolation.
+/// Must be called while configuring the cache before sharing across threads.
+pub move fn JwksCache.with_issuer(issuer: StringView): Self {
+    let inner = self.inner.get();
+    let algs = clone_alg_list(&inner.allowed_algs);
+    return rebuild_cache(
+        &self,
+        inner.max_stale_secs,
+        inner.restrict_algs,
+        move algs,
+        String::from(issuer)
+    );
+}
+
+/// Returns the issuer bound to this cache, or `null` when unbound.
+pub fn JwksCache.issuer(): StringView? {
+    if let iss = &self.inner.get().issuer {
+        return (*iss).view();
+    }
+    return null;
+}
+
 /// Clones a thread-safe shared handle to this `JwksCache` in O(1).
 pub fn JwksCache.clone(): Self {
     return JwksCache { inner: self.inner.clone() };
 }
 
-/// Replaces cached JWKS snapshot with `jwks` fetched at `now_unix`.
+/// Replaces cached JWKS snapshot with `jwks` fetched at `now_unix`, filtering to `allowed_algs` when configured.
 pub fn JwksCache.update(jwks: Jwks, now_unix: i64) {
-    var g = self.inner.get().state.write();
+    let inner = self.inner.get();
+    let filtered = filter_jwks_by_allowed(
+        move jwks,
+        inner.restrict_algs,
+        &inner.allowed_algs
+    );
+    var g = inner.state.write();
     let st = g.get_mut();
-    st.jwks = move jwks;
+    st.jwks = move filtered;
     st.fetched_at = now_unix;
     st.last_refresh_attempt = now_unix;
 }
@@ -670,6 +989,9 @@ pub fn JwksCache.try_begin_refresh(now_unix: i64): bool {
 /// Looks up `(kid, alg)` if the cache is populated and not expired at `now_unix`.
 pub fn JwksCache.lookup_at(kid: StringView?, alg: JwsAlg, now_unix: i64): VerifyKey? {
     let inner = self.inner.get();
+    if (!is_alg_allowed(inner.restrict_algs, &inner.allowed_algs, alg)) {
+        return null;
+    }
     let g = inner.state.read();
     let st = g.get();
     if (!within_window(st.fetched_at, inner.ttl_secs, now_unix)) {
@@ -680,7 +1002,11 @@ pub fn JwksCache.lookup_at(kid: StringView?, alg: JwsAlg, now_unix: i64): Verify
 
 /// Looks up `(kid, alg)` from currently cached keys regardless of TTL expiry (fallback lookup).
 pub fn JwksCache.lookup_cached(kid: StringView?, alg: JwsAlg): VerifyKey? {
-    let g = self.inner.get().state.read();
+    let inner = self.inner.get();
+    if (!is_alg_allowed(inner.restrict_algs, &inner.allowed_algs, alg)) {
+        return null;
+    }
+    let g = inner.state.read();
     return g.get().jwks.find(kid, alg);
 }
 
@@ -744,6 +1070,14 @@ pub fn JwksCache.resolve_at(
     now_unix: i64
 ): VerifyKey? fails KnotError {
     let inner = self.inner.get();
+    if (!is_alg_allowed(inner.restrict_algs, &inner.allowed_algs, alg)) {
+        return err(
+            KnotError::of(
+                .unsupported_algorithm,
+                "requested algorithm is not allowed by JWKS cache policy"
+            )
+        );
+    }
     // Fast path: concurrent read lock without blocking other readers.
     {
         let g = inner.state.read();
@@ -791,7 +1125,11 @@ pub fn JwksCache.resolve_at(
             },
         };
         let parsed = match Jwks::from_json(&json) {
-            ok(value) => move value,
+            ok(value) => filter_jwks_by_allowed(
+                move value,
+                inner.restrict_algs,
+                &inner.allowed_algs
+            ),
             err(e) => {
                 return stale_or_error(inner, kid, alg, now_unix, move e);
             },
@@ -806,6 +1144,30 @@ pub fn JwksCache.resolve_at(
         return ok(found);
     }
     return ok(lookup_within_stale(inner, kid, alg, now_unix));
+}
+
+/// Resolves `(kid, alg)` at `now_unix` enforcing issuer isolation against `self.issuer()`.
+/// Fails closed when the cache has no non-empty bound issuer or when `issuer` does not match.
+/// @fails Returns invalid_issuer when the cache is unbound, has an empty issuer, or mismatches `issuer`, or propagates resolve_at failures.
+pub fn JwksCache.resolve_for_issuer_at(
+    issuer: StringView,
+    kid: StringView?,
+    alg: JwsAlg,
+    now_unix: i64,
+): VerifyKey? fails KnotError {
+    if let bound = &self.inner.get().issuer {
+        let bound_sv = (*bound).view();
+        if (bound_sv.is_empty() || bound_sv != issuer) {
+            return err(KnotError::of(.invalid_issuer, "JWKS cache issuer mismatch"));
+        }
+        return self.resolve_at(kid, alg, now_unix);
+    }
+    return err(
+        KnotError::of(
+            .invalid_issuer,
+            "JWKS cache has no bound issuer for issuer-isolated lookup"
+        )
+    );
 }
 
 /// Resolves `(kid, alg)` against current wall clock time.
