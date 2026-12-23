@@ -26,8 +26,8 @@ To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-veyl = "0.8.1"
-rhift = "0.8.1"
+veyl = "0.9.0"
+rhift = "0.9.0"
 ```
 
 For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.

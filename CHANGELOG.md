@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.0
+
+- style(veyl): format test files with agni fmt ([45c148636](https://github.com/willramanand/agni-packages/commit/45c1486361c09d231324183b389a5ce4b77a0642))
+- test(veyl): fix RendererConfig initialization, linear match, and binding shadow ([5da32f25c](https://github.com/willramanand/agni-packages/commit/5da32f25c7d987e8dcd51eaa3f4c24f388c05423))
+- feat(rhift,veyl)!: 3D view WSize, structured storage UAV, indirect &amp; combined depth-read barriers, Vulkan shaderInt16, UiRenderer abandon, canvas text options, and image ID return ([1b6571dc6](https://github.com/willramanand/agni-packages/commit/1b6571dc602aa33bafbaeb9c082534beed1de01d))
+- chore(audit): update packages first-party audit baseline for PQC additions ([1ccb126ab](https://github.com/willramanand/agni-packages/commit/1ccb126ab8cca271ba66f86f9f729ad92d74b59f))
+- feat(weft,loom,cord): add ML-DSA JWT auth, H3/HTTPS policy configs, and typed policy tests ([5c53b123c](https://github.com/willramanand/agni-packages/commit/5c53b123c83873844241099a88a987d82386cb67))
+- feat(transports): enforce PQC TLS policies in redis, smtp, sql-wire, sql-odbc, s3, and tally ([e2320d432](https://github.com/willramanand/agni-packages/commit/e2320d432174514d67525f16de3ab73031b4e949))
+- feat(quic,http3): enforce std::net::tls\_policy hybrid KEX and ML-DSA peer auth ([26293d7c7](https://github.com/willramanand/agni-packages/commit/26293d7c798f0ff7bcdebbef81efa4d74989a594))
+- feat(knot,syn): add RFC 9964 ML-DSA JWS/JWT/AKP JWKS and Syn seed-only key custody ([c85836bf5](https://github.com/willramanand/agni-packages/commit/c85836bf55e655a5095c704518fca7941300fdb3))
+
 ## 0.8.1
 
 - refactor(rhift): reuse D3d12WindowProbe in Vulkan VkWindowProbe ([c67fee4de](https://github.com/willramanand/agni-packages/commit/c67fee4de9db997631bf16db3c50f2d0eda01e48))
