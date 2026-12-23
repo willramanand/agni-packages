@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.1
+
+- refactor(rhift): reuse D3d12WindowProbe in Vulkan VkWindowProbe ([c67fee4de](https://github.com/willramanand/agni-packages/commit/c67fee4de9db997631bf16db3c50f2d0eda01e48))
+- ci(publish): pin Agni v0.12.1 ([5d61eecfd](https://github.com/willramanand/agni-packages/commit/5d61eecfd83cf471a04d8a7d7934efc9d45796b1))
+- fix(rhift): detect minimized Win32 window in Vulkan begin\_frame (FR-311) ([f2e75bab3](https://github.com/willramanand/agni-packages/commit/f2e75bab3f4ae5d6cdc39cd1431300fea7f6d7d8))
+
 ## 0.8.0
 
 - docs(rhift): document &#64;fails cases on create\_graph\_bind\_groups ([a2e473319](https://github.com/willramanand/agni-packages/commit/a2e4733192f86ba7a7e7b596584d3391ff4e22a1))

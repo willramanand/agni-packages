@@ -22,7 +22,7 @@ To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-weft = "0.8.0"
+weft = "0.8.1"
 ```
 
 For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.

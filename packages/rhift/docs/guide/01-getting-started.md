@@ -28,7 +28,7 @@ version = "0.1.0"
 entry = "src/main.agni"
 
 [dependencies]
-rhift = { path = "../path/to/rhift", version = "0.8.0" }
+rhift = { path = "../path/to/rhift", version = "0.8.1" }
 rhift_programs = { path = "../path/to/rhift/shaders/programs", version = "0.1.0" }
 rhift_shaders = { path = "../path/to/rhift/shaders", version = "0.1.0" }
 ```
