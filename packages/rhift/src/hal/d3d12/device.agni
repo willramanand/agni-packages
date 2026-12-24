@@ -121,6 +121,30 @@ pub fn d3d12_kind(): Picked {
     return Picked::d3d12;
 }
 
+fn apply_d3d12_info_queue_filters(device: &Com<d3d::ID3D12Device>) {
+    match device.cast<d3d::ID3D12InfoQueue>() {
+        ok(iq) => {
+            var deny_ids: d3d::D3D12_MESSAGE_ID[2] = [
+                d3d::D3D12_MESSAGE_ID::D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
+                d3d::D3D12_MESSAGE_ID::D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE,
+            ];
+            var flt = memory::c_zeroed<d3d::D3D12_INFO_QUEUE_FILTER>();
+            flt.DenyList.NumIDs = 2;
+            flt.DenyList.pIDList = &raw mut deny_ids[0];
+            /// SAFETY(ffi): `iq` owns the live info queue, `flt` points to the stack-local `deny_ids` slice for the call duration, and `NumIDs` matches its length.
+            unsafe {
+                match iq.get().AddStorageFilterEntries(&raw mut flt) {
+                    ok() => {},
+                    // Keep the unfiltered debug stream when the driver rejects this diagnostic filter.
+                    err(_) => {},
+                }
+            }
+        },
+        // Continue without filtering if the debug information queue is unavailable.
+        err(_) => {},
+    }
+}
+
 /// D3D12 implementation of Backend.create_instance.
 /// Create an owned instance. Release each successful result once with destroy_instance.
 /// @fails out_of_memory Host storage for a backend handle or its creation state could not be allocated.
@@ -260,6 +284,7 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
         }
         var entries = ArrayList<AdapterEntry>::new();
         var infos = ArrayList<AdapterInfo>::new();
+        var probed_devices = ArrayList<Com<d3d::ID3D12Device>?>::new();
         let dev_iid = d3d::ID3D12Device::iid();
         let supported_base: FeatureSet = feature_set_t0() | .indirect_count | .bindless | .swapchain;
 
@@ -297,9 +322,10 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                                                 vrs_tile_size: 0,
                                                 mesh_shader: false,
                                             };
+                                            var probed_dev_opt: Com<d3d::ID3D12Device>? = null;
                                             var probe_out: void*? = null;
                                             var probe_hr: i32 = -1;
-                                            /// SAFETY(owner): The adapter remains live through creation. Adopt the non-null ID3D12Device result for the duration of the feature probes.
+                                            /// SAFETY(owner): The adapter remains live through creation. Adopt the non-null ID3D12Device result for feature probes and instance-scoped reuse.
                                             unsafe {
                                                 probe_hr = fn_create_dev(
                                                     unk.as_raw(),
@@ -320,6 +346,12 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                                                                 &pdev
                                                             );
                                                             p4 = d3d12_probe_p4(&pdev);
+                                                            if (debug_enabled) {
+                                                                apply_d3d12_info_queue_filters(
+                                                                    &pdev
+                                                                );
+                                                            }
+                                                            probed_dev_opt = move pdev;
                                                         },
                                                         // Keep conservative optional features if the temporary capability device cannot open.
                                                         err(_) => {},
@@ -413,6 +445,7 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                                                     dxgi_index: dxgi_idx,
                                                 }
                                             );
+                                            try probed_devices.try_push(move probed_dev_opt);
                                         }
                                     },
                                     // Skip this adapter because the device probe needs its IUnknown interface.
@@ -466,11 +499,12 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                         vrs_tile_size: 0,
                         mesh_shader: false,
                     };
+                    var warp_probed_opt: Com<d3d::ID3D12Device>? = null;
                     match warp.cast<d3d::IUnknown>() {
                         ok(wunk) => {
                             var wp_out: void*? = null;
                             var wp_hr: i32 = -1;
-                            /// SAFETY(owner): The WARP adapter supplies the live IUnknown and the successful probe device is adopted once for optional queries.
+                            /// SAFETY(owner): The WARP adapter supplies the live IUnknown and the successful probe device is adopted for optional queries and instance-scoped reuse.
                             unsafe {
                                 wp_hr = fn_create_dev(
                                     wunk.as_raw(),
@@ -483,6 +517,10 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                                         ok(wpdev) => {
                                             warp_enhanced = d3d12_probe_enhanced_barriers(&wpdev);
                                             warp_p4 = d3d12_probe_p4(&wpdev);
+                                            if (debug_enabled) {
+                                                apply_d3d12_info_queue_filters(&wpdev);
+                                            }
+                                            warp_probed_opt = move wpdev;
                                         },
                                         // Leave optional WARP features disabled if the probe device cannot open.
                                         err(_) => {},
@@ -559,6 +597,7 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                             dxgi_index: 0,
                         }
                     );
+                    try probed_devices.try_push(move warp_probed_opt);
                 },
                 // Hardware enumeration is still valid without the optional software adapter.
                 err(_) => {},
@@ -604,6 +643,9 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                     sink: move debug_sink,
                 },
                 factory: move factory,
+                probed_devices: Mutex<ArrayList<Com<d3d::ID3D12Device>?>>::new(
+                    move probed_devices
+                ),
                 entries: move entries,
                 infos: move infos,
                 debug_enabled: debug_enabled,
@@ -646,61 +688,124 @@ pub unsafe fn d3d12_open_device(
         let fn_create_dev = dlls.get().fn_create_dev;
         let fn_create_event = dlls.get().fn_create_event;
 
-        var adapter_unk_opt: Com<d3d::IUnknown>? = null;
-        if (entry.is_warp) {
-            match (*inst).factory.get().EnumWarpAdapter<d3d::IDXGIAdapter>() {
-                ok(warp) => {
-                    match warp.cast<d3d::IUnknown>() {
-                        ok(u) => {
-                            adapter_unk_opt = move u;
+        var dev_opt: Com<d3d::ID3D12Device>? = null;
+        var stale_dev: Com<d3d::ID3D12Device>? = null;
+        var reused_probe = false;
+        {
+            var pd_guard = (*inst).probed_devices.lock();
+            let pd_list = pd_guard.get_mut();
+            let idx = adapter_index as usize;
+            if (idx < pd_list.len()) {
+                var healthy = false;
+                var reuse_opt: Com<d3d::ID3D12Device>? = null;
+                if let cached = &pd_list[idx] {
+                    match cached.get().GetDeviceRemovedReason() {
+                        ok() => {
+                            healthy = true;
+                            reuse_opt = cached.clone();
                         },
-                        err(hr) => {
-                            return err(map_hr(hr, 3));
-                        },
+                        // Treat any non-OK removal reason as unhealthy so the slot is cleared and recreated below.
+                        err(_) => {},
                     }
-                },
-                err(hr) => {
-                    return err(map_hr(hr, 4));
-                },
-            }
-        } else {
-            match (*inst).factory.get().EnumAdapters1(entry.dxgi_index) {
-                ok(hw) => {
-                    match hw.cast<d3d::IUnknown>() {
-                        ok(u) => {
-                            adapter_unk_opt = move u;
-                        },
-                        err(hr) => {
-                            return err(map_hr(hr, 5));
-                        },
+                }
+                if (healthy) {
+                    dev_opt = move reuse_opt;
+                    reused_probe = true;
+                } else {
+                    if let cached = &pd_list[idx] {
+                        stale_dev = cached.clone();
                     }
-                },
-                err(hr) => {
-                    return err(map_hr(hr, 6));
-                },
+                    pd_list[idx] = null;
+                }
             }
         }
+        // Release any removed cached device only after unlocking `probed_devices`.
+        discard move stale_dev;
 
-        var dev_opt: Com<d3d::ID3D12Device>? = null;
-        if let adapter_unk = move adapter_unk_opt {
-            var dev_out: void*? = null;
-            let dev_iid = d3d::ID3D12Device::iid();
-            let hr = fn_create_dev(
-                adapter_unk.as_raw(),
-                d3d::D3D_FEATURE_LEVEL::D3D_FEATURE_LEVEL_11_0,
-                &raw dev_iid,
-                com::void_slot(&mut dev_out),
-            );
-            match Com<d3d::ID3D12Device>::adopt_out(hr, dev_out) {
-                ok(d) => {
-                    dev_opt = move d;
-                },
-                err(hre) => {
-                    if ((*inst).debug_enabled) {
-                        drain_dxgi_info_queue(dlls.get(), (*inst).debug_sink.get());
-                    }
-                    return err(map_hr(hre, 7));
-                },
+        if (!reused_probe) {
+            var adapter_unk_opt: Com<d3d::IUnknown>? = null;
+            if (entry.is_warp) {
+                match (*inst).factory.get().EnumWarpAdapter<d3d::IDXGIAdapter>() {
+                    ok(warp) => {
+                        match warp.cast<d3d::IUnknown>() {
+                            ok(u) => {
+                                adapter_unk_opt = move u;
+                            },
+                            err(hr) => {
+                                return err(map_hr(hr, 3));
+                            },
+                        }
+                    },
+                    err(hr) => {
+                        return err(map_hr(hr, 4));
+                    },
+                }
+            } else {
+                match (*inst).factory.get().EnumAdapters1(entry.dxgi_index) {
+                    ok(hw) => {
+                        match hw.cast<d3d::IUnknown>() {
+                            ok(u) => {
+                                adapter_unk_opt = move u;
+                            },
+                            err(hr) => {
+                                return err(map_hr(hr, 5));
+                            },
+                        }
+                    },
+                    err(hr) => {
+                        return err(map_hr(hr, 6));
+                    },
+                }
+            }
+
+            if let adapter_unk = move adapter_unk_opt {
+                var dev_out: void*? = null;
+                let dev_iid = d3d::ID3D12Device::iid();
+                let hr = fn_create_dev(
+                    adapter_unk.as_raw(),
+                    d3d::D3D_FEATURE_LEVEL::D3D_FEATURE_LEVEL_11_0,
+                    &raw dev_iid,
+                    com::void_slot(&mut dev_out),
+                );
+                match Com<d3d::ID3D12Device>::adopt_out(hr, dev_out) {
+                    ok(d) => {
+                        if ((*inst).debug_enabled) {
+                            apply_d3d12_info_queue_filters(&d);
+                        }
+                        var cached_clone: Com<d3d::ID3D12Device>? = d.clone();
+                        var unused_clone: Com<d3d::ID3D12Device>? = null;
+                        {
+                            var pd_guard = (*inst).probed_devices.lock();
+                            let pd_list = pd_guard.get_mut();
+                            let idx = adapter_index as usize;
+                            if (idx < pd_list.len()) {
+                                var slot_empty = true;
+                                if let existing = &pd_list[idx] {
+                                    discard existing;
+                                    slot_empty = false;
+                                }
+                                if (slot_empty) {
+                                    pd_list[idx] = move cached_clone;
+                                } else {
+                                    unused_clone = move cached_clone;
+                                }
+                            } else {
+                                unused_clone = move cached_clone;
+                            }
+                        }
+                        discard move unused_clone;
+                        dev_opt = move d;
+                    },
+                    err(hre) => {
+                        if ((*inst).debug_enabled) {
+                            drain_dxgi_info_queue(
+                                dlls.get(),
+                                (*inst).debug_sink.get()
+                            );
+                        }
+                        return err(map_hr(hre, 7));
+                    },
+                }
             }
         }
 
@@ -714,21 +819,11 @@ pub unsafe fn d3d12_open_device(
             if ((*inst).debug_enabled) {
                 match device.cast<d3d::ID3D12InfoQueue>() {
                     ok(iq) => {
-                        var deny_ids: d3d::D3D12_MESSAGE_ID[2] = [
-                            d3d::D3D12_MESSAGE_ID::D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
-                            d3d::D3D12_MESSAGE_ID::D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE,
-                        ];
-                        var flt = memory::c_zeroed<d3d::D3D12_INFO_QUEUE_FILTER>();
-                        flt.DenyList.NumIDs = 2;
-                        flt.DenyList.pIDList = &raw mut deny_ids[0];
-                        match iq.get().AddStorageFilterEntries(&raw mut flt) {
-                            ok() => {},
-                            // Keep the unfiltered debug stream when the driver rejects this diagnostic filter.
-                            err(_) => {},
-                        }
+                        // Start polling after any messages already stored on a reused device.
+                        open_d3d12_cursor.store(iq.get().GetNumStoredMessages());
                         iq_opt = move iq;
                     },
-                    // Continue without filtering if the debug information queue is unavailable.
+                    // Continue without polling if the debug information queue is unavailable.
                     err(_) => {},
                 }
                 match device.cast<d3d::ID3D12InfoQueue1>() {
