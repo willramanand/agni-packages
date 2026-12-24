@@ -16,7 +16,7 @@ To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-tally = "0.9.0"
+tally = "0.10.0"
 ```
 
 For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.

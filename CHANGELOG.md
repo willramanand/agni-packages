@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.0
+
+- fix(loom,veyl,rhift): clean unused imports and make rhift C ABI release paths panic-free ([74b7cb16e](https://github.com/willramanand/agni-packages/commit/74b7cb16ef06f7eed39c88ed3438a50f7630367d))
+- feat(rhift,veyl): sync Vulkan undefined barriers, reuse D3D12 probe devices, add canvas text typeface options ([2b20bc609](https://github.com/willramanand/agni-packages/commit/2b20bc6091644299b76bcba2cf568b4775519c57))
+
 ## 0.9.0
 
 - style(veyl): format test files with agni fmt ([45c148636](https://github.com/willramanand/agni-packages/commit/45c1486361c09d231324183b389a5ce4b77a0642))

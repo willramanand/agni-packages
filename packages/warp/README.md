@@ -23,8 +23,8 @@ To select the release shown here, use the following in `agni.toml` instead.
 
 ```toml
 [dependencies]
-warp = "0.9.0"
-sql-sqlite = "0.9.0"
+warp = "0.10.0"
+sql-sqlite = "0.10.0"
 ```
 
 For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
