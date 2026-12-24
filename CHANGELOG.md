@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.1
+
+- ci(publish): skip todo\_api binary sample in release build loop (requires un-staged vendored C libs) ([ad2034373](https://github.com/willramanand/agni-packages/commit/ad20343734a5602f7ff292a0ce61793cf987bf26))
+- docs(rhift): use line comments for in-body safety notes (W0701) ([fba72ae91](https://github.com/willramanand/agni-packages/commit/fba72ae913762e3e07d0bc73d5e3ad7c90dfc326))
+- test(rhift): document bounded narrowing casts in volume upload test for W0925 ([f131c3217](https://github.com/willramanand/agni-packages/commit/f131c3217fb00100429d5aa38f2d0cb5fe2f840b))
+- fix(rhift,veyl,seam,ci): 3D volume uploads, D3D12 lifecycle lock, narrow CAPI allowlist, release CI gate, and test fixes ([4d90f49ad](https://github.com/willramanand/agni-packages/commit/4d90f49ade99961c4b4a59f4e88321f7f9832597))
+
 ## 0.10.0
 
 - fix(loom,veyl,rhift): clean unused imports and make rhift C ABI release paths panic-free ([74b7cb16e](https://github.com/willramanand/agni-packages/commit/74b7cb16ef06f7eed39c88ed3438a50f7630367d))
