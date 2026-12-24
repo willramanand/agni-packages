@@ -26,6 +26,8 @@ import std::os::windows::com;
 import std::string::StringView;
 import std::sync::AtomicShared;
 import std::sync::Mutex;
+import std::sync::Once;
+import std::sync::WaitableWord;
 import std::time::Duration;
 import types::AccelStructKind;
 import types::AdapterInfo;
@@ -264,15 +266,49 @@ pub fn drain_d3d12_info_queue(
     cursor.store(start);
 }
 
+fn call_dxgi_get_debug_interface1(
+    fn_dxgi_dbg: FnDXGIGetDebugInterface1,
+    iid: &com::Guid,
+    out_ptr: &mut (void*?),
+): i32 {
+    /// SAFETY(ffi): The caller supplies the requested IID and writable output slot.
+    unsafe {
+        return fn_dxgi_dbg(0, &raw *iid, com::void_slot(out_ptr));
+    }
+}
+
+fn call_dxgi_num_stored_messages(
+    iq: &Com<d3d::IDXGIInfoQueue>,
+    all_id: com::Guid
+): u64 {
+    return iq.get().GetNumStoredMessages(all_id);
+}
+
+// SAFETY: Caller passes either null to query byte_len or a writable buffer sized to byte_len bytes.
+unsafe fn call_dxgi_get_message(
+    iq: &Com<d3d::IDXGIInfoQueue>,
+    all_id: com::Guid,
+    idx: u64,
+    msg_ptr: d3d::DXGI_INFO_QUEUE_MESSAGE*?,
+    byte_len: &mut u64,
+): bool {
+    /// SAFETY(ffi): Caller passes either null to query byte_len or a buffer sized to byte_len bytes.
+    unsafe {
+        return match iq.get().GetMessageW(all_id, idx, msg_ptr, byte_len) {
+            ok() => true,
+            err(_) => false,
+        };
+    }
+}
+
 /// Drain unread messages from the process `IDXGIInfoQueue` (if `DXGIGetDebugInterface1` is available).
 pub fn drain_dxgi_info_queue(dlls: &D3d12Dlls, sink: &D3d12DebugSink) {
     if let fn_dxgi_dbg = dlls.fn_dxgi_debug {
         let iid = d3d::IDXGIInfoQueue::iid();
         var out_ptr: void*? = null;
-        var hr: i32 = 0;
+        let hr = call_dxgi_get_debug_interface1(fn_dxgi_dbg, &iid, &mut out_ptr);
         /// SAFETY(ffi): The DXGI info queue IID determines the interface returned in the writable slot.
         unsafe {
-            hr = fn_dxgi_dbg(0, &raw iid, com::void_slot(&mut out_ptr));
             match Com<d3d::IDXGIInfoQueue>::adopt_out(hr, out_ptr) {
                 ok(iq) => {
                     // DXGI_DEBUG_ALL: {e48ae283-da80-490b-87e6-43e9a9cfda08}
@@ -282,7 +318,7 @@ pub fn drain_dxgi_info_queue(dlls: &D3d12Dlls, sink: &D3d12DebugSink) {
                         data3: 0x490b,
                         data4: [0x87, 0xe6, 0x43, 0xe9, 0xa9, 0xcf, 0xda, 0x08],
                     };
-                    let total = iq.get().GetNumStoredMessages(all_id);
+                    let total = call_dxgi_num_stored_messages(&iq, all_id);
                     var start = sink.dxgi_cursor.load();
                     if (total <= start) {
                         return;
@@ -291,11 +327,8 @@ pub fn drain_dxgi_info_queue(dlls: &D3d12Dlls, sink: &D3d12DebugSink) {
                     var idx: u64 = start;
                     while (idx < total) {
                         var byte_len: u64 = 0;
-                        match iq.get().GetMessageW(all_id, idx, null, &mut byte_len) {
-                            ok() => {},
-                            // Skip unreadable DXGI message entries while draining diagnostics.
-                            err(_) => {},
-                        }
+                        /// SAFETY(ffi): Null output pointer queries only byte_len.
+                        call_dxgi_get_message(&iq, all_id, idx, null, &mut byte_len);
                         if (byte_len == 0) {
                             idx = idx +% 1;
                             continue;
@@ -308,27 +341,24 @@ pub fn drain_dxgi_info_queue(dlls: &D3d12Dlls, sink: &D3d12DebugSink) {
                             buf.push_within_capacity(0);
                         }
                         let msg_ptr = buf.as_mut_slice().as_mut_ptr().cast<d3d::DXGI_INFO_QUEUE_MESSAGE>();
-                        match iq.get().GetMessageW(all_id, idx, msg_ptr, &mut byte_len) {
-                            ok() => {
-                                sink.messages.fetch_add_wrapping(1);
-                                if let cb = sink.callback {
-                                    let anchor: u8 = 0;
-                                    let text = c_str_view_anchored(
-                                        &anchor,
-                                        (*msg_ptr).pDescription,
-                                        65536
-                                    );
-                                    emit_debug_message(
-                                        cb,
-                                        map_dxgi_severity((*msg_ptr).Severity),
-                                        (*msg_ptr).ID,
-                                        "",
-                                        text,
-                                    );
-                                }
-                            },
-                            // Skip DXGI message entries whose second-pass read fails.
-                            err(_) => {},
+                        /// SAFETY(ffi): `buf` is sized to byte_len bytes reported by GetMessageW and remains live during the read.
+                        if (call_dxgi_get_message(&iq, all_id, idx, msg_ptr, &mut byte_len)) {
+                            sink.messages.fetch_add_wrapping(1);
+                            if let cb = sink.callback {
+                                let anchor: u8 = 0;
+                                let text = c_str_view_anchored(
+                                    &anchor,
+                                    (*msg_ptr).pDescription,
+                                    65536
+                                );
+                                emit_debug_message(
+                                    cb,
+                                    map_dxgi_severity((*msg_ptr).Severity),
+                                    (*msg_ptr).ID,
+                                    "",
+                                    text,
+                                );
+                            }
                         }
                         start = idx +% 1;
                         idx = idx +% 1;
@@ -441,6 +471,10 @@ pub struct D3d12Dlls {
     pub dxgi_dll: Library;
     /// Win32 provider of event operations.
     pub kernel32_dll: Library;
+    /// Create a DXGI factory for adapter enumeration and swapchain creation.
+    pub fn_factory: FnCreateDXGIFactory2;
+    /// Query debug or DRED interfaces from D3D12.
+    pub fn_debug: FnD3D12GetDebugInterface;
     /// Create a device or probe feature-level availability.
     pub fn_create_dev: FnD3D12CreateDevice;
     /// Serialize a version 1.0 root signature.
@@ -453,6 +487,141 @@ pub struct D3d12Dlls {
     pub fn_reset_event: FnResetEvent;
     /// Optional DXGI debug interface lookup for draining DXGI info queue messages.
     pub fn_dxgi_debug: FnDXGIGetDebugInterface1?;
+}
+
+// 0 = unlocked, 1 = locked (uncontended), 2 = locked (contended).
+// Serializes all `D3D12CreateDevice` calls and `ID3D12Device::Release` drops across threads
+// so driver worker threads (e.g. NVIDIA nvwgf2umx.dll) cannot race device creation against teardown.
+static D3D12_LIFECYCLE_LOCK: WaitableWord = WaitableWord::new(0);
+// Pinned process-wide so d3d12.dll/dxgi.dll/kernel32.dll never unload between Instance cycles.
+static D3D12_PINNED_DLLS: Once<AtomicShared<D3d12Dlls>> = Once::new();
+
+/// Acquire the process-wide D3D12 device lifecycle lock.
+pub fn d3d12_lifecycle_acquire() {
+    if (D3D12_LIFECYCLE_LOCK.compare_exchange(0, 1, .acquire, .relaxed).ok() != null) {
+        return;
+    }
+    while (true) {
+        if (D3D12_LIFECYCLE_LOCK.compare_exchange(0, 2, .acquire, .relaxed).ok() != null) {
+            return;
+        }
+        if (
+            D3D12_LIFECYCLE_LOCK.compare_exchange(1, 2, .relaxed, .relaxed).ok() != null ||
+                D3D12_LIFECYCLE_LOCK.load(.relaxed) == 2
+        ) {
+            D3D12_LIFECYCLE_LOCK.wait_while_equal(2);
+        }
+    }
+}
+
+/// Release the process-wide D3D12 device lifecycle lock.
+pub fn d3d12_lifecycle_release() {
+    if (D3D12_LIFECYCLE_LOCK.compare_exchange(1, 0, .release, .relaxed).ok() != null) {
+        return;
+    }
+    D3D12_LIFECYCLE_LOCK.store(0, .release);
+    D3D12_LIFECYCLE_LOCK.notify_all();
+}
+
+/// RAII guard holding `D3D12_LIFECYCLE_LOCK` while `active` is true.
+pub struct D3d12LifecycleGuard {
+    /// True while this guard owns a lock on `D3D12_LIFECYCLE_LOCK`.
+    pub active: bool;
+}
+
+/// Acquire `D3D12_LIFECYCLE_LOCK` and return a guard that releases it on drop.
+pub fn d3d12_lifecycle_lock(): D3d12LifecycleGuard {
+    d3d12_lifecycle_acquire();
+    return D3d12LifecycleGuard { active: true };
+}
+
+/// Release the lifecycle lock early if this guard still holds it.
+pub mut fn D3d12LifecycleGuard.unlock() {
+    if (self.active) {
+        self.active = false;
+        d3d12_lifecycle_release();
+    }
+}
+
+drop fn D3d12LifecycleGuard(self: &mut D3d12LifecycleGuard) {
+    self.unlock();
+}
+
+/// Owns an optional `Com<ID3D12Device>` and drops it while holding `D3D12_LIFECYCLE_LOCK`.
+pub struct D3d12GuardedDevice {
+    /// Owned device interface, or null once moved out or released.
+    pub dev: Com<d3d::ID3D12Device>?;
+}
+
+drop fn D3d12GuardedDevice(self: &mut D3d12GuardedDevice) {
+    if (self.dev != null) {
+        let lifecycle_guard = d3d12_lifecycle_lock();
+        self.dev = null;
+        discard move lifecycle_guard;
+    }
+}
+
+/// Drop an optional `ID3D12Device` reference while holding `D3D12_LIFECYCLE_LOCK`.
+pub fn d3d12_drop_device_locked(dev: Com<d3d::ID3D12Device>?) {
+    var slot = move dev;
+    if (slot != null) {
+        let lifecycle_guard = d3d12_lifecycle_lock();
+        slot = null;
+        discard move lifecycle_guard;
+    }
+}
+
+fn d3d12_load_dlls_fresh(): AtomicShared<D3d12Dlls> fails GpuError {
+    let d3d12_dll = try open_dll("d3d12.dll");
+    let dxgi_dll = try open_dll("dxgi.dll");
+    let kernel32_dll = try open_dll("kernel32.dll");
+
+    let fn_factory = try load_sym<FnCreateDXGIFactory2>(&dxgi_dll, "CreateDXGIFactory2");
+    let fn_debug = try load_sym<FnD3D12GetDebugInterface>(&d3d12_dll, "D3D12GetDebugInterface");
+    let fn_create_dev = try load_sym<FnD3D12CreateDevice>(&d3d12_dll, "D3D12CreateDevice");
+    let fn_serialize_rs = try load_sym<FnD3D12SerializeRootSignature>(
+        &d3d12_dll,
+        "D3D12SerializeRootSignature"
+    );
+    let fn_serialize_ver_rs = try load_sym<FnD3D12SerializeVersionedRootSignature>(
+        &d3d12_dll,
+        "D3D12SerializeVersionedRootSignature"
+    );
+    let fn_create_event = try load_sym<FnCreateEventW>(&kernel32_dll, "CreateEventW");
+    let fn_reset_event = try load_sym<FnResetEvent>(&kernel32_dll, "ResetEvent");
+    let fn_dxgi_debug: FnDXGIGetDebugInterface1? = load_sym<FnDXGIGetDebugInterface1>(
+        &dxgi_dll,
+        "DXGIGetDebugInterface1",
+    ).ok();
+
+    return ok(
+        AtomicShared<D3d12Dlls>::new(
+            D3d12Dlls {
+                d3d12_dll: move d3d12_dll,
+                dxgi_dll: move dxgi_dll,
+                kernel32_dll: move kernel32_dll,
+                fn_factory: fn_factory,
+                fn_debug: fn_debug,
+                fn_create_dev: fn_create_dev,
+                fn_serialize_rs: fn_serialize_rs,
+                fn_serialize_ver_rs: fn_serialize_ver_rs,
+                fn_create_event: fn_create_event,
+                fn_reset_event: fn_reset_event,
+                fn_dxgi_debug: fn_dxgi_debug,
+            }
+        )
+    );
+}
+
+/// Return process-wide pinned D3D12/DXGI/kernel32 libraries and entry points.
+/// @fails library_unavailable Could not load a required system library or resolve a required export.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Propagates library load failures.
+pub fn d3d12_get_dlls(): AtomicShared<D3d12Dlls> fails GpuError {
+    let cached = try D3D12_PINNED_DLLS.get_or_try_init<
+        GpuError,
+        fn(): Result<AtomicShared<D3d12Dlls>, GpuError>
+    >(d3d12_load_dlls_fresh);
+    return ok(cached.clone());
 }
 
 /// Pairs enumerated adapter metadata with the DXGI index or software selection needed to reopen it.
@@ -471,6 +640,8 @@ pub struct AdapterEntry: Copy {
 
 /// Owns the DXGI factory, loaded libraries and stable adapter information borrowed by enumeration.
 pub struct D3d12Instance {
+    /// Declared FIRST so reverse drop order unlocks `D3D12_LIFECYCLE_LOCK` after all probed devices and factory release.
+    pub lifecycle_drop_guard: D3d12LifecycleGuard;
     /// Runtime libraries shared with devices opened from this instance.
     pub dlls: AtomicShared<D3d12Dlls>;
     /// Shared debug sink outliving factory release and child devices.
@@ -490,6 +661,11 @@ pub struct D3d12Instance {
     pub debug_enabled: bool;
     /// Whether device loss reporting was requested during initialization.
     pub crash_info_enabled: bool;
+}
+
+drop fn D3d12Instance(self: &mut D3d12Instance) {
+    d3d12_lifecycle_acquire();
+    self.lifecycle_drop_guard.active = true;
 }
 
 // `wait_event` declared BEFORE `fence` so reverse drop order releases ID3D12Fence BEFORE CloseHandle.
@@ -1211,8 +1387,11 @@ pub struct D3d12Store {
 
 /// Keeps loaded code alive through the release of device, fence, queue and resource interfaces.
 pub struct D3d12DeviceShared {
-    // Declared before COM interfaces so DLLs unload LAST (reverse drop order);
+    // Declared FIRST so reverse drop order unlocks `D3D12_LIFECYCLE_LOCK` LAST after device/factory release;
+    // `dlls` declared before COM interfaces so DLLs unload LAST (reverse drop order);
     // `store` declared LAST so all resources & in-flight command lists drop BEFORE device/fences.
+    /// Declared FIRST so reverse drop order unlocks `D3D12_LIFECYCLE_LOCK` after device and factory release.
+    pub lifecycle_drop_guard: D3d12LifecycleGuard;
     /// Libraries retained until all device interfaces are released.
     pub dlls: AtomicShared<D3d12Dlls>;
     /// Shared debug sink outliving callback teardown and device release.
@@ -1289,6 +1468,11 @@ pub struct D3d12DeviceShared {
     pub fast_accels: ChunkedSlots<D3d12AccelFast>;
     /// Lock protecting resource table mutation and generation recycling.
     pub store: Mutex<D3d12Store>;
+}
+
+drop fn D3d12DeviceShared(self: &mut D3d12DeviceShared) {
+    d3d12_lifecycle_acquire();
+    self.lifecycle_drop_guard.active = true;
 }
 
 /// Owns a share of the native device and its synchronized stores.

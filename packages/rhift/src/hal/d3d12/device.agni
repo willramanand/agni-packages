@@ -25,16 +25,17 @@ import hal::d3d12::state::D3d12DebugSink;
 import hal::d3d12::state::D3d12Device;
 import hal::d3d12::state::D3d12DeviceRef;
 import hal::d3d12::state::D3d12DeviceShared;
-import hal::d3d12::state::D3d12Dlls;
 import hal::d3d12::state::D3d12DxgiDrainGuard;
 import hal::d3d12::state::D3d12GroupFast;
 import hal::d3d12::state::D3d12GroupSlot;
+import hal::d3d12::state::D3d12GuardedDevice;
 import hal::d3d12::state::D3d12HeapSlot;
 import hal::d3d12::state::D3d12InFlightCmd;
 import hal::d3d12::state::D3d12InfoQueueGuard;
 import hal::d3d12::state::D3d12Instance;
 import hal::d3d12::state::D3d12InstanceRef;
 import hal::d3d12::state::D3d12LayoutSlot;
+import hal::d3d12::state::D3d12LifecycleGuard;
 import hal::d3d12::state::D3d12P4Caps;
 import hal::d3d12::state::D3d12PipeFast;
 import hal::d3d12::state::D3d12PipelineCacheSlot;
@@ -54,19 +55,14 @@ import hal::d3d12::state::DXGI_ADAPTER_FLAG_SOFTWARE;
 import hal::d3d12::state::DXGI_CREATE_FACTORY_DEBUG;
 import hal::d3d12::state::FENCE_DEVICE_REMOVED;
 import hal::d3d12::state::FenceSlot;
-import hal::d3d12::state::FnCreateDXGIFactory2;
-import hal::d3d12::state::FnCreateEventW;
-import hal::d3d12::state::FnD3D12CreateDevice;
-import hal::d3d12::state::FnD3D12GetDebugInterface;
-import hal::d3d12::state::FnD3D12SerializeRootSignature;
-import hal::d3d12::state::FnD3D12SerializeVersionedRootSignature;
-import hal::d3d12::state::FnDXGIGetDebugInterface1;
-import hal::d3d12::state::FnResetEvent;
 import hal::d3d12::state::PendingFenceEvent;
 import hal::d3d12::state::RTV_HEAP_CAPACITY;
 import hal::d3d12::state::SAMPLER_HEAP_CAPACITY;
 import hal::d3d12::state::adopt_com_ref;
 import hal::d3d12::state::copy_wide_adapter_name;
+import hal::d3d12::state::d3d12_drop_device_locked;
+import hal::d3d12::state::d3d12_get_dlls;
+import hal::d3d12::state::d3d12_lifecycle_lock;
 import hal::d3d12::state::d3d12_probe_enhanced_barriers;
 import hal::d3d12::state::d3d12_probe_gpu_upload;
 import hal::d3d12::state::d3d12_probe_p4;
@@ -76,11 +72,9 @@ import hal::d3d12::state::drain_d3d12_info_queue;
 import hal::d3d12::state::drain_dxgi_info_queue;
 import hal::d3d12::state::fence_slot_for;
 import hal::d3d12::state::latch_lost_from_hr;
-import hal::d3d12::state::load_sym;
 import hal::d3d12::state::lost_reason_from_code;
 import hal::d3d12::state::make_fence_slot;
 import hal::d3d12::state::map_hr;
-import hal::d3d12::state::open_dll;
 import hal::d3d12::state::rhift_core_d3d12_debug_cb;
 import hal::d3d12::state::wait_fence_slot;
 import rhift_d3d12::d3d12 as d3d;
@@ -95,6 +89,7 @@ import std::os::windows::com::Com;
 import std::os::windows::com;
 import std::sync::AtomicShared;
 import std::sync::Mutex;
+import std::thread;
 import types::AdapterInfo;
 import types::AdapterKind;
 import types::AdoptedDeviceDesc;
@@ -153,27 +148,10 @@ fn apply_d3d12_info_queue_filters(device: &Com<d3d::ID3D12Device>) {
 /// @fails alloc Host storage for the operation could not be allocated.
 /// @fails device_lost,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_messages,native Propagates a lower-level error if D3D12 cannot initialize the backend, requested diagnostics or adapter enumeration.
 pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuError {
-    let d3d12_dll = try open_dll("d3d12.dll");
-    let dxgi_dll = try open_dll("dxgi.dll");
-    let kernel32_dll = try open_dll("kernel32.dll");
-
-    let fn_factory = try load_sym<FnCreateDXGIFactory2>(&dxgi_dll, "CreateDXGIFactory2");
-    let fn_debug = try load_sym<FnD3D12GetDebugInterface>(&d3d12_dll, "D3D12GetDebugInterface");
-    let fn_create_dev = try load_sym<FnD3D12CreateDevice>(&d3d12_dll, "D3D12CreateDevice");
-    let fn_serialize_rs = try load_sym<FnD3D12SerializeRootSignature>(
-        &d3d12_dll,
-        "D3D12SerializeRootSignature"
-    );
-    let fn_serialize_ver_rs = try load_sym<FnD3D12SerializeVersionedRootSignature>(
-        &d3d12_dll,
-        "D3D12SerializeVersionedRootSignature"
-    );
-    let fn_create_event = try load_sym<FnCreateEventW>(&kernel32_dll, "CreateEventW");
-    let fn_reset_event = try load_sym<FnResetEvent>(&kernel32_dll, "ResetEvent");
-    let fn_dxgi_debug: FnDXGIGetDebugInterface1? = load_sym<FnDXGIGetDebugInterface1>(
-        &dxgi_dll,
-        "DXGIGetDebugInterface1",
-    ).ok();
+    let dlls = try d3d12_get_dlls();
+    let fn_factory = dlls.get().fn_factory;
+    let fn_debug = dlls.get().fn_debug;
+    let fn_create_dev = dlls.get().fn_create_dev;
 
     let debug_enabled = match desc.debug {
         .off => false,
@@ -284,6 +262,8 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
         }
         var entries = ArrayList<AdapterEntry>::new();
         var infos = ArrayList<AdapterInfo>::new();
+        // Declared before `probed_devices` so any early error return releases cached devices while holding the lock.
+        var create_lifecycle_guard = d3d12_lifecycle_lock();
         var probed_devices = ArrayList<Com<d3d::ID3D12Device>?>::new();
         let dev_iid = d3d::ID3D12Device::iid();
         let supported_base: FeatureSet = feature_set_t0() | .indirect_count | .bindless | .swapchain;
@@ -299,17 +279,18 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                             if (!is_sw) {
                                 match adapter.cast<d3d::IUnknown>() {
                                     ok(unk) => {
-                                        var probe: i32 = -1;
-                                        /// SAFETY(ffi): The adapter owner retains its IUnknown for the capability probe. A null output requests no device ownership.
+                                        var probe_out: void*? = null;
+                                        var probe_hr: i32 = -1;
+                                        /// SAFETY(ffi): The adapter owner retains its IUnknown for device creation under the lifecycle lock.
                                         unsafe {
-                                            probe = fn_create_dev(
+                                            probe_hr = fn_create_dev(
                                                 unk.as_raw(),
                                                 d3d::D3D_FEATURE_LEVEL::D3D_FEATURE_LEVEL_11_0,
                                                 &raw dev_iid,
-                                                null,
+                                                com::void_slot(&mut probe_out),
                                             );
                                         }
-                                        if (probe >= 0) {
+                                        if (probe_hr >= 0) {
                                             var has_gpu_upload = false;
                                             var has_enhanced = false;
                                             var p4 = D3d12P4Caps {
@@ -323,17 +304,9 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                                                 mesh_shader: false,
                                             };
                                             var probed_dev_opt: Com<d3d::ID3D12Device>? = null;
-                                            var probe_out: void*? = null;
-                                            var probe_hr: i32 = -1;
-                                            /// SAFETY(owner): The adapter remains live through creation. Adopt the non-null ID3D12Device result for feature probes and instance-scoped reuse.
+                                            /// SAFETY(owner): Adopt the single non-null ID3D12Device result for feature probes and instance-scoped reuse.
                                             unsafe {
-                                                probe_hr = fn_create_dev(
-                                                    unk.as_raw(),
-                                                    d3d::D3D_FEATURE_LEVEL::D3D_FEATURE_LEVEL_11_0,
-                                                    &raw dev_iid,
-                                                    com::void_slot(&mut probe_out),
-                                                );
-                                                if (probe_hr >= 0 && probe_out != null) {
+                                                if (probe_out != null) {
                                                     match Com<d3d::ID3D12Device>::adopt_out(
                                                         probe_hr,
                                                         probe_out
@@ -353,7 +326,7 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
                                                             }
                                                             probed_dev_opt = move pdev;
                                                         },
-                                                        // Keep conservative optional features if the temporary capability device cannot open.
+                                                        // Keep conservative optional features if the capability device cannot open.
                                                         err(_) => {},
                                                     }
                                                 }
@@ -608,19 +581,8 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
             return err(GpuError::no_suitable_adapter);
         }
 
-        let dlls = AtomicShared<D3d12Dlls>::new(
-            D3d12Dlls {
-                d3d12_dll: move d3d12_dll,
-                dxgi_dll: move dxgi_dll,
-                kernel32_dll: move kernel32_dll,
-                fn_create_dev: fn_create_dev,
-                fn_serialize_rs: fn_serialize_rs,
-                fn_serialize_ver_rs: fn_serialize_ver_rs,
-                fn_create_event: fn_create_event,
-                fn_reset_event: fn_reset_event,
-                fn_dxgi_debug: fn_dxgi_debug,
-            }
-        );
+        // Release before constructing D3d12Instance so OOM in box_raw lets drop fn D3d12Instance re-acquire without self-deadlock.
+        create_lifecycle_guard.unlock();
 
         let debug_sink = AtomicShared<D3d12DebugSink>::new(
             D3d12DebugSink {
@@ -635,6 +597,7 @@ pub fn d3d12_create_instance(desc: &InstanceDesc): D3d12InstanceRef fails GpuErr
 
         let raw = try box_raw<D3d12Instance>(
             D3d12Instance {
+                lifecycle_drop_guard: D3d12LifecycleGuard { active: false },
                 dlls: dlls.clone(),
                 debug_sink: debug_sink.clone(),
                 dxgi_drain: D3d12DxgiDrainGuard {
@@ -719,8 +682,8 @@ pub unsafe fn d3d12_open_device(
                 }
             }
         }
-        // Release any removed cached device only after unlocking `probed_devices`.
-        discard move stale_dev;
+        // Release any removed cached device under the lifecycle lock only after unlocking `probed_devices`.
+        d3d12_drop_device_locked(move stale_dev);
 
         if (!reused_probe) {
             var adapter_unk_opt: Com<d3d::IUnknown>? = null;
@@ -761,55 +724,69 @@ pub unsafe fn d3d12_open_device(
             if let adapter_unk = move adapter_unk_opt {
                 var dev_out: void*? = null;
                 let dev_iid = d3d::ID3D12Device::iid();
-                let hr = fn_create_dev(
-                    adapter_unk.as_raw(),
-                    d3d::D3D_FEATURE_LEVEL::D3D_FEATURE_LEVEL_11_0,
-                    &raw dev_iid,
-                    com::void_slot(&mut dev_out),
-                );
-                match Com<d3d::ID3D12Device>::adopt_out(hr, dev_out) {
-                    ok(d) => {
-                        if ((*inst).debug_enabled) {
-                            apply_d3d12_info_queue_filters(&d);
-                        }
-                        var cached_clone: Com<d3d::ID3D12Device>? = d.clone();
-                        var unused_clone: Com<d3d::ID3D12Device>? = null;
-                        {
-                            var pd_guard = (*inst).probed_devices.lock();
-                            let pd_list = pd_guard.get_mut();
-                            let idx = adapter_index as usize;
-                            if (idx < pd_list.len()) {
-                                var slot_empty = true;
-                                if let existing = &pd_list[idx] {
-                                    discard existing;
-                                    slot_empty = false;
-                                }
-                                if (slot_empty) {
-                                    pd_list[idx] = move cached_clone;
-                                } else {
-                                    unused_clone = move cached_clone;
-                                }
+                var hr: i32 = -1;
+                var adopted_opt: Com<d3d::ID3D12Device>? = null;
+                var adopt_err_opt: GpuError? = null;
+                {
+                    let open_lc_guard = d3d12_lifecycle_lock();
+                    hr = fn_create_dev(
+                        adapter_unk.as_raw(),
+                        d3d::D3D_FEATURE_LEVEL::D3D_FEATURE_LEVEL_11_0,
+                        &raw dev_iid,
+                        com::void_slot(&mut dev_out),
+                    );
+                    match Com<d3d::ID3D12Device>::adopt_out(hr, dev_out) {
+                        ok(d) => {
+                            adopted_opt = move d;
+                        },
+                        err(hre) => {
+                            adopt_err_opt = map_hr(hre, 7);
+                        },
+                    }
+                    discard move open_lc_guard;
+                }
+                if let d = move adopted_opt {
+                    if ((*inst).debug_enabled) {
+                        apply_d3d12_info_queue_filters(&d);
+                    }
+                    var cached_clone: Com<d3d::ID3D12Device>? = d.clone();
+                    var unused_clone: Com<d3d::ID3D12Device>? = null;
+                    {
+                        var pd_guard = (*inst).probed_devices.lock();
+                        let pd_list = pd_guard.get_mut();
+                        let idx = adapter_index as usize;
+                        if (idx < pd_list.len()) {
+                            var slot_empty = true;
+                            if let existing = &pd_list[idx] {
+                                discard existing;
+                                slot_empty = false;
+                            }
+                            if (slot_empty) {
+                                pd_list[idx] = move cached_clone;
                             } else {
                                 unused_clone = move cached_clone;
                             }
+                        } else {
+                            unused_clone = move cached_clone;
                         }
-                        discard move unused_clone;
-                        dev_opt = move d;
-                    },
-                    err(hre) => {
-                        if ((*inst).debug_enabled) {
-                            drain_dxgi_info_queue(
-                                dlls.get(),
-                                (*inst).debug_sink.get()
-                            );
-                        }
-                        return err(map_hr(hre, 7));
-                    },
+                    }
+                    d3d12_drop_device_locked(move unused_clone);
+                    dev_opt = move d;
+                } else {
+                    if ((*inst).debug_enabled) {
+                        drain_dxgi_info_queue(dlls.get(), (*inst).debug_sink.get());
+                    }
+                    if let ae = adopt_err_opt {
+                        return err(ae);
+                    }
+                    return err(NativeBackend::d3d12.failure(com::E_FAIL, 7));
                 }
             }
         }
 
-        if let device = move dev_opt {
+        // Guard `dev_opt` so any early error return releases ID3D12Device under D3D12_LIFECYCLE_LOCK.
+        var dev_slot = D3d12GuardedDevice { dev: move dev_opt };
+        if let device = &dev_slot.dev {
             let open_sink = (*inst).debug_sink.clone();
             var iq_opt: Com<d3d::ID3D12InfoQueue>? = null;
             var iq1_opt: Com<d3d::ID3D12InfoQueue1>? = null;
@@ -882,7 +859,7 @@ pub unsafe fn d3d12_open_device(
                 },
             }
             if let gfx_com = move gfx_com_opt {
-                let gfx_fence = try make_fence_slot(&device, fn_create_event);
+                let gfx_fence = try make_fence_slot(device, fn_create_event);
 
                 var comp_guard = RawBoxGuard<D3d12Queue>::empty();
                 var compute_fence: FenceSlot? = null;
@@ -895,7 +872,7 @@ pub unsafe fn d3d12_open_device(
                     };
                     match device.get().CreateCommandQueue<d3d::ID3D12CommandQueue>(&cq_desc) {
                         ok(q) => {
-                            compute_fence = try make_fence_slot(&device, fn_create_event);
+                            compute_fence = try make_fence_slot(device, fn_create_event);
                             comp_guard = try RawBoxGuard<D3d12Queue>::new(
                                 D3d12Queue {
                                     id: QueueId::from_repr(1),
@@ -922,7 +899,7 @@ pub unsafe fn d3d12_open_device(
                     };
                     match device.get().CreateCommandQueue<d3d::ID3D12CommandQueue>(&xq_desc) {
                         ok(q) => {
-                            copy_fence = try make_fence_slot(&device, fn_create_event);
+                            copy_fence = try make_fence_slot(device, fn_create_event);
                             copy_guard = try RawBoxGuard<D3d12Queue>::new(
                                 D3d12Queue {
                                     id: QueueId::from_repr(2),
@@ -1055,9 +1032,9 @@ pub unsafe fn d3d12_open_device(
                                 };
                                 let csu_heap_raw = cbv_srv_uav_heap.as_raw();
                                 let smp_heap_raw = sampler_heap.as_raw();
-                                let gpu_upload_ok = d3d12_probe_gpu_upload(&device);
-                                let enhanced_barriers_ok = d3d12_probe_enhanced_barriers(&device);
-                                let p4 = d3d12_probe_p4(&device);
+                                let gpu_upload_ok = d3d12_probe_gpu_upload(device);
+                                let enhanced_barriers_ok = d3d12_probe_enhanced_barriers(device);
+                                let p4 = d3d12_probe_p4(device);
 
                                 var ts_freq: u64 = 0;
                                 var ts_period: f64 = 1.0;
@@ -1163,12 +1140,17 @@ pub unsafe fn d3d12_open_device(
                                                 open_vrs_tier = p4.vrs_tier;
                                             }
                                             if let iq_guard = move iq_guard_opt {
+                                                // Clone keeps `dev_slot` owning its guarded ref until return so all early exits drop under the lifecycle lock.
+                                                let owned_device = device.clone();
                                                 let dev_shared = AtomicShared<D3d12DeviceShared>::new(
                                                     D3d12DeviceShared {
+                                                        lifecycle_drop_guard: D3d12LifecycleGuard {
+                                                            active: false,
+                                                        },
                                                         dlls: move dlls,
                                                         debug_sink: move open_sink,
                                                         factory: (*inst).factory.clone(),
-                                                        device: move device,
+                                                        device: move owned_device,
                                                         info_queue_guard: move iq_guard,
                                                         sig_draw: move sig_draw,
                                                         sig_draw_indexed: move sig_draw_indexed,
@@ -1660,26 +1642,9 @@ pub unsafe fn d3d12_adopt_device(
     if (desc.native_device == 0 || desc.native_graphics_queue == 0) {
         return err(GpuError::invalid { what: InvalidKind::null_handle });
     }
-    let d3d12_dll = try open_dll("d3d12.dll");
-    let dxgi_dll = try open_dll("dxgi.dll");
-    let kernel32_dll = try open_dll("kernel32.dll");
-
-    let fn_factory = try load_sym<FnCreateDXGIFactory2>(&dxgi_dll, "CreateDXGIFactory2");
-    let fn_create_dev = try load_sym<FnD3D12CreateDevice>(&d3d12_dll, "D3D12CreateDevice");
-    let fn_serialize_rs = try load_sym<FnD3D12SerializeRootSignature>(
-        &d3d12_dll,
-        "D3D12SerializeRootSignature"
-    );
-    let fn_serialize_ver_rs = try load_sym<FnD3D12SerializeVersionedRootSignature>(
-        &d3d12_dll,
-        "D3D12SerializeVersionedRootSignature"
-    );
-    let fn_create_event = try load_sym<FnCreateEventW>(&kernel32_dll, "CreateEventW");
-    let fn_reset_event = try load_sym<FnResetEvent>(&kernel32_dll, "ResetEvent");
-    let fn_dxgi_debug: FnDXGIGetDebugInterface1? = load_sym<FnDXGIGetDebugInterface1>(
-        &dxgi_dll,
-        "DXGIGetDebugInterface1",
-    ).ok();
+    let dlls = try d3d12_get_dlls();
+    let fn_factory = dlls.get().fn_factory;
+    let fn_create_event = dlls.get().fn_create_event;
 
     let debug_enabled = desc.debug != DebugLevel::off;
     var factory_flags: u32 = 0;
@@ -1896,19 +1861,6 @@ pub unsafe fn d3d12_adopt_device(
                             if let sig_draw = move sig_draw_opt {
                                 if let sig_draw_indexed = move sig_idx_opt {
                                     if let sig_dispatch = move sig_disp_opt {
-                                        let dlls = AtomicShared<D3d12Dlls>::new(
-                                            D3d12Dlls {
-                                                d3d12_dll: move d3d12_dll,
-                                                dxgi_dll: move dxgi_dll,
-                                                kernel32_dll: move kernel32_dll,
-                                                fn_create_dev: fn_create_dev,
-                                                fn_serialize_rs: fn_serialize_rs,
-                                                fn_serialize_ver_rs: fn_serialize_ver_rs,
-                                                fn_create_event: fn_create_event,
-                                                fn_reset_event: fn_reset_event,
-                                                fn_dxgi_debug: fn_dxgi_debug,
-                                            }
-                                        );
                                         var fp_vendor: u32 = 0;
                                         var fp_device: u32 = 0;
                                         var fp_drv: u32 = 0;
@@ -1968,6 +1920,9 @@ pub unsafe fn d3d12_adopt_device(
                                         };
                                         let dev_shared = AtomicShared<D3d12DeviceShared>::new(
                                             D3d12DeviceShared {
+                                                lifecycle_drop_guard: D3d12LifecycleGuard {
+                                                    active: false,
+                                                },
                                                 dlls: move dlls,
                                                 debug_sink: move adopt_sink,
                                                 factory: move factory,
@@ -2211,4 +2166,97 @@ pub unsafe fn d3d12_device_query_crash_report(dev_raw: D3d12DeviceRef): GpuCrash
         }
     }
     return report;
+}
+
+fn d3d12_lifecycle_cycle_once(): bool {
+    let inst_desc = InstanceDesc { .. };
+    let inst = match d3d12_create_instance(&inst_desc) {
+        ok(i) => i,
+        err(_) => {
+            return false;
+        },
+    };
+    let dev_desc = DeviceDesc { .. };
+    /// SAFETY(handle): Test owns `inst` exclusively and destroys queue, device, then instance in order.
+    unsafe {
+        if (d3d12_adapters(&inst).len() == 0) {
+            d3d12_destroy_instance(inst);
+            return true;
+        }
+        let opened = match d3d12_open_device(inst, 0, &dev_desc) {
+            ok(o) => move o,
+            // Treat an adapter open failure as non-fatal for this lifecycle smoke check; the instance still tears down cleanly.
+            err(_) => {
+                d3d12_destroy_instance(inst);
+                return true;
+            },
+        };
+        d3d12_destroy_queue(opened.device, opened.graphics);
+        if let cq = opened.compute {
+            d3d12_destroy_queue(opened.device, cq);
+        }
+        if let xq = opened.copy {
+            d3d12_destroy_queue(opened.device, xq);
+        }
+        d3d12_destroy_device(opened.device);
+        d3d12_destroy_instance(inst);
+    }
+    return true;
+}
+
+test "d3d12 lifecycle pins dlls and serializes sequential and concurrent open close" {
+    let first = match d3d12_get_dlls() {
+        ok(d) => move d,
+        err(_) => {
+            return;
+        },
+    };
+    let second = match d3d12_get_dlls() {
+        ok(d) => move d,
+        err(_) => {
+            assert(false, "second d3d12_get_dlls call failed");
+            return;
+        },
+    };
+    assert(
+        (&raw *first.get()).cast<void>() == (&raw *second.get()).cast<void>(),
+        "d3d12_get_dlls must return the same pinned D3d12Dlls instance"
+    );
+
+    var seq_ok: u32 = 0;
+    for (_ in 0..8) {
+        if (d3d12_lifecycle_cycle_once()) {
+            seq_ok += 1;
+        }
+    }
+    if (seq_ok == 0) {
+        return;
+    }
+    assert(seq_ok == 8, "all sequential D3D12 open/close cycles must succeed");
+
+    let t1 = thread::start(
+        fn(): i32 {
+            var count: i32 = 0;
+            for (_ in 0..4) {
+                if (d3d12_lifecycle_cycle_once()) {
+                    count += 1;
+                }
+            }
+            return count;
+        }
+    );
+    let t2 = thread::start(
+        fn(): i32 {
+            var count: i32 = 0;
+            for (_ in 0..4) {
+                if (d3d12_lifecycle_cycle_once()) {
+                    count += 1;
+                }
+            }
+            return count;
+        }
+    );
+    let r1 = (move t1).join();
+    let r2 = (move t2).join();
+    assert(r1 == 4 && r2 == 4, "all concurrent D3D12 open/close cycles must succeed");
 }

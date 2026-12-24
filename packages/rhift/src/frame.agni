@@ -42,6 +42,7 @@ import types::ResourceState;
 import types::Serial;
 import types::StoreOp;
 import types::Submission;
+import types::TextureCopySubresource;
 import types::TextureDim;
 import types::TextureExDesc;
 import types::TextureUsage;
@@ -450,8 +451,31 @@ pub mut fn FrameContext.recording(): (&mut CommandList<B>, &mut UploadRing) {
     return (&mut self.list, &mut *self.upload);
 }
 
+// SAFETY: src_slice and dst_slice are disjoint and valid for the validated slice footprint.
+unsafe fn write_texture_slice(
+    src_slice: const u8*,
+    dst_slice: u8*,
+    region: TextureUpload,
+    plan: TextureFootprint
+) {
+    /// SAFETY(raw-rw): The validated footprint bounds each row and its padding in a disjoint destination.
+    unsafe {
+        for (r in 0..plan.rows) {
+            let out_row = dst_slice.add((r * (plan.pitch as u64)) as usize);
+            memory::copy_nonoverlapping<u8>(
+                src_slice.add((r * region.stride) as usize),
+                out_row,
+                plan.row_bytes as usize
+            );
+            for (var i = plan.row_bytes as usize; i < (plan.pitch as usize); i += 1) {
+                *out_row.add(i) = 0;
+            }
+        }
+    }
+}
+
 // SAFETY: dst is the ring's write-only mapping, writable through plan.end,
-// disjoint from data. The footprint validates every source and destination row.
+// disjoint from data. The footprint validates every source and destination slice and row.
 // Initialize row padding without reading it. The leading alignment gap is
 // outside the copy and is never exposed to the GPU by this operation.
 unsafe fn write_texture_rows(
@@ -460,24 +484,21 @@ unsafe fn write_texture_rows(
     data: Slice<u8>,
     plan: TextureFootprint
 ) {
-    /// SAFETY(raw-rw): The validated footprint bounds each row and its padding in a disjoint destination.
+    /// SAFETY(raw-rw): The validated footprint bounds each slice, row and its padding in a disjoint destination.
     unsafe {
         let src = data.as_ptr().add(region.offset as usize);
         let base = dst.add(plan.offset as usize);
-        if (plan.row_bytes == (plan.pitch as u64) && region.stride == plan.row_bytes) {
+        let tight = plan.row_bytes == (plan.pitch as u64) && region.stride == plan.row_bytes &&
+            (plan.depth == 1 || plan.slice_stride == plan.slice_pitch);
+        if (tight) {
             memory::copy_nonoverlapping<u8>(src, base, (plan.end - plan.offset) as usize);
             return;
         }
-        for (r in 0..plan.rows) {
-            let out_row = base.add((r * (plan.pitch as u64)) as usize);
-            memory::copy_nonoverlapping<u8>(
-                src.add((r * region.stride) as usize),
-                out_row,
-                plan.row_bytes as usize
-            );
-            for (var i = plan.row_bytes as usize; i < (plan.pitch as usize); i += 1) {
-                *out_row.add(i) = 0;
-            }
+        for (z in 0..(plan.depth as u64)) {
+            let src_slice = src.add((z * plan.slice_stride) as usize);
+            let dst_slice = base.add((z * plan.slice_pitch) as usize);
+            /// SAFETY(raw-rw): The validated footprint bounds each row of this slice and its padding in a disjoint destination.
+            write_texture_slice(src_slice, dst_slice, region, plan);
         }
     }
 }
@@ -528,14 +549,22 @@ mut fn FrameContext.record_texture(
     if let s = states {
         self.list.texture_barrier(dst, s.before, .copy_dst);
     }
-    self.list.copy_buffer_to_texture_region(
+    let sub = TextureCopySubresource {
+        mip_level: 0,
+        array_layer: 0,
+        x: region.x,
+        y: region.y,
+        z: region.z,
+    };
+    self.list.copy_buffer_to_texture_subresource(
         self.upload.buffer(),
         dst,
-        region.x,
-        region.y,
+        sub,
         region.width,
         region.height,
+        plan.depth,
         plan.pitch,
+        plan.slice_pitch,
         plan.offset
     );
     if let s = states {
@@ -544,7 +573,7 @@ mut fn FrameContext.record_texture(
     return ok();
 }
 
-/// Record one exact, tightly packed 2D color or BC image into this frame.
+/// Record one exact, tightly packed 2D image or 3D volume color or BC upload into this frame.
 /// The caller owns the texture through completion. This copies the source
 /// now. Only frame submission flushes and hands off the commands.
 /// @fails invalid Check device ownership, destination properties and the complete image byte count.
@@ -556,9 +585,11 @@ pub mut fn FrameContext.upload_texture(
     before: ResourceState,
     after: ResourceState,
 ) fails GpuError {
+    let depth: u32 = if (dst.dim() == TextureDim::d3) { dst.depth_or_layers() } else { 1 };
     let region = TextureUpload {
         width: dst.width(),
         height: dst.height(),
+        depth: depth,
         stride: dst.format().row_bytes(dst.width()),
         ..
     };
