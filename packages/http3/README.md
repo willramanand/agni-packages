@@ -13,8 +13,8 @@ Or pin in `agni.toml` (include `quic` when configuring TLS `Identity` or `Trust`
 
 ```toml
 [dependencies]
-http3 = "0.10.1"
-quic = "0.10.1"
+http3 = "0.10.2"
+quic = "0.10.2"
 ```
 
 ## Quickstart

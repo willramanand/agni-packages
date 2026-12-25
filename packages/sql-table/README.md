@@ -12,7 +12,7 @@ Or add to `agni.toml`:
 
 ```toml
 [dependencies]
-sql-table = "0.10.1"
+sql-table = "0.10.2"
 ```
 
 Import as `sql_table` in Agni source files.

@@ -12,7 +12,7 @@ Or pin in `agni.toml`:
 
 ```toml
 [dependencies]
-quic = "0.10.1"
+quic = "0.10.2"
 ```
 
 ## Quickstart

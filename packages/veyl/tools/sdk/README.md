@@ -17,7 +17,7 @@ Distribute only the resulting `veyl-<version>-<platform>.tar` with its reported 
 Copy `tests/tools/verify_sdk.cmake` and the trusted archive to an unrelated directory. Use a fresh output path. The test machine needs CMake, Ninja, a C++17 compiler and its usual build tools. Use the Visual Studio x64 developer shell with the Windows SDK and dumpbin, or Linux with GCC, binutils and ldconfig. The test does not invoke Agni, Python, a checkout or a network service.
 
 ```sh
-cmake -DARCHIVE=/absolute/path/to/veyl-0.10.1-Linux.tar -DOUTPUT=/absolute/path/to/empty-run -P verify_sdk.cmake
+cmake -DARCHIVE=/absolute/path/to/veyl-0.10.2-Linux.tar -DOUTPUT=/absolute/path/to/empty-run -P verify_sdk.cmake
 ```
 
 The script restricts PATH, clears tool overrides, verifies every SDK checksum, relocates the installation and moves the example to its own directory. It builds from UIX and C++ source in Release, checks the deployed file inventory and runtime dependencies, moves the SDK and build directories aside and executes the installed application with an empty PATH. The final line must report `Selected 701 (Display), received 1 event`. This proves a headless C++17 integration. Separate release checks cover graphics, accessibility, and the other language bindings.

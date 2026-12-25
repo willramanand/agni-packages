@@ -11,8 +11,8 @@ agni add rhift
 
 ```toml
 [dependencies]
-veyl = "0.10.1"
-rhift = "0.10.1"
+veyl = "0.10.2"
+rhift = "0.10.2"
 ```
 
 Include `rhift` when opening a GPU host directly. For standalone C++17 integration, see the [SDK guide](docs/guides/standalone-sdk.md) and [Settings example](examples/sdk/main.cpp). For local checkout development when sibling directories share a parent:

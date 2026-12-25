@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.2
+
+- docs(packages): overhaul all 25 first-party READMEs and add concise verified examples ([7a257420b](https://github.com/willramanand/agni-packages/commit/7a257420b36e175fc6965dd421ec7af34c69bdf1))
+
 ## 0.10.1
 
 - ci(publish): skip todo\_api binary sample in release build loop (requires un-staged vendored C libs) ([ad2034373](https://github.com/willramanand/agni-packages/commit/ad20343734a5602f7ff292a0ce61793cf987bf26))

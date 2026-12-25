@@ -12,7 +12,7 @@ Or add the release explicitly in `agni.toml`:
 
 ```toml
 [dependencies]
-cord = "0.10.1"
+cord = "0.10.2"
 ```
 
 ## Quickstart

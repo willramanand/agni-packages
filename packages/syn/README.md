@@ -14,7 +14,7 @@ Or add the release explicitly in `agni.toml`:
 
 ```toml
 [dependencies]
-syn = "0.10.1"
+syn = "0.10.2"
 ```
 
 ## Quickstart

@@ -12,7 +12,7 @@ Or add to `agni.toml`:
 
 ```toml
 [dependencies]
-sql-odbc = "0.10.1"
+sql-odbc = "0.10.2"
 ```
 
 Import as `sql_odbc` in Agni source files.
