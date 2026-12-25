@@ -1,34 +1,25 @@
 # sql-odbc
 
-Dynamic ODBC 3.8 SQL driver bridge for Agni implementing the `std::sql` connection, statement, cursor, transaction, and pooling contracts. Loads the OS ODBC driver manager at runtime (`odbc32.dll` on Windows, `libodbc.so.2`/`libodbc.so` on Linux, `libodbc.2.dylib` on macOS) via `std::dylib` with zero compile-time ODBC link dependencies.
+Dynamic ODBC 3.8 bridge for Agni implementing `std::sql` connections, statements, cursors, transactions, and pooling by loading the OS driver manager at runtime via `std::dylib`.
 
-Use `sql-odbc` to connect to SQL Server, PostgreSQL, MySQL, MariaDB, or any enterprise database that provides an ODBC 3.8 driver.
-
-## Installation
-
-From your project directory, install from the Agni registry.
+## Install
 
 ```sh
 agni add sql-odbc
 ```
 
-To select the release shown here, use the following in `agni.toml` instead.
+Or add to `agni.toml`:
 
 ```toml
 [dependencies]
 sql-odbc = "0.10.1"
 ```
 
-For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
-
-```toml
-[dependencies]
-sql-odbc = { path = "../agni-packages/packages/sql-odbc" }
-```
-
 Import as `sql_odbc` in Agni source files.
 
-## Quick Start
+## Quickstart
+
+Check driver availability, map DBMS names, round-trip UTF-16 text, and inspect cache/TLS policies ([examples/quickstart.agni](examples/quickstart.agni)):
 
 ```agni
 module main;
@@ -36,95 +27,63 @@ module main;
 import sql_odbc;
 import std::sql::dialect::Dialect;
 import std::sql::error::SqlError;
-import std::sql::pool::PoolConfig;
 
-fn connect_odbc() fails SqlError {
-    if (!sql_odbc::is_odbc_available()) {
-        return ok();
+fn main() fails SqlError {
+    let _available = sql_odbc::is_odbc_available();
+
+    if let d = sql_odbc::dialect_from_dbms_name("PostgreSQL") {
+        assert(d == Dialect::postgres);
+    } else {
+        assert(false, "expected postgres dialect");
+    }
+    if let d = sql_odbc::dialect_from_dbms_name("Microsoft SQL Server") {
+        assert(d == Dialect::mssql);
+    } else {
+        assert(false, "expected mssql dialect");
     }
 
-    // Auto-detect SQL dialect from SQL_DBMS_NAME:
-    let conn = try sql_odbc::connect_auto(
-        "Driver={PostgreSQL Unicode};Server=127.0.0.1;Port=5432;Database=appdb;Uid=app;Pwd=secret;"
-    );
-    discard conn;
+    let wide = try sql_odbc::encode_wide("SELECT 1");
+    let text = try sql_odbc::decode_wide(wide.as_slice());
+    assert(text.view() == "SELECT 1");
 
-    // Or specify Dialect explicitly and open a connection pool:
-    let pool = try sql_odbc::open_pool(
-        "Driver={ODBC Driver 18 for SQL Server};Server=127.0.0.1,1433;Database=master;Uid=sa;Pwd=secret;",
-        Dialect::mssql,
-        PoolConfig::default()
-    );
-    discard pool;
+    assert(!sql_odbc::stmt_cache_allowed(.transaction, .autocommit));
+    assert(sql_odbc::stmt_cache_allowed(.transaction, .explicit_tx));
+
+    try sql_odbc::check_tls_policy(.provider_default, .provider_default);
     return ok();
 }
 ```
 
-### Wide-String & Dialect Utilities
+## Features
+
+- **Zero link-time ODBC dependency** — Loads `odbc32.dll` (Windows), `libodbc.so.2`/`libodbc.so` (Linux), or `libodbc.2.dylib` (macOS) once per process.
+- **`std::sql` integration** — `connect`, `connect_auto`, `open_pool`, `open_pool_auto`, `OdbcConn`, `OdbcStmt`, `OdbcRows`, and `OdbcConnector`.
+- **Dialect detection** — `dialect_from_dbms_name` maps `SQL_DBMS_NAME` values (PostgreSQL, SQL Server, MySQL, MariaDB, SQLite) to `std::sql::dialect::Dialect`.
+- **Wide-string codec** — `encode_wide` and `decode_wide` convert UTF-8 and UTF-16 (`SQLWCHAR`) with NUL and surrogate checks.
+- **Prepared statement cache policy** — `stmt_cache_allowed(lifetime, mode)` checks whether cached statements can be reused across transaction boundaries (`StatementLifetime::{transaction, connection}`, `TransactionMode::{autocommit, explicit_tx}`).
+
+## Common Patterns
+
+### Connecting & Pooling
 
 ```agni
-import sql_odbc;
-import std::sql::dialect::Dialect;
-
-fn check_helpers(): bool {
-    let wide = match sql_odbc::encode_wide("SELECT 1") {
-        ok(w) => move w,
-        err(_) => { return false; },
-    };
-    let text = match sql_odbc::decode_wide(wide.as_slice()) {
-        ok(s) => move s,
-        err(_) => { return false; },
-    };
-    if let d = sql_odbc::dialect_from_dbms_name("PostgreSQL") {
-        return text.view() == "SELECT 1" && d == Dialect::postgres;
-    }
-    return false;
-}
+let conn = try sql_odbc::connect_auto(
+    "Driver={PostgreSQL Unicode};Server=127.0.0.1;Port=5432;Database=appdb;Uid=app;Pwd=secret;"
+);
+let pool = try sql_odbc::open_pool(
+    "Driver={ODBC Driver 18 for SQL Server};Server=127.0.0.1,1433;Database=master;Uid=sa;Pwd=secret;",
+    Dialect::mssql,
+    PoolConfig::default()
+);
 ```
 
-## API Quick Reference
+### Driver & TLS Scope
 
-### Top-Level Functions
-
-| Symbol | Purpose |
-|---|---|
-| `sql_odbc::is_odbc_available(): bool` | Checks (once per process) whether the OS ODBC 3.8 driver manager is loadable |
-| `sql_odbc::connect(conn_str, dialect)` | Opens a `std::sql::conn::Connection` with an explicit `Dialect` |
-| `sql_odbc::connect_auto(conn_str)` | Opens a `Connection`, inferring `Dialect` from `SQL_DBMS_NAME` |
-| `sql_odbc::open_pool(conn_str, dialect, cfg)` | Opens a `std::sql::pool::Pool` with an explicit `Dialect` |
-| `sql_odbc::open_pool_auto(conn_str, cfg)` | Opens a `Pool` with automatic dialect detection |
-| `sql_odbc::dialect_from_dbms_name(name)` | Maps `SQL_DBMS_NAME` (e.g. `"PostgreSQL"`, `"Microsoft SQL Server"`, `"MySQL"`, `"MariaDB"`, `"SQLite"`) to `Dialect?` |
-| `sql_odbc::encode_wide(text)` / `decode_wide(units)` | UTF-8 ↔ UTF-16 (`SQLWCHAR`) conversion with NUL and surrogate validation |
-| `sql_odbc::stmt_cache_allowed(lifetime, mode)` | Reports whether prepared statement caching is safe for the current transaction state |
-
-### Native Types
-
-| Type | Key Members |
-|---|---|
-| `OdbcConn` | `connect`, `connect_auto`, `dialect`, `dbms_name`, `exec`, `query_rows`, `query_as<T>`, `prepare`, `begin_tx`, `begin_tx_with`, `commit_tx`, `rollback_tx`, `in_transaction`, `is_broken`, `set_query_timeout`, `set_context`, `clear_context` |
-| `OdbcStmt` / `OdbcRows` | Prepared statement (`exec`, `query_rows`, `query_as<T>`, `cursor`) and streaming row cursor (`next`, `next_as<T>`) |
-| `OdbcConnector` | `WireConnect` factory (`OdbcConnector::with_dialect`, `OdbcConnector::auto`) |
-| Errors | All fallible operations return `std::sql::error::SqlError` (`driver_unavailable`, `odbc_error`, etc.) |
+- `sql-odbc` delegates TLS transport and authentication to the external OS ODBC driver manager and native driver; Agni cannot enforce or observe negotiated key-exchange groups or handshake signatures.
+- `check_tls_policy` and `connect_with_tls_policy` return `SqlErrorKind::invalid_argument` (`"unsupported: ..."`) when `.require_hybrid` or `.require_ml_dsa` is requested.
+- Drivers that cannot report both commit and rollback cursor behavior are treated as `.transaction`-scoped; failed statements are not reused.
+- Connection-string handling, credentials, query parameterization, driver patching, and access control remain the consumer's responsibility.
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-## Prepared statement cache policy
-
-The two arguments to `stmt_cache_allowed` name separate decisions. Migrate the old
-`dies_at_tx_end` flag to `.transaction` for true or `.connection` for false. Migrate
-`in_tx` to `.explicit_tx` for true or `.autocommit` for false.
-
-```agni
-assert(!sql_odbc::stmt_cache_allowed(.transaction, .autocommit));
-assert(sql_odbc::stmt_cache_allowed(.transaction, .explicit_tx));
-```
-
-A driver that cannot report both commit and rollback behavior is treated as
-transaction-scoped. In that mode, the connection clears cached statements when
-the transaction ends. Failed statements are never reused.
-
-### Post-Quantum TLS Policy Note
-
-`sql-odbc` delegates TLS transport to the external OS ODBC driver manager and native driver, so Agni cannot enforce or observe negotiated key-exchange groups or peer handshake signatures. `check_tls_policy(KeyExchangePolicy, PeerSignaturePolicy)` and `connect_with_tls_policy(...)` explicitly fail closed (`SqlErrorKind::invalid_argument`, `"unsupported: ..."`) when `.require_hybrid` or `.require_ml_dsa` is requested.

@@ -1,42 +1,31 @@
 # sql-sqlite
 
-Embedded SQLite 3.54.1 database driver for Agni, implementing the `std::sql` connection, statement, cursor, transaction, and pooling contracts with a vendored SQLite build.
+Embedded SQLite 3.54.1 driver for Agni implementing `std::sql` connections, statements, cursors, transactions, and pooling with a vendored SQLite build.
 
-Use `sql-sqlite` for local/embedded persistence, single-binary apps, edge/desktop storage, or fast in-memory SQL test databases.
-
-## Installation
-
-From your project directory, install from the Agni registry.
+## Install
 
 ```sh
 agni add sql-sqlite
 ```
 
-To select the release shown here, use the following in `agni.toml` instead.
+Or add to `agni.toml`:
 
 ```toml
 [dependencies]
 sql-sqlite = "0.10.1"
 ```
 
-For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
-
-```toml
-[dependencies]
-sql-sqlite = { path = "../agni-packages/packages/sql-sqlite" }
-```
-
 Import as `sql_sqlite` in Agni source files.
 
-## Quick Start
+## Quickstart
 
-### Direct `SqliteConn` (in-memory or file)
+Open an in-memory SQLite database, run parameterized SQL, and decode typed records ([examples/quickstart.agni](examples/quickstart.agni)):
 
 ```agni
 module main;
 
 import sql_sqlite;
-import std::collection::array_list::ArrayList;
+import std::slice;
 import std::sql::error::SqlError;
 import std::sql::value::SqlParam;
 import std::string::String;
@@ -46,82 +35,65 @@ struct Item {
     pub name: String;
 }
 
-fn run() fails SqlError {
+fn main() fails SqlError {
     var conn = try sql_sqlite::SqliteConn::open_memory();
-    var empty = ArrayList<SqlParam>::new();
-
-    discard try conn.exec(
+    try conn.exec(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-        empty.as_slice()
+        slice::empty<SqlParam>()
     );
 
-    var params = ArrayList<SqlParam>::new();
-    params.push(SqlParam::of_i64(1));
-    params.push(SqlParam::of_text("alpha"));
+    let insert_params: SqlParam[2] = [SqlParam::of_i64(1), SqlParam::of_text("alpha")];
     discard try conn.exec(
         "INSERT INTO items (id, name) VALUES (?, ?)",
-        params.as_slice()
+        &insert_params[..]
     );
 
-    let items = try conn.query_as<Item>("SELECT id, name FROM items", empty.as_slice());
-    discard items;
+    let items = try conn.query_as<Item>(
+        "SELECT id, name FROM items",
+        slice::empty<SqlParam>()
+    );
+    assert(items.len() == 1);
+    assert(items[0].name == "alpha");
+
+    let lookup: SqlParam[1] = [SqlParam::of_i64(999)];
+    let missing = try conn.query_opt_as<Item>(
+        "SELECT id, name FROM items WHERE id = ?",
+        &lookup[..]
+    );
+    assert(missing == null);
     return ok();
 }
 ```
 
-### `std::sql::Connection` & Connection Pool with WAL
+## Features
+
+- **Vendored SQLite 3.54.1** — `sql_sqlite::sqlite_version()` reports the bundled build with no external library requirement.
+- **`std::sql` integration** — `open`, `open_with`, `open_readonly`, `open_memory`, `open_memory_with`, `open_pool`, `open_memory_pool`, and `SqliteConnector`.
+- **Direct connection API** — `SqliteConn`, prepared `SqliteStmt`, streaming `SqliteRows` / `SqliteRowRef`, typed `query_as<T>`, `query_opt_as<T>`, `query_one_as<T>`, `scalar<T>`, `scalar_opt<T>`, and explicit transactions.
+- **Configurable PRAGMAs** — `SqliteOptions` exposes `read_only`, `busy_timeout`, `foreign_keys`, `wal`, `synchronous` (`SqliteSync`), `cache_size_kib`, `mmap_size`, and `stmt_cache_size`.
+- **Timeouts & cancellation** — `set_query_timeout` and `set_context` interrupt active queries via SQLite's progress handler.
+
+## Common Patterns
+
+### WAL & Connection Pool
+
+See [examples/wal_and_pool.agni](examples/wal_and_pool.agni):
 
 ```agni
-import sql_sqlite;
-import std::sql::error::SqlError;
-import std::sql::pool::PoolConfig;
-import std::time::duration::Duration;
+var opts = sql_sqlite::SqliteOptions::default();
+opts.wal = true;
+opts.synchronous = sql_sqlite::SqliteSync::normal;
+opts.busy_timeout = Duration::from_millis(5000);
 
-fn open_app_db() fails SqlError {
-    var opts = sql_sqlite::SqliteOptions::default();
-    opts.wal = true;
-    opts.synchronous = sql_sqlite::SqliteSync::normal;
-    opts.busy_timeout = Duration::from_millis(5000);
-
-    let conn = try sql_sqlite::open_with("app.db", &opts);
-    discard conn;
-
-    let pool = try sql_sqlite::open_pool("app.db", PoolConfig::default());
-    discard pool;
-    return ok();
-}
+let conn = try sql_sqlite::open_with("app.db", &opts);
+let pool = try sql_sqlite::open_pool("app.db", PoolConfig::default());
 ```
 
-## API Quick Reference
+### Cardinality & Operational Scope
 
-### Top-Level Functions (`std::sql::Connection` & `Pool`)
-
-| Function | Purpose |
-|---|---|
-| `sql_sqlite::open(path)` | Opens/creates a file-backed `std::sql::conn::Connection` |
-| `sql_sqlite::open_with(path, &opts)` | Opens/creates a `Connection` with custom `SqliteOptions` |
-| `sql_sqlite::open_readonly(path)` | Opens an existing database file read-only |
-| `sql_sqlite::open_memory()` / `open_memory_with(&opts)` | Opens an isolated `:memory:` `Connection` |
-| `sql_sqlite::open_pool(path, cfg)` | Opens a thread-safe `std::sql::pool::Pool` for a file database |
-| `sql_sqlite::open_memory_pool(cfg)` | Opens a single-connection pool over a shared `:memory:` database |
-| `sql_sqlite::sqlite_version()` | Returns vendored SQLite version string (e.g. `"3.54.1"`) |
-
-### Native Types & Methods
-
-| Type | Key Members |
-|---|---|
-| `SqliteOptions` | `default()`, `read_only`, `busy_timeout`, `foreign_keys`, `wal`, `synchronous`, `cache_size_kib`, `mmap_size`, `stmt_cache_size` |
-| `SqliteSync` | `.off`, `.normal`, `.full`, `.extra` |
-| `SqliteConn` | `open`, `open_with`, `open_readonly`, `open_memory`, `open_memory_with`, `exec`, `exec_args`, `query_rows`, `query_as<T>`, `query_opt_as<T>`, `query_one_as<T>`, `scalar<T>`, `scalar_opt<T>`, `prepare`, `begin_tx`, `begin_deferred_tx`, `begin_tx_with`, `commit_tx`, `rollback_tx`, `last_insert_rowid`, `set_query_timeout`, `set_context`, `clear_context` |
-| `SqliteStmt` | `exec`, `exec_args`, `query_rows`, `query_as<T>`, `query_opt_as<T>`, `query_one_as<T>`, `scalar<T>`, `scalar_opt<T>`, `cursor` |
-| `SqliteRows` / `SqliteRowRef` | Streaming row cursor: `next()`, `next_ref()`, `next_as<T>()`, zero-copy `text(idx)` / `bytes(idx)` / `get<T>(idx)` / `decode<T>()` |
-| `SqliteConnector` | `WireConnect` factory (`SqliteConnector::file`, `SqliteConnector::memory`) |
-| Errors | All fallible operations return `std::sql::error::SqlError` |
-
-For a lookup that can miss, migrate `query_one_as<T>` to `query_opt_as<T>` on
-connections and prepared statements. Apply the same change to `_args`. An empty
-result now returns `not_found` from `query_one_as` and `null` from `query_opt_as`.
-Both reject duplicate rows. A record with a SQL NULL column counts as a row.
+- Use `query_opt_as<T>` for lookups that can return zero rows (`null` on empty) and `query_one_as<T>` for required rows (`not_found` on empty); both return an error on multiple rows. A row containing a SQL `NULL` column counts as a row.
+- Durability, locking, and crash behavior follow SQLite's configured `journal_mode`, `synchronous` level, and filesystem semantics.
+- Query parameterization, file permissions, backups, and access control remain the consumer's responsibility.
 
 ## License
 

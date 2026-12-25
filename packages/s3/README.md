@@ -1,141 +1,125 @@
 # s3
 
-Pure-Agni S3, Cloudflare R2, and MinIO object storage client with AWS Signature Version 4 (`AWS4-HMAC-SHA256`), presigned URLs, multipart uploads, exponential-backoff retries, `std::context` cancellation, and `std::diag` instrumentation.
+Pure-Agni S3, Cloudflare R2, and MinIO object storage client with AWS Signature Version 4 signing, presigned URLs, multipart uploads, retries, and `std::context` cancellation.
 
-## Installation
-
-From your project directory, install from the Agni registry.
+## Install
 
 ```sh
 agni add s3
 ```
 
-To select the release shown here, use the following in `agni.toml` instead.
+Or add to `agni.toml`:
 
 ```toml
 [dependencies]
 s3 = "0.10.1"
 ```
 
-For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
+## Quickstart
 
-```toml
-[dependencies]
-s3 = { path = "../agni-packages/packages/s3" }
-```
-
-## Quick Start
-
-### AWS S3, Cloudflare R2, and MinIO
+Resolve a target URL, sign a request with AWS SigV4, and build a presigned GET URL ([examples/sigv4_presign.agni](examples/sigv4_presign.agni)):
 
 ```agni
 module main;
 
-import std::string::String;
 import s3;
+import std::http::types::Headers;
+import std::http::types::QueryParam;
+import std::slice;
 
 fn main() fails s3::S3Error {
-    // AWS S3 (virtual-hosted-style)
-    let aws_client = try s3::S3Client.new(
-        s3::S3Config.aws("us-east-1", "AKIA...", "SECRET...")
+    let cfg = s3::S3Config::aws("us-east-1", "AKIAIOSFODNN7EXAMPLE", "SECRETKEY");
+    let target = try s3::resolve_target(&cfg, "assets", "reports/q1.json");
+    let url = s3::build_target_url(&target, slice::empty<QueryParam>());
+    assert(url.view() == "https://assets.s3.us-east-1.amazonaws.com/reports/q1.json");
+
+    let ts = s3::SigV4Timestamp::parse("20260115T120000Z") ?? s3::SigV4Timestamp::now();
+    let creds = s3::SigV4Credentials {
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "SECRETKEY",
+        session_token: null,
+        region: "us-east-1",
+        service: "s3",
+    };
+    let empty_sha = s3::sha256_hex(slice::empty<u8>());
+    var headers = Headers::new();
+    discard headers.set("Host", target.host_header.view());
+    let req = s3::SignRequest {
+        method: "GET",
+        raw_path: target.raw_path.view(),
+        payload_sha256: empty_sha.view(),
+    };
+    let signed = try s3::sign_request(
+        &req,
+        slice::empty<QueryParam>(),
+        &mut headers,
+        &creds,
+        &ts
     );
-    discard move aws_client;
+    assert(signed.signature.len() == 64);
 
-    // Cloudflare R2 (region "auto")
-    let r2_client = try s3::S3Client.new(
-        s3::S3Config.r2("my-account-id", "R2_AK...", "R2_SECRET...")
+    let presign = s3::PresignRequest {
+        scheme: target.scheme.view(),
+        host_header: target.host_header.view(),
+        method: "GET",
+        raw_path: target.raw_path.view(),
+        expires_secs: 900,
+    };
+    let presigned = try s3::presign_url_at(
+        &presign,
+        slice::empty<QueryParam>(),
+        null,
+        &creds,
+        &ts
     );
-    discard move r2_client;
-
-    // MinIO / local S3-compatible endpoint (path-style)
-    let minio = try s3::S3Client.new(
-        s3::S3Config.minio("http://127.0.0.1:9000", "minioadmin", "minioadmin")
-    );
-
-    try minio.create_bucket("assets");
-    discard try minio.put_object("assets", "hello.txt", "Hello S3!".bytes(), "text/plain");
-
-    let obj = try minio.get_object("assets", "hello.txt");
-    let text = obj.text_lossy();
-    discard move text;
+    assert(presigned.view().contains("X-Amz-Signature="));
     return ok();
 }
 ```
 
-### Environment Configuration (`from_env`)
-
-Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL` / `S3_ENDPOINT_URL`, and `S3_FORCE_PATH_STYLE`:
-
-```agni
-let client = try s3::S3Client.from_env();
-```
-
-### Byte Ranges, Metadata, Listing, and Batch Delete
-
-```agni
-// Upload with custom x-amz-meta-* metadata and conditional If-None-Match
-let put_opts = s3::PutObjectOptions.new()
-    .with_content_type("application/json")
-    .with_cache_control("max-age=3600")
-    .with_if_none_match("*")
-    .with_metadata("service", "billing");
-discard try client.put_object_with("assets", "data/item.json", "{\"ok\":true}".bytes(), &put_opts);
-
-// Partial byte-range download
-let range_opts = s3::GetObjectOptions.new().with_byte_range(0, 3);
-let head_bytes = try client.get_object_with("assets", "data/item.json", &range_opts);
-discard move head_bytes;
-
-// Paginated ListObjectsV2
-let page = try client.list_objects_v2(
-    "assets",
-    &s3::ListObjectsV2Options.new().with_prefix("data/").with_delimiter("/").with_max_keys(100)
-);
-discard move page;
-
-// Batch delete up to 1000 keys
-let keys: StringView[1] = ["data/item.json"];
-let deleted = try client.delete_objects("assets", &keys[..]);
-discard move deleted;
-```
-
-### Multipart Uploads & Presigned URLs
-
-```agni
-// Automatic chunked multipart upload (aborts automatically if any part fails)
-let res = try client.put_multipart(
-    "assets",
-    "archive.bin",
-    payload_bytes,
-    "application/octet-stream",
-    s3::MIN_MULTIPART_PART_SIZE
-);
-discard move res;
-
-// Presigned GET / PUT URLs (expiry 1..=604800 seconds)
-let download_url = try client.presign_get("assets", "archive.bin", 900);
-let upload_url = try client.presign_put("assets", "incoming.bin", 900);
-discard move download_url;
-discard move upload_url;
-```
-
 ## Features
 
-- **AWS SigV4 (`AWS4-HMAC-SHA256`)**: RFC 3986 URI encoding, canonical query/header sorting, SHA-256 payload hashing (or `UNSIGNED-PAYLOAD`), `x-amz-security-token`, key cleansing via `std::crypto::cleanse`, and presigned URLs (`presign_get`, `presign_put`).
-- **Buckets, Objects & Multipart**: `list_buckets`, `create_bucket`, `delete_bucket`, `head_bucket`, `put_object`, `get_object` (with `Range` and conditionals), `head_object`, `delete_object`, `delete_objects`, `copy_object`, `list_objects_v2`, `create_multipart_upload`, `upload_part`, `complete_multipart_upload`, `abort_multipart_upload`, and `put_multipart`.
-- **Resilience & Observability**: Exponential backoff + jitter retries on `429`/`500`/`502`/`503`/`504`/transient I/O errors, `std::context::Context` cancellation on all operations and backoff waits, structured XML `<Error>` parsing (`S3Error`), and `std::diag` metrics/traces.
+- **AWS SigV4 (`AWS4-HMAC-SHA256`)** — RFC 3986 encoding, canonical query/header sorting, SHA-256 payload hashing (or `UNSIGNED-PAYLOAD`), optional `x-amz-security-token`, and presigned GET/PUT URLs (`1..=604800` seconds).
+- **Provider presets & env loader** — `S3Config::aws`, `S3Config::r2`, `S3Config::minio`, `S3Config::custom`, and `S3Client::from_env`.
+- **Buckets, objects & multipart** — `list_buckets`, `create_bucket`, `delete_bucket`, `head_bucket`, `put_object`, `get_object`, `head_object`, `delete_object`, `delete_objects`, `copy_object`, `list_objects_v2`, multipart APIs, and `put_multipart`.
+- **Retries, cancellation & telemetry** — Exponential backoff with jitter on `429`/`500`/`502`/`503`/`504` and transient I/O errors, `_ctx` variants taking `std::context::Context`, XML `<Error>` parsing (`S3Error`), and `std::diag` spans/metrics.
 
-## Credential ownership
+## Common Patterns
 
-`S3Config.secret_key` and the optional `S3Config.session_token` use `std::memory::secret::SecretString`. Constructors still take borrowed text. The access key ID remains an ordinary string. Configuration clones own independent secret buffers, while cloned clients share their existing client state.
+### Request Options & XML Encoding
 
-When upgrading direct field access, use `.expose()` for a short-lived text borrow or `.matches(expected)` for comparisons. Formatting either secret is redacted. Dropping or wiping the owner clears its storage. The environment loader transfers owned secret text into the configuration. The original environment and caller inputs remain outside the configuration's control.
+See [examples/options_and_xml.agni](examples/options_and_xml.agni):
 
-Signing borrows configuration secrets and clears each intermediate signing key after use, including on provider errors. Callers of the low-level `derive_signing_key` function own the returned 32-byte key and must clear it after use. Treat signed requests, session headers and presigned URLs as sensitive. Their serialized copies are ordinary transport data outside the configuration owner's lifetime.
+```agni
+let put_opts = s3::PutObjectOptions::new()
+    .with_content_type("application/json")
+    .with_cache_control("max-age=3600")
+    .with_metadata("service", "billing");
+let get_opts = s3::GetObjectOptions::new().with_byte_range(0, 1023);
+let list_opts = s3::ListObjectsV2Options::new()
+    .with_prefix("invoices/")
+    .with_delimiter("/")
+    .with_max_keys(100);
+```
 
-### Post-Quantum TLS Policy
+### Live Client Operations
 
-Construct `S3Client` with `S3Client::with_tls(config, tls::ClientConfig)` to apply `KeyExchangePolicy` and `PeerSignaturePolicy` on the underlying HTTP client. Under strict policies, `http://` endpoints fail closed before opening a connection.
+```agni
+let client = try s3::S3Client::new(
+    s3::S3Config::minio("http://127.0.0.1:9000", "minioadmin", "minioadmin")
+);
+try client.create_bucket("assets");
+discard try client.put_object("assets", "hello.txt", "Hello S3!".bytes(), "text/plain");
+let obj = try client.get_object("assets", "hello.txt");
+let url = try client.presign_get("assets", "hello.txt", 900);
+```
+
+### Credentials & TLS Options
+
+- `S3Config.secret_key` and `S3Config.session_token` use `std::memory::secret::SecretString` (redacted when formatted, cleared on drop). Signing clears intermediate signing keys inside `sign_request`; callers of `derive_signing_key` own and must clear the returned 32-byte key.
+- Signed headers, presigned URLs, caller inputs, and environment variables are outside `S3Config`'s storage lifetime.
+- `S3Client::with_tls(config, tls::ClientConfig)` forwards TLS policy options; strict policies reject `http://` endpoints before opening a connection.
+- IAM policies, bucket/object access control, input validation, and key lifecycle remain the consumer's responsibility.
 
 ## License
 

@@ -1,37 +1,34 @@
 # yaml
 
-YAML 1.2 Core Schema parser, emitter, DOM (`Value`), multi-document stream support, anchors/aliases/merge keys with alias-bomb protection, and `@serial::*` typed `decode<T>` / `encode<T>` for Agni.
+YAML 1.2 Core Schema parser, emitter, DOM (`Value`), multi-document streams, anchors/aliases/merge keys, configurable parse limits, and `@serial::*` typed `decode`/`encode` for Agni.
 
-## Installation
-
-From your project directory, install from the Agni registry.
+## Install
 
 ```sh
 agni add yaml
 ```
 
-To select the release shown here, use the following in `agni.toml` instead.
+Or add the release explicitly in `agni.toml`:
 
 ```toml
 [dependencies]
 yaml = "0.10.1"
 ```
 
-## Features
+## Quickstart
 
-- **YAML 1.2 Core Schema**: `null`/`~`, `true`/`false` (no YAML 1.1 `yes`/`no`/`on`/`off` surprises), decimal/`0x`/`0o` integers, floats/`.inf`/`.nan`, single/double-quoted escapes (`\uXXXX`/`\UXXXXXXXX`), literal (`|`, `|-`, `|+`) and folded (`>`, `>-`, `>+`) block scalars with chomping and indent indicators.
-- **Full Structural Support**: nested block mappings & sequences, compact `- key: val` and `- - item`, flow `[...]` & `{...}`, comments, multi-document streams (`---` / `...`), anchors (`&a`), aliases (`*a`), and merge keys (`<<: *base` / `<<: [*a, *b]`).
-- **Trust-Boundary `Limits`**: `max_depth`, `max_bytes`, `max_nodes`, `max_alias_expansions`, and `max_string_bytes` prevent billion-laughs alias bombs and deeply nested payloads.
-- **Typed Serialization (`@serial::*` & `@yaml::Rename`)**: 1-line `yaml::decode<T>(text)` / `yaml::encode(&val)` matching `std::toml` and `std::json`.
-
-## Quickstart: Typed Struct Decode / Encode
+Matches [examples/quickstart.agni](examples/quickstart.agni):
 
 ```agni
-import yaml;
+module main;
+
 import std::collection::array_list::ArrayList;
+import std::io;
 import std::serial;
 import std::string::String;
+import yaml;
 
+/// Server configuration decoded from YAML.
 @serial::DenyUnknown
 pub struct ServerConfig: yaml::Decode, yaml::Encode {
     pub host: String;
@@ -44,40 +41,56 @@ pub struct ServerConfig: yaml::Decode, yaml::Encode {
     pub endpoints: ArrayList<String>;
 }
 
-fn load_config() fails yaml::YamlError {
-    let raw = "host: api.internal\nenable-tls: true\nendpoints:\n  - https://10.0.0.1:443\n  - https://10.0.0.2:443\n";
+fn run() fails yaml::YamlError {
+    let raw = "host: api.internal\nenable-tls: true\nendpoints:\n  - https://10.0.0.1:443\n";
     let cfg = try yaml::decode<ServerConfig>(raw);
-    let dumped = try yaml::encode(&cfg);
-    discard dumped;
+    let _dumped = try yaml::encode(&cfg);
     return ok();
+}
+
+fn main(): i32 {
+    return match run() {
+        ok() => 0,
+        err(e) => {
+            discard io::eprintln(e.description());
+            return 1;
+        },
+    };
 }
 ```
 
-## DOM, Anchors, Multi-Doc, & Strict Limits
+## Features
+
+- **YAML 1.2 Core Schema**: `null`/`~`, `true`/`false`, decimal/`0x`/`0o` integers, floats/`.inf`/`.nan`, single/double-quoted escapes, and literal (`|`) / folded (`>`) block scalars.
+- **Structure**: block mappings and sequences, flow `[...]`/`{...}`, comments, multi-document streams (`---`/`...`), anchors (`&a`), aliases (`*a`), and merge keys (`<<: *base`).
+- **Configurable `Limits`**: checks `max_depth`, `max_bytes`, `max_nodes`, `max_alias_expansions`, and `max_string_bytes` during parsing and returns `YamlError` when exceeded.
+- **Typed serialization**: `yaml::decode<T>`, `yaml::decode_with_limits<T>`, `yaml::encode`, `@serial::*`, and `@yaml::Rename`.
+
+## Common Patterns
+
+Matches [examples/dom_limits.agni](examples/dom_limits.agni):
 
 ```agni
-import yaml;
-import std::collection::array_list::ArrayList;
+var limits = yaml::Limits::default();
+limits.max_depth = 32;
+limits.max_alias_expansions = 100;
 
-fn dom_examples() fails yaml::YamlError {
-    let text = "defaults: &def\n  retries: 3\n  timeout_ms: 500\nprod:\n  <<: *def\n  retries: 5\n";
-    let doc = try yaml::parse(text);
-    if let prod = doc.get("prod") {
-        if let retries = prod.get("retries") {
-            let _n = retries.as_i64();
-        }
+let text = "defaults: &def\n  retries: 3\nprod:\n  <<: *def\n  retries: 5\n";
+let doc = try yaml::parse_with_limits(text, limits);
+if let prod = doc.get("prod") {
+    if let retries = prod.get("retries") {
+        let _n = retries.as_i64();
     }
-
-    // Multi-document stream
-    let docs = try yaml::parse_all("---\na: 1\n---\nb: 2\n...\n");
-    let emitted = try yaml::to_string_all(docs.as_slice());
-    discard emitted;
-
-    // Strict Limits defending against alias bombs / deep nesting
-    var lim = yaml::Limits::default();
-    lim.max_alias_expansions = 100;
-    let bounded = try yaml::parse_with_limits(text, lim);
-    discard bounded;
-    return ok();
 }
+
+let docs = try yaml::parse_all("---\na: 1\n---\nb: 2\n...\n");
+let _emitted = try yaml::to_string_all(docs.as_slice());
 ```
+
+## Scope & Caller Responsibilities
+
+`yaml` enforces the numeric bounds you configure in `Limits` (defaulting to `Limits::default()`) and parses according to the YAML 1.2 Core Schema. Callers are responsible for tuning `Limits` (especially for untrusted network/file input), using `parse_with_limits` or `decode_with_limits` where defaults are too permissive, validating decoded domain values and policy fields, and handling `YamlError`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

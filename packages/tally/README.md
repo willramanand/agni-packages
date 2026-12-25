@@ -1,34 +1,23 @@
 # tally
 
-OpenTelemetry (OTLP/HTTP JSON) and Prometheus (`0.0.4`) exporter for `std::diag` metrics and distributed tracing in Agni.
+OpenTelemetry (OTLP/HTTP JSON) and Prometheus (`0.0.4`) exporter for `std::diag` metrics and traces in Agni.
 
-`tally` implements `std::diag::MetricListener` and `std::diag::TraceListener` to capture counters, gauges, histograms, and spans with zero global thread-local state, bounded cardinality/buffer limits, and RAII listener lifecycles (`CollectorGuard` / `Telemetry`).
-
-## Installation
-
-From your project directory, install from the Agni registry.
+## Install
 
 ```sh
 agni add tally
 ```
 
-To select the release shown here, use the following in `agni.toml` instead.
+Or add the release explicitly in `agni.toml`:
 
 ```toml
 [dependencies]
 tally = "0.10.1"
 ```
 
-For local development only, use path dependencies if your project and the `agni-packages` checkout are sibling directories.
+## Quickstart
 
-```toml
-[dependencies]
-tally = { path = "../agni-packages/packages/tally" }
-```
-
-## Quick Start
-
-### Zero-Friction Setup (`tally::Builder`)
+Matches [examples/quickstart.agni](examples/quickstart.agni):
 
 ```agni
 module main;
@@ -36,9 +25,10 @@ module main;
 import std::diag::metric::Meter;
 import std::diag::trace::Tracer;
 import std::diag::value::Tag;
+import std::io;
 import tally;
 
-fn main() fails tally::TallyError {
+fn run() fails tally::TallyError {
     var tel = try tally::Builder::new()
         .service("checkout-api", "1.0.0")
         .prometheus()
@@ -48,10 +38,8 @@ fn main() fails tally::TallyError {
 
     let meter = Meter::new("checkout", "1.0.0");
     let tracer = Tracer::new("checkout", "1.0.0");
-
     let reqs = meter.counter("http.server.requests", "1", "Total HTTP requests");
     let latency = meter.histogram("http.server.duration", "s", "Request duration");
-
     let tags: Tag[2] = [Tag::str("method", "POST"), Tag::i64("status", 200)];
     {
         var span = tracer.start_span_with_tags("POST /checkout", null, .server, &tags[..]);
@@ -61,92 +49,66 @@ fn main() fails tally::TallyError {
         (move span).end();
     }
 
-    // Prometheus text exposition 0.0.4
-    let prom_text = tel.render_prometheus();
-    discard move prom_text;
-
-    // Push buffered spans (/v1/traces) and metric snapshot (/v1/metrics) via OTLP/HTTP JSON
-    let report = try tel.flush();
-    discard report;
-
+    let _prom_text = tel.render_prometheus();
+    let _report = try tel.flush();
     tel.shutdown();
     return ok();
 }
-```
 
-### Prometheus Scrape Endpoint (`PrometheusExporter`)
-
-```agni
-module main;
-
-import std::context::Context;
-import std::diag::metric::Meter;
-import std::diag::value::Tag;
-import std::net::addr::SocketAddr;
-import std::net::tcp::TcpListener;
-import tally;
-
-fn main() {
-    let prom = tally::PrometheusExporter::new();
-    let _guard = prom.attach();
-
-    let meter = Meter::new("api", "1.0.0");
-    let hits = meter.counter("api.hits", "1", "Total API hits");
-    let tags: Tag[1] = [Tag::str("route", "/health")];
-    hits.inc(&tags[..]);
-
-    // Render directly to string:
-    let text = prom.render();
-    discard move text;
-
-    // Or serve `/metrics` via std::http::Server:
-    let server = prom.http_server();
-    // server.serve_listener(&listener, &ctx);
-    discard move server;
-}
-```
-
-### Standalone OTLP/HTTP JSON Exporter (`OtlpExporter`)
-
-```agni
-module main;
-
-import std::time::duration::Duration;
-import tally;
-
-fn main() fails tally::TallyError {
-    let cfg = tally::OtlpConfig::new("http://127.0.0.1:4318")
-        .with_service("worker", "0.2.0")
-        .with_resource_str("deployment.environment", "production")
-        .with_header("x-api-key", "my-key")
-        .with_timeout(Duration::from_secs(5))
-        .with_max_batch_size(256);
-
-    let otlp = try tally::OtlpExporter::new(move cfg);
-    let _guard = otlp.attach();
-
-    // ... emit std::diag metrics and spans ...
-
-    let report = try otlp.flush();
-    discard report;
-    return ok();
+fn main(): i32 {
+    return match run() {
+        ok() => 0,
+        err(e) => {
+            discard io::eprintln(e.description());
+            return 1;
+        },
+    };
 }
 ```
 
 ## Features
 
-- **`std::diag` Listener & Collector (`Collector`)**
-  - Captures `Counter`, `CounterF64`, `Gauge`, `GaugeF64`, `Histogram`, and `SpanRecord` (including trace/span/parent IDs, span kind, attributes, events, status, and monotonic-to-Unix-epoch timestamps).
-  - Canonicalizes tag sets regardless of tag insertion order.
-  - Configurable histogram bucket boundaries (global or per-metric) and bounded cardinality/span caps (`max_series_per_metric`, `max_pending_spans`).
-  - Thread-safe (`Mutex` + `AtomicShared`) with RAII `CollectorGuard` cleanup.
-- **Prometheus Exposition `0.0.4` (`PrometheusExporter` / `render_prometheus`)**
-  - Metric and label name sanitization, `# HELP` and `# TYPE` headers, label value escaping (`\`, `"`, `\n`), `NaN`/`+Inf`/`-Inf` float support, and cumulative `_bucket`, `_sum`, `_count` histogram rendering.
-  - Built-in `response()`, `handle_exchange()`, and `http_server()` helpers (`Content-Type: text/plain; version=0.0.4; charset=utf-8`).
-- **OTLP/HTTP JSON (`OtlpExporter` / `OtlpConfig`)**
-  - Encodes `ExportTraceServiceRequest` (`/v1/traces`) and `ExportMetricsServiceRequest` (`/v1/metrics`) using `std::json::Writer` and pushes over `std::http::Client`.
-  - Custom headers / bearer auth, `service.name` + `service.version` + custom resource attributes, span batching, `std::context::Context` cancellation/timeouts, and automatic span re-queueing on transient HTTP failures.
-  - `Builder.tls(tls::ClientConfig)`, `OtlpExporter::with_tls(...)`, and `OtlpExporter::from_collector_with_tls(...)` propagate `KeyExchangePolicy` and `PeerSignaturePolicy` to the OTLP HTTP exporter (rejecting `http://` collector endpoints under strict policies).
+- **`std::diag` collector (`Collector`)**: captures `Counter`, `CounterF64`, `Gauge`, `GaugeF64`, `Histogram`, and `SpanRecord` events, canonicalizes tag ordering, supports custom histogram buckets, and enforces `max_series_per_metric` and `max_pending_spans` bounds.
+- **Prometheus exposition `0.0.4` (`PrometheusExporter`)**: sanitizes metric/label names, escapes label values, renders `# HELP`/`# TYPE` and cumulative histogram `_bucket`/`_sum`/`_count` lines, and offers `response()`, `handle_exchange()`, and `http_server()` helpers.
+- **OTLP/HTTP JSON (`OtlpExporter` / `OtlpConfig`)**: encodes `/v1/traces` and `/v1/metrics` JSON payloads, supports custom headers, bearer tokens, resource attributes, timeouts, batch sizes, `std::context::Context` cancellation, and re-queueing spans on transient HTTP errors.
+- **TLS configuration**: `Builder.tls(tls::ClientConfig)`, `OtlpExporter::with_tls(...)`, and `OtlpExporter::from_collector_with_tls(...)` pass caller TLS configuration to the HTTP client (rejecting `http://` endpoints under strict policies).
+
+## Common Patterns
+
+### Prometheus Scrape Endpoint
+
+Matches [examples/prometheus.agni](examples/prometheus.agni):
+
+```agni
+let prom = tally::PrometheusExporter::new();
+let _guard = prom.attach();
+
+let meter = Meter::new("api", "1.0.0");
+let hits = meter.counter("api.hits", "1", "Total API hits");
+let tags: Tag[1] = [Tag::str("route", "/health")];
+hits.inc(&tags[..]);
+
+let text = prom.render();
+discard io::println(text.view());
+```
+
+### Standalone OTLP Exporter
+
+```agni
+let cfg = tally::OtlpConfig::new("http://127.0.0.1:4318")
+    .with_service("worker", "0.2.0")
+    .with_header("x-api-key", "my-key")
+    .with_timeout(Duration::from_secs(5))
+    .with_max_batch_size(256);
+
+let otlp = try tally::OtlpExporter::new(move cfg);
+let _guard = otlp.attach();
+let report = try otlp.flush();
+```
+
+## Scope & Caller Responsibilities
+
+`tally` collects and exports metrics/spans using the configuration you supply. Callers are responsible for configuring TLS and authentication for OTLP endpoints (avoiding plaintext `http://` with bearer tokens across untrusted networks), restricting access to `/metrics`, scrubbing sensitive/high-cardinality values from span attributes and tags, sizing `max_series_per_metric` and `max_pending_spans`, and handling export failures.
 
 ## License
 
