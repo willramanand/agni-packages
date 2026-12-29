@@ -16,6 +16,7 @@ import core::FrameImage;
 import core::GraphCmdHandle;
 import core::GraphicsPipeline;
 import core::IndirectCountCap;
+import core::QueryPool;
 import core::Queue;
 import core::Texture;
 import core::TextureView;
@@ -1270,6 +1271,32 @@ pub mut fn GraphCommandPass.copy_graph_buffer_to_texture(
     }
 }
 
+/// Record a timestamp into an index in a query pool belonging to this device.
+pub mut fn GraphCommandPass.write_timestamp(pool: &QueryPool, index: u32) {
+    let k = pool.key();
+    if (k.device_id.repr() != self.dev_id.repr()) {
+        /// SAFETY(handle): Only the active list is touched. The foreign resource never reaches the backend.
+        unsafe {
+            B::cmd_fault(
+                self.raw,
+                GpuError::invalid { what: InvalidKind::device_mismatch }
+            );
+        }
+        return;
+    }
+    if (index >= pool.count()) {
+        /// SAFETY(handle): Record only the fault on this list. The rejected range is never read or bound.
+        unsafe {
+            B::cmd_fault(self.raw, GpuError::invalid { what: InvalidKind::out_of_bounds });
+        }
+        return;
+    }
+    /// SAFETY(handle): The timestamp index is in the borrowed pool and the device check passed.
+    unsafe {
+        B::cmd_write_timestamp(self.raw, k.slot, k.generation, index);
+    }
+}
+
 /// Bind a compute pipeline from the recording device before dispatch.
 pub mut fn GraphComputePass.set_pipeline(pipe: &ComputePipeline) {
     let k = pipe.key();
@@ -1444,6 +1471,32 @@ pub mut fn GraphComputePass.dispatch(x: u32, y: u32, z: u32) {
     /// SAFETY(handle): The active compute recording receives workgroup counts by value.
     unsafe {
         B::cmd_dispatch(self.raw, x, y, z);
+    }
+}
+
+/// Record a timestamp into an index in a query pool belonging to this device.
+pub mut fn GraphComputePass.write_timestamp(pool: &QueryPool, index: u32) {
+    let k = pool.key();
+    if (k.device_id.repr() != self.dev_id.repr()) {
+        /// SAFETY(handle): Only the active list is touched. The foreign resource never reaches the backend.
+        unsafe {
+            B::cmd_fault(
+                self.raw,
+                GpuError::invalid { what: InvalidKind::device_mismatch }
+            );
+        }
+        return;
+    }
+    if (index >= pool.count()) {
+        /// SAFETY(handle): Record only the fault on this list. The rejected range is never read or bound.
+        unsafe {
+            B::cmd_fault(self.raw, GpuError::invalid { what: InvalidKind::out_of_bounds });
+        }
+        return;
+    }
+    /// SAFETY(handle): The timestamp index is in the borrowed pool and the device check passed.
+    unsafe {
+        B::cmd_write_timestamp(self.raw, k.slot, k.generation, index);
     }
 }
 
@@ -2652,6 +2705,46 @@ pub mut fn FrameGraph.execute(
     core: &DeviceCore<B>,
     cl: &mut CommandList<B>,
 ): GraphExecution fails GraphError {
+    return self.execute_impl(core, cl, null, 0);
+}
+
+/// Compile and record live passes on the borrowed list, writing two GPU timestamps (`base_query + step * 2`
+/// before and `base_query + step * 2 + 1` after) for each executed pass in execution order.
+/// @fails gpu Forwards allocation, placement, recording, timestamp bounds/device validation, and submission failures.
+/// @fails read_before_write A transient resource is read before it has a producer.
+/// @fails cycle_detected Pass dependencies cannot be ordered.
+/// @fails conflicting_access,duplicate_pass_name,invalid_resource_id,pass_limit_exceeded Pass declarations are validated when added.
+pub mut fn FrameGraph.execute_timed(
+    core: &DeviceCore<B>,
+    cl: &mut CommandList<B>,
+    timestamps: &QueryPool,
+    base_query: u32,
+): GraphExecution fails GraphError {
+    return self.execute_impl(core, cl, timestamps, base_query);
+}
+
+mut fn FrameGraph.execute_impl(
+    core: &DeviceCore<B>,
+    cl: &mut CommandList<B>,
+    timestamps: &QueryPool?,
+    base_query: u32,
+): GraphExecution fails GraphError {
+    if let pool = timestamps {
+        if (pool.key().device_id.repr() != core.id().repr()) {
+            return err(
+                GraphError::gpu {
+                    cause: GpuError::invalid { what: InvalidKind::device_mismatch }
+                }
+            );
+        }
+        if (cl.kind() == QueueKind::copy) {
+            return err(
+                GraphError::gpu {
+                    cause: GpuError::invalid { what: InvalidKind::queue_mismatch }
+                }
+            );
+        }
+    }
     var cl_h_slot: GraphCmdHandle<B>? = null;
     /// SAFETY(carried): The list stays exclusively borrowed during execution and the raw handle stays in the recorder.
     unsafe {
@@ -2690,6 +2783,24 @@ pub mut fn FrameGraph.execute(
         &mut resolved.textures,
         &mut resolved.buffers,
     );
+
+    if let pool = timestamps {
+        let needed = (compiled.live_count as u64) * 2;
+        if ((base_query as u64) + needed > (pool.count() as u64)) {
+            rollback_all_transients(
+                core,
+                &mut transient_pairs,
+                &mut transient_bufs,
+                &mut heap_keys,
+                null
+            );
+            return err(
+                GraphError::gpu {
+                    cause: GpuError::invalid { what: InvalidKind::out_of_bounds }
+                }
+            );
+        }
+    }
 
     match create_graph_bind_groups(
         core,
@@ -2742,6 +2853,10 @@ pub mut fn FrameGraph.execute(
     var aliasing_emitted: u32 = 0;
 
     for (step in 0..compiled.live_count) {
+        let q_start = base_query + (step as u32) * 2;
+        if let pool = timestamps {
+            cl.write_timestamp(pool, q_start);
+        }
         graph_record_step(
             self,
             compiled.live_order[step],
@@ -2755,6 +2870,9 @@ pub mut fn FrameGraph.execute(
             &mut barriers_emitted,
             &mut aliasing_emitted,
         );
+        if let pool = timestamps {
+            cl.write_timestamp(pool, q_start + 1);
+        }
     }
 
     graph_emit_final_barriers(
