@@ -12,7 +12,7 @@ Or add to `agni.toml`:
 
 ```toml
 [dependencies]
-spool = "0.10.2"
+spool = "0.11.0"
 ```
 
 ## Quickstart

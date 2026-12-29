@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.0
+
+- chore(rhift,ci): document bounded cast for W0925 and update first-party audit limits ([1aadf71d4](https://github.com/willramanand/agni-packages/commit/1aadf71d427367b566c8a0455ee3bb55735b06dc))
+- feat(rhift): add per-pass GPU timestamps via GraphCommandPass/GraphComputePass.write\_timestamp and FrameGraph.execute\_timed (FR-925) ([c1a607bc1](https://github.com/willramanand/agni-packages/commit/c1a607bc10436371c7f9a3516be392bfb658042e))
+
 ## 0.10.2
 
 - docs(packages): overhaul all 25 first-party READMEs and add concise verified examples ([7a257420b](https://github.com/willramanand/agni-packages/commit/7a257420b36e175fc6965dd421ec7af34c69bdf1))

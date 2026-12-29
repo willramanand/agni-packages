@@ -10,7 +10,7 @@ agni add seam
 
 ```toml
 [dependencies]
-seam = "0.10.2"
+seam = "0.11.0"
 ```
 
 For local checkout development when sibling directories share a parent:
