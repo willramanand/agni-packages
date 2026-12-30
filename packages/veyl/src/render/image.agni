@@ -1360,6 +1360,324 @@ pub fn decode_image_auto(data: Slice<u8>): DecodedImage fails ImageError {
 }
 
 // ============================================================================
+// Deterministic RGBA8 PNG Encoder & Pixel Diff Reporting
+// ============================================================================
+
+fn build_crc32_table(): u32[256] {
+    var table: u32[256] = [0; 256];
+    for (var i: u32 = 0; i < 256; i += 1) {
+        var c = i;
+        for (var k: u32 = 0; k < 8; k += 1) {
+            if ((c & 1) != 0) {
+                c = 0xEDB8_8320 ^ (c >> 1);
+            } else {
+                c = c >> 1;
+            }
+        }
+        table[i as usize] = c;
+    }
+    return table;
+}
+
+fn crc32_update(table: &u32[256], crc_in: u32, data: Slice<u8>): u32 {
+    var crc = crc_in;
+    for (i in 0..data.len()) {
+        let idx = ((crc ^ (data[i] as u32)) & 0xFF) as usize;
+        crc = table[idx] ^ (crc >> 8);
+    }
+    return crc;
+}
+
+fn adler32_update(s1_in: &mut u32, s2_in: &mut u32, data: Slice<u8>) {
+    var s1 = *s1_in;
+    var s2 = *s2_in;
+    var since_mod: usize = 0;
+    for (i in 0..data.len()) {
+        s1 += data[i] as u32;
+        s2 += s1;
+        since_mod += 1;
+        if (since_mod == 4096) {
+            s1 %= 65521;
+            s2 %= 65521;
+            since_mod = 0;
+        }
+    }
+    *s1_in = s1 % 65521;
+    *s2_in = s2 % 65521;
+}
+
+fn write_le_u16(out: &mut ArrayList<u8>, v: u16) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+}
+
+fn write_png_chunk(out: &mut ArrayList<u8>, table: &u32[256], tag: Slice<u8>, payload: Slice<u8>) {
+    write_be_u32(
+        out,
+        payload.len().checked_to_u32().expect("PNG chunk payload fits in u32"),
+    );
+    out.extend_from_slice(tag);
+    out.extend_from_slice(payload);
+    var crc: u32 = 0xFFFF_FFFF;
+    crc = crc32_update(table, crc, tag);
+    crc = crc32_update(table, crc, payload);
+    write_be_u32(out, crc ^ 0xFFFF_FFFF);
+}
+
+/// Encodes an RGBA8 image deterministically into a standard PNG byte stream using stored DEFLATE
+/// blocks (max 65535 bytes per block) with filter type 0 per scanline.
+/// @fails dimensions_exceeded An extent is zero or the dimensions exceed the pixel limits.
+/// @fails corrupt_data The supplied RGBA length does not match `width * height * 4`.
+/// @fails budget_exceeded,invalid_header,unsupported_format Encoding uses raw RGBA8 pixels and
+/// produces a fixed-format zlib stream with no encoded header or input budget to reject.
+pub fn encode_png(
+    width: u32,
+    height: u32,
+    rgba: Slice<u8>,
+): ArrayList<u8> fails ImageError {
+    try validate_dims(width, height);
+    let expected_u64 = (width as u64) * (height as u64) * 4;
+    if ((rgba.len() as u64) != expected_u64) {
+        return err(.corrupt_data);
+    }
+
+    let row_stride = (width as usize) * 4;
+    let raw_row_len = row_stride + 1;
+    let raw_len = (height as usize) * raw_row_len;
+    let num_blocks = (raw_len + 65534) / 65535;
+    let idat_len = 2 + num_blocks * 5 + raw_len + 4;
+    let total_len = 8 + (12 + 13) + (12 + idat_len) + 12;
+
+    let crc_tbl = build_crc32_table();
+    var out = ArrayList<u8>::with_capacity(total_len);
+
+    // 8-byte PNG signature
+    let sig: u8[8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    out.extend_from_slice(&sig);
+
+    // IHDR chunk (bit depth 8, color type 6 = RGBA, compression 0, filter 0, interlace 0)
+    var ihdr = ArrayList<u8>::with_capacity(13);
+    write_be_u32(&mut ihdr, width);
+    write_be_u32(&mut ihdr, height);
+    ihdr.push(8);
+    ihdr.push(6);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+    let ihdr_tag: u8[4] = [0x49, 0x48, 0x44, 0x52];
+    write_png_chunk(&mut out, &crc_tbl, &ihdr_tag, ihdr.as_slice());
+
+    // IDAT chunk header
+    let idat_tag: u8[4] = [0x49, 0x44, 0x41, 0x54];
+    write_be_u32(
+        &mut out,
+        idat_len.checked_to_u32().expect("PNG IDAT length bounded by MAX_IMAGE_BYTES"),
+    );
+    let idat_crc_start = out.len();
+    out.extend_from_slice(&idat_tag);
+
+    // zlib header: CM=8, CINFO=7 (0x78), FLEVEL=0, FDICT=0, FCHECK=1 (0x01) -> 0x7801 % 31 == 0
+    out.push(0x78);
+    out.push(0x01);
+
+    // Stored DEFLATE blocks over scanlines prefixed with filter byte 0
+    var s1: u32 = 1;
+    var s2: u32 = 0;
+    var raw_off: usize = 0;
+    while (raw_off < raw_len) {
+        let rem = raw_len - raw_off;
+        var blk_len: usize = rem;
+        if (blk_len > 65535) {
+            blk_len = 65535;
+        }
+        var bfinal: u8 = 0;
+        if (raw_off + blk_len == raw_len) {
+            bfinal = 1;
+        }
+        let len_u16 = blk_len.checked_to_u16().expect("DEFLATE stored block <= 65535 bytes");
+        out.push(bfinal);
+        write_le_u16(&mut out, len_u16);
+        write_le_u16(&mut out, len_u16 ^ 0xFFFF);
+
+        var left = blk_len;
+        while (left > 0) {
+            let row = raw_off / raw_row_len;
+            let col = raw_off % raw_row_len;
+            if (col == 0) {
+                let filt: u8[1] = [0];
+                out.push(0);
+                adler32_update(&mut s1, &mut s2, &filt);
+                raw_off += 1;
+                left -= 1;
+            } else {
+                let px_col = col - 1;
+                let row_avail = row_stride - px_col;
+                var take = left;
+                if (take > row_avail) {
+                    take = row_avail;
+                }
+                let src_start = row * row_stride + px_col;
+                let seg = &rgba[src_start..src_start + take];
+                out.extend_from_slice(seg);
+                adler32_update(&mut s1, &mut s2, seg);
+                raw_off += take;
+                left -= take;
+            }
+        }
+    }
+
+    // Big-endian Adler-32 trailer
+    let adler = (s2 << 16) | s1;
+    write_be_u32(&mut out, adler);
+
+    // IDAT CRC-32 over chunk type + chunk data
+    var idat_crc: u32 = 0xFFFF_FFFF;
+    idat_crc = crc32_update(&crc_tbl, idat_crc, &out.as_slice()[idat_crc_start..out.len()]);
+    write_be_u32(&mut out, idat_crc ^ 0xFFFF_FFFF);
+
+    // IEND chunk
+    let iend_tag: u8[4] = [0x49, 0x45, 0x4E, 0x44];
+    let empty_payload: u8[0] = [];
+    write_png_chunk(&mut out, &crc_tbl, &iend_tag, &empty_payload);
+
+    return ok(out);
+}
+
+/// Deterministic pixel-level comparison report between an actual and golden RGBA8 image.
+pub struct PngDiffReport: Copy {
+    /// Width of the actual image in pixels.
+    pub width: u32;
+    /// Height of the actual image in pixels.
+    pub height: u32;
+    /// Total pixel count in the actual image (`width * height`).
+    pub total_pixels: u64;
+    /// Number of pixels where any RGBA channel differs by more than `tolerance`.
+    pub diff_pixels: u64;
+    /// Maximum absolute per-channel difference across all RGBA channels (255 on mismatch).
+    pub max_channel_diff: u8;
+    /// Mean absolute difference across all RGBA channels (255.0 on dimension mismatch).
+    pub mean_abs_diff: f32;
+    /// True when dimensions match and `diff_pixels == 0`.
+    pub within_tolerance: bool;
+    /// True when both images have matching dimensions and valid `width * height * 4` byte lengths.
+    pub dimensions_match: bool;
+}
+
+fn abs_diff_u8(a: u8, b: u8): u8 {
+    if (a >= b) {
+        return a - b;
+    }
+    return b - a;
+}
+
+/// Compares two RGBA8 pixel buffers channel-by-channel against a per-channel tolerance.
+// agni:allow(public_excessive_parameters) - flat actual/golden RGBA8 tuple arguments match public diff API
+pub fn diff_rgba_buffers(
+    actual_w: u32,
+    actual_h: u32,
+    actual_rgba: Slice<u8>,
+    golden_w: u32,
+    golden_h: u32,
+    golden_rgba: Slice<u8>,
+    tolerance: u8,
+): PngDiffReport {
+    let actual_pixels = (actual_w as u64) * (actual_h as u64);
+    let golden_pixels = (golden_w as u64) * (golden_h as u64);
+    let actual_ok = (actual_rgba.len() % 4) == 0 && ((actual_rgba.len() / 4) as u64) == actual_pixels;
+    let golden_ok = (golden_rgba.len() % 4) == 0 && ((golden_rgba.len() / 4) as u64) == golden_pixels;
+
+    if (actual_w != golden_w || actual_h != golden_h || !actual_ok || !golden_ok) {
+        return PngDiffReport {
+            width: actual_w,
+            height: actual_h,
+            total_pixels: actual_pixels,
+            diff_pixels: actual_pixels,
+            max_channel_diff: 255,
+            mean_abs_diff: 255.0,
+            within_tolerance: false,
+            dimensions_match: false,
+        };
+    }
+
+    var diff_pixels: u64 = 0;
+    var max_channel_diff: u8 = 0;
+    var abs_sum: u64 = 0;
+
+    var i: usize = 0;
+    let px_count = actual_pixels as usize;
+    while (i < px_count) {
+        let base = i * 4;
+        let dr = abs_diff_u8(actual_rgba[base], golden_rgba[base]);
+        let dg = abs_diff_u8(actual_rgba[base + 1], golden_rgba[base + 1]);
+        let db = abs_diff_u8(actual_rgba[base + 2], golden_rgba[base + 2]);
+        let da = abs_diff_u8(actual_rgba[base + 3], golden_rgba[base + 3]);
+
+        var px_max = dr;
+        if (dg > px_max) {
+            px_max = dg;
+        }
+        if (db > px_max) {
+            px_max = db;
+        }
+        if (da > px_max) {
+            px_max = da;
+        }
+        if (px_max > tolerance) {
+            diff_pixels += 1;
+        }
+        if (px_max > max_channel_diff) {
+            max_channel_diff = px_max;
+        }
+        abs_sum += (dr as u64) + (dg as u64) + (db as u64) + (da as u64);
+        i += 1;
+    }
+
+    var mean_abs_diff: f32 = 0.0;
+    let total_channels = actual_rgba.len() as u64;
+    if (total_channels > 0) {
+        // expected narrowing from f64 mean to f32 report field
+        mean_abs_diff = ((abs_sum as f64) / (total_channels as f64)) as f32;
+    }
+
+    return PngDiffReport {
+        width: actual_w,
+        height: actual_h,
+        total_pixels: actual_pixels,
+        diff_pixels: diff_pixels,
+        max_channel_diff: max_channel_diff,
+        mean_abs_diff: mean_abs_diff,
+        within_tolerance: diff_pixels == 0,
+        dimensions_match: true,
+    };
+}
+
+/// Decodes two PNG byte streams and returns their deterministic RGBA8 pixel diff report.
+/// @fails invalid_header Either input is too short or lacks a valid PNG header.
+/// @fails dimensions_exceeded Either image has zero or oversized dimensions.
+/// @fails corrupt_data Either PNG stream is incomplete, malformed, or inconsistent.
+/// @fails unsupported_format Either PNG uses an unsupported depth, filter, or color type.
+/// @fails budget_exceeded Either compressed PNG input exceeds the storage budget.
+pub fn diff_png_bytes(
+    actual_png: Slice<u8>,
+    golden_png: Slice<u8>,
+    tolerance: u8,
+): PngDiffReport fails ImageError {
+    let actual = try decode_png(actual_png);
+    let golden = try decode_png(golden_png);
+    return ok(
+        diff_rgba_buffers(
+            actual.width,
+            actual.height,
+            actual.rgba.as_slice(),
+            golden.width,
+            golden.height,
+            golden.rgba.as_slice(),
+            tolerance,
+        )
+    );
+}
+
+// ============================================================================
 // Bounded LRU ImageCache
 // ============================================================================
 
@@ -2009,4 +2327,220 @@ test "image_cache_register_image_rgba_and_validation" {
         },
         "oversized RGBA exceeds 64B cache budget"
     );
+}
+
+fn verify_png_crc_and_adler(png: Slice<u8>): usize {
+    let tbl = build_crc32_table();
+    let sig: u8[8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    assert(png.len() >= 33, "png min length");
+    for (var i: usize = 0; i < 8; i += 1) {
+        assert(png[i] == sig[i], "png signature byte");
+    }
+
+    var pos: usize = 8;
+    var saw_ihdr = false;
+    var saw_idat = false;
+    var saw_iend = false;
+    var idat_payload = ArrayList<u8>::new();
+
+    while (pos < png.len()) {
+        assert(pos + 12 <= png.len(), "chunk framing");
+        let clen = read_be_u32(png, pos) as usize;
+        let ctype = read_be_u32(png, pos + 4);
+        assert(pos + 12 + clen <= png.len(), "chunk bounds");
+        var crc: u32 = 0xFFFF_FFFF;
+        crc = crc32_update(&tbl, crc, &png[pos + 4..pos + 8 + clen]);
+        let stored_crc = read_be_u32(png, pos + 8 + clen);
+        assert((crc ^ 0xFFFF_FFFF) == stored_crc, "chunk IEEE 802.3 CRC-32 valid");
+
+        if (ctype == 0x49484452) {
+            saw_ihdr = true;
+            assert(clen == 13, "IHDR length");
+        } else if (ctype == 0x49444154) {
+            saw_idat = true;
+            idat_payload.extend_from_slice(&png[pos + 8..pos + 8 + clen]);
+        } else if (ctype == 0x49454E44) {
+            saw_iend = true;
+            assert(clen == 0, "IEND length");
+            assert(stored_crc == 0xAE42_6082, "IEND standard CRC-32");
+        }
+        pos += 12 + clen;
+    }
+
+    assert(saw_ihdr && saw_idat && saw_iend, "PNG has IHDR, IDAT, IEND");
+    assert(idat_payload.len() >= 6, "IDAT zlib stream min len");
+    assert(idat_payload[0] == 0x78 && idat_payload[1] == 0x01, "zlib header 0x78 0x01");
+
+    var zpos: usize = 2;
+    var s1: u32 = 1;
+    var s2: u32 = 0;
+    var block_count: usize = 0;
+    while (true) {
+        let hdr = idat_payload[zpos];
+        zpos += 1;
+        let bfinal = hdr & 1;
+        let btype = (hdr >> 1) & 3;
+        assert(btype == 0, "stored deflate block");
+        let len_u16 = read_le_u16(idat_payload.as_slice(), zpos);
+        let nlen_u16 = read_le_u16(idat_payload.as_slice(), zpos + 2);
+        zpos += 4;
+        assert((len_u16 ^ nlen_u16) == 0xFFFF, "NLEN matches ~LEN");
+        let n = len_u16 as usize;
+        assert(n <= 65535, "block len <= 65535");
+        adler32_update(&mut s1, &mut s2, &idat_payload.as_slice()[zpos..zpos + n]);
+        zpos += n;
+        block_count += 1;
+        if (bfinal != 0) {
+            break;
+        }
+    }
+    assert(block_count >= 1, "at least one deflate block");
+    let expected_adler = (s2 << 16) | s1;
+    let stored_adler = read_be_u32(idat_payload.as_slice(), zpos);
+    assert(expected_adler == stored_adler, "zlib Adler-32 checksum valid");
+    assert(zpos + 4 == idat_payload.len(), "zlib stream exact end");
+    return block_count;
+}
+
+test "image_png_encode_roundtrip_and_multiblock" {
+    // 1x1 roundtrip
+    let px1: u8[4] = [17, 134, 249, 200];
+    let png1 = encode_png(1, 1, &px1).ok().expect("encode 1x1 PNG");
+    let blocks1 = verify_png_crc_and_adler(png1.as_slice());
+    assert(blocks1 == 1, "1x1 uses 1 stored DEFLATE block");
+    let dec1 = decode_png(png1.as_slice()).ok().expect("decode 1x1 PNG");
+    assert(dec1.width == 1 && dec1.height == 1 && dec1.rgba.len() == 4, "1x1 dims");
+    for (i in 0..4) {
+        assert(dec1.rgba[i] == px1[i], "1x1 bit-exact RGBA");
+    }
+
+    // 4x3 gradient roundtrip
+    var grad = ArrayList<u8>::with_capacity(4 * 3 * 4);
+    for (y in 0..3) {
+        for (x in 0..4) {
+            // values bounded to 0..255
+            grad.push(((x * 64) & 0xFF) as u8);
+            grad.push(((y * 85) & 0xFF) as u8);
+            grad.push((((x + y) * 35) & 0xFF) as u8);
+            grad.push(((128 + x * 30) & 0xFF) as u8);
+        }
+    }
+    let png_g = encode_png(4, 3, grad.as_slice()).ok().expect("encode 4x3 PNG");
+    let blocks_g = verify_png_crc_and_adler(png_g.as_slice());
+    assert(blocks_g == 1, "4x3 uses 1 stored DEFLATE block");
+    let dec_g = decode_png(png_g.as_slice()).ok().expect("decode 4x3 PNG");
+    assert(dec_g.width == 4 && dec_g.height == 3 && dec_g.rgba.len() == 48, "4x3 dims");
+    for (i in 0..48) {
+        assert(dec_g.rgba[i] == grad[i], "4x3 bit-exact RGBA");
+    }
+
+    // 200x100 (>65535 raw bytes -> 2 stored DEFLATE blocks) roundtrip + determinism
+    let w: u32 = 200;
+    let h: u32 = 100;
+    var big = ArrayList<u8>::with_capacity((w * h * 4) as usize);
+    for (y in 0..h) {
+        for (x in 0..w) {
+            // values masked to 0..255
+            big.push(((x * 3 + y * 5) & 0xFF) as u8);
+            big.push(((x * 7 + y * 11) & 0xFF) as u8);
+            big.push(((x * 13 + y * 17) & 0xFF) as u8);
+            big.push(((x + y + 64) & 0xFF) as u8);
+        }
+    }
+    let png_b1 = encode_png(w, h, big.as_slice()).ok().expect("encode 200x100 PNG #1");
+    let png_b2 = encode_png(w, h, big.as_slice()).ok().expect("encode 200x100 PNG #2");
+    assert(png_b1.len() == png_b2.len(), "deterministic PNG size");
+    for (i in 0..png_b1.len()) {
+        assert(png_b1[i] == png_b2[i], "deterministic PNG bytes");
+    }
+    let blocks_b = verify_png_crc_and_adler(png_b1.as_slice());
+    assert(blocks_b == 2, "200x100 uses 2 stored DEFLATE blocks");
+    let dec_b = decode_png(png_b1.as_slice()).ok().expect("decode 200x100 PNG");
+    assert(dec_b.width == w && dec_b.height == h && dec_b.rgba.len() == big.len(), "200x100 dims");
+    for (i in 0..big.len()) {
+        assert(dec_b.rgba[i] == big[i], "200x100 bit-exact RGBA");
+    }
+
+    // Reject invalid dimensions and mismatched buffer length
+    assert(
+        match encode_png(0, 1, &px1) {
+            ok(_) => false,
+            err(_) => true,
+        },
+        "zero width rejected"
+    );
+    assert(
+        match encode_png(MAX_IMAGE_DIM + 1, 1, &px1) {
+            ok(_) => false,
+            err(_) => true,
+        },
+        "oversized width rejected"
+    );
+    assert(
+        match encode_png(2, 1, &px1) {
+            ok(_) => false,
+            err(_) => true,
+        },
+        "mismatched rgba len rejected"
+    );
+}
+
+test "image_png_diff_reports" {
+    let base: u8[16] = [
+        10, 20, 30, 255,
+        100, 110, 120, 255,
+        50, 60, 70, 200,
+        200, 210, 220, 128,
+    ];
+    let small_delta: u8[16] = [
+        12, 19, 33, 255, // max delta = 3
+        100, 112, 119, 254, // max delta = 2
+        50, 60, 70, 200, // max delta = 0
+        201, 210, 220, 128, // max delta = 1
+    ];
+    let large_delta: u8[16] = [
+        10, 20, 30, 255,
+        100, 110, 125, 255, // max delta = 5 > 3
+        50, 60, 70, 200,
+        200, 210, 220, 128,
+    ];
+
+    let p_base = encode_png(2, 2, &base).ok().expect("encode base PNG");
+    let p_small = encode_png(2, 2, &small_delta).ok().expect("encode small_delta PNG");
+    let p_large = encode_png(2, 2, &large_delta).ok().expect("encode large_delta PNG");
+
+    // Exact match
+    let r_exact = diff_png_bytes(p_base.as_slice(), p_base.as_slice(), 0).ok().expect("diff exact");
+    assert(r_exact.dimensions_match, "exact dims match");
+    assert(r_exact.within_tolerance, "exact within tolerance");
+    assert(r_exact.total_pixels == 4 && r_exact.diff_pixels == 0, "exact diff_pixels == 0");
+    assert(r_exact.max_channel_diff == 0 && r_exact.mean_abs_diff == 0.0, "exact zero delta");
+
+    // Within tolerance (tolerance 3, max delta 3)
+    let r_tol = diff_png_bytes(p_small.as_slice(), p_base.as_slice(), 3).ok().expect("diff within tol");
+    assert(r_tol.dimensions_match && r_tol.within_tolerance, "small delta within tol=3");
+    assert(r_tol.diff_pixels == 0 && r_tol.max_channel_diff == 3, "max_channel_diff == 3");
+    assert(r_tol.mean_abs_diff > 0.6 && r_tol.mean_abs_diff < 0.7, "mean_abs_diff == 11/16");
+
+    // Mismatch exceeding tolerance (tolerance 3, max delta 5)
+    let r_bad = diff_png_bytes(p_large.as_slice(), p_base.as_slice(), 3).ok().expect("diff exceeding tol");
+    assert(r_bad.dimensions_match && !r_bad.within_tolerance, "large delta fails tol=3");
+    assert(r_bad.diff_pixels == 1 && r_bad.max_channel_diff == 5, "1 diff pixel, max 5");
+    assert(r_bad.mean_abs_diff > 0.3 && r_bad.mean_abs_diff < 0.32, "mean_abs_diff == 5/16");
+
+    // Dimension mismatch
+    let px_other: u8[8] = [0, 0, 0, 255, 255, 255, 255, 255];
+    let p_other = encode_png(2, 1, &px_other).ok().expect("encode 2x1 PNG");
+    let r_dim = diff_png_bytes(p_other.as_slice(), p_base.as_slice(), 255).ok().expect("diff dim mismatch");
+    assert(!r_dim.dimensions_match && !r_dim.within_tolerance, "dim mismatch rejected");
+    assert(r_dim.max_channel_diff == 255, "dim mismatch max_channel_diff == 255");
+    assert(r_dim.width == 2 && r_dim.height == 1 && r_dim.total_pixels == 2, "dim mismatch metadata");
+
+    // Slice length mismatch in diff_rgba_buffers
+    let r_len = diff_rgba_buffers(2, 2, &base[0..12], 2, 2, &base, 0);
+    assert(!r_len.dimensions_match && !r_len.within_tolerance && r_len.max_channel_diff == 255, "len mismatch rejected");
+
+    // Overflowing dimensions (pixels * 4 wraps u64) rejected cleanly
+    let r_ovf = diff_rgba_buffers(0xFFFF_FFFF, 0xFFFF_FFFF, &base, 0xFFFF_FFFF, 0xFFFF_FFFF, &base, 0);
+    assert(!r_ovf.dimensions_match && !r_ovf.within_tolerance && r_ovf.max_channel_diff == 255, "overflowing dims rejected");
 }
