@@ -5,6 +5,22 @@
 ///
 module router;
 
+pub import async_frame::AsyncAction;
+pub import async_frame::AsyncCleanupFn;
+pub import async_frame::AsyncFilter;
+pub import async_frame::AsyncFilterEntryFn;
+pub import async_frame::AsyncFilterNext;
+pub import async_frame::AsyncFilterNextFn;
+pub import async_frame::AsyncHandlerFn;
+pub import async_frame::AsyncRequestFrame;
+pub import async_frame::RouteExecKind;
+pub import async_frame::SplitAfterFn;
+pub import async_frame::SplitBeforeFn;
+pub import async_frame::TerminalState;
+import async_frame::make_async_filter_fn;
+import async_frame::make_async_handler;
+import async_frame::noop_async_resp;
+import async_frame::sync_dispatch_async_route_error;
 import std::collection::ArrayList;
 import std::collection::Map;
 import std::context::Context;
@@ -47,6 +63,7 @@ import std::string::StringView;
 import std::string::ascii;
 import std::sync::AtomicShared;
 import std::task::erased::BoxedOp;
+import std::task;
 import std::task::erased::boxed;
 import std::time::Duration;
 
@@ -1222,8 +1239,12 @@ pub fn RequestContext.create_service<T>(): T fails ConfigError {
 pub struct RouteMeta {
     /// Application-defined key/value metadata tags (for example `"perm"`, `"role"`, `"audit"`).
     pub tags: ArrayList<QueryParam>;
-    /// Ordered route-scoped onion middleware executed after global middlewares and before Stage 1 policies.
+    /// Ordered route-scoped sync onion middleware executed after global middlewares and before Stage 1 policies.
     pub middleware: ArrayList<MiddlewareFn>;
+    /// Ordered route-scoped async onion middleware executed on async dispatch.
+    pub async_middleware: ArrayList<AsyncMiddlewareFn>;
+    /// Ordered route-scoped awaitable D4 filters executed around async handlers.
+    pub async_filters: ArrayList<AsyncFilterEntryFn>;
     /// Ordered Stage 1 `PreAuth` policy hooks (`null` allows; `Response` short-circuits before body read).
     pub policies: ArrayList<PolicyFn>;
     /// Ordered Stage 5 route-specific after-hooks.
@@ -1234,6 +1255,10 @@ pub struct RouteMeta {
     pub controller_id: reflect::TypeId?;
     /// Endpoint method name (populated by controller discovery).
     pub action_name: String;
+    /// Stable operation identifier used in spans, logs, OpenAPI, and diagnostics.
+    pub operation_id: String;
+    /// Execution model of this route (`sync`, `async_exec`, or `upgrade`).
+    pub exec_kind: RouteExecKind;
     /// True when the mounted endpoint handler already executes the D4 filter pipeline.
     pub uses_filter_pipeline: bool;
 }
@@ -1243,13 +1268,32 @@ pub fn RouteMeta::new(): Self {
     return RouteMeta {
         tags: ArrayList<QueryParam>::new(),
         middleware: ArrayList<MiddlewareFn>::new(),
+        async_middleware: ArrayList<AsyncMiddlewareFn>::new(),
+        async_filters: ArrayList<AsyncFilterEntryFn>::new(),
         policies: ArrayList<PolicyFn>::new(),
         after_hooks: ArrayList<AfterHookFn>::new(),
         controller_name: String::new(),
         controller_id: null,
         action_name: String::new(),
+        operation_id: String::new(),
+        exec_kind: .sync,
         uses_filter_pipeline: false,
     };
+}
+
+/// Sets the stable operation identifier on `self`.
+pub mut fn RouteMeta.set_operation_id(id: StringView) {
+    self.operation_id = String::from(id);
+}
+
+/// Appends a route-scoped async onion middleware callback to `self`.
+pub mut fn RouteMeta.use_async_middleware(mw: AsyncMiddlewareFn) {
+    self.async_middleware.push(move mw);
+}
+
+/// Appends an awaitable D4 `AsyncFilter` to `self`.
+pub mut fn RouteMeta.add_async_filter<F: AsyncFilter + Share + Transfer>(flt: F) {
+    self.async_filters.push(make_async_filter_fn<F>(move flt));
 }
 
 /// Appends a route-scoped onion middleware callback to `self`.
@@ -1311,11 +1355,27 @@ pub mut fn RouteMeta.add_after_hook<F: Fn(
     self.after_hooks.push(move boxed);
 }
 
+/// Out-param async onion middleware callback receiving `(ex, frame, next, out)`.
+pub type AsyncMiddlewareFn = own Fn(
+    &mut Exchange,
+    &mut AsyncRequestFrame,
+    &mut AsyncNext,
+    &mut BoxedOp<Response>
+): void;
+
+enum MiddlewareEntry {
+    around_sync { pub f: MiddlewareFn },
+    around_async { pub f: AsyncMiddlewareFn },
+    split { pub before: SplitBeforeFn?, pub after: SplitAfterFn? },
+}
+
 struct RouteEntry {
     method: Method;
     template: RouteTemplate;
     meta: RouteMeta;
+    exec_kind: RouteExecKind;
     handler: HandlerFn;
+    async_handler: AsyncHandlerFn?;
 }
 
 /// Cross-platform HTTP/1.1 application router, pipeline executor, and server.
@@ -1323,13 +1383,106 @@ struct RouteEntry {
 /// SAFETY(carried): All registered closures (`middleware`, `handlers`, `policies`, `after_hooks`, `route_checks`)
 /// require `Share + Transfer` at registration sites and are never mutated during request dispatch,
 /// so sharing `&App` across worker threads is data-race free.
+/// Type-erased DI scope factory installed on `App` so both sync and async pipelines get a fresh
+/// per-request scope without needing an `around_sync` global middleware.
+pub type DiScopeFactoryFn = own Fn(): DiScopeHandle;
+
+/// Non-owning callback table stored on `AsyncRequestFrame` while `frame.di_raw` owns the scope.
+struct AsyncDiOps {
+    has_id: fn(u8*, reflect::TypeId): bool;
+    resolve_borrow: fn(u8*, reflect::TypeId, StringView): Result<const u8*, ConfigError>;
+    resolve_boxed: fn(u8*, reflect::TypeId, StringView): Result<u8*, ConfigError>;
+}
+
+/// Borrows application extension `T` from an `AsyncRequestFrame` (checking frame extensions first).
+pub fn async_app_extension<T>(frame: &AsyncRequestFrame): &T? {
+    if let req_ext = frame.get<T>() {
+        return req_ext;
+    }
+    if let ar = frame.app_raw {
+        /// SAFETY(owner): `app_raw` points to the live immutable `App` for the entire request.
+        unsafe {
+            let ap = memory::transmute<const App*>(ar);
+            if let p = (*ap).get_extension_raw(reflect::type_id<T>()) {
+                return &*memory::transmute<const T*>(p);
+            }
+        }
+    }
+    return null;
+}
+
+/// Resolves a borrowed singleton or scoped service `&T` on an `AsyncRequestFrame`.
+pub fn async_resolve_service<T>(frame: &AsyncRequestFrame): &T fails ConfigError {
+    if let raw = frame.di_raw {
+        if let ops = frame.get<AsyncDiOps>() {
+            let p = try (ops.resolve_borrow)(
+                raw,
+                reflect::type_id<T>(),
+                reflect::type_name<T>()
+            );
+            /// SAFETY(carried): Lookup matched `TypeId<T>`; frame owns the scope until unwind.
+            unsafe {
+                return ok(&*memory::transmute<const T*>(p));
+            }
+        }
+    }
+    return err(
+        ConfigError::of(
+            .missing_dependency,
+            reflect::type_name<T>(),
+            "no DI service scope attached to AsyncRequestFrame"
+        )
+    );
+}
+
+/// Optional borrowed singleton/scoped service lookup on an `AsyncRequestFrame`.
+pub fn async_try_service<T>(frame: &AsyncRequestFrame): &T? {
+    return match async_resolve_service<T>(frame) {
+        ok(s) => s,
+        err(_) => null,
+    };
+}
+
+/// Constructs/resolves an owned service `T` from an `AsyncRequestFrame`'s DI scope.
+pub fn async_create_service<T>(frame: &AsyncRequestFrame): T fails ConfigError {
+    if let raw = frame.di_raw {
+        if let ops = frame.get<AsyncDiOps>() {
+            let boxed_val = try (ops.resolve_boxed)(
+                raw,
+                reflect::type_id<T>(),
+                reflect::type_name<T>()
+            );
+            return ok(ext_unbox_value<T>(boxed_val));
+        }
+    }
+    return err(
+        ConfigError::of(
+            .missing_dependency,
+            reflect::type_name<T>(),
+            "no DI service scope attached to AsyncRequestFrame"
+        )
+    );
+}
+
+/// Resolves an `AtomicShared<T>` singleton or scoped service on an `AsyncRequestFrame`.
+pub fn async_shared_service<T>(frame: &AsyncRequestFrame): AtomicShared<T> fails ConfigError {
+    return async_create_service<AtomicShared<T>>(frame);
+}
+
+/// Cross-platform HTTP/1.1 application router, pipeline executor, and server.
+///
+/// SAFETY(carried): All registered closures (`middleware`, `handlers`, `policies`, `after_hooks`, `route_checks`, `di_scope_factory`)
+/// require `Share + Transfer` at registration sites and are never mutated during request dispatch,
+/// so sharing `&App` across worker threads is data-race free.
 pub struct App: unsafe Share, unsafe Transfer, Service, ExchangeHandler {
     routes: ArrayList<RouteEntry>;
+    async_route_count: usize;
+    async_middleware_count: usize;
     static_routes: Map<u64, ArrayList<usize>>;
     prefix_routes: Map<String, ArrayList<usize>>;
     param_head_routes: ArrayList<usize>;
     wildcard_routes: ArrayList<usize>;
-    middlewares: ArrayList<MiddlewareFn>;
+    middlewares: ArrayList<MiddlewareEntry>;
     after_hooks: ArrayList<AfterHookFn>;
     route_checks: ArrayList<RouteCheckFn>;
     server_events: ArrayList<ServerEventFn>;
@@ -1338,17 +1491,20 @@ pub struct App: unsafe Share, unsafe Transfer, Service, ExchangeHandler {
     app_extensions: AppExtBag;
     unmatched_responder: UnmatchedResponderFn?;
     global_filter_runner: RouteFilterRunnerFn?;
+    di_scope_factory: DiScopeFactoryFn?;
 }
 
 /// Constructs an empty `App` with hardened default `ServerLimits`.
 pub fn App::new(): Self {
     return App {
         routes: ArrayList<RouteEntry>::new(),
+        async_route_count: 0,
+        async_middleware_count: 0,
         static_routes: Map<u64, ArrayList<usize>>::new(),
         prefix_routes: Map<String, ArrayList<usize>>::new(),
         param_head_routes: ArrayList<usize>::new(),
         wildcard_routes: ArrayList<usize>::new(),
-        middlewares: ArrayList<MiddlewareFn>::new(),
+        middlewares: ArrayList<MiddlewareEntry>::new(),
         after_hooks: ArrayList<AfterHookFn>::new(),
         route_checks: ArrayList<RouteCheckFn>::new(),
         server_events: ArrayList<ServerEventFn>::new(),
@@ -1357,7 +1513,25 @@ pub fn App::new(): Self {
         app_extensions: AppExtBag::new(),
         unmatched_responder: null,
         global_filter_runner: null,
+        di_scope_factory: null,
     };
+}
+
+/// Installs a dual sync+async per-request DI scope factory (replaces `around_sync` DI middleware).
+pub mut fn App.set_di_scope_factory<F: Fn(): DiScopeHandle + Share + Transfer>(f: F) {
+    self.di_scope_factory = new fn [move f](): DiScopeHandle {
+        return f();
+    };
+}
+
+/// Returns `true` if at least one native async route (`RouteExecKind.async_exec`) is registered.
+pub fn App.has_async_routes(): bool {
+    return self.async_route_count > 0;
+}
+
+/// Returns `true` if at least one global `around_async` middleware is registered.
+pub fn App.has_async_middlewares(): bool {
+    return self.async_middleware_count > 0;
 }
 
 /// Stores or replaces a typed application-level extension `T` on `self`.
@@ -1492,6 +1666,7 @@ pub ref struct Next {
     path_matched: bool;
     allow_header: String;
     hooks_ran: bool;
+    skip_after_hooks: bool;
 }
 
 /// Invokes the next middleware, Stage 1 policy, matched handler, and Stage 5 after-hooks in the pipeline.
@@ -1503,7 +1678,30 @@ pub mut fn Next.run(ctx: &mut RequestContext): Response {
         if (self.global_idx < (*app_ptr).middlewares.len()) {
             let idx = self.global_idx;
             self.global_idx += 1;
-            return (*app_ptr).middlewares[idx](ctx, self);
+            match &(*app_ptr).middlewares[idx] {
+                .around_sync { f } => {
+                    return f(ctx, self);
+                },
+                .around_async { f: _ } => {
+                    return sync_dispatch_async_route_error(ctx.route_pattern.view());
+                },
+                .split { before, after } => {
+                    if let b = before {
+                        if let early = b(&ctx.req) {
+                            ctx.cancelled = true;
+                            ctx.last_stage = .pre_auth;
+                            self.hooks_ran = true;
+                            (*app_ptr).run_after_hooks(self.matched_idx, &*ctx, &early);
+                            return early;
+                        }
+                    }
+                    var resp = self.run(ctx);
+                    if let a = after {
+                        a(&ctx.req, &mut resp);
+                    }
+                    return resp;
+                },
+            }
         }
 
         if (self.matched_idx == null) {
@@ -1526,7 +1724,9 @@ pub mut fn Next.run(ctx: &mut RequestContext): Response {
                 discard resp.headers.set("Allow", self.allow_header.view());
             }
             self.hooks_ran = true;
-            (*app_ptr).run_after_hooks(null, &*ctx, &resp);
+            if (!self.skip_after_hooks) {
+                (*app_ptr).run_after_hooks(null, &*ctx, &resp);
+            }
             return resp;
         }
 
@@ -1535,6 +1735,15 @@ pub mut fn Next.run(ctx: &mut RequestContext): Response {
             r_idx = m_i;
         }
         let route = &(*app_ptr).routes[r_idx];
+        if (match route.exec_kind {
+            .async_exec => true,
+            _ => false,
+        }) {
+            self.hooks_ran = true;
+            let err_resp = sync_dispatch_async_route_error(route.template.pattern());
+            (*app_ptr).run_after_hooks(self.matched_idx, &*ctx, &err_resp);
+            return err_resp;
+        }
         if (self.route_idx < route.meta.middleware.len()) {
             let idx = self.route_idx;
             self.route_idx += 1;
@@ -1549,7 +1758,9 @@ pub mut fn Next.run(ctx: &mut RequestContext): Response {
                 ctx.cancelled = true;
                 ctx.last_stage = .pre_auth;
                 self.hooks_ran = true;
-                (*app_ptr).run_after_hooks(self.matched_idx, &*ctx, &early);
+                if (!self.skip_after_hooks) {
+                    (*app_ptr).run_after_hooks(self.matched_idx, &*ctx, &early);
+                }
                 return early;
             }
             pi += 1;
@@ -1582,12 +1793,14 @@ pub mut fn Next.run(ctx: &mut RequestContext): Response {
             final_resp = h(ctx);
         }
         self.hooks_ran = true;
-        (*app_ptr).run_after_hooks(self.matched_idx, &*ctx, &final_resp);
+        if (!self.skip_after_hooks) {
+            (*app_ptr).run_after_hooks(self.matched_idx, &*ctx, &final_resp);
+        }
         return final_resp;
     }
 }
 
-/// Registers an application-wide composable onion middleware executed around route handlers.
+/// Registers an application-wide composable sync onion middleware executed around sync route handlers.
 pub mut fn App.use_middleware<F: Fn(&mut RequestContext, &mut Next): Response + Share + Transfer>(
 
     mw: F
@@ -1598,10 +1811,10 @@ pub mut fn App.use_middleware<F: Fn(&mut RequestContext, &mut Next): Response + 
     ): Response {
         return mw(ctx, next);
     };
-    self.middlewares.push(move boxed);
+    self.middlewares.push(MiddlewareEntry::around_sync { f: move boxed });
 }
 
-/// Prepends an application-wide composable onion middleware ahead of existing middlewares.
+/// Prepends an application-wide composable sync onion middleware ahead of existing middlewares.
 pub mut fn App.prepend_middleware<F: Fn(
     &mut RequestContext,
     &mut Next
@@ -1612,7 +1825,7 @@ pub mut fn App.prepend_middleware<F: Fn(
     ): Response {
         return mw(ctx, next);
     };
-    self.middlewares.push(move boxed);
+    self.middlewares.push(MiddlewareEntry::around_sync { f: move boxed });
     var i = self.middlewares.len();
     while (i > 1) {
         i -= 1;
@@ -1623,6 +1836,526 @@ pub mut fn App.prepend_middleware<F: Fn(
         unsafe {
             memory::swap(&mut *a, &mut *b);
         }
+    }
+}
+
+/// Registers a split before/after middleware that executes natively on both sync and async routes.
+pub mut fn App.use_split_middleware(before: SplitBeforeFn?, after: SplitAfterFn?) {
+    self.middlewares.push(MiddlewareEntry::split { before: move before, after: move after });
+}
+
+/// Prepends a split before/after middleware ahead of existing middlewares.
+pub mut fn App.prepend_split_middleware(before: SplitBeforeFn?, after: SplitAfterFn?) {
+    self.middlewares.push(MiddlewareEntry::split { before: move before, after: move after });
+    var i = self.middlewares.len();
+    while (i > 1) {
+        i -= 1;
+        let a = (&raw self.middlewares[i]).cast_mut();
+        let b = (&raw self.middlewares[i - 1]).cast_mut();
+        /// SAFETY(raw-rw): Distinct adjacent slots, no growth during swap.
+        unsafe {
+            memory::swap(&mut *a, &mut *b);
+        }
+    }
+}
+
+/// Registers an application-wide awaitable async onion middleware.
+pub mut fn App.use_async_middleware(mw: AsyncMiddlewareFn) {
+    self.async_middleware_count += 1;
+    self.middlewares.push(MiddlewareEntry::around_async { f: move mw });
+}
+
+/// Prepends an application-wide awaitable async onion middleware ahead of existing middlewares.
+pub mut fn App.prepend_async_middleware(mw: AsyncMiddlewareFn) {
+    self.async_middleware_count += 1;
+    self.middlewares.push(MiddlewareEntry::around_async { f: move mw });
+    var i = self.middlewares.len();
+    while (i > 1) {
+        i -= 1;
+        let a = (&raw self.middlewares[i]).cast_mut();
+        let b = (&raw self.middlewares[i - 1]).cast_mut();
+        /// SAFETY(raw-rw): Distinct adjacent slots, no growth during swap.
+        unsafe {
+            memory::swap(&mut *a, &mut *b);
+        }
+    }
+}
+
+/// Single-use continuation passed to `AsyncMiddlewareFn`.
+/// Calling `next.run(...)` more than once returns an explicit `500 Configuration Error`.
+pub ref struct AsyncNext {
+    app: const App*;
+    matched_idx: usize?;
+    global_idx: usize;
+    route_idx: usize;
+    filter_idx: usize;
+    path_matched: bool;
+    allow_header: String;
+    hooks_ran: bool;
+    called: bool;
+}
+
+/// Advances the async pipeline by one step. Single-use per middleware frame.
+pub async mut fn AsyncNext.run(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    if (self.called) {
+        return Response::problem(
+            500,
+            "Configuration Error",
+            "AsyncNext.run invoked more than once; middleware continuations are single-use"
+        );
+    }
+    self.called = true;
+    let resp = await run_async_pipeline_step(
+        self.app,
+        self.matched_idx,
+        self.global_idx,
+        self.route_idx,
+        self.filter_idx,
+        self.path_matched,
+        self.allow_header.view(),
+        ex,
+        frame
+    );
+    self.hooks_ran = true;
+    return resp;
+}
+
+fn clone_sv_to_string(s: StringView): String {
+    return String::from(s);
+}
+
+fn make_placeholder_req(): Request {
+    match Request::new(.get, "/") {
+        ok(r) => {
+            return r;
+        },
+        err(_) => {
+            assert(false, "weft: placeholder Request.new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn run_sync_policies_on_async(
+    app_ptr: const App*,
+    route: &RouteEntry,
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response? {
+    if (route.meta.policies.is_empty()) {
+        return null;
+    }
+    let orig_req = memory::replace(&mut (*ex).req, make_placeholder_req());
+    var tmp_ctx = RequestContext::with_body(
+        move orig_req,
+        BodySource::detached(0),
+        frame.scope.clone()
+    );
+    tmp_ctx.app_ptr = app_ptr;
+    tmp_ctx.route_pattern = String::from(frame.route_pattern.view());
+    tmp_ctx.controller_name = String::from(frame.controller_name.view());
+    tmp_ctx.action_name = String::from(frame.action_name.view());
+    tmp_ctx.route_tags = clone_params(&frame.route_tags);
+    tmp_ctx.items = clone_params(&frame.items);
+    tmp_ctx.auth_ran = frame.auth_ran;
+    var early_resp: Response? = null;
+    var pi: usize = 0;
+    while (pi < route.meta.policies.len()) {
+        let p_step = route.meta.policies[pi](&mut tmp_ctx);
+        if let early = move p_step.response {
+            early_resp = move early;
+            break;
+        }
+        pi += 1;
+    }
+    frame.auth_ran = tmp_ctx.auth_ran;
+    frame.items = clone_params(&tmp_ctx.items);
+    let restored_req = memory::replace(&mut tmp_ctx.req, make_placeholder_req());
+    (*ex).req = move restored_req;
+    return early_resp;
+}
+
+fn run_sync_unmatched_on_async(
+    app_ptr: const App*,
+    path_matched: bool,
+    allow_header: StringView,
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    /// SAFETY(confined): `app_ptr` remains live for the duration of request dispatch.
+    unsafe {
+        if let custom_unmatched = &(*app_ptr).unmatched_responder {
+            let orig_req = memory::replace(&mut (*ex).req, make_placeholder_req());
+            var tmp_ctx = RequestContext::with_body(
+                move orig_req,
+                BodySource::detached(0),
+                frame.scope.clone()
+            );
+            tmp_ctx.app_ptr = app_ptr;
+            var resp = custom_unmatched(&mut tmp_ctx, path_matched, allow_header);
+            let restored_req = memory::replace(&mut tmp_ctx.req, make_placeholder_req());
+            (*ex).req = move restored_req;
+            if (path_matched && !allow_header.is_empty()) {
+                discard resp.headers.set("Allow", allow_header);
+            }
+            return resp;
+        }
+    }
+    var resp = Response::problem(404, "Not Found", "No matching route");
+    if (path_matched) {
+        resp = Response::problem(
+            405,
+            "Method Not Allowed",
+            "HTTP method is not allowed for this route"
+        );
+        if (!allow_header.is_empty()) {
+            discard resp.headers.set("Allow", allow_header);
+        }
+    }
+    return resp;
+}
+
+fn run_sync_leaf_in_async(
+    app_ptr: const App*,
+    route: &RouteEntry,
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    let orig_req = memory::replace(&mut (*ex).req, make_placeholder_req());
+    let orig_scope = (*ex).context().clone();
+    let max_body = (*ex).max_body_bytes();
+    var tmp_ctx = RequestContext::with_body(
+        move orig_req,
+        BodySource::detached(max_body),
+        move orig_scope
+    );
+    tmp_ctx.app_ptr = app_ptr;
+    tmp_ctx.route_pattern = String::from(frame.route_pattern.view());
+    tmp_ctx.controller_name = String::from(frame.controller_name.view());
+    tmp_ctx.action_name = String::from(frame.action_name.view());
+    tmp_ctx.route_tags = clone_params(&frame.route_tags);
+    tmp_ctx.items = clone_params(&frame.items);
+    tmp_ctx.auth_ran = frame.auth_ran;
+    // Share the single per-request DI scope with the sync leaf (transfer ownership and restore).
+    var transferred_di = false;
+    if let raw = memory::replace(&mut frame.di_raw, null) {
+        var di_ops_copy: AsyncDiOps? = null;
+        if let ops = frame.get<AsyncDiOps>() {
+            di_ops_copy = AsyncDiOps {
+                has_id: ops.has_id,
+                resolve_borrow: ops.resolve_borrow,
+                resolve_boxed: ops.resolve_boxed,
+            };
+        }
+        if let ops = di_ops_copy {
+            tmp_ctx.attach_di_scope(
+                DiScopeHandle {
+                    scope_raw: raw,
+                    release: frame.di_release,
+                    has_id: ops.has_id,
+                    resolve_borrow: ops.resolve_borrow,
+                    resolve_boxed: ops.resolve_boxed,
+                }
+            );
+            transferred_di = true;
+        } else {
+            (frame.di_release)(raw);
+        }
+    }
+    var r_idx: usize = 0;
+    /// SAFETY(confined): `app_ptr` remains live for the duration of request dispatch.
+    unsafe {
+        var found = false;
+        var i: usize = 0;
+        while (i < (*app_ptr).routes.len()) {
+            if (&raw (*app_ptr).routes[i] == &raw *route) {
+                r_idx = i;
+                found = true;
+                break;
+            }
+            i += 1;
+        }
+        var final_resp = Response::no_content();
+        if (found) {
+            var next = Next {
+                app: app_ptr,
+                matched_idx: r_idx,
+                global_idx: (*app_ptr).middlewares.len(),
+                route_idx: 0,
+                path_matched: false,
+                allow_header: String::new(),
+                hooks_ran: false,
+                skip_after_hooks: true,
+            };
+            final_resp = next.run(&mut tmp_ctx);
+        } else {
+            final_resp = Response::problem(500, "Internal Server Error", "sync route index missing");
+        }
+        if (transferred_di) {
+            if let h = memory::replace(&mut tmp_ctx.di_scope, null) {
+                frame.attach_di_raw(h.scope_raw, h.release);
+            }
+        }
+        frame.handler_ran = tmp_ctx.handler_ran;
+        let restored_req = memory::replace(&mut tmp_ctx.req, make_placeholder_req());
+        (*ex).req = move restored_req;
+        return final_resp;
+    }
+}
+
+fn run_async_after_hooks(
+    app_ptr: const App*,
+    matched_idx: usize?,
+    ex: &Exchange,
+    frame: &AsyncRequestFrame,
+    resp: &Response
+) {
+    /// SAFETY(confined): `app_ptr` remains live for the duration of request dispatch.
+    unsafe {
+        let route_hooks_empty = if let r_idx = matched_idx {
+            (*app_ptr).routes[r_idx].meta.after_hooks.is_empty()
+        } else {
+            true
+        };
+        if (route_hooks_empty && (*app_ptr).after_hooks.is_empty()) {
+            return;
+        }
+        var tmp_ctx = RequestContext::with_body(
+            make_placeholder_req(),
+            BodySource::detached(0),
+            frame.scope.clone()
+        );
+        tmp_ctx.route_pattern = String::from(frame.route_pattern.view());
+        tmp_ctx.controller_name = String::from(frame.controller_name.view());
+        tmp_ctx.action_name = String::from(frame.action_name.view());
+        tmp_ctx.trace_id = String::from(frame.trace_id.view());
+        tmp_ctx.handler_ran = frame.handler_ran;
+        tmp_ctx.cancelled = frame.cancelled;
+        tmp_ctx.route_tags = clone_params(&frame.route_tags);
+        tmp_ctx.items = clone_params(&frame.items);
+        let outcome = PipelineOutcome {
+            status: resp.status.code,
+            stage: if (frame.handler_ran) { .handler } else { .pre_auth },
+            handler_ran: frame.handler_ran,
+            body_was_read: (*ex).body_was_read(),
+            route_pattern: String::from(frame.route_pattern.view()),
+            route_tags: clone_params(&frame.route_tags),
+        };
+        if let r_idx = matched_idx {
+            let hooks = &(*app_ptr).routes[r_idx].meta.after_hooks;
+            var hi: usize = 0;
+            while (hi < hooks.len()) {
+                hooks[hi](&tmp_ctx, &outcome, resp);
+                hi += 1;
+            }
+        }
+        var ai: usize = 0;
+        while (ai < (*app_ptr).after_hooks.len()) {
+            (*app_ptr).after_hooks[ai](&tmp_ctx, &outcome, resp);
+            ai += 1;
+        }
+    }
+}
+
+fn run_async_filter_chain(
+    app_ptr: const App*,
+    matched_idx: usize,
+    filter_idx: usize,
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    out: &mut BoxedOp<Response>
+) {
+    *out = boxed(
+        run_async_filter_step(app_ptr, matched_idx, filter_idx, ex, frame)
+    );
+}
+
+async fn run_async_filter_step(
+    app_ptr: const App*,
+    matched_idx: usize,
+    filter_idx: usize,
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    /// SAFETY(confined): `app_ptr` remains live for the duration of request dispatch.
+    unsafe {
+        let route = &(*app_ptr).routes[matched_idx];
+        if (
+            filter_idx == 0 && match route.exec_kind {
+                .async_exec => true,
+                _ => false,
+            }
+        ) {
+            if let early = run_sync_policies_on_async(app_ptr, route, ex, frame) {
+                frame.cancelled = true;
+                return early;
+            }
+        }
+        if (filter_idx < route.meta.async_filters.len()) {
+            frame.entered_filters.push(filter_idx);
+            let next_idx = filter_idx + 1;
+            let next_step: AsyncFilterNextFn = new fn [move app_ptr, move matched_idx, move next_idx](
+                e: &mut Exchange,
+                f: &mut AsyncRequestFrame,
+                out: &mut BoxedOp<Response>
+            ) {
+                run_async_filter_chain(app_ptr, matched_idx, next_idx, e, f, out);
+            };
+            var fnext = AsyncFilterNext::new(move next_step);
+            var op = boxed(noop_async_resp());
+            route.meta.async_filters[filter_idx](ex, frame, &mut fnext, &mut op);
+            return await move op;
+        }
+        if (match route.exec_kind {
+            .sync => true,
+            _ => false,
+        }) {
+            return run_sync_leaf_in_async(app_ptr, route, ex, frame);
+        }
+        // Fail-closed auth gate on async routes:
+        if (!frame.auth_ran && ((*app_ptr).has_auth_gate_extension() || route_tags_demand_auth(&frame.route_tags))) {
+            return auth_gate_denied();
+        }
+        frame.handler_ran = true;
+        if let ah = &route.async_handler {
+            var op = boxed(noop_async_resp());
+            ah(ex, frame, &mut op);
+            return await move op;
+        }
+        return sync_dispatch_async_route_error(route.template.pattern());
+    }
+}
+
+/// Iterative over `.split` middleware (zero recursive `await` state machine); boxes only on
+/// `around_async` middleware via out-param `BoxedOp<Response>`.
+async fn run_async_pipeline_step(
+    app_ptr: const App*,
+    matched_idx: usize?,
+    start_global_idx: usize,
+    route_idx: usize,
+    filter_idx: usize,
+    path_matched: bool,
+    allow_header: StringView,
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    var after_stack = ArrayList<usize>::new();
+    var gi = start_global_idx;
+    var resp: Response? = null;
+    /// SAFETY(confined): `app_ptr` remains live and immutable throughout request dispatch.
+    unsafe {
+        while (gi < (*app_ptr).middlewares.len()) {
+            let cur_gi = gi;
+            gi += 1;
+            match &(*app_ptr).middlewares[cur_gi] {
+                .around_sync { f: _ } => {
+                    resp = Response::problem(
+                        500,
+                        "Configuration Error",
+                        "sync around-middleware cannot wrap async pipeline; use use_async_middleware or use_split_middleware"
+                    );
+                    break;
+                },
+                .split { before, after } => {
+                    if let b = before {
+                        if let early = b(&(*ex).req) {
+                            resp = move early;
+                            break;
+                        }
+                    }
+                    if let _a = after {
+                        after_stack.push(cur_gi);
+                    }
+                },
+                .around_async { f } => {
+                    var child = AsyncNext {
+                        app: app_ptr,
+                        matched_idx: matched_idx,
+                        global_idx: gi,
+                        route_idx: route_idx,
+                        filter_idx: filter_idx,
+                        path_matched: path_matched,
+                        allow_header: clone_sv_to_string(allow_header),
+                        hooks_ran: false,
+                        called: false,
+                    };
+                    var op = boxed(noop_async_resp());
+                    f(ex, frame, &mut child, &mut op);
+                    resp = await move op;
+                    break;
+                },
+            }
+        }
+
+        if (resp == null) {
+            if (matched_idx == null) {
+                resp = run_sync_unmatched_on_async(
+                    app_ptr,
+                    path_matched,
+                    allow_header,
+                    ex,
+                    frame
+                );
+            } else {
+                var r_idx: usize = 0;
+                if let m_i = matched_idx {
+                    r_idx = m_i;
+                }
+                let route = &(*app_ptr).routes[r_idx];
+                if (route_idx < route.meta.async_middleware.len()) {
+                    let next_route = route_idx + 1;
+                    var child = AsyncNext {
+                        app: app_ptr,
+                        matched_idx: matched_idx,
+                        global_idx: gi,
+                        route_idx: next_route,
+                        filter_idx: filter_idx,
+                        path_matched: path_matched,
+                        allow_header: clone_sv_to_string(allow_header),
+                        hooks_ran: false,
+                        called: false,
+                    };
+                    var op = boxed(noop_async_resp());
+                    route.meta.async_middleware[route_idx](ex, frame, &mut child, &mut op);
+                    resp = await move op;
+                } else if (!route.meta.middleware.is_empty() && match route.exec_kind {
+                    .async_exec => true,
+                    _ => false,
+                }) {
+                    resp = Response::problem(
+                        500,
+                        "Configuration Error",
+                        "sync route around-middleware cannot wrap an async route; use use_async_middleware or use_split_middleware"
+                    );
+                } else {
+                    resp = await run_async_filter_step(
+                        app_ptr,
+                        r_idx,
+                        filter_idx,
+                        ex,
+                        frame
+                    );
+                }
+            }
+        }
+
+        var final_resp = if let r = move resp { move r } else { Response::no_content() };
+        var si = after_stack.len();
+        while (si > 0) {
+            si -= 1;
+            match &(*app_ptr).middlewares[after_stack[si]] {
+                .split { before: _, after } => {
+                    if let a = after {
+                        a(&(*ex).req, &mut final_resp);
+                    }
+                },
+                _ => {},
+            }
+        }
+        return final_resp;
     }
 }
 
@@ -1802,15 +2535,139 @@ pub mut fn App.route_with_meta<F: Fn(&mut RequestContext): Response + Share + Tr
     } else {
         self.param_head_routes.push(route_idx);
     }
+    let ek = meta.exec_kind;
     self.routes.push(
         RouteEntry {
             method: method,
             template: move tmpl,
             meta: move meta,
+            exec_kind: ek,
             handler: move boxed,
+            async_handler: null,
         }
     );
     return ok();
+}
+
+/// Registers a native async route with explicit `RouteMeta` and out-param `AsyncHandlerFn`.
+///
+/// @fails Returns `ConfigError` on invalid/duplicate/ambiguous route or check rejection.
+pub mut fn App.route_async_with_meta(
+    method: Method,
+    pattern: StringView,
+    meta: RouteMeta,
+    handler: AsyncHandlerFn
+) fails ConfigError {
+    let tmpl = try RouteTemplate::parse(pattern);
+    var m = move meta;
+    m.exec_kind = .async_exec;
+    try self.preflight_route(method, &tmpl, &m);
+    let route_idx = self.routes.len();
+    if (tmpl.params.is_empty() && !tmpl.is_wildcard_route()) {
+        insert_indexed_route(
+            &mut self.static_routes,
+            hash_static_tmpl(tmpl.segments.as_slice()),
+            route_idx
+        );
+    } else if (!tmpl.segments.is_empty() && !tmpl.segments[0].is_param) {
+        insert_prefix_route(
+            &mut self.prefix_routes,
+            tmpl.segments[0].text.view(),
+            route_idx
+        );
+    } else if (!tmpl.segments.is_empty() && tmpl.segments[0].is_wildcard) {
+        self.wildcard_routes.push(route_idx);
+    } else {
+        self.param_head_routes.push(route_idx);
+    }
+    let fallback: HandlerFn = new fn(_ctx: &mut RequestContext): Response {
+        return Response::problem(
+            500,
+            "Configuration Error",
+            "async route cannot run on sync dispatch; use App.dispatch_async or App.handle_async"
+        );
+    };
+    self.async_route_count += 1;
+    self.routes.push(
+        RouteEntry {
+            method: method,
+            template: move tmpl,
+            meta: move m,
+            exec_kind: .async_exec,
+            handler: move fallback,
+            async_handler: move handler,
+        }
+    );
+    return ok();
+}
+
+/// Registers a typed `AsyncAction` route with explicit `RouteMeta`.
+pub mut fn App.route_async_action<A: AsyncAction + Share + Transfer>(
+    method: Method,
+    pattern: StringView,
+    meta: RouteMeta,
+    action: A
+) fails ConfigError {
+    return self.route_async_with_meta(
+        method,
+        pattern,
+        move meta,
+        make_async_handler<A>(move action)
+    );
+}
+
+/// Registers a plain async route; any `ConfigError` is recorded for `validate_routes()`.
+pub mut fn App.route_async<A: AsyncAction + Share + Transfer>(
+    method: Method,
+    pattern: StringView,
+    action: A
+) {
+    match self.route_async_action<A>(method, pattern, RouteMeta::new(), move action) {
+        ok() => {},
+        err(e) => {
+            self.deferred_errors.push(move e);
+        },
+    }
+}
+
+/// Registers a `GET` async route.
+pub mut fn App.get_async<A: AsyncAction + Share + Transfer>(
+    pattern: StringView,
+    action: A
+) {
+    self.route_async<A>(.get, pattern, move action);
+}
+
+/// Registers a `POST` async route.
+pub mut fn App.post_async<A: AsyncAction + Share + Transfer>(
+    pattern: StringView,
+    action: A
+) {
+    self.route_async<A>(.post, pattern, move action);
+}
+
+/// Registers a `PUT` async route.
+pub mut fn App.put_async<A: AsyncAction + Share + Transfer>(
+    pattern: StringView,
+    action: A
+) {
+    self.route_async<A>(.put, pattern, move action);
+}
+
+/// Registers a `DELETE` async route.
+pub mut fn App.delete_async<A: AsyncAction + Share + Transfer>(
+    pattern: StringView,
+    action: A
+) {
+    self.route_async<A>(.delete, pattern, move action);
+}
+
+/// Registers a `PATCH` async route.
+pub mut fn App.patch_async<A: AsyncAction + Share + Transfer>(
+    pattern: StringView,
+    action: A
+) {
+    self.route_async<A>(.patch, pattern, move action);
 }
 
 /// Registers a plain route without extra metadata; any `ConfigError` is recorded for `validate_routes()`.
@@ -1944,10 +2801,17 @@ pub mut fn App.ws_async<H: RawAsyncWsHandler + Share + Transfer>(
 ) {
     let sh = AtomicShared::new(move handler);
     let sh_c = sh.clone();
-    self.route(
+    var m_get = RouteMeta::new();
+    m_get.exec_kind = .upgrade;
+    var m_conn = RouteMeta::new();
+    m_conn.exec_kind = .upgrade;
+    match self.route_with_meta(
         .get,
         pattern,
+        move m_get,
         fn [move sh](ctx: &mut RequestContext): Response {
+            ctx.last_stage = .handler;
+            ctx.handler_ran = true;
             let h_cl = sh.clone();
             ctx.set<AsyncExchangeTakeover>(
                 AsyncExchangeTakeover {
@@ -1961,11 +2825,19 @@ pub mut fn App.ws_async<H: RawAsyncWsHandler + Share + Transfer>(
             );
             return Response::new(Status::from_code(101));
         }
-    );
-    self.route(
+    ) {
+        ok() => {},
+        err(e) => {
+            self.deferred_errors.push(move e);
+        },
+    }
+    match self.route_with_meta(
         .connect,
         pattern,
+        move m_conn,
         fn [move sh_c](ctx: &mut RequestContext): Response {
+            ctx.last_stage = .handler;
+            ctx.handler_ran = true;
             let h_cl = sh_c.clone();
             ctx.set<AsyncExchangeTakeover>(
                 AsyncExchangeTakeover {
@@ -1979,7 +2851,12 @@ pub mut fn App.ws_async<H: RawAsyncWsHandler + Share + Transfer>(
             );
             return Response::new(Status::from_code(200));
         }
-    );
+    ) {
+        ok() => {},
+        err(e) => {
+            self.deferred_errors.push(move e);
+        },
+    }
 }
 
 /// Returns any configuration errors accumulated during shorthand route registration or registered `add_route_check` checks.
@@ -1996,7 +2873,39 @@ pub fn App.validate_routes() fails ConfigError {
     while (ri < self.routes.len()) {
         let r = &self.routes[ri];
         try self.check_route(r.method, r.template.pattern(), &r.meta);
+        if (match r.exec_kind {
+            .async_exec => true,
+            _ => false,
+        }) {
+            if (!r.meta.middleware.is_empty()) {
+                return err(
+                    ConfigError::of(
+                        .invalid_filter,
+                        r.template.pattern(),
+                        "sync route around-middleware cannot wrap an async route; use use_async_middleware or use_split_middleware"
+                    )
+                );
+            }
+        }
         ri += 1;
+    }
+    if (self.has_async_routes()) {
+        var mi: usize = 0;
+        while (mi < self.middlewares.len()) {
+            match &self.middlewares[mi] {
+                .around_sync { f: _ } => {
+                    return err(
+                        ConfigError::of(
+                            .invalid_filter,
+                            "*",
+                            "sync global around-middleware cannot wrap async routes; use use_async_middleware or use_split_middleware"
+                        )
+                    );
+                },
+                _ => {},
+            }
+            mi += 1;
+        }
     }
     return ok();
 }
@@ -2189,6 +3098,11 @@ pub fn App.dispatch_ctx(ctx: &mut RequestContext): Response {
 
     let prev_app = ctx.app_ptr;
     ctx.app_ptr = &raw *self;
+    if (!ctx.has_di_scope()) {
+        if let f = &self.di_scope_factory {
+            ctx.attach_di_scope(f());
+        }
+    }
     var next = Next {
         app: &raw *self,
         matched_idx: matched_idx,
@@ -2197,6 +3111,7 @@ pub fn App.dispatch_ctx(ctx: &mut RequestContext): Response {
         path_matched: path_matched,
         allow_header: move allow_val,
         hooks_ran: false,
+        skip_after_hooks: false,
     };
     let resp = next.run(ctx);
     ctx.app_ptr = prev_app;
@@ -2325,14 +3240,223 @@ fn App.dispatch_for_async(
     };
 }
 
+async fn App.dispatch_exchange_async_matched(
+    ex: &mut Exchange,
+    var acc: RouteMatchAcc
+): Response {
+    let matched_idx = acc.best_idx;
+    var path_matched = false;
+    var allow_val = String::new();
+    var frame = AsyncRequestFrame::new((*ex).context());
+    /// SAFETY(parts): `app_raw` borrows `&*self` for the full duration of this request future.
+    unsafe {
+        frame.app_raw = memory::transmute<const u8*>(&raw *self);
+    }
+    if let f = &self.di_scope_factory {
+        let h = f();
+        frame.attach_di_raw(h.scope_raw, h.release);
+        frame.set<AsyncDiOps>(
+            AsyncDiOps {
+                has_id: h.has_id,
+                resolve_borrow: h.resolve_borrow,
+                resolve_boxed: h.resolve_boxed,
+            }
+        );
+    }
+    if let m_i = matched_idx {
+        if let captured = memory::replace(&mut acc.best_captured, null) {
+            (*ex).req.path_params = move captured;
+        }
+        let route = &self.routes[m_i];
+        frame.route_pattern = String::from(route.template.pattern());
+        frame.operation_id = String::from(route.meta.operation_id.view());
+        frame.controller_name = String::from(route.meta.controller_name.view());
+        frame.action_name = String::from(route.meta.action_name.view());
+        frame.route_tags = clone_params(&route.meta.tags);
+    } else if let header = acc.allow_header() {
+        path_matched = true;
+        allow_val = move header;
+    }
+    let resp = await run_async_pipeline_step(
+        &raw *self,
+        matched_idx,
+        0,
+        0,
+        0,
+        path_matched,
+        allow_val.view(),
+        ex,
+        &mut frame
+    );
+    run_async_after_hooks(&raw *self, matched_idx, &*ex, &frame, &resp);
+    if (resp.status.code >= 500) {
+        frame.finish(.failed);
+    } else if (resp.status.code >= 400) {
+        frame.finish(.rejected);
+    } else {
+        frame.finish(.completed);
+    }
+    return resp;
+}
+
+/// Native async dispatch over a live `Exchange` (zero H2 preread, zero `spawn_blocking`).
+pub async fn App.dispatch_exchange_async(ex: &mut Exchange): Response {
+    let segments = split_request_segments((*ex).req.uri.path.view());
+    let acc = self.match_routes(segments.as_slice(), (*ex).req.method);
+    return await self.dispatch_exchange_async_matched(ex, move acc);
+}
+
+/// Dispatches an in-memory `Request` natively through the async pipeline (ideal for async tests / TestKit).
+@task::local
+pub async fn App.dispatch_async(req: Request): Response {
+    var ex = Exchange::from_request(move req, self.server_limits.max_body_bytes);
+    return await self.dispatch_exchange_async(&mut ex);
+}
+
+/// Like `dispatch_async`, carrying `ctx` for cancellation and deadline propagation.
+@task::local
+pub async fn App.dispatch_async_with_context(req: Request, ctx: &Context): Response {
+    var ex = Exchange::from_parts(
+        move req,
+        BodySource::detached(self.server_limits.max_body_bytes),
+        ctx.clone()
+    );
+    return await self.dispatch_exchange_async(&mut ex);
+}
+
+fn App.dispatch_for_async_matched(
+    ex: Exchange,
+    var acc: RouteMatchAcc,
+    detached_h2_body: bool,
+    max_body: usize
+): AsyncDispatchStep from ex {
+    let (orig_req, orig_body, orig_scope) = (move ex).into_parts();
+    let dispatch_body = if (detached_h2_body) {
+        BodySource::detached(max_body)
+    } else {
+        move orig_body
+    };
+    var ctx = RequestContext::with_body(
+        move orig_req,
+        move dispatch_body,
+        orig_scope.clone()
+    );
+    let matched_idx = acc.best_idx;
+    var path_matched = false;
+    var allow_val = String::new();
+    if let m_i = matched_idx {
+        if let captured = memory::replace(&mut acc.best_captured, null) {
+            ctx.req.path_params = move captured;
+        }
+        let route = &self.routes[m_i];
+        ctx.route_pattern = String::from(route.template.pattern());
+        ctx.controller_name = String::from(route.meta.controller_name.view());
+        ctx.action_name = String::from(route.meta.action_name.view());
+        ctx.route_tags = clone_params(&route.meta.tags);
+    } else if let header = acc.allow_header() {
+        path_matched = true;
+        allow_val = move header;
+    }
+    let prev_app = ctx.app_ptr;
+    ctx.app_ptr = &raw *self;
+    if (!ctx.has_di_scope()) {
+        if let f = &self.di_scope_factory {
+            ctx.attach_di_scope(f());
+        }
+    }
+    var next = Next {
+        app: &raw *self,
+        matched_idx: matched_idx,
+        global_idx: 0,
+        route_idx: 0,
+        path_matched: path_matched,
+        allow_header: move allow_val,
+        hooks_ran: false,
+        skip_after_hooks: false,
+    };
+    let resp = next.run(&mut ctx);
+    ctx.app_ptr = prev_app;
+    if (!next.hooks_ran) {
+        ctx.cancelled = true;
+        ctx.last_stage = .pre_auth;
+        self.run_after_hooks(matched_idx, &ctx, &resp);
+    }
+    let takeover = ctx.remove<AsyncExchangeTakeover>();
+    let restored_req = memory::replace(&mut ctx.req, make_placeholder_req());
+    let restored_body = memory::replace(&mut ctx.body, BodySource::detached(0));
+    if let h = memory::replace(&mut ctx.di_scope, null) {
+        (h.release)(h.scope_raw);
+    }
+    let live_ex = Exchange::from_parts(move restored_req, move restored_body, move orig_scope);
+    return AsyncDispatchStep {
+        live_ex: move live_ex,
+        resp: move resp,
+        takeover: move takeover,
+    };
+}
+
 /// Runs the pipeline natively on the `std::http::server` shard `LocalExecutor` (`AsyncHandler`).
-/// Standard HTTP routes and middleware execute synchronously; async WebSocket routes hand off to
-/// `Exchange.upgrade_ws` directly on the shard without pinning a `blocking::Pool` thread.
+/// Single route match; async routes and apps with global `around_async` middleware run natively
+/// on the shard with zero H2 preread and zero `spawn_blocking`.
 pub async fn App.handle_async(ex: &mut Exchange): Response {
     let max_body = self.server_limits.max_body_bytes;
+    let needs_async_check = self.has_async_routes() || self.has_async_middlewares();
+    if (!needs_async_check) {
+        var detached_h2_body = false;
+        if (
+            (*ex).req.version_major == 2 && !(*ex).req.body_loaded &&
+                (*ex).req.protocol == null
+        ) {
+            let collected = await preread_h2_body(ex, max_body);
+            (*ex).req.body_buf = move collected;
+            (*ex).req.body_loaded = true;
+            detached_h2_body = true;
+        }
+        let taken_ex = memory::replace(
+            &mut *ex,
+            Exchange::from_request(make_placeholder_req(), 0)
+        );
+        var step = self.dispatch_for_async(move taken_ex, detached_h2_body, max_body);
+        if let takeover = memory::replace(&mut step.takeover, null) {
+            let ex_ptr: Exchange* = &raw mut step.live_ex;
+            var op = boxed(noop_takeover_resp());
+            (takeover.run)(ex_ptr, &mut op);
+            return await move op;
+        }
+        return memory::replace(&mut step.resp, Response::no_content());
+    }
+
+    let segments = split_request_segments((*ex).req.uri.path.view());
+    var acc = self.match_routes(segments.as_slice(), (*ex).req.method);
+    let ek = if let m_i = acc.best_idx {
+        self.routes[m_i].exec_kind
+    } else {
+        RouteExecKind::sync
+    };
+    let is_async = match ek {
+        .async_exec => true,
+        _ => false,
+    };
+    let is_sync = match ek {
+        .sync => true,
+        _ => false,
+    };
+    if (is_async || (is_sync && self.has_async_middlewares())) {
+        if (
+            is_sync && (*ex).req.version_major == 2 && !(*ex).req.body_loaded &&
+                (*ex).req.protocol == null
+        ) {
+            let collected = await preread_h2_body(ex, max_body);
+            (*ex).req.body_buf = move collected;
+            (*ex).req.body_loaded = true;
+        }
+        return await self.dispatch_exchange_async_matched(ex, move acc);
+    }
+
     var detached_h2_body = false;
     if (
-        (*ex).req.version_major == 2 && !(*ex).req.body_loaded && (*ex).req.protocol == null
+        is_sync && (*ex).req.version_major == 2 && !(*ex).req.body_loaded &&
+            (*ex).req.protocol == null
     ) {
         let collected = await preread_h2_body(ex, max_body);
         (*ex).req.body_buf = move collected;
@@ -2340,17 +3464,16 @@ pub async fn App.handle_async(ex: &mut Exchange): Response {
         detached_h2_body = true;
     }
 
-    let placeholder_req = match Request::new(.get, "/") {
-        ok(r) => move r,
-        err(_) => {
-            return Response::problem(500, "Internal Server Error", "request placeholder");
-        },
-    };
     let taken_ex = memory::replace(
         &mut *ex,
-        Exchange::from_request(move placeholder_req, 0)
+        Exchange::from_request(make_placeholder_req(), 0)
     );
-    var step = self.dispatch_for_async(move taken_ex, detached_h2_body, max_body);
+    var step = self.dispatch_for_async_matched(
+        move taken_ex,
+        move acc,
+        detached_h2_body,
+        max_body
+    );
     if let takeover = memory::replace(&mut step.takeover, null) {
         let ex_ptr: Exchange* = &raw mut step.live_ex;
         var op = boxed(noop_takeover_resp());
@@ -2365,20 +3488,73 @@ struct AsyncAppAdapter: AsyncHandler {
 }
 
 async fn AsyncAppAdapter.handle(ex: &mut Exchange): Response {
-    if ((*ex).req.version_major == 2 && (*ex).req.protocol == null) {
-        let max_body = self.app.get().server_limits.max_body_bytes;
+    let app_ref_chk = self.app.get();
+    if (!app_ref_chk.has_async_routes() && !app_ref_chk.has_async_middlewares()) {
+        if ((*ex).req.version_major == 2 && (*ex).req.protocol == null) {
+            let max_body = app_ref_chk.server_limits.max_body_bytes;
+            if (!(*ex).req.body_loaded) {
+                let collected = await preread_h2_body(ex, max_body);
+                (*ex).req.body_buf = move collected;
+                (*ex).req.body_loaded = true;
+            }
+            let orig_req = memory::replace(&mut (*ex).req, make_placeholder_req());
+            let orig_scope = (*ex).context().clone();
+            let app_ref = self.app.clone();
+            return await (*ex).spawn_blocking(
+                fn [move app_ref, move orig_req, move orig_scope, move max_body](): Response {
+                    var ctx = RequestContext::with_body(
+                        move orig_req,
+                        BodySource::detached(max_body),
+                        orig_scope.clone()
+                    );
+                    let resp = app_ref.get().dispatch_ctx(&mut ctx);
+                    if let h = memory::replace(&mut ctx.di_scope, null) {
+                        (h.release)(h.scope_raw);
+                    }
+                    return resp;
+                }
+            );
+        }
+        return await app_ref_chk.handle_async(ex);
+    }
+
+    let segments = split_request_segments((*ex).req.uri.path.view());
+    var acc = app_ref_chk.match_routes(segments.as_slice(), (*ex).req.method);
+    let ek = if let m_i = acc.best_idx {
+        app_ref_chk.routes[m_i].exec_kind
+    } else {
+        RouteExecKind::sync
+    };
+    let is_async = match ek {
+        .async_exec => true,
+        _ => false,
+    };
+    let is_sync = match ek {
+        .sync => true,
+        _ => false,
+    };
+    if (is_async || (is_sync && app_ref_chk.has_async_middlewares())) {
+        if (
+            is_sync && (*ex).req.version_major == 2 && !(*ex).req.body_loaded &&
+                (*ex).req.protocol == null
+        ) {
+            let max_body = app_ref_chk.server_limits.max_body_bytes;
+            let collected = await preread_h2_body(ex, max_body);
+            (*ex).req.body_buf = move collected;
+            (*ex).req.body_loaded = true;
+        }
+        return await app_ref_chk.dispatch_exchange_async_matched(ex, move acc);
+    }
+    if (
+        is_sync && (*ex).req.version_major == 2 && (*ex).req.protocol == null
+    ) {
+        let max_body = app_ref_chk.server_limits.max_body_bytes;
         if (!(*ex).req.body_loaded) {
             let collected = await preread_h2_body(ex, max_body);
             (*ex).req.body_buf = move collected;
             (*ex).req.body_loaded = true;
         }
-        let placeholder_req = match Request::new(.get, "/") {
-            ok(r) => move r,
-            err(_) => {
-                return Response::problem(500, "Internal Server Error", "request placeholder");
-            },
-        };
-        let orig_req = memory::replace(&mut (*ex).req, move placeholder_req);
+        let orig_req = memory::replace(&mut (*ex).req, make_placeholder_req());
         let orig_scope = (*ex).context().clone();
         let app_ref = self.app.clone();
         return await (*ex).spawn_blocking(
@@ -2396,7 +3572,19 @@ async fn AsyncAppAdapter.handle(ex: &mut Exchange): Response {
             }
         );
     }
-    return await self.app.get().handle_async(ex);
+    let max_body = app_ref_chk.server_limits.max_body_bytes;
+    let taken_ex = memory::replace(
+        &mut *ex,
+        Exchange::from_request(make_placeholder_req(), 0)
+    );
+    var step = app_ref_chk.dispatch_for_async_matched(move taken_ex, move acc, false, max_body);
+    if let takeover = memory::replace(&mut step.takeover, null) {
+        let ex_ptr: Exchange* = &raw mut step.live_ex;
+        var op = boxed(noop_takeover_resp());
+        (takeover.run)(ex_ptr, &mut op);
+        return await move op;
+    }
+    return memory::replace(&mut step.resp, Response::no_content());
 }
 
 fn AsyncAppAdapter.limits(): ServerLimits {

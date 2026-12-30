@@ -1,0 +1,1437 @@
+/// W02 zero-stack-capture typed invocation adapters for all supported controller action shapes.
+/// Supports `()`, `(C)`, `(I)`, `(C,I)`, `(B)`, `(C,B)`, `(I,B)`, `(C,I,B)`, and extractor shapes
+/// `(A)`, `(C,A)`, `(A,I)`, `(C,A,I)`, `(A,B)`, `(C,A,B)`, `(A,I,B)`, `(C,A,I,B)`.
+module controller_invoke;
+
+import std::collection::ArrayList;
+import std::http::message::Response;
+import std::json::typed::Decode;
+import std::memory::core as memory;
+import std::meta;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import advice::ErrorAdviceRegistry;
+import advice::IntoActionResult;
+import advice::ProblemDetails;
+import advice::apply_trace_id;
+import advice::dispatch_error;
+import advice::respond_problem;
+import binding::BindFromRequest;
+import binding::BindingError;
+import binding::CompiledFieldPattern;
+import binding::bind_json_body;
+import binding::validate_dto_with_patterns;
+import binding::validate_fields_with_patterns;
+import controller_plan::EndpointFilterBundle;
+import controller_plan::EndpointSpec;
+import describe::ResponseShapes;
+import extractor::ExtractorError;
+import extractor::extract;
+import filter::execute_filtered_pipeline_with;
+import router::App;
+import router::ConfigError;
+import router::RequestContext;
+import validate::Validate;
+import validate::ValidationErrors;
+
+// --- Typed Sync Dispatch State Slots (Zero Raw Pointer / Stack-Address Captures) ---
+
+struct SyncEmptyState {
+    unused: u8;
+}
+
+struct SyncInputState<Input> {
+    input: Input?;
+}
+
+struct SyncBodyState<B> {
+    body: B?;
+}
+
+struct SyncInputBodyState<Input, B> {
+    input: Input?;
+    body: B?;
+}
+
+struct SyncExtState<A> {
+    ext: AtomicShared<A>?;
+}
+
+struct SyncExtInputState<A, Input> {
+    ext: AtomicShared<A>?;
+    input: Input?;
+}
+
+struct SyncExtBodyState<A, B> {
+    ext: AtomicShared<A>?;
+    body: B?;
+}
+
+struct SyncExtInputBodyState<A, Input, B> {
+    ext: AtomicShared<A>?;
+    input: Input?;
+    body: B?;
+}
+
+// --- Outcome, Error & Trace Helpers ---
+
+pub(pkg) fn convert_outcome<R: IntoActionResult>(r: R, c: &mut RequestContext): Response {
+    return (move r).into_action_result(c);
+}
+
+pub(pkg) fn describe_outcome<R: IntoActionResult>(): ResponseShapes {
+    var out = ResponseShapes::new();
+    R::describe_action_result(&mut out);
+    return out;
+}
+
+fn dispatch_binding_err(ctx: &RequestContext, be: &BindingError): Response {
+    if let reg = ctx.app_extension<ErrorAdviceRegistry>() {
+        if (reg.has<BindingError>()) {
+            return reg.dispatch<BindingError>(be, ctx);
+        }
+    }
+    return respond_problem(ctx, be.to_problem());
+}
+
+fn dispatch_extractor_err(ctx: &RequestContext, ee: &ExtractorError): Response {
+    if let reg = ctx.app_extension<ErrorAdviceRegistry>() {
+        if (reg.has<ExtractorError>()) {
+            return reg.dispatch<ExtractorError>(ee, ctx);
+        }
+    }
+    return respond_problem(ctx, ee.to_problem());
+}
+
+fn dispatch_validation_failure(ctx: &RequestContext, errs: &ValidationErrors): Response {
+    if (ctx.app_extension<ErrorAdviceRegistry>() != null) {
+        return dispatch_error<ValidationErrors>(ctx, errs);
+    }
+    return Response::problem_json(422, errs.to_problem_json());
+}
+
+fn finalize_error_trace(ctx: &RequestContext, resp: Response): Response {
+    var out = move resp;
+    apply_trace_id(ctx, &mut out);
+    return out;
+}
+
+fn validate_body_dto<B: meta::Record>(
+    body: &B,
+    pats: Slice<CompiledFieldPattern>
+): ValidationErrors {
+    var errs = validate_fields_with_patterns<B>(body, pats);
+    const for (vm in meta::methods<B>()) {
+        if (vm.name() == "validate_struct") {
+            if let vf = vm.as_fn<fn(&B, &mut ValidationErrors)>() {
+                vf(body, &mut errs);
+            }
+        }
+    }
+    return errs;
+}
+
+pub(pkg) fn pats_box(
+    v: ArrayList<CompiledFieldPattern>
+): AtomicShared<Mutex<ArrayList<CompiledFieldPattern>?>> {
+    let opt: ArrayList<CompiledFieldPattern>? = move v;
+    return AtomicShared::new(Mutex::new(move opt));
+}
+
+pub(pkg) fn take_pats(
+    slot: &AtomicShared<Mutex<ArrayList<CompiledFieldPattern>?>>
+): ArrayList<CompiledFieldPattern> {
+    var g = slot.get().lock();
+    if let p = memory::replace(g.get_mut(), null) {
+        return p;
+    }
+    return ArrayList<CompiledFieldPattern>::new();
+}
+
+// --- () and (C) Adapters ---
+
+pub(pkg) fn mount_no_arg_adapter<
+    C: meta::Record + Share + Transfer,
+    R: IntoActionResult,
+    F: Fn(&C): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    handler: F
+) fails ConfigError {
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        var state = SyncEmptyState { unused: 0 };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn(_s: &mut SyncEmptyState, c: &mut RequestContext): Result<void, Response> {
+                c.last_stage = .bind;
+                return ok();
+            },
+            fn [move sc_c, move sh_c](_s: &mut SyncEmptyState, c: &mut RequestContext): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                let r = (*sh_c.get())(sc_c.get());
+                return convert_outcome<R>(move r, c);
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_no_arg_scoped_adapter<
+    C: meta::Record + Share + Transfer,
+    R: IntoActionResult,
+    F: Fn(&C): R + Share + Transfer
+>(
+    app: &mut App,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    handler: F
+) fails ConfigError {
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_bundle, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sh_c = shared_handler.clone();
+        var state = SyncEmptyState { unused: 0 };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn(_s: &mut SyncEmptyState, c: &mut RequestContext): Result<void, Response> {
+                c.last_stage = .bind;
+                return ok();
+            },
+            fn [move sh_c](_s: &mut SyncEmptyState, c: &mut RequestContext): Response {
+                let shared_ctrl = match c.shared_service<C>() {
+                    ok(sc) => move sc,
+                    err(ce) => {
+                        return dispatch_error<ConfigError>(&*c, &ce);
+                    },
+                };
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                let r = (*sh_c.get())(shared_ctrl.get());
+                return convert_outcome<R>(move r, c);
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_ctx_adapter<
+    C: meta::Record + Share + Transfer,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    handler: F
+) fails ConfigError {
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        var state = SyncEmptyState { unused: 0 };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn(_s: &mut SyncEmptyState, c: &mut RequestContext): Result<void, Response> {
+                c.last_stage = .bind;
+                return ok();
+            },
+            fn [move sc_c, move sh_c](_s: &mut SyncEmptyState, c: &mut RequestContext): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                let r = (*sh_c.get())(sc_c.get(), c);
+                return convert_outcome<R>(move r, c);
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_ctx_scoped_adapter<
+    C: meta::Record + Share + Transfer,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext): R + Share + Transfer
+>(
+    app: &mut App,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    handler: F
+) fails ConfigError {
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_bundle, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sh_c = shared_handler.clone();
+        var state = SyncEmptyState { unused: 0 };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn(_s: &mut SyncEmptyState, c: &mut RequestContext): Result<void, Response> {
+                c.last_stage = .bind;
+                return ok();
+            },
+            fn [move sh_c](_s: &mut SyncEmptyState, c: &mut RequestContext): Response {
+                let shared_ctrl = match c.shared_service<C>() {
+                    ok(sc) => move sc,
+                    err(ce) => {
+                        return dispatch_error<ConfigError>(&*c, &ce);
+                    },
+                };
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                let r = (*sh_c.get())(shared_ctrl.get(), c);
+                return convert_outcome<R>(move r, c);
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+// --- (I) and (C, I) Adapters ---
+
+pub(pkg) fn mount_input_only_adapter<
+    C: meta::Record + Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    R: IntoActionResult,
+    F: Fn(&C, Input): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_pats = AtomicShared::new(move pats);
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        let pats_c = shared_pats.clone();
+        var state = SyncInputState<Input> { input: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move pats_c](
+                st: &mut SyncInputState<Input>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                match Input::bind_request(c, pats_c.get().as_slice()) {
+                    ok(v) => {
+                        st.input = move v;
+                        return ok();
+                    },
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                }
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncInputState<Input>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let input = memory::replace(&mut st.input, null) {
+                    let r = (*sh_c.get())(sc_c.get(), move input);
+                    return convert_outcome<R>(move r, c);
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_input_only_scoped_adapter<
+    C: meta::Record + Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    R: IntoActionResult,
+    F: Fn(&C, Input): R + Share + Transfer
+>(
+    app: &mut App,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_pats = AtomicShared::new(move pats);
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_bundle, move shared_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sh_c = shared_handler.clone();
+        let pats_c = shared_pats.clone();
+        var state = SyncInputState<Input> { input: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move pats_c](
+                st: &mut SyncInputState<Input>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                match Input::bind_request(c, pats_c.get().as_slice()) {
+                    ok(v) => {
+                        st.input = move v;
+                        return ok();
+                    },
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                }
+            },
+            fn [move sh_c](
+                st: &mut SyncInputState<Input>,
+                c: &mut RequestContext
+            ): Response {
+                let shared_ctrl = match c.shared_service<C>() {
+                    ok(sc) => move sc,
+                    err(ce) => {
+                        return dispatch_error<ConfigError>(&*c, &ce);
+                    },
+                };
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let input = memory::replace(&mut st.input, null) {
+                    let r = (*sh_c.get())(shared_ctrl.get(), move input);
+                    return convert_outcome<R>(move r, c);
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_input_adapter<
+    C: meta::Record + Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, Input): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_pats = AtomicShared::new(move pats);
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        let pats_c = shared_pats.clone();
+        var state = SyncInputState<Input> { input: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move pats_c](
+                st: &mut SyncInputState<Input>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                match Input::bind_request(c, pats_c.get().as_slice()) {
+                    ok(v) => {
+                        st.input = move v;
+                        return ok();
+                    },
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                }
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncInputState<Input>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let input = memory::replace(&mut st.input, null) {
+                    let r = (*sh_c.get())(sc_c.get(), c, move input);
+                    return convert_outcome<R>(move r, c);
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_input_scoped_adapter<
+    C: meta::Record + Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, Input): R + Share + Transfer
+>(
+    app: &mut App,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_pats = AtomicShared::new(move pats);
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_bundle, move shared_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sh_c = shared_handler.clone();
+        let pats_c = shared_pats.clone();
+        var state = SyncInputState<Input> { input: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move pats_c](
+                st: &mut SyncInputState<Input>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                match Input::bind_request(c, pats_c.get().as_slice()) {
+                    ok(v) => {
+                        st.input = move v;
+                        return ok();
+                    },
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                }
+            },
+            fn [move sh_c](
+                st: &mut SyncInputState<Input>,
+                c: &mut RequestContext
+            ): Response {
+                let shared_ctrl = match c.shared_service<C>() {
+                    ok(sc) => move sc,
+                    err(ce) => {
+                        return dispatch_error<ConfigError>(&*c, &ce);
+                    },
+                };
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let input = memory::replace(&mut st.input, null) {
+                    let r = (*sh_c.get())(shared_ctrl.get(), c, move input);
+                    return convert_outcome<R>(move r, c);
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+// --- (B) and (C, B) Typed Body Adapters ---
+
+pub(pkg) fn mount_body_typed_adapter<
+    C: meta::Record + Share + Transfer,
+    B: meta::Record + Decode + Validate,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, B): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    bd_pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_bd_pats = AtomicShared::new(move bd_pats);
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_bd_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        let bd_p_c = shared_bd_pats.clone();
+        var state = SyncBodyState<B> { body: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move bd_p_c](
+                st: &mut SyncBodyState<B>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                var bod = match bind_json_body<B>(c) {
+                    ok(bv) => move bv,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                c.last_stage = .validate;
+                let errs = validate_dto_with_patterns<B>(&bod, bd_p_c.get().as_slice());
+                if (!errs.is_empty()) {
+                    return err(dispatch_validation_failure(&*c, &errs));
+                }
+                st.body = move bod;
+                return ok();
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncBodyState<B>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let body = memory::replace(&mut st.body, null) {
+                    let r = (*sh_c.get())(sc_c.get(), c, move body);
+                    return convert_outcome<R>(move r, c);
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+// --- (I, B) and (C, I, B) Adapters ---
+
+pub(pkg) fn mount_input_json_no_ctx_adapter<
+    C: meta::Record + Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    B: meta::Record + Decode,
+    R: IntoActionResult,
+    F: Fn(&C, Input, B): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    in_pats: ArrayList<CompiledFieldPattern>,
+    bd_pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_in_pats = AtomicShared::new(move in_pats);
+    let shared_bd_pats = AtomicShared::new(move bd_pats);
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_in_pats, move shared_bd_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        let in_p_c = shared_in_pats.clone();
+        let bd_p_c = shared_bd_pats.clone();
+        var state = SyncInputBodyState<Input, B> { input: null, body: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move in_p_c, move bd_p_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                var inp = match Input::bind_request(c, in_p_c.get().as_slice()) {
+                    ok(v) => move v,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                var bod = match bind_json_body<B>(c) {
+                    ok(bv) => move bv,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                c.last_stage = .validate;
+                let errs = validate_body_dto<B>(&bod, bd_p_c.get().as_slice());
+                if (!errs.is_empty()) {
+                    return err(dispatch_validation_failure(&*c, &errs));
+                }
+                st.input = move inp;
+                st.body = move bod;
+                return ok();
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let input = memory::replace(&mut st.input, null) {
+                    if let body = memory::replace(&mut st.body, null) {
+                        let r = (*sh_c.get())(sc_c.get(), move input, move body);
+                        return convert_outcome<R>(move r, c);
+                    }
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_input_json_no_ctx_scoped_adapter<
+    C: meta::Record + Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    B: meta::Record + Decode,
+    R: IntoActionResult,
+    F: Fn(&C, Input, B): R + Share + Transfer
+>(
+    app: &mut App,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    in_pats: ArrayList<CompiledFieldPattern>,
+    bd_pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_in_pats = AtomicShared::new(move in_pats);
+    let shared_bd_pats = AtomicShared::new(move bd_pats);
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_bundle, move shared_in_pats, move shared_bd_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sh_c = shared_handler.clone();
+        let in_p_c = shared_in_pats.clone();
+        let bd_p_c = shared_bd_pats.clone();
+        var state = SyncInputBodyState<Input, B> { input: null, body: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move in_p_c, move bd_p_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                var inp = match Input::bind_request(c, in_p_c.get().as_slice()) {
+                    ok(v) => move v,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                var bod = match bind_json_body<B>(c) {
+                    ok(bv) => move bv,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                c.last_stage = .validate;
+                let errs = validate_body_dto<B>(&bod, bd_p_c.get().as_slice());
+                if (!errs.is_empty()) {
+                    return err(dispatch_validation_failure(&*c, &errs));
+                }
+                st.input = move inp;
+                st.body = move bod;
+                return ok();
+            },
+            fn [move sh_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Response {
+                let shared_ctrl = match c.shared_service<C>() {
+                    ok(sc) => move sc,
+                    err(ce) => {
+                        return dispatch_error<ConfigError>(&*c, &ce);
+                    },
+                };
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let input = memory::replace(&mut st.input, null) {
+                    if let body = memory::replace(&mut st.body, null) {
+                        let r = (*sh_c.get())(shared_ctrl.get(), move input, move body);
+                        return convert_outcome<R>(move r, c);
+                    }
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_input_json_adapter<
+    C: meta::Record + Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    B: meta::Record + Decode,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, Input, B): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    in_pats: ArrayList<CompiledFieldPattern>,
+    bd_pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_in_pats = AtomicShared::new(move in_pats);
+    let shared_bd_pats = AtomicShared::new(move bd_pats);
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_in_pats, move shared_bd_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        let in_p_c = shared_in_pats.clone();
+        let bd_p_c = shared_bd_pats.clone();
+        var state = SyncInputBodyState<Input, B> { input: null, body: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move in_p_c, move bd_p_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                var inp = match Input::bind_request(c, in_p_c.get().as_slice()) {
+                    ok(v) => move v,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                var bod = match bind_json_body<B>(c) {
+                    ok(bv) => move bv,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                c.last_stage = .validate;
+                let errs = validate_body_dto<B>(&bod, bd_p_c.get().as_slice());
+                if (!errs.is_empty()) {
+                    return err(dispatch_validation_failure(&*c, &errs));
+                }
+                st.input = move inp;
+                st.body = move bod;
+                return ok();
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let input = memory::replace(&mut st.input, null) {
+                    if let body = memory::replace(&mut st.body, null) {
+                        let r = (*sh_c.get())(sc_c.get(), c, move input, move body);
+                        return convert_outcome<R>(move r, c);
+                    }
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_input_json_scoped_adapter<
+    C: meta::Record + Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    B: meta::Record + Decode,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, Input, B): R + Share + Transfer
+>(
+    app: &mut App,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    in_pats: ArrayList<CompiledFieldPattern>,
+    bd_pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_in_pats = AtomicShared::new(move in_pats);
+    let shared_bd_pats = AtomicShared::new(move bd_pats);
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_bundle, move shared_in_pats, move shared_bd_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sh_c = shared_handler.clone();
+        let in_p_c = shared_in_pats.clone();
+        let bd_p_c = shared_bd_pats.clone();
+        var state = SyncInputBodyState<Input, B> { input: null, body: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move in_p_c, move bd_p_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                var inp = match Input::bind_request(c, in_p_c.get().as_slice()) {
+                    ok(v) => move v,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                var bod = match bind_json_body<B>(c) {
+                    ok(bv) => move bv,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                c.last_stage = .validate;
+                let errs = validate_body_dto<B>(&bod, bd_p_c.get().as_slice());
+                if (!errs.is_empty()) {
+                    return err(dispatch_validation_failure(&*c, &errs));
+                }
+                st.input = move inp;
+                st.body = move bod;
+                return ok();
+            },
+            fn [move sh_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Response {
+                let shared_ctrl = match c.shared_service<C>() {
+                    ok(sc) => move sc,
+                    err(ce) => {
+                        return dispatch_error<ConfigError>(&*c, &ce);
+                    },
+                };
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let input = memory::replace(&mut st.input, null) {
+                    if let body = memory::replace(&mut st.body, null) {
+                        let r = (*sh_c.get())(shared_ctrl.get(), c, move input, move body);
+                        return convert_outcome<R>(move r, c);
+                    }
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_input_json_typed_adapter<
+    C: meta::Record + Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    B: meta::Record + Decode + Validate,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, Input, B): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    in_pats: ArrayList<CompiledFieldPattern>,
+    bd_pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_in_pats = AtomicShared::new(move in_pats);
+    let shared_bd_pats = AtomicShared::new(move bd_pats);
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_in_pats, move shared_bd_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        let in_p_c = shared_in_pats.clone();
+        let bd_p_c = shared_bd_pats.clone();
+        var state = SyncInputBodyState<Input, B> { input: null, body: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move in_p_c, move bd_p_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                var inp = match Input::bind_request(c, in_p_c.get().as_slice()) {
+                    ok(v) => move v,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                var bod = match bind_json_body<B>(c) {
+                    ok(bv) => move bv,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                c.last_stage = .validate;
+                let errs = validate_dto_with_patterns<B>(&bod, bd_p_c.get().as_slice());
+                if (!errs.is_empty()) {
+                    return err(dispatch_validation_failure(&*c, &errs));
+                }
+                st.input = move inp;
+                st.body = move bod;
+                return ok();
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncInputBodyState<Input, B>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let input = memory::replace(&mut st.input, null) {
+                    if let body = memory::replace(&mut st.body, null) {
+                        let r = (*sh_c.get())(sc_c.get(), c, move input, move body);
+                        return convert_outcome<R>(move r, c);
+                    }
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+// --- Application Extractor Adapters: (A), (C,A), (A,I), (C,A,I), (A,B), (C,A,B), (A,I,B), (C,A,I,B) ---
+
+pub(pkg) fn mount_ext_adapter<
+    C: meta::Record + Share + Transfer,
+    A: Share + Transfer,
+    R: IntoActionResult,
+    F: Fn(&C, AtomicShared<A>): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    handler: F
+) fails ConfigError {
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        var state = SyncExtState<A> { ext: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn(st: &mut SyncExtState<A>, c: &mut RequestContext): Result<void, Response> {
+                c.last_stage = .bind;
+                match extract<A>(c) {
+                    ok(ev) => {
+                        st.ext = move ev;
+                        return ok();
+                    },
+                    err(ee) => {
+                        return err(dispatch_extractor_err(&*c, &ee));
+                    },
+                }
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncExtState<A>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let ev = memory::replace(&mut st.ext, null) {
+                    let r = (*sh_c.get())(sc_c.get(), move ev);
+                    return convert_outcome<R>(move r, c);
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_ext_ctx_adapter<
+    C: meta::Record + Share + Transfer,
+    A: Share + Transfer,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, AtomicShared<A>): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    handler: F
+) fails ConfigError {
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        var state = SyncExtState<A> { ext: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn(st: &mut SyncExtState<A>, c: &mut RequestContext): Result<void, Response> {
+                c.last_stage = .bind;
+                match extract<A>(c) {
+                    ok(ev) => {
+                        st.ext = move ev;
+                        return ok();
+                    },
+                    err(ee) => {
+                        return err(dispatch_extractor_err(&*c, &ee));
+                    },
+                }
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncExtState<A>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let ev = memory::replace(&mut st.ext, null) {
+                    let r = (*sh_c.get())(sc_c.get(), c, move ev);
+                    return convert_outcome<R>(move r, c);
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_ext_input_adapter<
+    C: meta::Record + Share + Transfer,
+    A: Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, AtomicShared<A>, Input): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    in_pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_pats = AtomicShared::new(move in_pats);
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        let pats_c = shared_pats.clone();
+        var state = SyncExtInputState<A, Input> { ext: null, input: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move pats_c](
+                st: &mut SyncExtInputState<A, Input>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                var ev = match extract<A>(c) {
+                    ok(v) => move v,
+                    err(ee) => {
+                        return err(dispatch_extractor_err(&*c, &ee));
+                    },
+                };
+                var inp = match Input::bind_request(c, pats_c.get().as_slice()) {
+                    ok(v) => move v,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                st.ext = move ev;
+                st.input = move inp;
+                return ok();
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncExtInputState<A, Input>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let ev = memory::replace(&mut st.ext, null) {
+                    if let inp = memory::replace(&mut st.input, null) {
+                        let r = (*sh_c.get())(sc_c.get(), c, move ev, move inp);
+                        return convert_outcome<R>(move r, c);
+                    }
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_ext_body_typed_adapter<
+    C: meta::Record + Share + Transfer,
+    A: Share + Transfer,
+    B: meta::Record + Decode + Validate,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, AtomicShared<A>, B): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    bd_pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_bd_pats = AtomicShared::new(move bd_pats);
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_bd_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        let bd_p_c = shared_bd_pats.clone();
+        var state = SyncExtBodyState<A, B> { ext: null, body: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move bd_p_c](
+                st: &mut SyncExtBodyState<A, B>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                var ev = match extract<A>(c) {
+                    ok(v) => move v,
+                    err(ee) => {
+                        return err(dispatch_extractor_err(&*c, &ee));
+                    },
+                };
+                var bod = match bind_json_body<B>(c) {
+                    ok(bv) => move bv,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                c.last_stage = .validate;
+                let errs = validate_dto_with_patterns<B>(&bod, bd_p_c.get().as_slice());
+                if (!errs.is_empty()) {
+                    return err(dispatch_validation_failure(&*c, &errs));
+                }
+                st.ext = move ev;
+                st.body = move bod;
+                return ok();
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncExtBodyState<A, B>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let ev = memory::replace(&mut st.ext, null) {
+                    if let body = memory::replace(&mut st.body, null) {
+                        let r = (*sh_c.get())(sc_c.get(), c, move ev, move body);
+                        return convert_outcome<R>(move r, c);
+                    }
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}
+
+pub(pkg) fn mount_ext_input_body_typed_adapter<
+    C: meta::Record + Share + Transfer,
+    A: Share + Transfer,
+    Input: meta::Record + BindFromRequest,
+    B: meta::Record + Decode + Validate,
+    R: IntoActionResult,
+    F: Fn(&C, &mut RequestContext, AtomicShared<A>, Input, B): R + Share + Transfer
+>(
+    app: &mut App,
+    ctrl: &AtomicShared<C>,
+    pattern: StringView,
+    bundle: EndpointFilterBundle,
+    spec: EndpointSpec,
+    in_pats: ArrayList<CompiledFieldPattern>,
+    bd_pats: ArrayList<CompiledFieldPattern>,
+    handler: F
+) fails ConfigError {
+    let shared_in_pats = AtomicShared::new(move in_pats);
+    let shared_bd_pats = AtomicShared::new(move bd_pats);
+    let shared_ctrl = ctrl.clone();
+    let shared_handler = AtomicShared::new(move handler);
+    let shared_bundle = AtomicShared::new(move bundle);
+    let wrapped = fn [move shared_ctrl, move shared_bundle, move shared_in_pats, move shared_bd_pats, move shared_handler](
+        ctx: &mut RequestContext
+    ): Response {
+        let b = shared_bundle.get();
+        let sc_c = shared_ctrl.clone();
+        let sh_c = shared_handler.clone();
+        let in_p_c = shared_in_pats.clone();
+        let bd_p_c = shared_bd_pats.clone();
+        var state = SyncExtInputBodyState<A, Input, B> { ext: null, input: null, body: null };
+        let resp = execute_filtered_pipeline_with(
+            ctx,
+            &b.route,
+            &b.plan,
+            &mut state,
+            fn [move in_p_c, move bd_p_c](
+                st: &mut SyncExtInputBodyState<A, Input, B>,
+                c: &mut RequestContext
+            ): Result<void, Response> {
+                c.last_stage = .bind;
+                var ev = match extract<A>(c) {
+                    ok(v) => move v,
+                    err(ee) => {
+                        return err(dispatch_extractor_err(&*c, &ee));
+                    },
+                };
+                var inp = match Input::bind_request(c, in_p_c.get().as_slice()) {
+                    ok(v) => move v,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                var bod = match bind_json_body<B>(c) {
+                    ok(bv) => move bv,
+                    err(be) => {
+                        return err(dispatch_binding_err(&*c, &be));
+                    },
+                };
+                c.last_stage = .validate;
+                let errs = validate_dto_with_patterns<B>(&bod, bd_p_c.get().as_slice());
+                if (!errs.is_empty()) {
+                    return err(dispatch_validation_failure(&*c, &errs));
+                }
+                st.ext = move ev;
+                st.input = move inp;
+                st.body = move bod;
+                return ok();
+            },
+            fn [move sc_c, move sh_c](
+                st: &mut SyncExtInputBodyState<A, Input, B>,
+                c: &mut RequestContext
+            ): Response {
+                c.last_stage = .handler;
+                c.handler_ran = true;
+                if let ev = memory::replace(&mut st.ext, null) {
+                    if let inp = memory::replace(&mut st.input, null) {
+                        if let body = memory::replace(&mut st.body, null) {
+                            let r = (*sh_c.get())(sc_c.get(), c, move ev, move inp, move body);
+                            return convert_outcome<R>(move r, c);
+                        }
+                    }
+                }
+                return respond_problem(&*c, ProblemDetails::internal_redacted());
+            }
+        );
+        return finalize_error_trace(&*ctx, move resp);
+    };
+    return app.route_with_meta(spec.method, pattern, move spec.meta, move wrapped);
+}

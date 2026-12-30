@@ -11,6 +11,8 @@ import auth::AuthError;
 import auth::AuthFilter;
 import auth::AuthRegistry;
 import auth::AuthSchemeBox;
+import auth::AuthSchemeInfo;
+import auth::AuthSchemeKind;
 import auth::BasicAuth;
 import auth::CookieSessionManager;
 import auth::InstalledAuthRegistry;
@@ -25,12 +27,15 @@ import binding::BindingError;
 import config::ConfigBind;
 import config::ConfigBuilder;
 import config::ConfigSnapshot;
-import config::register_configured;
 import controller::ControllerGroup;
 import controller::register;
 import controller::register_scoped;
 import di::ServiceCollection;
 import di::ServiceProvider;
+import extractor::CompiledExtractorRegistry;
+import extractor::ExtractorDescriptor;
+import extractor::ExtractorError;
+import extractor::ExtractorRegistry;
 import filter::ActionFilter;
 import filter::FilterPhase;
 import filter::FilterRegistry;
@@ -71,13 +76,15 @@ import quic;
 import router::App;
 import router::ConfigError;
 import router::ConfigErrorKind;
-import router::Next;
+import router::DiScopeHandle;
 import router::ReloadableTls;
 import router::RequestContext;
+import router::RouteMeta;
 import static_files::StaticConfig;
 import static_files::StaticDir;
 import std::atomic::Atomic;
 import std::collection::ArrayList;
+import std::collection::Map;
 import std::context::CancelSource;
 import std::context::Context;
 import std::context::Reason as ContextReason;
@@ -104,6 +111,7 @@ import ws::ws_route_with_sp;
 @target::os("windows")
 import std::os::windows::service;
 import std::reflect::TypeId;
+import std::reflect;
 import std::string::String;
 import std::string::StringView;
 import std::sync::AtomicShared;
@@ -148,9 +156,351 @@ pub fn LifecycleHook::paired<
     return LifecycleHook { name: String::from(name), start: move sb, stop: move tb, };
 }
 
+fn host_box_value<T>(v: T): u8* {
+    let size = if (memory::size_of<T>() == 0) { 1 as usize } else { memory::size_of<T>() };
+    if let raw = memory::alloc(size, memory::align_of<T>()) {
+        /// SAFETY(alloc): Allocated with size and alignment for T. Write the owned value before
+        /// publishing its erased pointer.
+        unsafe {
+            memory::transmute<T*>(raw).write(move v);
+        }
+        return raw;
+    }
+    assert(false, "weft::host: out of memory");
+    while (true) {}
+}
+
+fn host_release_boxed<T>(raw: u8*) {
+    let size = if (memory::size_of<T>() == 0) { 1 as usize } else { memory::size_of<T>() };
+    /// SAFETY(owner): Registered destructor matches boxed T. Drop once and free with original
+    /// size and alignment.
+    unsafe {
+        let _gone = memory::transmute<T*>(raw).read();
+        memory::free(raw, size, memory::align_of<T>());
+    }
+}
+
+struct BoundSectionBox {
+    boxed: u8*?;
+    borrow_ptr: const u8*;
+    release: fn(u8*);
+}
+
+drop fn BoundSectionBox(self: &mut BoundSectionBox) {
+    if let raw = memory::replace(&mut self.boxed, null) {
+        let rel = self.release;
+        rel(raw);
+    }
+}
+
+struct BoundSections {
+    by_type: Map<TypeId, BoundSectionBox>;
+}
+
+fn BoundSections::new(): Self {
+    return BoundSections { by_type: Map<TypeId, BoundSectionBox>::new() };
+}
+
+mut fn BoundSections.insert_shared<T: Share + Transfer>(
+    tid: TypeId,
+    tname: StringView,
+    shared: AtomicShared<T>
+): void fails ConfigError {
+    if (self.by_type.get(&tid) != null) {
+        return err(
+            ConfigError::of(
+                .config_bind,
+                tname,
+                "duplicate configure<T>/configure_validated<T> registration for section"
+            )
+        );
+    }
+    var bp_opt: (const u8*)? = null;
+    /// SAFETY(carried): borrow_ptr addresses T inside the AtomicShared allocation retained in boxed.
+    unsafe {
+        bp_opt = (&raw *shared.get()).cast<u8>();
+    }
+    let bp = if let p = bp_opt {
+        p
+    } else {
+        return err(
+            ConfigError::of(.config_bind, tname, "failed to borrow bound section")
+        );
+    };
+    let boxed = host_box_value<AtomicShared<T>>(move shared);
+    self.by_type.insert(
+        tid,
+        BoundSectionBox {
+            boxed: boxed,
+            borrow_ptr: bp,
+            release: host_release_boxed<AtomicShared<T>>,
+        }
+    );
+    return ok();
+}
+
+fn BoundSections.borrow<T>(tid: TypeId, tname: StringView): &T fails ConfigError {
+    if let entry = self.by_type.get(&tid) {
+        /// SAFETY(owner): BoundSections stores AtomicShared<T> under reflect::type_id<T>() and
+        /// remains alive for the entire after_config callback loop.
+        unsafe {
+            return ok(&*memory::transmute<const T*>(entry.borrow_ptr));
+        }
+    }
+    return err(
+        ConfigError::of(
+            .config_bind,
+            tname,
+            "after_config<T> requires prior configure<T> or configure_validated<T>"
+        )
+    );
+}
+
+/// Restricted post-binding registrar passed to `HostBuilder.after_config<T>` callbacks.
+/// Allows wiring auth, ops, health, advice, filters, codecs, CORS, security headers, OpenAPI,
+/// and DI service factories. Disallows mutating config sources, recursive `configure`/`build`/`run`,
+/// binding listeners, mounting controllers/routes, or resolving a partially built `ServiceProvider`.
+pub ref struct ConfigRegistrar {
+    hb: &mut HostBuilder;
+}
+
+/// Borrows the underlying DI `ServiceCollection` for factory registration during `after_config`.
+pub mut fn ConfigRegistrar.services(): &mut ServiceCollection {
+    return &mut self.hb.svcs;
+}
+
+/// Borrows the underlying `ExtractorRegistry` during `after_config`.
+pub mut fn ConfigRegistrar.extractors(): &mut ExtractorRegistry {
+    return &mut self.hb.extractor_reg;
+}
+
+/// Registers an application extractor during `after_config`.
+pub mut fn ConfigRegistrar.add_extractor<
+    A: Share + Transfer,
+    F: Fn(&mut RequestContext): Result<A, ExtractorError> + Share + Transfer
+>(desc: ExtractorDescriptor, factory: F) {
+    self.hb.add_extractor<A, F>(move desc, move factory);
+}
+
+/// Applies explicit HTTP/TLS/H3 `ServerLimits`.
+pub mut fn ConfigRegistrar.with_limits(limits: ServerLimits) {
+    self.hb.with_limits(limits);
+}
+
+/// Configures RFC 9457 `ProblemDetails` serialization.
+pub mut fn ConfigRegistrar.with_problem_config(cfg: ProblemConfig) {
+    self.hb.with_problem_config(move cfg);
+}
+
+/// Registers an error advice function mapping `&E` to `ProblemDetails`.
+pub mut fn ConfigRegistrar.on_error<E>(
+    handler: fn(&E, &RequestContext): ProblemDetails
+) {
+    self.hb.on_error<E>(handler);
+}
+
+/// Registers an error advice closure mapping `&E` to `ProblemDetails`.
+pub mut fn ConfigRegistrar.on_error_fn<
+    E,
+    F: Fn(&E, &RequestContext): ProblemDetails + Share + Transfer
+>(handler: F) {
+    self.hb.on_error_fn<E, F>(move handler);
+}
+
+/// Registers an error advice closure producing a custom `Response`.
+pub mut fn ConfigRegistrar.on_error_response<
+    E,
+    F: Fn(&E, &RequestContext): Response + Share + Transfer
+>(handler: F) {
+    self.hb.on_error_response<E, F>(move handler);
+}
+
+/// Registers a catch-all error advice fallback.
+pub mut fn ConfigRegistrar.set_error_fallback<F: Fn(
+    TypeId,
+    StringView,
+    &RequestContext
+): ProblemDetails + Share + Transfer>(handler: F) {
+    self.hb.set_error_fallback<F>(move handler);
+}
+
+/// Registers a global `ActionFilter`.
+pub mut fn ConfigRegistrar.add_filter<F: ActionFilter + Share + Transfer>(filter: F) {
+    self.hb.add_filter<F>(move filter);
+}
+
+/// Registers a global `ActionFilter` with an explicit order override.
+pub mut fn ConfigRegistrar.add_filter_at<F: ActionFilter + Share + Transfer>(
+    order: i32,
+    filter: F
+) {
+    self.hb.add_filter_at<F>(order, move filter);
+}
+
+/// Registers a global DI-scoped `ActionFilter`.
+pub mut fn ConfigRegistrar.add_scoped_filter<F: ActionFilter>(
+    phase: FilterPhase,
+    order: i32
+) {
+    self.hb.add_scoped_filter<F>(phase, order);
+}
+
+/// Registers a named singleton `ActionFilter`.
+pub mut fn ConfigRegistrar.add_named_filter<F: ActionFilter + Share + Transfer>(
+    name: StringView,
+    filter: F
+) {
+    self.hb.add_named_filter<F>(name, move filter);
+}
+
+/// Registers a named DI-scoped `ActionFilter`.
+pub mut fn ConfigRegistrar.add_named_scoped_filter<F: ActionFilter>(
+    name: StringView,
+    phase: FilterPhase,
+    order: i32
+) {
+    self.hb.add_named_scoped_filter<F>(name, phase, order);
+}
+
+/// Registers a custom representation encoder.
+pub mut fn ConfigRegistrar.add_codec<
+    T,
+    F: Fn(&T): Result<ArrayList<u8>, String> + Share + Transfer
+>(media_type: StringView, encoder: F) {
+    self.hb.add_codec<T, F>(media_type, move encoder);
+}
+
+/// Enables authentication/authorization, merging additively if already configured.
+pub mut fn ConfigRegistrar.enable_auth(reg: AuthRegistry) {
+    self.hb.enable_auth(move reg);
+}
+
+/// Requires authentication on every route by default.
+pub mut fn ConfigRegistrar.require_auth_by_default() {
+    self.hb.require_auth_by_default();
+}
+
+/// Adds a JWT Bearer verifier scheme.
+pub mut fn ConfigRegistrar.add_jwt_auth(cfg: JwtVerifyConfig) {
+    self.hb.add_jwt_auth(move cfg);
+}
+
+/// Adds an `ApiKeyAuth` scheme.
+pub mut fn ConfigRegistrar.add_api_key_auth(auth: ApiKeyAuth) {
+    self.hb.add_api_key_auth(move auth);
+}
+
+/// Adds a `BasicAuth` scheme.
+pub mut fn ConfigRegistrar.add_basic_auth(auth: BasicAuth) {
+    self.hb.add_basic_auth(move auth);
+}
+
+/// Adds an AEAD `CookieSessionManager` scheme.
+pub mut fn ConfigRegistrar.add_cookie_session(mgr: CookieSessionManager) {
+    self.hb.add_cookie_session(move mgr);
+}
+
+/// Registers a named authorization policy.
+pub mut fn ConfigRegistrar.add_auth_policy<F: Fn(
+    &Principal,
+    &RequestContext
+): bool + Share + Transfer>(name: StringView, policy: F) {
+    self.hb.add_auth_policy<F>(name, move policy);
+}
+
+/// Registers a named authorization policy that may mutably borrow `RequestContext`
+/// (e.g. to invoke `extractor::extract<A>` before body binding).
+pub mut fn ConfigRegistrar.add_auth_policy_ctx<F: Fn(
+    &Principal,
+    &mut RequestContext
+): Result<bool, ExtractorError> + Share + Transfer>(name: StringView, policy: F) {
+    self.hb.add_auth_policy_ctx<F>(name, move policy);
+}
+
+/// Enables observability (`OpsConfig`).
+pub mut fn ConfigRegistrar.enable_ops(cfg: OpsConfig) {
+    self.hb.enable_ops(move cfg);
+}
+
+/// Sets the logger used for access logs.
+pub mut fn ConfigRegistrar.with_logger(logger: jlog::JsonLogger) {
+    self.hb.with_logger(move logger);
+}
+
+/// Opts in to trusted reverse-proxy client addresses.
+pub mut fn ConfigRegistrar.with_trusted_proxies(cfg: TrustedProxyConfig) {
+    self.hb.with_trusted_proxies(move cfg);
+}
+
+/// Registers a typed `HealthCheck`.
+pub mut fn ConfigRegistrar.add_health_check<C: HealthCheck + Share + Transfer>(chk: C) {
+    self.hb.add_health_check<C>(move chk);
+}
+
+/// Registers a functional readiness health check.
+pub mut fn ConfigRegistrar.add_ready_check<F: Fn(&Context): HealthCheckResult + Share + Transfer>(
+    name: StringView,
+    timeout: Duration,
+    f: F
+) {
+    self.hb.add_ready_check<F>(name, timeout, move f);
+}
+
+/// Registers a functional liveness health check.
+pub mut fn ConfigRegistrar.add_live_check<F: Fn(&Context): HealthCheckResult + Share + Transfer>(
+    name: StringView,
+    timeout: Duration,
+    f: F
+) {
+    self.hb.add_live_check<F>(name, timeout, move f);
+}
+
+/// Bridges an existing `loom::HealthRegistry`.
+pub mut fn ConfigRegistrar.use_loom_health(reg: AtomicShared<LoomHealthRegistry>) {
+    self.hb.use_loom_health(move reg);
+}
+
+/// Installs CORS middleware.
+pub mut fn ConfigRegistrar.enable_cors(cfg: CorsConfig) {
+    self.hb.enable_cors(move cfg);
+}
+
+/// Installs security response header middleware.
+pub mut fn ConfigRegistrar.enable_security_headers(cfg: SecurityHeadersConfig) {
+    self.hb.enable_security_headers(move cfg);
+}
+
+/// Enables OpenAPI 3.1 document generation.
+pub mut fn ConfigRegistrar.enable_openapi(cfg: OpenApiConfig) {
+    self.hb.enable_openapi(move cfg);
+}
+
+/// Offline metadata-only inspection snapshot returned by `HostBuilder.inspect_plan()`.
+/// Produced without reading secrets, binding config sections, executing `after_config`,
+/// building DI singletons, running `on_start`, or binding sockets.
+pub struct HostPlan {
+    /// Count of routes already registered on `HostBuilder.app()`.
+    pub direct_route_count: usize;
+    /// Count of queued controller registrations.
+    pub controller_count: usize;
+    /// Count of queued WebSocket registrations.
+    pub ws_route_count: usize;
+    /// Declarative auth scheme metadata (from `declare_*_auth` and static `add_*_auth`).
+    pub auth_schemes: ArrayList<AuthSchemeInfo>;
+    /// Declared authorization policy names (from `declare_auth_policy`).
+    pub auth_policies: ArrayList<String>;
+    /// Non-fatal inspection warnings (e.g. `WEFT_INSPECT_DYNAMIC_CONFIG`).
+    pub warnings: ArrayList<String>;
+}
+
 type SectionBinderFn = own Fn(
     &ConfigSnapshot,
-    &mut ServiceCollection
+    &mut ServiceCollection,
+    &mut BoundSections
+): Result<void, ConfigError>;
+type AfterConfigFn = own Fn(
+    &BoundSections,
+    &mut ConfigRegistrar
 ): Result<void, ConfigError>;
 type ControllerMounterFn = own Fn(&mut App, &ServiceProvider): Result<void, ConfigError>;
 type OpenApiSchemaHookFn = own Fn(&mut SchemaRegistry): void;
@@ -181,11 +531,15 @@ pub struct HostBuilder {
     advice_reg: ErrorAdviceRegistry;
     filter_reg: FilterRegistry;
     codec_reg: CodecRegistry;
+    extractor_reg: ExtractorRegistry;
     limits_override: ServerLimits?;
     drain: Duration;
     drain_grace: Duration;
     hooks: ArrayList<LifecycleHook>;
     section_binders: ArrayList<SectionBinderFn>;
+    after_config_hooks: ArrayList<AfterConfigFn>;
+    declared_auth_schemes: ArrayList<AuthSchemeInfo>;
+    declared_auth_policies: ArrayList<String>;
     controller_mounters: ArrayList<ControllerMounterFn>;
     ws_mounters: ArrayList<WsMounterFn>;
     listener_specs: ArrayList<ListenerSpec?>;
@@ -229,11 +583,15 @@ pub fn Host::builder(): HostBuilder {
         advice_reg: ErrorAdviceRegistry::with_defaults(ProblemConfig::default()),
         filter_reg: FilterRegistry::new(),
         codec_reg: CodecRegistry::new(),
+        extractor_reg: ExtractorRegistry::new(),
         limits_override: null,
         drain: Duration::from_secs(10),
         drain_grace: Duration::from_secs(0),
         hooks: ArrayList<LifecycleHook>::new(),
         section_binders: ArrayList<SectionBinderFn>::new(),
+        after_config_hooks: ArrayList<AfterConfigFn>::new(),
+        declared_auth_schemes: ArrayList<AuthSchemeInfo>::new(),
+        declared_auth_policies: ArrayList<String>::new(),
         controller_mounters: ArrayList<ControllerMounterFn>::new(),
         ws_mounters: ArrayList<WsMounterFn>::new(),
         listener_specs: ArrayList<ListenerSpec?>::new(),
@@ -321,16 +679,26 @@ pub mut fn HostBuilder.add_process_args(): &mut Self {
 
 /// Registers typed `@weft::Section` struct `T` for binding, field validation, secret registration,
 /// and singleton/options injection (`T`, `AtomicShared<T>`, `Options<T>`).
+/// Bound at most once during `build()`; duplicate registration for the same `T` fails `.config_bind`.
 pub mut fn HostBuilder.configure<T: meta::Record + Share + Transfer + ConfigBind>(): &mut Self {
     self.cfg.register_secrets<T>();
     let _cap: u8 = 0;
     self.section_binders.push(
         new fn [move _cap](
             snap: &ConfigSnapshot,
-            svcs: &mut ServiceCollection
+            svcs: &mut ServiceCollection,
+            bound: &mut BoundSections
         ): void fails ConfigError {
             _cap;
-            return register_configured<T>(snap, svcs);
+            let cfg = try snap.bind<T>();
+            let shared = AtomicShared::new(move cfg);
+            try bound.insert_shared<T>(
+                reflect::type_id<T>(),
+                reflect::type_name<T>(),
+                shared.clone()
+            );
+            svcs.replace_singleton_shared<T>(move shared);
+            return ok();
         }
     );
     return self;
@@ -338,26 +706,245 @@ pub mut fn HostBuilder.configure<T: meta::Record + Share + Transfer + ConfigBind
 
 /// Registers typed `@weft::Section` struct `T: Validate` with struct-level validation in addition
 /// to `@validate::*` field checks.
+/// Bound at most once during `build()`; duplicate registration for the same `T` fails `.config_bind`.
 pub mut fn HostBuilder.configure_validated<T: meta::Record + Share + Transfer + ConfigBind + Validate>(): &mut Self {
     self.cfg.register_secrets<T>();
     let _cap: u8 = 0;
     self.section_binders.push(
         new fn [move _cap](
             snap: &ConfigSnapshot,
-            svcs: &mut ServiceCollection
+            svcs: &mut ServiceCollection,
+            bound: &mut BoundSections
         ): void fails ConfigError {
             _cap;
             let cfg = try snap.bind_validated<T>();
-            svcs.replace_singleton_instance<T>(move cfg);
+            let shared = AtomicShared::new(move cfg);
+            try bound.insert_shared<T>(
+                reflect::type_id<T>(),
+                reflect::type_name<T>(),
+                shared.clone()
+            );
+            svcs.replace_singleton_shared<T>(move shared);
             return ok();
         }
     );
     return self;
 }
 
+/// Registers a post-binding setup callback borrowing the single validated `T` section and a
+/// restricted `ConfigRegistrar`. Runs in deterministic registration order only after ALL
+/// configured sections validate. Never clones `T` (preserves `SecretString` / move-only options).
+pub mut fn HostBuilder.after_config<
+    T: meta::Record + Share + Transfer + ConfigBind,
+    F: Fn(&T, &mut ConfigRegistrar): Result<void, ConfigError> + Share + Transfer
+>(cb: F): &mut Self {
+    let tid = reflect::type_id<T>();
+    let tname = String::from(reflect::type_name<T>());
+    self.after_config_hooks.push(
+        new fn [move tid, move tname, move cb](
+            bound: &BoundSections,
+            reg: &mut ConfigRegistrar
+        ): void fails ConfigError {
+            let cfg_ref = try bound.borrow<T>(tid, tname.view());
+            return cb(cfg_ref, reg);
+        }
+    );
+    return self;
+}
+
+fn clone_auth_scheme_info(info: &AuthSchemeInfo): AuthSchemeInfo {
+    return AuthSchemeInfo {
+        kind: info.kind,
+        name: String::from(info.name.view()),
+        param_name: String::from(info.param_name.view()),
+        bearer_format: String::from(info.bearer_format.view()),
+        ambient: info.ambient,
+    };
+}
+
+/// Declares API key auth scheme metadata for offline `inspect_plan()` without requiring secret keys.
+pub mut fn HostBuilder.declare_api_key_auth(name: StringView, header_name: StringView): &mut Self {
+    self.declared_auth_schemes.push(
+        AuthSchemeInfo {
+            kind: .api_key_header,
+            name: String::from(name),
+            param_name: String::from(header_name),
+            bearer_format: String::new(),
+            ambient: false,
+        }
+    );
+    return self;
+}
+
+/// Declares Bearer JWT auth scheme metadata for offline `inspect_plan()` without requiring keys.
+pub mut fn HostBuilder.declare_bearer_auth(name: StringView): &mut Self {
+    self.declared_auth_schemes.push(
+        AuthSchemeInfo {
+            kind: .bearer,
+            name: String::from(name),
+            param_name: String::from("Authorization"),
+            bearer_format: String::from("JWT"),
+            ambient: false,
+        }
+    );
+    return self;
+}
+
+/// Declares HTTP Basic auth scheme metadata for offline `inspect_plan()`.
+pub mut fn HostBuilder.declare_basic_auth(name: StringView): &mut Self {
+    self.declared_auth_schemes.push(
+        AuthSchemeInfo {
+            kind: .basic,
+            name: String::from(name),
+            param_name: String::from("Authorization"),
+            bearer_format: String::new(),
+            ambient: true,
+        }
+    );
+    return self;
+}
+
+/// Declares cookie session auth scheme metadata for offline `inspect_plan()`.
+pub mut fn HostBuilder.declare_cookie_auth(name: StringView, cookie_name: StringView): &mut Self {
+    self.declared_auth_schemes.push(
+        AuthSchemeInfo {
+            kind: .cookie,
+            name: String::from(name),
+            param_name: String::from(cookie_name),
+            bearer_format: String::new(),
+            ambient: true,
+        }
+    );
+    return self;
+}
+
+/// Declares an authorization policy name for offline `inspect_plan()`.
+pub mut fn HostBuilder.declare_auth_policy(name: StringView): &mut Self {
+    self.declared_auth_policies.push(String::from(name));
+    return self;
+}
+
+/// Produces a metadata-only `HostPlan` without loading secrets, running `section_binders` or
+/// `after_config` callbacks, building DI singletons, executing `on_start`, or binding sockets.
+/// @fails Returns `.host_lifecycle` if `build()` was already called, or any deferred registration error.
+pub fn HostBuilder.inspect_plan(): HostPlan fails ConfigError {
+    if (self.built) {
+        return err(
+            ConfigError::of(
+                .host_lifecycle,
+                "inspect_plan",
+                "HostBuilder.build has already been called"
+            )
+        );
+    }
+    if (!self.deferred_errors.is_empty()) {
+        let first = &self.deferred_errors[0];
+        return err(
+            ConfigError::of(first.kind, first.route.view(), first.detail.view())
+        );
+    }
+    var schemes = ArrayList<AuthSchemeInfo>::new();
+    var si: usize = 0;
+    while (si < self.declared_auth_schemes.len()) {
+        schemes.push(clone_auth_scheme_info(&self.declared_auth_schemes[si]));
+        si += 1;
+    }
+    if let ar = &self.auth_reg {
+        let live_infos = ar.scheme_infos();
+        var li: usize = 0;
+        while (li < live_infos.len()) {
+            var dup = false;
+            var di: usize = 0;
+            while (di < schemes.len()) {
+                if (schemes[di].name.view() == live_infos[li].name.view()) {
+                    dup = true;
+                    break;
+                }
+                di += 1;
+            }
+            if (!dup) {
+                schemes.push(clone_auth_scheme_info(&live_infos[li]));
+            }
+            li += 1;
+        }
+    }
+    var policies = ArrayList<String>::new();
+    var pi: usize = 0;
+    while (pi < self.declared_auth_policies.len()) {
+        policies.push(String::from(self.declared_auth_policies[pi].view()));
+        pi += 1;
+    }
+    if let ar = &self.auth_reg {
+        let live_pols = ar.policy_names();
+        var lpi: usize = 0;
+        while (lpi < live_pols.len()) {
+            var dup_p = false;
+            var dpi: usize = 0;
+            while (dpi < policies.len()) {
+                if (policies[dpi].view() == live_pols[lpi].view()) {
+                    dup_p = true;
+                    break;
+                }
+                dpi += 1;
+            }
+            if (!dup_p) {
+                policies.push(String::from(live_pols[lpi].view()));
+            }
+            lpi += 1;
+        }
+    }
+    var warnings = ArrayList<String>::new();
+    if (
+        !self.after_config_hooks.is_empty() && self.declared_auth_schemes.is_empty() &&
+            self.auth_reg == null
+    ) {
+        warnings.push(
+            String::from(
+                "WEFT_INSPECT_DYNAMIC_CONFIG: after_config callbacks are skipped during offline inspection; call declare_*_auth/declare_auth_policy for full auth metadata"
+            )
+        );
+    }
+    var direct_count: usize = 0;
+    self.app_inner.visit_routes(
+        fn(_m: Method, _p: StringView, _meta: &RouteMeta) {
+            direct_count += 1;
+        }
+    );
+    return ok(
+        HostPlan {
+            direct_route_count: direct_count,
+            controller_count: self.controller_mounters.len(),
+            ws_route_count: self.ws_mounters.len(),
+            auth_schemes: move schemes,
+            auth_policies: move policies,
+            warnings: move warnings,
+        }
+    );
+}
+
 /// Borrows the underlying DI `ServiceCollection`.
 pub mut fn HostBuilder.services(): &mut ServiceCollection {
     return &mut self.svcs;
+}
+
+/// Borrows the underlying `ExtractorRegistry`.
+pub mut fn HostBuilder.extractors(): &mut ExtractorRegistry {
+    return &mut self.extractor_reg;
+}
+
+/// Registers a typed application extractor (`CurrentUser`, etc.) validated against the DI graph
+/// during `HostBuilder.build()`. Deferring any duplicate/descriptor `ConfigError` to `build()`.
+pub mut fn HostBuilder.add_extractor<
+    A: Share + Transfer,
+    F: Fn(&mut RequestContext): Result<A, ExtractorError> + Share + Transfer
+>(desc: ExtractorDescriptor, factory: F): &mut Self {
+    match self.extractor_reg.register<A, F>(move desc, move factory) {
+        ok(_) => {},
+        err(e) => {
+            self.deferred_errors.push(move e);
+        },
+    }
+    return self;
 }
 
 /// Borrows the underlying `weft::App` router for middleware, routes, and static mounts.
@@ -615,6 +1202,22 @@ pub mut fn HostBuilder.add_auth_policy<F: Fn(
         self,
         fn [move owned_name, move policy](r: &mut AuthRegistry) {
             r.add_policy<F>(owned_name.view(), move policy);
+        }
+    );
+    return self;
+}
+
+/// Registers a named authorization policy that may mutably borrow `RequestContext`
+/// (e.g. to invoke `extractor::extract<A>` during authorization before body binding).
+pub mut fn HostBuilder.add_auth_policy_ctx<F: Fn(
+    &Principal,
+    &mut RequestContext
+): Result<bool, ExtractorError> + Share + Transfer>(name: StringView, policy: F): &mut Self {
+    let owned_name = String::from(name);
+    with_auth_reg(
+        self,
+        fn [move owned_name, move policy](r: &mut AuthRegistry) {
+            r.add_policy_ctx<F>(owned_name.view(), move policy);
         }
     );
     return self;
@@ -1168,12 +1771,33 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
     // 1. Build immutable configuration snapshot.
     let snap = try self.cfg.build();
 
-    // 2. Bind and validate configured @Section structs (registers singletons + Options<T>).
+    // 2. Bind and validate ALL configured @Section structs once each (registers singletons + Options<T>).
+    var bound_sections = BoundSections::new();
     var bi: usize = 0;
     while (bi < self.section_binders.len()) {
         let binder = &self.section_binders[bi];
-        try binder(&snap, &mut self.svcs);
+        try binder(&snap, &mut self.svcs, &mut bound_sections);
         bi += 1;
+    }
+
+    // 2.5. Run restricted after_config<T> callbacks in deterministic registration order.
+    var ac_hooks = memory::replace(
+        &mut self.after_config_hooks,
+        ArrayList<AfterConfigFn>::new()
+    );
+    var ac_idx: usize = 0;
+    while (ac_idx < ac_hooks.len()) {
+        var reg = ConfigRegistrar { hb: &mut *self };
+        try ac_hooks[ac_idx](&bound_sections, &mut reg);
+        ac_idx += 1;
+    }
+    discard move ac_hooks;
+    discard move bound_sections;
+    if (!self.deferred_errors.is_empty()) {
+        let first = &self.deferred_errors[0];
+        return err(
+            ConfigError::of(first.kind, first.route.view(), first.detail.view())
+        );
     }
 
     // 3. Apply ServerLimits if specified.
@@ -1218,13 +1842,12 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
     // 4. Build and validate DI container + eagerly initialize singletons.
     let provider = try memory::replace(&mut self.svcs, ServiceCollection::new()).build();
 
-    // 5. Prepend per-request DI scope middleware before user middleware and routes.
+    // 5. Install dual sync+async per-request DI scope factory (works on both sync and async routes).
     let di_sp = provider.clone();
-    self.app_inner.prepend_middleware(
-        fn [move di_sp](ctx: &mut RequestContext, next: &mut Next): Response {
+    self.app_inner.set_di_scope_factory(
+        fn [move di_sp](): DiScopeHandle {
             let scope = di_sp.create_scope();
-            ctx.attach_di_scope((move scope).into_handle());
-            return next.run(ctx);
+            return (move scope).into_handle();
         }
     );
 
@@ -1259,6 +1882,19 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
             }
         );
     }
+    if (!self.advice_reg.has<ExtractorError>()) {
+        self.advice_reg.handle<ExtractorError>(
+            fn(e: &ExtractorError, _ctx: &RequestContext): ProblemDetails {
+                return e.to_problem();
+            }
+        );
+    }
+    let known_service_ids = provider.registered_type_ids();
+    let compiled_extractors = try memory::replace(
+        &mut self.extractor_reg,
+        ExtractorRegistry::new()
+    ).build_and_validate(known_service_ids.as_slice(), true);
+    (move compiled_extractors).install(&mut self.app_inner);
     if let sa = move shared_auth_opt {
         install_shared_auth_registry(&mut self.app_inner, move sa);
     }
@@ -1279,6 +1915,7 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
             AtomicShared::new(AuthRegistry::new())
         );
     }
+    try self.advice_reg.validate_advice();
     install_error_advice(
         &mut self.app_inner,
         memory::replace(
@@ -1398,6 +2035,37 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
         memory::replace(&mut self.app_inner, App::new())
     );
     try (*app_shared.get()).validate_routes();
+
+    // Reject HTTP/3 + async routes explicitly before binding any socket.
+    if ((*app_shared.get()).has_async_routes()) {
+        var hi_chk: usize = 0;
+        while (hi_chk < self.listener_specs.len()) {
+            if let spec = &self.listener_specs[hi_chk] {
+                match spec {
+                    .h3 { addr: _, identity: _ } => {
+                        return err(
+                            ConfigError::of(
+                                .host_lifecycle,
+                                "h3",
+                                "HTTP/3 listeners do not yet support async routes; use HTTP/1.1 or HTTP/2"
+                            )
+                        );
+                    },
+                    .h3_config { addr: _, config: _ } => {
+                        return err(
+                            ConfigError::of(
+                                .host_lifecycle,
+                                "h3",
+                                "HTTP/3 listeners do not yet support async routes; use HTTP/1.1 or HTTP/2"
+                            )
+                        );
+                    },
+                    _ => {},
+                }
+            }
+            hi_chk += 1;
+        }
+    }
 
     // 8. Bind all configured listeners (dropping previously bound ones cleanly if any bind fails).
     var bound_listeners = ArrayList<BoundListener?>::new();

@@ -1,0 +1,1054 @@
+/// Application-level request extractors (`weft::extractor`):
+/// explicitly registered body-free or declared-body extractors (e.g. `CurrentUser`),
+/// build-time dependency graph validation (duplicate, 3-color DFS cycle, service, auth,
+/// transitive body-reader count, async compatibility), and request-local `ExtractorCache`
+/// keyed by `(TypeId, registration_id)` — strictly separate from singleton DI.
+module extractor;
+
+import advice::ProblemDetails;
+import router::App;
+import router::ConfigError;
+import router::ConfigErrorKind;
+import router::RequestContext;
+import std::collection::ArrayList;
+import std::fmt;
+import std::memory::core as memory;
+import std::ops;
+import std::reflect::TypeId;
+import std::reflect;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+
+type RawBytePtr = u8*;
+type ConstBytePtr = const u8*;
+type SharedBoxPtr<T> = AtomicShared<T>*;
+
+fn box_shared<A>(val: AtomicShared<A>): u8* {
+    let size = if (memory::size_of<AtomicShared<A>>() == 0) {
+        1 as usize
+    } else {
+        memory::size_of<AtomicShared<A>>()
+    };
+    /// SAFETY(owner): Allocates one properly aligned slot and writes an initialized AtomicShared<A>.
+    if let p = memory::alloc(size, memory::align_of<AtomicShared<A>>()) {
+        unsafe {
+            let typed = memory::transmute<SharedBoxPtr<A>>(p);
+            typed.write(move val);
+            return p;
+        }
+    }
+    assert(false, "weft::extractor: out of memory");
+    while (true) {}
+}
+
+fn clone_shared_erased<A>(raw: const u8*): u8* {
+    /// SAFETY(owner): Caller verified matching TypeId before invoking this clone trampoline.
+    unsafe {
+        let typed = memory::transmute<const AtomicShared<A>*>(raw);
+        let cloned = (*typed).clone();
+        return box_shared<A>(move cloned);
+    }
+}
+
+fn release_shared_erased<A>(raw: u8*) {
+    let size = if (memory::size_of<AtomicShared<A>>() == 0) {
+        1 as usize
+    } else {
+        memory::size_of<AtomicShared<A>>()
+    };
+    /// SAFETY(owner): Only the matching TypeId release trampoline destroys and frees this box.
+    unsafe {
+        let _gone = memory::transmute<SharedBoxPtr<A>>(raw).read();
+        memory::free(raw, size, memory::align_of<AtomicShared<A>>());
+    }
+}
+
+fn unbox_shared<A>(raw: u8*): AtomicShared<A> {
+    let size = if (memory::size_of<AtomicShared<A>>() == 0) {
+        1 as usize
+    } else {
+        memory::size_of<AtomicShared<A>>()
+    };
+    /// SAFETY(owner): Matching TypeId verified; move AtomicShared<A> out once and free storage.
+    unsafe {
+        let val = memory::transmute<SharedBoxPtr<A>>(raw).read();
+        memory::free(raw, size, memory::align_of<AtomicShared<A>>());
+        return val;
+    }
+}
+
+fn contains_type_id(list: Slice<TypeId>, target: TypeId): bool {
+    var i: usize = 0;
+    while (i < list.len()) {
+        if (list[i] == target) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn push_unique_type_id(list: &mut ArrayList<TypeId>, target: TypeId) {
+    if (!contains_type_id(list.as_slice(), target)) {
+        list.push(target);
+    }
+}
+
+/// Request cache policy for an application extractor (never singleton DI).
+pub enum ExtractorCachePolicy: u8 impl Copy, ops::Eq {
+    /// Cached once per request in `RequestContext`'s `ExtractorCache`.
+    per_request = 0,
+    /// Executed on every resolution within a request; never cached.
+    uncached,
+}
+
+/// Equality check for `ExtractorCachePolicy`.
+pub fn ExtractorCachePolicy.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Semantic category for an extractor failure.
+pub enum ExtractorFailureKind: u8 impl Copy, ops::Eq {
+    /// Missing or invalid authentication identity (HTTP 401).
+    unauthenticated = 0,
+    /// Authenticated caller denied access by extractor rules (HTTP 403).
+    forbidden,
+    /// Invalid request data consumed by extractor (HTTP 400/422).
+    invalid_input,
+    /// Internal construction or dependency fault (HTTP 500, redacted in problem response).
+    fault,
+}
+
+/// Equality check for `ExtractorFailureKind`.
+pub fn ExtractorFailureKind.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Declared rejection outcome carried by an extractor descriptor for OpenAPI and diagnostics.
+pub struct ExtractorRejectionSpec {
+    /// HTTP status code (e.g. 401, 403, 500).
+    pub status: u16;
+    /// Stable machine code (e.g. `"auth.required"`).
+    pub code: String;
+    /// Short problem title.
+    pub title: String;
+}
+
+/// Creates a declared extractor rejection entry.
+pub fn ExtractorRejectionSpec::new(
+    status: u16,
+    code: StringView,
+    title: StringView
+): Self {
+    return ExtractorRejectionSpec {
+        status: status,
+        code: String::from(code),
+        title: String::from(title),
+    };
+}
+
+/// Deep-copies `self`.
+pub fn ExtractorRejectionSpec.clone(): Self {
+    return ExtractorRejectionSpec {
+        status: self.status,
+        code: String::from(self.code.view()),
+        title: String::from(self.title.view()),
+    };
+}
+
+fn push_unique_rejection(
+    list: &mut ArrayList<ExtractorRejectionSpec>,
+    item: &ExtractorRejectionSpec
+) {
+    var i: usize = 0;
+    while (i < list.len()) {
+        if (list[i].status == item.status && list[i].code == item.code) {
+            return;
+        }
+        i += 1;
+    }
+    list.push(item.clone());
+}
+
+/// Failure produced while resolving a registered application extractor.
+/// Keeps missing identity (401), denial (403), invalid input (400/422), and faults (500) distinct.
+pub struct ExtractorError: fmt::Describe {
+    /// Failure classification.
+    pub kind: ExtractorFailureKind;
+    /// HTTP status code.
+    pub status: u16;
+    /// Stable machine-readable error code.
+    pub code: String;
+    /// Short RFC 9457 problem title.
+    pub title: String;
+    /// Detailed explanation (redacted by `to_problem()` when `status >= 500`).
+    pub detail: String;
+}
+
+/// Borrow the detail when present, otherwise the title.
+pub fn ExtractorError.description(): StringView {
+    if (!self.detail.is_empty()) {
+        return self.detail.view();
+    }
+    return self.title.view();
+}
+
+/// Builds a 401 unauthenticated extractor failure.
+pub fn ExtractorError::unauthenticated(code: StringView, detail: StringView): Self {
+    return ExtractorError {
+        kind: .unauthenticated,
+        status: 401,
+        code: String::from(code),
+        title: String::from("Unauthorized"),
+        detail: String::from(detail),
+    };
+}
+
+/// Builds a 403 forbidden extractor failure.
+pub fn ExtractorError::forbidden(code: StringView, detail: StringView): Self {
+    return ExtractorError {
+        kind: .forbidden,
+        status: 403,
+        code: String::from(code),
+        title: String::from("Forbidden"),
+        detail: String::from(detail),
+    };
+}
+
+/// Builds a 400 invalid-input extractor failure.
+pub fn ExtractorError::bad_request(code: StringView, detail: StringView): Self {
+    return ExtractorError {
+        kind: .invalid_input,
+        status: 400,
+        code: String::from(code),
+        title: String::from("Bad Request"),
+        detail: String::from(detail),
+    };
+}
+
+/// Builds a 422 validation-style extractor failure.
+pub fn ExtractorError::invalid_input(code: StringView, detail: StringView): Self {
+    return ExtractorError {
+        kind: .invalid_input,
+        status: 422,
+        code: String::from(code),
+        title: String::from("Unprocessable Content"),
+        detail: String::from(detail),
+    };
+}
+
+/// Builds a 500 internal extractor fault (detail redacted by `to_problem()`).
+pub fn ExtractorError::fault(detail: StringView): Self {
+    return ExtractorError {
+        kind: .fault,
+        status: 500,
+        code: String::from("extractor.fault"),
+        title: String::from("Internal Server Error"),
+        detail: String::from(detail),
+    };
+}
+
+/// Converts `self` to RFC 9457 `ProblemDetails`. 5xx details are always redacted.
+pub fn ExtractorError.to_problem(): ProblemDetails {
+    if (self.status >= 500) {
+        return ProblemDetails::new(500, "Internal Server Error").with_detail(
+            "An internal error occurred"
+        );
+    }
+    return ProblemDetails::new(self.status, self.title.view()).with_detail(self.detail.view());
+}
+
+/// Static registration descriptor for one application extractor type.
+pub struct ExtractorDescriptor {
+    /// Exact runtime `TypeId` of the extracted type `A`.
+    pub type_id: TypeId;
+    /// Monotonic registration identity assigned by `ExtractorRegistry`.
+    pub registration_id: u64;
+    /// Human-readable type name used in diagnostics.
+    pub type_name: String;
+    /// Request cache policy (`per_request` default; never singleton DI).
+    pub cache_policy: ExtractorCachePolicy;
+    /// True when the extractor requires an authenticated request principal.
+    pub requires_auth: bool;
+    /// True when this extractor directly consumes the request body.
+    pub reads_body: bool;
+    /// True when this extractor requires async execution.
+    pub is_async: bool;
+    /// Upstream extractor types resolved by this extractor's factory.
+    pub deps: ArrayList<TypeId>;
+    /// DI service types required by this extractor's factory.
+    pub service_deps: ArrayList<TypeId>;
+    /// Declared failure outcomes (401/403/400/422/500).
+    pub rejections: ArrayList<ExtractorRejectionSpec>;
+}
+
+/// Creates a default body-free `per_request` descriptor for `A`.
+pub fn ExtractorDescriptor::new<A>(): Self {
+    return ExtractorDescriptor {
+        type_id: reflect::type_id<A>(),
+        registration_id: 0,
+        type_name: String::from(reflect::type_name<A>()),
+        cache_policy: .per_request,
+        requires_auth: false,
+        reads_body: false,
+        is_async: false,
+        deps: ArrayList<TypeId>::new(),
+        service_deps: ArrayList<TypeId>::new(),
+        rejections: ArrayList<ExtractorRejectionSpec>::new(),
+    };
+}
+
+/// Deep-copies `self`.
+pub fn ExtractorDescriptor.clone(): Self {
+    var deps = ArrayList<TypeId>::with_capacity(self.deps.len());
+    var i: usize = 0;
+    while (i < self.deps.len()) {
+        deps.push(self.deps[i]);
+        i += 1;
+    }
+    var service_deps = ArrayList<TypeId>::with_capacity(self.service_deps.len());
+    i = 0;
+    while (i < self.service_deps.len()) {
+        service_deps.push(self.service_deps[i]);
+        i += 1;
+    }
+    var rejections = ArrayList<ExtractorRejectionSpec>::with_capacity(self.rejections.len());
+    i = 0;
+    while (i < self.rejections.len()) {
+        rejections.push(self.rejections[i].clone());
+        i += 1;
+    }
+    return ExtractorDescriptor {
+        type_id: self.type_id,
+        registration_id: self.registration_id,
+        type_name: String::from(self.type_name.view()),
+        cache_policy: self.cache_policy,
+        requires_auth: self.requires_auth,
+        reads_body: self.reads_body,
+        is_async: self.is_async,
+        deps: move deps,
+        service_deps: move service_deps,
+        rejections: move rejections,
+    };
+}
+
+/// Sets cache policy on `self`.
+pub move fn ExtractorDescriptor.with_cache_policy(policy: ExtractorCachePolicy): Self {
+    var next = move self;
+    next.cache_policy = policy;
+    return next;
+}
+
+/// Marks this extractor as requiring authentication.
+pub move fn ExtractorDescriptor.require_auth(): Self {
+    var next = move self;
+    next.requires_auth = true;
+    return next;
+}
+
+/// Marks this extractor as consuming the HTTP request body.
+pub move fn ExtractorDescriptor.with_body_read(): Self {
+    var next = move self;
+    next.reads_body = true;
+    return next;
+}
+
+/// Marks this extractor as requiring async execution.
+pub move fn ExtractorDescriptor.mark_async(): Self {
+    var next = move self;
+    next.is_async = true;
+    return next;
+}
+
+/// Declares an upstream extractor dependency `Dep`.
+pub move fn ExtractorDescriptor.depends_on<Dep>(): Self {
+    var next = move self;
+    push_unique_type_id(&mut next.deps, reflect::type_id<Dep>());
+    return next;
+}
+
+/// Declares a required DI service dependency `S`.
+pub move fn ExtractorDescriptor.requires_service<S>(): Self {
+    var next = move self;
+    push_unique_type_id(&mut next.service_deps, reflect::type_id<S>());
+    return next;
+}
+
+/// Declares a possible rejection outcome for OpenAPI/diagnostics.
+pub move fn ExtractorDescriptor.with_rejection(
+    status: u16,
+    code: StringView,
+    title: StringView
+): Self {
+    var next = move self;
+    let spec = ExtractorRejectionSpec::new(status, code, title);
+    push_unique_rejection(&mut next.rejections, &spec);
+    return next;
+}
+
+/// Effective metadata after build-time transitive closure over extractor dependencies.
+pub struct ResolvedExtractorMeta {
+    /// Exact runtime `TypeId`.
+    pub type_id: TypeId;
+    /// Unique registration ID assigned by `ExtractorRegistry`.
+    pub registration_id: u64;
+    /// Human-readable type name.
+    pub type_name: String;
+    /// Request cache policy.
+    pub cache_policy: ExtractorCachePolicy;
+    /// True if self or any transitive dependency requires authentication.
+    pub eff_requires_auth: bool;
+    /// Effective count of distinct body readers across self and transitive dependencies (`<= 1`).
+    pub eff_body_readers: usize;
+    /// Distinct `TypeId`s of body-reading extractors across self and transitive dependencies.
+    pub eff_body_reader_ids: ArrayList<TypeId>;
+    /// True if self or any transitive dependency requires async execution.
+    pub eff_is_async: bool;
+    /// Union of DI services required by self and transitive dependencies.
+    pub eff_service_deps: ArrayList<TypeId>;
+    /// Deduplicated union of declared rejections across self and transitive dependencies.
+    pub eff_rejections: ArrayList<ExtractorRejectionSpec>;
+}
+
+/// Deep-copies `self`.
+pub fn ResolvedExtractorMeta.clone(): Self {
+    var eff_body_reader_ids = ArrayList<TypeId>::with_capacity(
+        self.eff_body_reader_ids.len()
+    );
+    var i: usize = 0;
+    while (i < self.eff_body_reader_ids.len()) {
+        eff_body_reader_ids.push(self.eff_body_reader_ids[i]);
+        i += 1;
+    }
+    var eff_service_deps = ArrayList<TypeId>::with_capacity(self.eff_service_deps.len());
+    i = 0;
+    while (i < self.eff_service_deps.len()) {
+        eff_service_deps.push(self.eff_service_deps[i]);
+        i += 1;
+    }
+    var eff_rejections = ArrayList<ExtractorRejectionSpec>::with_capacity(
+        self.eff_rejections.len()
+    );
+    i = 0;
+    while (i < self.eff_rejections.len()) {
+        eff_rejections.push(self.eff_rejections[i].clone());
+        i += 1;
+    }
+    return ResolvedExtractorMeta {
+        type_id: self.type_id,
+        registration_id: self.registration_id,
+        type_name: String::from(self.type_name.view()),
+        cache_policy: self.cache_policy,
+        eff_requires_auth: self.eff_requires_auth,
+        eff_body_readers: self.eff_body_readers,
+        eff_body_reader_ids: move eff_body_reader_ids,
+        eff_is_async: self.eff_is_async,
+        eff_service_deps: move eff_service_deps,
+        eff_rejections: move eff_rejections,
+    };
+}
+
+struct ExtractorSlot {
+    type_id: TypeId;
+    registration_id: u64;
+    raw: u8*?;
+    clone_fn: fn(const u8*): u8*;
+    release_fn: fn(u8*);
+}
+
+/// Request-local owned extractor cache stored on `RequestContext`.
+/// Slots are keyed by `(type_id, registration_id)` and released in reverse order on drop.
+/// Request-derived extractor values are never stored in singleton DI.
+pub struct ExtractorCache {
+    slots: ArrayList<ExtractorSlot>;
+    in_progress: ArrayList<TypeId>;
+}
+
+/// Creates an empty per-request extractor cache.
+pub fn ExtractorCache::new(): Self {
+    return ExtractorCache {
+        slots: ArrayList<ExtractorSlot>::new(),
+        in_progress: ArrayList<TypeId>::new(),
+    };
+}
+
+drop fn ExtractorCache(self: &mut ExtractorCache) {
+    var i = self.slots.len();
+    while (i > 0) {
+        i -= 1;
+        let rel = self.slots[i].release_fn;
+        if let raw = self.slots[i].raw {
+            self.slots[i].raw = null;
+            rel(raw);
+        }
+    }
+}
+
+fn ExtractorCache.find_slot(type_id: TypeId, registration_id: u64): usize? {
+    var i: usize = 0;
+    while (i < self.slots.len()) {
+        if (
+            self.slots[i].type_id == type_id &&
+                self.slots[i].registration_id == registration_id
+        ) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn ExtractorCache.is_in_progress(type_id: TypeId): bool {
+    return contains_type_id(self.in_progress.as_slice(), type_id);
+}
+
+mut fn ExtractorCache.begin(type_id: TypeId): bool {
+    if (self.is_in_progress(type_id)) {
+        return false;
+    }
+    self.in_progress.push(type_id);
+    return true;
+}
+
+mut fn ExtractorCache.end(type_id: TypeId) {
+    var i = self.in_progress.len();
+    while (i > 0) {
+        i -= 1;
+        if (self.in_progress[i] == type_id) {
+            discard self.in_progress.swap_remove(i);
+            return;
+        }
+    }
+}
+
+mut fn ExtractorCache.put_shared<A>(registration_id: u64, value: AtomicShared<A>) {
+    let tid = reflect::type_id<A>();
+    let boxed = box_shared<A>(move value);
+    if let idx = self.find_slot(tid, registration_id) {
+        let rel = self.slots[idx].release_fn;
+        let old_opt = self.slots[idx].raw;
+        self.slots[idx].raw = boxed;
+        self.slots[idx].clone_fn = clone_shared_erased<A>;
+        self.slots[idx].release_fn = release_shared_erased<A>;
+        if let old = old_opt {
+            rel(old);
+        }
+        return;
+    }
+    self.slots.push(
+        ExtractorSlot {
+            type_id: tid,
+            registration_id: registration_id,
+            raw: boxed,
+            clone_fn: clone_shared_erased<A>,
+            release_fn: release_shared_erased<A>,
+        }
+    );
+}
+
+fn ExtractorCache.get_shared<A>(registration_id: u64): AtomicShared<A>? {
+    let tid = reflect::type_id<A>();
+    if let idx = self.find_slot(tid, registration_id) {
+        let slot = &self.slots[idx];
+        assert(slot.type_id == tid, "weft::extractor: cache slot TypeId mismatch");
+        if let raw = slot.raw {
+            let copied = (slot.clone_fn)(raw);
+            return unbox_shared<A>(copied);
+        }
+    }
+    return null;
+}
+
+fn ensure_cache(ctx: &mut RequestContext) {
+    if (ctx.get<ExtractorCache>() == null) {
+        ctx.set<ExtractorCache>(ExtractorCache::new());
+    }
+}
+
+type ErasedFactoryFn = own Fn(&mut RequestContext): Result<u8*, ExtractorError>;
+
+struct ExtractorEntry {
+    desc: ExtractorDescriptor;
+    factory: ErasedFactoryFn;
+    clone_fn: fn(const u8*): u8*;
+    release_fn: fn(u8*);
+}
+
+/// Builder-time registry for explicitly registered application extractors.
+pub struct ExtractorRegistry {
+    entries: ArrayList<ExtractorEntry>;
+    next_id: u64;
+}
+
+/// Creates an empty extractor registry.
+pub fn ExtractorRegistry::new(): Self {
+    return ExtractorRegistry {
+        entries: ArrayList<ExtractorEntry>::new(),
+        next_id: 1,
+    };
+}
+
+/// Registers a synchronous application extractor factory for `A`.
+/// Returns the unique monotonic `registration_id`.
+/// @fails Rejects duplicate registrations for the same `TypeId`.
+pub mut fn ExtractorRegistry.register<
+    A: Share + Transfer,
+    F: Fn(&mut RequestContext): Result<A, ExtractorError> + Share + Transfer
+>(desc: ExtractorDescriptor, factory: F): u64 fails ConfigError {
+    let tid = reflect::type_id<A>();
+    var d = move desc;
+    d.type_id = tid;
+    if (d.type_name.is_empty()) {
+        d.type_name = String::from(reflect::type_name<A>());
+    }
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (self.entries[i].desc.type_id == tid) {
+            return err(
+                ConfigError::of(
+                    .duplicate_service,
+                    d.type_name.view(),
+                    "WEFT_EXTRACTOR_DUP: duplicate extractor factory registration"
+                )
+            );
+        }
+        i += 1;
+    }
+    let reg_id = self.next_id;
+    self.next_id += 1;
+    d.registration_id = reg_id;
+    let wrapped: ErasedFactoryFn = new fn [move factory](
+        ctx: &mut RequestContext
+    ): Result<u8*, ExtractorError> {
+        let val = try factory(ctx);
+        let shared = AtomicShared::new(move val);
+        return ok(box_shared<A>(move shared));
+    };
+    self.entries.push(
+        ExtractorEntry {
+            desc: move d,
+            factory: move wrapped,
+            clone_fn: clone_shared_erased<A>,
+            release_fn: release_shared_erased<A>,
+        }
+    );
+    return ok(reg_id);
+}
+
+fn find_entry_index(entries: Slice<ExtractorEntry>, tid: TypeId): usize? {
+    var i: usize = 0;
+    while (i < entries.len()) {
+        if (entries[i].desc.type_id == tid) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn build_cycle_message(
+    entries: Slice<ExtractorEntry>,
+    stack: Slice<usize>,
+    repeat_idx: usize
+): String {
+    var msg = String::from("WEFT_EXTRACTOR_CYCLE: extractor dependency cycle ");
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < stack.len()) {
+        if (stack[i] == repeat_idx) {
+            start = i;
+            break;
+        }
+        i += 1;
+    }
+    i = start;
+    while (i < stack.len()) {
+        if (i > start) {
+            msg.push_str(" -> ");
+        }
+        msg.push_str(entries[stack[i]].desc.type_name.view());
+        i += 1;
+    }
+    msg.push_str(" -> ");
+    msg.push_str(entries[repeat_idx].desc.type_name.view());
+    return msg;
+}
+
+fn validate_extractor_dfs(
+    entries: Slice<ExtractorEntry>,
+    idx: usize,
+    colors: &mut ArrayList<u8>,
+    stack: &mut ArrayList<usize>,
+    known_services: Slice<TypeId>,
+    check_services: bool,
+    resolved: &mut ArrayList<ResolvedExtractorMeta?>
+) fails ConfigError {
+    colors[idx] = 1;
+    stack.push(idx);
+
+    let desc = &entries[idx].desc;
+    var eff_auth = desc.requires_auth;
+    var eff_body_ids = ArrayList<TypeId>::new();
+    if (desc.reads_body) {
+        push_unique_type_id(&mut eff_body_ids, desc.type_id);
+    }
+    var eff_async = desc.is_async;
+    var eff_services = ArrayList<TypeId>::new();
+    var eff_rejections = ArrayList<ExtractorRejectionSpec>::new();
+
+    var si: usize = 0;
+    while (si < desc.service_deps.len()) {
+        let sid = desc.service_deps[si];
+        if (check_services && !contains_type_id(known_services, sid)) {
+            return err(
+                ConfigError::of(
+                    .missing_dependency,
+                    desc.type_name.view(),
+                    "WEFT_EXTRACTOR_SERVICE: extractor requires unregistered DI service"
+                )
+            );
+        }
+        push_unique_type_id(&mut eff_services, sid);
+        si += 1;
+    }
+
+    var ri: usize = 0;
+    while (ri < desc.rejections.len()) {
+        push_unique_rejection(&mut eff_rejections, &desc.rejections[ri]);
+        ri += 1;
+    }
+
+    var di: usize = 0;
+    while (di < desc.deps.len()) {
+        let dep_tid = desc.deps[di];
+        let dep_idx = if let found = find_entry_index(entries, dep_tid) {
+            found
+        } else {
+            return err(
+                ConfigError::of(
+                    .missing_dependency,
+                    desc.type_name.view(),
+                    "WEFT_EXTRACTOR_DEP: extractor depends on unregistered extractor"
+                )
+            );
+        };
+        if (colors[dep_idx] == 1) {
+            let msg = build_cycle_message(entries, stack.as_slice(), dep_idx);
+            return err(
+                ConfigError::of(.dependency_cycle, desc.type_name.view(), msg.view())
+            );
+        }
+        if (colors[dep_idx] == 0) {
+            try validate_extractor_dfs(
+                entries,
+                dep_idx,
+                colors,
+                stack,
+                known_services,
+                check_services,
+                resolved
+            );
+        }
+        if let dep_meta = &resolved[dep_idx] {
+            eff_auth = eff_auth || dep_meta.eff_requires_auth;
+            var bk: usize = 0;
+            while (bk < dep_meta.eff_body_reader_ids.len()) {
+                push_unique_type_id(&mut eff_body_ids, dep_meta.eff_body_reader_ids[bk]);
+                bk += 1;
+            }
+            eff_async = eff_async || dep_meta.eff_is_async;
+            var k: usize = 0;
+            while (k < dep_meta.eff_service_deps.len()) {
+                push_unique_type_id(&mut eff_services, dep_meta.eff_service_deps[k]);
+                k += 1;
+            }
+            k = 0;
+            while (k < dep_meta.eff_rejections.len()) {
+                push_unique_rejection(&mut eff_rejections, &dep_meta.eff_rejections[k]);
+                k += 1;
+            }
+        }
+        di += 1;
+    }
+
+    let eff_body = eff_body_ids.len();
+    if (eff_body > 1) {
+        return err(
+            ConfigError::of(
+                .multiple_body_binders,
+                desc.type_name.view(),
+                "WEFT_BIND_BODY: extractor dependency graph declares more than one body reader"
+            )
+        );
+    }
+
+    discard stack.pop();
+    colors[idx] = 2;
+    resolved[idx] = ResolvedExtractorMeta {
+        type_id: desc.type_id,
+        registration_id: desc.registration_id,
+        type_name: String::from(desc.type_name.view()),
+        cache_policy: desc.cache_policy,
+        eff_requires_auth: eff_auth,
+        eff_body_readers: eff_body,
+        eff_body_reader_ids: move eff_body_ids,
+        eff_is_async: eff_async,
+        eff_service_deps: move eff_services,
+        eff_rejections: move eff_rejections,
+    };
+    return ok();
+}
+
+struct CompiledExtractorEntry {
+    meta: ResolvedExtractorMeta;
+    factory: ErasedFactoryFn;
+    clone_fn: fn(const u8*): u8*;
+    release_fn: fn(u8*);
+}
+
+/// Immutable validated extractor registry installed on `App`.
+///
+/// SAFETY(carried): All registered extractor factories require `Share + Transfer` at
+/// registration sites and `entries` is never mutated after `build_and_validate`, so sharing
+/// `&CompiledExtractorRegistry` across worker threads is data-race free.
+pub struct CompiledExtractorRegistry: unsafe Share, unsafe Transfer {
+    entries: ArrayList<CompiledExtractorEntry>;
+}
+
+/// Validates duplicate IDs, dependency cycles (3-color DFS), unknown extractor deps,
+/// optional DI service deps, and transitive body-reader/auth/async closure.
+/// @fails Returns `ConfigError` on invalid extractor graph.
+pub move fn ExtractorRegistry.build_and_validate(
+    known_services: Slice<TypeId>,
+    check_services: bool
+): CompiledExtractorRegistry fails ConfigError {
+    let n = self.entries.len();
+    var colors = ArrayList<u8>::with_capacity(n);
+    var resolved = ArrayList<ResolvedExtractorMeta?>::with_capacity(n);
+    var i: usize = 0;
+    while (i < n) {
+        colors.push(0);
+        resolved.push(null);
+        i += 1;
+    }
+    var stack = ArrayList<usize>::new();
+    i = 0;
+    while (i < n) {
+        if (colors[i] == 0) {
+            try validate_extractor_dfs(
+                self.entries.as_slice(),
+                i,
+                &mut colors,
+                &mut stack,
+                known_services,
+                check_services,
+                &mut resolved
+            );
+        }
+        i += 1;
+    }
+
+    var compiled = ArrayList<CompiledExtractorEntry>::with_capacity(n);
+    var raw_entries = move self.entries;
+    var drained = ArrayList<ExtractorEntry>::with_capacity(n);
+    while (true) {
+        if let e_opt = raw_entries.pop() {
+            drained.push(move e_opt);
+        } else {
+            break;
+        }
+    }
+    var rev_resolved = ArrayList<ResolvedExtractorMeta?>::with_capacity(n);
+    while (true) {
+        if let r_opt = resolved.pop() {
+            rev_resolved.push(move r_opt);
+        } else {
+            break;
+        }
+    }
+    while (true) {
+        let entry_opt = drained.pop();
+        let meta_opt = rev_resolved.pop();
+        if let entry = move entry_opt {
+            if let meta_val = move meta_opt {
+                if let meta = move meta_val {
+                    compiled.push(
+                        CompiledExtractorEntry {
+                            meta: move meta,
+                            factory: move entry.factory,
+                            clone_fn: entry.clone_fn,
+                            release_fn: entry.release_fn,
+                        }
+                    );
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    return ok(CompiledExtractorRegistry { entries: move compiled });
+}
+
+/// App extension wrapper carrying a ref-counted handle so factory calls can borrow
+/// `&mut RequestContext` without aliasing the registry borrow.
+pub struct InstalledExtractors {
+    /// Immutable validated extractor registry shared by requests on this `App`.
+    pub registry: AtomicShared<CompiledExtractorRegistry>;
+}
+
+/// Installs `self` onto `app` as an `InstalledExtractors` extension.
+pub move fn CompiledExtractorRegistry.install(app: &mut App) {
+    let shared = AtomicShared::new(move self);
+    app.set_extension<InstalledExtractors>(InstalledExtractors { registry: move shared });
+}
+
+/// Looks up resolved transitive metadata for extractor `extractor_id`.
+pub fn CompiledExtractorRegistry.meta_of(extractor_id: TypeId): &ResolvedExtractorMeta? {
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (self.entries[i].meta.type_id == extractor_id) {
+            return &self.entries[i].meta;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Checks endpoint compatibility against an extractor's effective transitive metadata.
+/// @fails Reports unregistered extractor, missing auth, double body reader, or async mismatch.
+pub fn CompiledExtractorRegistry.validate_endpoint(
+    extractor_id: TypeId,
+    endpoint_has_auth: bool,
+    endpoint_body_readers: usize,
+    endpoint_is_async: bool
+) fails ConfigError {
+    let meta = if let m = self.meta_of(extractor_id) {
+        m
+    } else {
+        return err(
+            ConfigError::of(
+                .missing_dependency,
+                "",
+                "WEFT_EXTRACTOR_UNREGISTERED: endpoint uses an unregistered application extractor"
+            )
+        );
+    };
+    if (meta.eff_requires_auth && !endpoint_has_auth) {
+        return err(
+            ConfigError::of(
+                .policy_violation,
+                meta.type_name.view(),
+                "WEFT_EXTRACTOR_AUTH: extractor requires authentication on an incompatible endpoint"
+            )
+        );
+    }
+    if (meta.eff_body_readers + endpoint_body_readers > 1) {
+        return err(
+            ConfigError::of(
+                .multiple_body_binders,
+                meta.type_name.view(),
+                "WEFT_BIND_BODY: extractor body reader conflicts with endpoint body reader"
+            )
+        );
+    }
+    if (meta.eff_is_async && !endpoint_is_async) {
+        return err(
+            ConfigError::of(
+                .invalid_binding,
+                meta.type_name.view(),
+                "WEFT_EXTRACTOR_ASYNC: async extractor cannot execute on a sync-only endpoint"
+            )
+        );
+    }
+    return ok();
+}
+
+/// Resolves extractor `A` from `self` using `ctx`'s request-local `ExtractorCache`.
+/// Per-request extractors run at most once per `(TypeId, registration_id)`;
+/// uncached extractors bypass the cache completely.
+/// @fails Returns `ExtractorError` preserving 401/403/400/422 vs redacted 500 fault.
+pub fn CompiledExtractorRegistry.resolve_shared<A>(
+    ctx: &mut RequestContext
+): AtomicShared<A> fails ExtractorError {
+    let tid = reflect::type_id<A>();
+    var idx_opt: usize? = null;
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (self.entries[i].meta.type_id == tid) {
+            idx_opt = i;
+            break;
+        }
+        i += 1;
+    }
+    let idx = if let found = idx_opt {
+        found
+    } else {
+        return err(ExtractorError::fault("application extractor is not registered"));
+    };
+    let entry = &self.entries[idx];
+    let reg_id = entry.meta.registration_id;
+    let is_cached = entry.meta.cache_policy == .per_request;
+
+    ensure_cache(ctx);
+    if (is_cached) {
+        if let cache = ctx.get<ExtractorCache>() {
+            if let hit = cache.get_shared<A>(reg_id) {
+                return ok(hit);
+            }
+        }
+    }
+
+    var started = false;
+    if let cache_mut = ctx.get_mut<ExtractorCache>() {
+        started = cache_mut.begin(tid);
+    }
+    if (!started) {
+        return err(ExtractorError::fault("WEFT_EXTRACTOR_CYCLE: dynamic extractor cycle"));
+    }
+
+    let raw_res = (entry.factory)(ctx);
+
+    if let cache_mut = ctx.get_mut<ExtractorCache>() {
+        cache_mut.end(tid);
+    }
+
+    let raw = try move raw_res;
+    let val = unbox_shared<A>(raw);
+    if (is_cached) {
+        if let cache_mut = ctx.get_mut<ExtractorCache>() {
+            cache_mut.put_shared<A>(reg_id, val.clone());
+        }
+    }
+    return ok(val);
+}
+
+/// Resolves registered application extractor `A` from the `InstalledExtractors`
+/// extension on `ctx`'s `App`, using request-local `ExtractorCache`.
+/// @fails Returns `ExtractorError` if registry is missing, cycle occurs, or factory fails.
+pub fn extract<A>(ctx: &mut RequestContext): AtomicShared<A> fails ExtractorError {
+    var reg_opt: AtomicShared<CompiledExtractorRegistry>? = null;
+    if let installed = ctx.app_extension<InstalledExtractors>() {
+        reg_opt = installed.registry.clone();
+    }
+    let reg = if let r = move reg_opt {
+        move r
+    } else {
+        return err(ExtractorError::fault("no CompiledExtractorRegistry installed on App"));
+    };
+    return reg.get().resolve_shared<A>(ctx);
+}
+
+/// Opt-in trait implemented by application request extractor types (e.g. `CurrentUser`).
+pub interface AppExtractor {
+    /// Static descriptor for this extractor type.
+    fn Self::extractor_descriptor(): ExtractorDescriptor {
+        return ExtractorDescriptor::new<Self>();
+    }
+
+    /// Resolves `Self` from the request's installed `CompiledExtractorRegistry` and cache.
+    /// @fails Returns `ExtractorError` preserving 401/403/400/422 vs redacted 500 fault.
+    fn Self::extract_from_request(ctx: &mut RequestContext): AtomicShared<Self> fails ExtractorError {
+        return extract<Self>(ctx);
+    }
+}

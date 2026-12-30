@@ -1,0 +1,539 @@
+/// Native async request execution frame, single-use filter/middleware continuations,
+/// and typed async route/filter adapters (`weft::async_frame`).
+///
+/// Kept free of `router::*` imports so `router.agni` can import it with zero cycles.
+module async_frame;
+
+import std::collection::ArrayList;
+import std::context::Context;
+import std::http::message::Request;
+import std::http::message::Response;
+import std::http::message::ResponseBody;
+import std::http::server::Exchange;
+import std::http::types::QueryParam;
+import std::memory::core as memory;
+import std::reflect;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::task::erased::BoxedOp;
+import std::task::erased::boxed;
+import std::time::Instant;
+
+/// Execution model of a registered route entry inside `App`.
+pub enum RouteExecKind: u8 impl Copy {
+    sync = 0,
+    async_exec,
+    upgrade,
+}
+
+/// Terminal lifecycle state of an `AsyncRequestFrame`. Transitions once from `.active`.
+pub enum TerminalState: u8 impl Copy {
+    active = 0,
+    completed,
+    rejected,
+    cancelled,
+    failed,
+}
+
+/// Idempotent cleanup callback registered on an `AsyncRequestFrame` (executed LIFO on unwind/drop).
+pub type AsyncCleanupFn = own Fn(): void;
+
+/// Split before-hook usable identically on both sync and async pipelines.
+pub type SplitBeforeFn = own Fn(&Request): Response?;
+
+/// Split after-hook usable identically on both sync and async pipelines.
+pub type SplitAfterFn = own Fn(&Request, &mut Response): void;
+
+/// Out-param async route handler signature (avoids E0901 on returning `ref struct BoxedOp`).
+pub type AsyncHandlerFn = own Fn(&mut Exchange, &mut AsyncRequestFrame, &mut BoxedOp<Response>): void;
+
+/// Out-param continuation invoked by `AsyncFilterNext.run`.
+pub type AsyncFilterNextFn = own Fn(&mut Exchange, &mut AsyncRequestFrame, &mut BoxedOp<Response>): void;
+
+/// Out-param async filter entry signature.
+pub type AsyncFilterEntryFn = own Fn(&mut Exchange, &mut AsyncRequestFrame, &mut AsyncFilterNext, &mut BoxedOp<Response>): void;
+
+type AsyncExtBoxPtr<T> = T*;
+type AsyncExtReleaseFn = fn(u8*);
+
+struct AsyncExtEntry {
+    type_id: reflect::TypeId;
+    raw: u8*?;
+    release: AsyncExtReleaseFn;
+}
+
+fn async_ext_box<T>(v: T): u8* {
+    let size = if (memory::size_of<T>() == 0) { 1 as usize } else { memory::size_of<T>() };
+    if let raw = memory::alloc(size, memory::align_of<T>()) {
+        /// SAFETY(alloc): Allocation has size and alignment for T. Initialize once before handing
+        /// ownership to the frame extension list.
+        unsafe {
+            memory::transmute<AsyncExtBoxPtr<T>>(raw).write(move v);
+        }
+        return raw;
+    }
+    assert(false, "weft::async_frame: out of memory");
+    while (true) {}
+}
+
+fn async_ext_release<T>(raw: u8*) {
+    let size = if (memory::size_of<T>() == 0) { 1 as usize } else { memory::size_of<T>() };
+    /// SAFETY(owner): Called once with the matching release fn for T.
+    unsafe {
+        let _gone = memory::transmute<AsyncExtBoxPtr<T>>(raw).read();
+        memory::free(raw, size, memory::align_of<T>());
+    }
+}
+
+fn async_ext_unbox<T>(raw: u8*): T {
+    let size = if (memory::size_of<T>() == 0) { 1 as usize } else { memory::size_of<T>() };
+    /// SAFETY(owner): Removes and returns T from its matching allocation once.
+    unsafe {
+        let val = memory::transmute<AsyncExtBoxPtr<T>>(raw).read();
+        memory::free(raw, size, memory::align_of<T>());
+        return val;
+    }
+}
+
+fn find_frame_param(items: &ArrayList<QueryParam>, key: StringView): StringView? from items {
+    var i: usize = 0;
+    while (i < items.len()) {
+        if (items[i].key.view() == key) {
+            return items[i].value.view();
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn upsert_frame_param(items: &mut ArrayList<QueryParam>, key: StringView, value: StringView) {
+    var i: usize = 0;
+    while (i < items.len()) {
+        if (items[i].key.view() == key) {
+            items[i].value = String::from(value);
+            return;
+        }
+        i += 1;
+    }
+    items.push(QueryParam { key: String::from(key), value: String::from(value) });
+}
+
+/// Per-request owned execution state for native async dispatch.
+///
+/// NOTE: Does not store `&mut Exchange` as a field because Agni forbids referencing a `ref struct`
+/// inside another `ref struct` (`E0207`). Instead, `&mut Exchange` is passed alongside
+/// `&mut AsyncRequestFrame` through every async middleware, filter, and action step with zero
+/// integer stack-address captures.
+pub ref struct AsyncRequestFrame {
+    /// Matched route template pattern (or empty if unmatched).
+    pub route_pattern: String;
+    /// Stable operation identifier for spans, logs, and diagnostics.
+    pub operation_id: String;
+    /// Matched controller name (if any).
+    pub controller_name: String;
+    /// Matched action method name (if any).
+    pub action_name: String;
+    /// Sanitized request trace identifier.
+    pub trace_id: String;
+    /// Route metadata tags copied from the matched `RouteMeta`.
+    pub route_tags: ArrayList<QueryParam>;
+    /// Request-scoped key/value string items.
+    pub items: ArrayList<QueryParam>;
+    /// True once the matched route handler began executing.
+    pub handler_ran: bool;
+    /// True if cancellation or a policy short-circuit ended the request.
+    pub cancelled: bool;
+    /// True once an auth enforcer ran for this request.
+    pub auth_ran: bool;
+    /// Current pipeline phase cursor (monotonic).
+    pub phase_cursor: usize;
+    /// Stack of entered async filter indices for LIFO unwind tracking.
+    pub entered_filters: ArrayList<usize>;
+    /// Single-transition terminal lifecycle state.
+    pub terminal: TerminalState;
+    /// Earliest monotonic deadline carried from request/host/group/endpoint limits.
+    pub deadline: Instant?;
+    /// Serving cancellation context cloned for request-scoped operations.
+    pub scope: Context;
+    /// Opaque DI scope handle released once on `unwind_once()`.
+    pub(pkg) di_raw: u8*?;
+    pub(pkg) di_release: fn(u8*);
+    /// Opaque `const App*` for `app_extension<T>()` lookups (live for entire request dispatch).
+    pub(pkg) app_raw: (const u8*)?;
+    extensions: ArrayList<AsyncExtEntry>;
+    cleanup_hooks: ArrayList<AsyncCleanupFn>;
+    unwound: bool;
+}
+
+fn noop_di_release(_raw: u8*) {}
+
+/// Creates a fresh `AsyncRequestFrame` inheriting `scope` and its deadline.
+pub fn AsyncRequestFrame::new(scope: &Context): Self {
+    return AsyncRequestFrame {
+        route_pattern: String::new(),
+        operation_id: String::new(),
+        controller_name: String::new(),
+        action_name: String::new(),
+        trace_id: String::new(),
+        route_tags: ArrayList<QueryParam>::new(),
+        items: ArrayList<QueryParam>::new(),
+        handler_ran: false,
+        cancelled: false,
+        auth_ran: false,
+        phase_cursor: 0,
+        entered_filters: ArrayList<usize>::new(),
+        terminal: .active,
+        deadline: scope.deadline(),
+        scope: scope.clone(),
+        di_raw: null,
+        di_release: noop_di_release,
+        app_raw: null,
+        extensions: ArrayList<AsyncExtEntry>::new(),
+        cleanup_hooks: ArrayList<AsyncCleanupFn>::new(),
+        unwound: false,
+    };
+}
+
+/// Returns the request's cancellation `Context`.
+pub fn AsyncRequestFrame.context(): &Context {
+    return &self.scope;
+}
+
+/// Tightens the frame deadline; ignores any deadline later than the current one.
+pub mut fn AsyncRequestFrame.tighten_deadline(candidate: Instant) {
+    if let cur = self.deadline {
+        if (candidate < cur) {
+            self.deadline = candidate;
+        }
+    } else {
+        self.deadline = candidate;
+    }
+}
+
+/// Marks that authentication enforcement executed on this frame.
+pub mut fn AsyncRequestFrame.mark_auth_ran() {
+    self.auth_ran = true;
+}
+
+/// True if an auth enforcer already ran on this frame.
+pub fn AsyncRequestFrame.auth_enforced(): bool {
+    return self.auth_ran;
+}
+
+/// Returns route tag `key`, or `null` if unset.
+pub fn AsyncRequestFrame.route_tag(key: StringView): StringView? {
+    return find_frame_param(&self.route_tags, key);
+}
+
+/// Stores or replaces request item `(key, value)`.
+pub mut fn AsyncRequestFrame.set_item(key: StringView, value: StringView) {
+    upsert_frame_param(&mut self.items, key, value);
+}
+
+/// Returns request item `key`, or `null` if unset.
+pub fn AsyncRequestFrame.get_item(key: StringView): StringView? {
+    return find_frame_param(&self.items, key);
+}
+
+/// Attaches an opaque DI scope pointer + release function (releasing any previous scope first).
+pub mut fn AsyncRequestFrame.attach_di_raw(raw: u8*, release: fn(u8*)) {
+    if let old = memory::replace(&mut self.di_raw, raw) {
+        let rel = self.di_release;
+        rel(old);
+    }
+    self.di_release = release;
+}
+
+/// Releases and detaches the DI scope early (e.g. before starting a long-lived stream).
+pub mut fn AsyncRequestFrame.release_di_scope() {
+    if let raw = memory::replace(&mut self.di_raw, null) {
+        let rel = self.di_release;
+        self.di_release = noop_di_release;
+        rel(raw);
+    }
+}
+
+/// Returns `true` if a DI scope is currently attached to this frame.
+pub fn AsyncRequestFrame.has_di_scope(): bool {
+    return self.di_raw != null;
+}
+
+/// Stores or replaces typed request extension `T` on this frame.
+pub mut fn AsyncRequestFrame.set<T>(val: T) {
+    let tid = reflect::type_id<T>();
+    let boxed_val = async_ext_box<T>(move val);
+    var i: usize = 0;
+    while (i < self.extensions.len()) {
+        if (self.extensions[i].type_id == tid) {
+            if let old = self.extensions[i].raw {
+                let rel = self.extensions[i].release;
+                self.extensions[i].raw = null;
+                rel(old);
+            }
+            self.extensions[i].raw = boxed_val;
+            self.extensions[i].release = async_ext_release<T>;
+            return;
+        }
+        i += 1;
+    }
+    self.extensions.push(
+        AsyncExtEntry {
+            type_id: tid,
+            raw: boxed_val,
+            release: async_ext_release<T>,
+        }
+    );
+}
+
+/// Borrows typed request extension `T`, or `null` if absent.
+pub fn AsyncRequestFrame.get<T>(): &T? {
+    let tid = reflect::type_id<T>();
+    var i: usize = 0;
+    while (i < self.extensions.len()) {
+        if (self.extensions[i].type_id == tid) {
+            if let raw = self.extensions[i].raw {
+                /// SAFETY(owner): TypeId matches T; frame borrow keeps the box live.
+                unsafe {
+                    return &*memory::transmute<AsyncExtBoxPtr<T>>(raw);
+                }
+            }
+            return null;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Mutably borrows typed request extension `T`, or `null` if absent.
+pub mut fn AsyncRequestFrame.get_mut<T>(): &mut T? {
+    let tid = reflect::type_id<T>();
+    var i: usize = 0;
+    while (i < self.extensions.len()) {
+        if (self.extensions[i].type_id == tid) {
+            if let raw = self.extensions[i].raw {
+                /// SAFETY(owner): TypeId matches T; exclusive frame borrow protects access.
+                unsafe {
+                    return &mut *memory::transmute<AsyncExtBoxPtr<T>>(raw);
+                }
+            }
+            return null;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Removes and returns typed request extension `T`, or `null` if absent.
+pub mut fn AsyncRequestFrame.remove<T>(): T? {
+    let tid = reflect::type_id<T>();
+    var i: usize = 0;
+    while (i < self.extensions.len()) {
+        if (self.extensions[i].type_id == tid) {
+            var entry = self.extensions.swap_remove(i);
+            if let raw = entry.raw {
+                entry.raw = null;
+                return async_ext_unbox<T>(raw);
+            }
+            return null;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Registers a cleanup callback executed in LIFO order when the frame completes or drops.
+pub mut fn AsyncRequestFrame.on_cleanup<F: Fn(): void + Share + Transfer>(cb: F) {
+    let boxed_cb: AsyncCleanupFn = new fn [move cb]() {
+        cb();
+    };
+    self.cleanup_hooks.push(move boxed_cb);
+}
+
+/// Returns `true` once the frame has transitioned out of `.active`.
+pub fn AsyncRequestFrame.is_terminal(): bool {
+    return match self.terminal {
+        .active => false,
+        _ => true,
+    };
+}
+
+/// Transitions `.active` -> `state` once and runs `unwind_once()`.
+/// Subsequent calls are no-ops.
+pub mut fn AsyncRequestFrame.finish(state: TerminalState) {
+    if (!self.is_terminal()) {
+        self.terminal = state;
+        if (match state {
+            .cancelled => true,
+            .rejected => true,
+            _ => false,
+        }) {
+            self.cancelled = true;
+        }
+    }
+    self.unwind_once();
+}
+
+/// Idempotently releases cleanup hooks (LIFO), typed extensions, and DI scope exactly once.
+pub mut fn AsyncRequestFrame.unwind_once() {
+    if (self.unwound) {
+        return;
+    }
+    self.unwound = true;
+    if (!self.is_terminal()) {
+        self.terminal = .cancelled;
+        self.cancelled = true;
+    }
+    // Unwind cleanup hooks in LIFO order.
+    var ci = self.cleanup_hooks.len();
+    while (ci > 0) {
+        ci -= 1;
+        self.cleanup_hooks[ci]();
+    }
+    self.cleanup_hooks.clear();
+    // Release extensions in LIFO order.
+    var ei = self.extensions.len();
+    while (ei > 0) {
+        ei -= 1;
+        if let raw = self.extensions[ei].raw {
+            let rel = self.extensions[ei].release;
+            self.extensions[ei].raw = null;
+            rel(raw);
+        }
+    }
+    self.extensions.clear();
+    // Release DI scope last.
+    self.release_di_scope();
+}
+
+drop fn AsyncRequestFrame(self: &mut AsyncRequestFrame) {
+    self.unwind_once();
+}
+
+/// Default placeholder future for out-param `BoxedOp<Response>` slots.
+pub async fn noop_async_resp(): Response {
+    return Response::no_content();
+}
+
+/// Single-use continuation passed to `AsyncFilter.run`.
+/// Calling `next.run(...)` more than once returns an explicit `500 Configuration Error`.
+pub ref struct AsyncFilterNext {
+    called: bool;
+    step: AsyncFilterNextFn?;
+}
+
+/// Constructs a single-use `AsyncFilterNext` wrapping `step`.
+pub fn AsyncFilterNext::new(step: AsyncFilterNextFn): Self {
+    return AsyncFilterNext { called: false, step: move step };
+}
+
+/// Invokes the downstream filter or route handler exactly once.
+pub async mut fn AsyncFilterNext.run(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    if (self.called) {
+        return Response::problem(
+            500,
+            "Configuration Error",
+            "AsyncFilterNext.run invoked more than once; filter continuations are single-use"
+        );
+    }
+    self.called = true;
+    if let step_fn = memory::replace(&mut self.step, null) {
+        var op = boxed(noop_async_resp());
+        step_fn(ex, frame, &mut op);
+        return await move op;
+    }
+    return Response::problem(
+        500,
+        "Configuration Error",
+        "AsyncFilterNext missing continuation step"
+    );
+}
+
+/// Awaitable D4 filter contract executed natively around async endpoints.
+pub interface AsyncFilter {
+    /// Runs before/after `next.run(ex, frame)` on the shard `LocalExecutor`.
+    async fn run(
+        ex: &mut Exchange,
+        frame: &mut AsyncRequestFrame,
+        next: &mut AsyncFilterNext
+    ): Response;
+}
+
+/// Explicit typed async endpoint adapter contract (bypasses `meta::methods` E0901 on `async fn`).
+pub interface AsyncAction {
+    /// Handles one request asynchronously with direct access to `Exchange` and `AsyncRequestFrame`.
+    async fn handle(ex: &mut Exchange, frame: &mut AsyncRequestFrame): Response;
+}
+
+async fn run_async_action<A: AsyncAction + Share + Transfer>(
+    action: AtomicShared<A>,
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    return await action.get().handle(ex, frame);
+}
+
+/// Boxes an `AsyncAction` into an out-param `AsyncHandlerFn`.
+pub fn make_async_handler<A: AsyncAction + Share + Transfer>(action: A): AsyncHandlerFn {
+    let sh = AtomicShared::new(move action);
+    return new fn [move sh](
+        ex: &mut Exchange,
+        frame: &mut AsyncRequestFrame,
+        out: &mut BoxedOp<Response>
+    ) {
+        *out = boxed(run_async_action<A>(sh.clone(), ex, frame));
+    };
+}
+
+async fn run_async_filter<F: AsyncFilter + Share + Transfer>(
+    flt: AtomicShared<F>,
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    next: &mut AsyncFilterNext
+): Response {
+    return await flt.get().run(ex, frame, next);
+}
+
+/// Boxes an `AsyncFilter` into an out-param `AsyncFilterEntryFn`.
+pub fn make_async_filter_fn<F: AsyncFilter + Share + Transfer>(flt: F): AsyncFilterEntryFn {
+    let sh = AtomicShared::new(move flt);
+    return new fn [move sh](
+        ex: &mut Exchange,
+        frame: &mut AsyncRequestFrame,
+        next: &mut AsyncFilterNext,
+        out: &mut BoxedOp<Response>
+    ) {
+        *out = boxed(run_async_filter<F>(sh.clone(), ex, frame, next));
+    };
+}
+
+/// Explicit error response when sync dispatch encounters an `async_exec` route.
+pub fn sync_dispatch_async_route_error(pattern: StringView): Response {
+    var detail = String::from("async route '");
+    detail.push_str(pattern);
+    detail.push_str(
+        "' cannot run on sync dispatch; use App.dispatch_async or App.handle_async"
+    );
+    return Response::problem(500, "Configuration Error", detail.view());
+}
+
+/// True when `resp` is an SSE (`text/event-stream`) or streaming (`ResponseBody::stream`) response
+/// that compression middleware must never buffer or compress.
+pub fn is_sse_or_stream_response(resp: &Response): bool {
+    match &resp.body {
+        .stream { produce: _ } => {
+            return true;
+        },
+        _ => {},
+    }
+    if let ct = resp.headers.get("Content-Type") {
+        let trimmed = ct.trim_ascii();
+        if (trimmed.starts_with_ignore_ascii_case("text/event-stream")) {
+            return true;
+        }
+    }
+    return false;
+}

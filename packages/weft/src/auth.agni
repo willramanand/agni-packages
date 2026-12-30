@@ -10,6 +10,7 @@ import advice::ProblemConfig;
 import advice::ProblemDetails;
 import advice::normalize_and_respond;
 import di::InjectField;
+import extractor::ExtractorError;
 import filter::ActionFilter;
 import filter::FilterContext;
 import filter::FilterPhase;
@@ -2698,10 +2699,19 @@ pub fn AuthSchemeBox::from_shared<S: AuthScheme + Share + Transfer>(
     };
 }
 
-/// SAFETY(carried): Policy closure constrained to `Share + Transfer` on `add_policy`.
+/// Authorization policy callback that may mutably borrow `RequestContext` (for `extractor::extract<A>`).
+pub type AuthPolicyCtxFn = own Fn(&Principal, &mut RequestContext): Result<bool, ExtractorError>;
+
+/// SAFETY(carried): Wraps a `Share + Transfer` authorization policy callback.
+enum AuthPolicyBox: unsafe Share, unsafe Transfer {
+    simple { cb: AuthPolicyFn },
+    ctx { cb: AuthPolicyCtxFn },
+}
+
+/// SAFETY(carried): Policy handle wraps a `Share + Transfer` callback inside `AtomicShared`.
 struct RegisteredPolicy: unsafe Share, unsafe Transfer {
     name: String;
-    cb: AuthPolicyFn;
+    cb: AtomicShared<AuthPolicyBox>;
 }
 
 /// Registry of active authentication schemes and named authorization policies.
@@ -2806,12 +2816,16 @@ pub mut fn AuthRegistry.add_policy<F: Fn(&Principal, &RequestContext): bool + Sh
     name: StringView,
     policy: F
 ) {
-    let boxed: AuthPolicyFn = new fn [move policy](
-        p: &Principal,
-        ctx: &RequestContext
-    ): bool {
-        return policy(p, ctx);
-    };
+    let boxed = AtomicShared::new(
+        AuthPolicyBox::simple {
+            cb: new fn [move policy](
+                p: &Principal,
+                ctx: &RequestContext
+            ): bool {
+                return policy(p, ctx);
+            },
+        }
+    );
     var i: usize = 0;
     while (i < self.policies.len()) {
         if (self.policies[i].name.view() == name) {
@@ -2821,6 +2835,48 @@ pub mut fn AuthRegistry.add_policy<F: Fn(&Principal, &RequestContext): bool + Sh
         i += 1;
     }
     self.policies.push(RegisteredPolicy { name: String::from(name), cb: move boxed });
+}
+
+/// Register a policy by name that may mutably borrow `RequestContext` (e.g. to invoke
+/// `extractor::extract<A>` during authorization before body binding). Replaces an existing
+/// callback under the same name.
+pub mut fn AuthRegistry.add_policy_ctx<F: Fn(
+    &Principal,
+    &mut RequestContext
+): Result<bool, ExtractorError> + Share + Transfer>(
+    name: StringView,
+    policy: F
+) {
+    let boxed = AtomicShared::new(
+        AuthPolicyBox::ctx {
+            cb: new fn [move policy](
+                p: &Principal,
+                ctx: &mut RequestContext
+            ): bool fails ExtractorError {
+                return policy(p, ctx);
+            },
+        }
+    );
+    var i: usize = 0;
+    while (i < self.policies.len()) {
+        if (self.policies[i].name.view() == name) {
+            self.policies[i].cb = move boxed;
+            return;
+        }
+        i += 1;
+    }
+    self.policies.push(RegisteredPolicy { name: String::from(name), cb: move boxed });
+}
+
+/// Copy registered authorization policy names in registration order without exposing callbacks.
+pub fn AuthRegistry.policy_names(): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    var i: usize = 0;
+    while (i < self.policies.len()) {
+        out.push(String::from(self.policies[i].name.view()));
+        i += 1;
+    }
+    return out;
 }
 
 /// Test whether the registry contains this exact scheme name.
@@ -2872,11 +2928,11 @@ pub fn AuthRegistry.scheme_infos(): ArrayList<AuthSchemeInfo> {
     return out;
 }
 
-fn AuthRegistry.find_policy(name: StringView): &AuthPolicyFn? {
+fn AuthRegistry.find_policy(name: StringView): AtomicShared<AuthPolicyBox>? {
     var i: usize = 0;
     while (i < self.policies.len()) {
         if (self.policies[i].name.view() == name) {
-            return &self.policies[i].cb;
+            return self.policies[i].cb.clone();
         }
         i += 1;
     }
@@ -3251,11 +3307,12 @@ fn eval_auth_phase1(
     return .proceed;
 }
 
-fn eval_auth_phase2(
+fn eval_auth_phase2_checks(
     reg_ref: &AuthRegistry,
     spec: &CompiledAuthSpec,
     ctx: &RequestContext
-): Response? {
+): (Response?, ArrayList<AtomicShared<AuthPolicyBox>?>) {
+    var handles = ArrayList<AtomicShared<AuthPolicyBox>?>::new();
     if let p = principal(ctx) {
         if (
             reg_ref.csrf_enabled && !spec.no_csrf && is_unsafe_csrf_method(ctx.req.method) &&
@@ -3277,30 +3334,39 @@ fn eval_auth_phase2(
                 }
             }
             if (!csrf_ok) {
-                return AuthError::forbidden(
-                    .csrf_mismatch,
-                    "Missing or invalid X-CSRF-Token header"
-                ).to_response(ctx);
+                return (
+                    AuthError::forbidden(
+                        .csrf_mismatch,
+                        "Missing or invalid X-CSRF-Token header"
+                    ).to_response(ctx),
+                    move handles
+                );
             }
         }
         if (spec.is_anonymous) {
-            return null;
+            return (null, move handles);
         }
 
         if (spec.has_roles_all) {
             if (spec.roles_all.is_empty()) {
-                return AuthError::forbidden(
-                    .insufficient_role,
-                    "Route auth.roles_all lists no role"
-                ).to_response(ctx);
+                return (
+                    AuthError::forbidden(
+                        .insufficient_role,
+                        "Route auth.roles_all lists no role"
+                    ).to_response(ctx),
+                    move handles
+                );
             }
             var ri: usize = 0;
             while (ri < spec.roles_all.len()) {
                 if (!p.has_role(spec.roles_all[ri].view())) {
-                    return AuthError::forbidden(
-                        .insufficient_role,
-                        "Caller lacks required role"
-                    ).to_response(ctx);
+                    return (
+                        AuthError::forbidden(
+                            .insufficient_role,
+                            "Caller lacks required role"
+                        ).to_response(ctx),
+                        move handles
+                    );
                 }
                 ri += 1;
             }
@@ -3317,27 +3383,36 @@ fn eval_auth_phase2(
                 ri += 1;
             }
             if (!found) {
-                return AuthError::forbidden(
-                    .insufficient_role,
-                    "Caller lacks any accepted role"
-                ).to_response(ctx);
+                return (
+                    AuthError::forbidden(
+                        .insufficient_role,
+                        "Caller lacks any accepted role"
+                    ).to_response(ctx),
+                    move handles
+                );
             }
         }
 
         if (spec.has_scopes) {
             if (spec.scopes.is_empty()) {
-                return AuthError::forbidden(
-                    .insufficient_scope,
-                    "Route auth.scopes lists no scope"
-                ).to_response(ctx);
+                return (
+                    AuthError::forbidden(
+                        .insufficient_scope,
+                        "Route auth.scopes lists no scope"
+                    ).to_response(ctx),
+                    move handles
+                );
             }
             var si: usize = 0;
             while (si < spec.scopes.len()) {
                 if (!p.has_scope(spec.scopes[si].view())) {
-                    return AuthError::forbidden(
-                        .insufficient_scope,
-                        "Caller lacks required scope"
-                    ).to_response(ctx);
+                    return (
+                        AuthError::forbidden(
+                            .insufficient_scope,
+                            "Caller lacks required scope"
+                        ).to_response(ctx),
+                        move handles
+                    );
                 }
                 si += 1;
             }
@@ -3345,31 +3420,79 @@ fn eval_auth_phase2(
 
         if (spec.has_policy) {
             if (spec.policies.is_empty()) {
-                return AuthError::forbidden(
-                    .policy_denied,
-                    "Route auth.policy lists no policy"
-                ).to_response(ctx);
+                return (
+                    AuthError::forbidden(
+                        .policy_denied,
+                        "Route auth.policy lists no policy"
+                    ).to_response(ctx),
+                    move handles
+                );
             }
             var pi: usize = 0;
             while (pi < spec.policies.len()) {
-                if let cb = reg_ref.find_policy(spec.policies[pi].view()) {
-                    if (!(*cb)(p, ctx)) {
-                        return AuthError::forbidden(
-                            .policy_denied,
-                            "Access denied by authorization policy"
-                        ).to_response(ctx);
-                    }
-                } else {
-                    return AuthError::forbidden(
-                        .policy_denied,
-                        "Required authorization policy is not registered"
-                    ).to_response(ctx);
-                }
+                handles.push(reg_ref.find_policy(spec.policies[pi].view()));
                 pi += 1;
             }
         }
     }
+    return (null, move handles);
+}
+
+fn eval_policy_handles(
+    handles: &ArrayList<AtomicShared<AuthPolicyBox>?>,
+    ctx: &mut RequestContext
+): Response? {
+    if (handles.is_empty()) {
+        return null;
+    }
+    let p_handle: AtomicShared<Principal> = if let sp = shared_principal(ctx) {
+        sp.clone()
+    } else {
+        return null;
+    };
+    var cfg = ProblemConfig::default();
+    if let active = ctx.app_extension<ErrorAdviceRegistry>() {
+        cfg = active.config.clone();
+    }
+    var pi: usize = 0;
+    while (pi < handles.len()) {
+        if let box_s = &handles[pi] {
+            let allowed = match box_s.get() {
+                .simple { cb } => (*cb)(p_handle.get(), &*ctx),
+                .ctx { cb } => match (*cb)(p_handle.get(), ctx) {
+                    ok(res) => res,
+                    err(ext_err) => {
+                        return normalize_and_respond(ext_err.to_problem(), &cfg, &*ctx);
+                    },
+                },
+            };
+            if (!allowed) {
+                return AuthError::forbidden(
+                    .policy_denied,
+                    "Access denied by authorization policy"
+                ).to_response(&*ctx);
+            }
+        } else {
+            return AuthError::forbidden(
+                .policy_denied,
+                "Required authorization policy is not registered"
+            ).to_response(&*ctx);
+        }
+        pi += 1;
+    }
     return null;
+}
+
+fn eval_auth_phase2(
+    reg_ref: &AuthRegistry,
+    spec: &CompiledAuthSpec,
+    ctx: &mut RequestContext
+): Response? {
+    let (early, handles) = eval_auth_phase2_checks(reg_ref, spec, &*ctx);
+    if let r = move early {
+        return r;
+    }
+    return eval_policy_handles(&handles, ctx);
 }
 
 /// Global D4 `ActionFilter` enforcing D11 authentication + authorization before resource/binding phases.
@@ -3429,7 +3552,7 @@ pub fn AuthFilter.before(ctx: &mut RequestContext, fctx: &FilterContext): Respon
                 if let np = move new_p {
                     set_principal(ctx, move np);
                 }
-                return eval_auth_phase2(reg_s.get(), spec_s.get(), &*ctx);
+                return eval_auth_phase2(reg_s.get(), spec_s.get(), ctx);
             }
         }
         return null;
@@ -3473,12 +3596,21 @@ pub fn AuthFilter.before(ctx: &mut RequestContext, fctx: &FilterContext): Respon
         if let np = move direct_new_p {
             set_principal(ctx, move np);
         }
-        if let direct = ctx.app_extension<AuthRegistry>() {
-            if let spec = &direct_spec {
-                return eval_auth_phase2(direct, spec, &*ctx);
+        var direct_phase2_early: Response? = null;
+        var direct_handles = ArrayList<AtomicShared<AuthPolicyBox>?>::new();
+        {
+            if let direct = ctx.app_extension<AuthRegistry>() {
+                if let spec = &direct_spec {
+                    let (early, handles) = eval_auth_phase2_checks(direct, spec, &*ctx);
+                    direct_phase2_early = move early;
+                    direct_handles = move handles;
+                }
             }
         }
-        return null;
+        if let r = move direct_phase2_early {
+            return r;
+        }
+        return eval_policy_handles(&direct_handles, ctx);
     }
 
     // Fail closed: an explicit @Authorize/@Require* route on an App wired by hand without

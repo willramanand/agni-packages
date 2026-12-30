@@ -7,9 +7,12 @@ module binding;
 
 import advice::ProblemDetails;
 import auth;
+pub import binding_inputs::DuplicatePolicy;
 import binding_inputs::FieldSource;
 import binding_inputs::RepeatSource;
+import binding_inputs::ScalarLookup;
 import binding_inputs::repeated_values;
+import binding_inputs::select_scalar_value;
 import binding_inputs::single_value;
 pub import config::DefaultBool;
 pub import config::DefaultFloat;
@@ -158,6 +161,18 @@ pub ref struct Pattern: Copy {
     /// Message attached to a field that does not match.
     pub message: StringView;
 }
+
+/// Configures duplicate scalar query/header handling (`first` default, `last`, or `reject`).
+@meta::annotation("field")
+pub struct Duplicates: Copy {
+    /// Duplicate handling policy for scalar query parameters and HTTP headers.
+    pub policy: DuplicatePolicy;
+}
+
+/// Marks a record as requiring a struct-level validator hook (typed or reflected).
+/// Host/route build fails with `WEFT_BIND_VALIDATOR` if no hook can be resolved.
+@meta::annotation("struct")
+pub struct RequiresValidator: Copy {}
 
 // --- Binding Errors & RFC 9457 Mapping ---
 
@@ -423,17 +438,177 @@ pub fn BodyMode.eq(other: &Self): bool {
     return self.raw() == other.raw();
 }
 
+/// Single-source owned wire metadata for one field of a request record.
+/// Shared by binding diagnostics, partial-init validation, and OpenAPI generation.
+pub struct FieldWireSpec {
+    /// Reflected field index within the owning record.
+    pub field_index: usize;
+    /// Owned Agni field name (e.g. `"account_id"`).
+    pub field_name: String;
+    /// Owned wire name / alias (e.g. `"accountId"`).
+    pub wire_name: String;
+    /// Declared request source.
+    pub source: FieldSource;
+    /// True when `@Required` is present.
+    pub required: bool;
+    /// True when field is optional (`Option<T>` / `T?`).
+    pub optional: bool;
+    /// True when field binds repeated occurrences (`ArrayList<T>` / custom repeated).
+    pub repeated: bool;
+    /// True when field has a native struct default initializer.
+    pub has_native_default: bool;
+    /// True when field has an explicit `@Default*` annotation.
+    pub has_explicit_default: bool;
+    /// Scalar duplicate handling policy (`first` default).
+    pub duplicate_policy: DuplicatePolicy;
+}
+
+/// Type-erased struct-level validator callback (`const u8*` verified against `TypeId`).
+pub type ErasedValidateFn = fn(const u8*, &mut ValidationErrors);
+
+/// How a record's cross-field validator hook was resolved (at most one per record).
+pub enum StructValidatorKind: u8 impl Copy, ops::Eq {
+    none = 0,
+    /// Supplied via generic `T: Validate` call site or `ValidatorRegistry` (works cross-module).
+    typed,
+    /// Discovered once at plan build via `meta::methods<T>()`.
+    reflected,
+}
+
+/// Equality check for `StructValidatorKind`.
+pub fn StructValidatorKind.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Single-dispatch `TypeId`-checked validator entry.
+pub struct StructValidatorEntry: Copy {
+    /// Resolution source (`none`, `typed`, or `reflected`).
+    pub kind: StructValidatorKind;
+    /// Exact `reflect::type_id<T>()` checked before every `const u8*` cast.
+    pub type_id: reflect::TypeId;
+    /// Erased validator function when `kind != .none`.
+    pub func: ErasedValidateFn?;
+}
+
+/// Empty validator entry (no hook resolved).
+pub fn StructValidatorEntry::none(): Self {
+    return StructValidatorEntry {
+        kind: .none,
+        type_id: reflect::type_id<u8>(),
+        func: null,
+    };
+}
+
+fn invoke_typed_validate<T: Validate>(raw: const u8*, out: &mut ValidationErrors) {
+    /// SAFETY(owner): Caller verified `entry.type_id == reflect::type_id<T>()` before invoke.
+    unsafe {
+        let ptr = memory::transmute<const T*>(raw);
+        (*ptr).validate_struct(out);
+    }
+}
+
+/// Captures a typed validator entry where `T: Validate` is statically known
+/// (works even when `fn T.validate_struct` is module-private in another module).
+pub fn StructValidatorEntry::typed<T: Validate>(): Self {
+    return StructValidatorEntry {
+        kind: .typed,
+        type_id: reflect::type_id<T>(),
+        func: invoke_typed_validate<T>,
+    };
+}
+
+fn invoke_struct_validator<T>(
+    entry: &StructValidatorEntry,
+    value: &T,
+    out: &mut ValidationErrors
+) {
+    if (entry.kind == .none) {
+        return;
+    }
+    if let vf = entry.func {
+        assert(
+            entry.type_id == reflect::type_id<T>(),
+            "weft::binding: struct validator TypeId mismatch"
+        );
+        /// SAFETY(owner): Matching TypeId verified above; borrow stays inside this call.
+        unsafe {
+            let raw = memory::transmute<const u8*>(&raw *value);
+            vf(raw, out);
+        }
+    }
+}
+
+/// Registry mapping `TypeId` -> typed `Validate` hook for cross-module private hooks.
+pub struct ValidatorRegistry {
+    entries: ArrayList<StructValidatorEntry>;
+}
+
+/// Creates an empty validator registry.
+pub fn ValidatorRegistry::new(): Self {
+    return ValidatorRegistry { entries: ArrayList<StructValidatorEntry>::new() };
+}
+
+/// Registers (or replaces) the typed `Validate` hook for `T`.
+pub mut fn ValidatorRegistry.register<T: meta::Record + Validate>() {
+    let entry = StructValidatorEntry::typed<T>();
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (self.entries[i].type_id == entry.type_id) {
+            self.entries[i] = entry;
+            return;
+        }
+        i += 1;
+    }
+    self.entries.push(entry);
+}
+
+/// Looks up an explicitly registered typed validator entry for `T`.
+pub fn ValidatorRegistry.lookup<T>(): StructValidatorEntry? {
+    let tid = reflect::type_id<T>();
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        if (self.entries[i].type_id == tid) {
+            return self.entries[i];
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Pre-compiled binding plan passed to `bind_request_with_plan` and `JsonBody::bind_body_with_plan`.
+pub struct BindingPlan {
+    /// Compiled `@Pattern` matchers for top-level and body fields.
+    pub patterns: ArrayList<CompiledFieldPattern>;
+    /// Single-dispatch validator hook for the outer record (`none`, `typed`, or `reflected`).
+    pub struct_validator: StructValidatorEntry;
+    /// Single-dispatch validator hook for an embedded `@FromBody JsonBody<B>` record.
+    pub body_validator: StructValidatorEntry;
+}
+
+/// Creates a `BindingPlan` carrying only compiled patterns (reflection fallback for hooks).
+pub fn BindingPlan::from_patterns(patterns: ArrayList<CompiledFieldPattern>): Self {
+    return BindingPlan {
+        patterns: move patterns,
+        struct_validator: StructValidatorEntry::none(),
+        body_validator: StructValidatorEntry::none(),
+    };
+}
+
 /// Immutable binding metadata produced at route registration for endpoint planning,
-/// bidirectional capture checks, and OpenAPI generation.
+/// bidirectional capture checks, diagnostics, and OpenAPI generation.
 pub struct BindingPlanSummary {
     /// Compiled `@Pattern` matchers for top-level and body fields.
     pub patterns: ArrayList<CompiledFieldPattern>;
+    /// Owned per-field wire metadata table (single source of truth).
+    pub fields: ArrayList<FieldWireSpec>;
     /// Route capture names explicitly bound by this input.
     pub bound_route_params: ArrayList<String>;
     /// Primary request body mode consumed by this input.
     pub body_mode: BodyMode;
     /// True when the input requires an authenticated principal (non-optional `@FromPrincipal`).
     pub requires_auth: bool;
+    /// Resolved single-dispatch validator entry for the outer record.
+    pub struct_validator: StructValidatorEntry;
 }
 
 /// Scans reflected fields of `T` to determine whether it consumes a request body.
@@ -607,8 +782,10 @@ pub struct CompiledFieldPattern {
     pub owner_field_index: usize?;
     /// Reflected field index within the matching record.
     pub field_index: usize;
-    /// Owned name used to report a failed match.
+    /// Owned Agni field name.
     pub field_name: String;
+    /// Owned wire alias reported in diagnostics (matches `field_name` when unaliased).
+    pub wire_name: String;
     /// Compiled matcher shared by requests to this route.
     pub regex: Regex;
     /// Message copied from the pattern declaration.
@@ -619,6 +796,41 @@ fn format_binding_cfg_err(field: StringView, msg: StringView): ConfigError {
     return ConfigError::of(.invalid_binding, field, msg);
 }
 
+fn join_field_path(prefix: StringView, name: StringView): String {
+    if (prefix.is_empty()) {
+        return String::from(name);
+    }
+    return cat3(prefix, ".", name);
+}
+
+fn push_usize_dec_str(dst: &mut String, val: usize) {
+    var digits: u8[24] = [0; 24];
+    var count: usize = 0;
+    var n = val;
+    if (n == 0) {
+        dst.push_str("0");
+        return;
+    }
+    while (n > 0) {
+        digits[count] = 48 + ((n % 10) as u8);
+        n /= 10;
+        count += 1;
+    }
+    while (count > 0) {
+        count -= 1;
+        dst.push_str(String::from_utf8_lossy(digits[count..(count + 1)]).view());
+    }
+}
+
+fn join_index_path(prefix: StringView, idx: usize): String {
+    var out = String::with_capacity(prefix.byte_len() + 12);
+    out.push_str(prefix);
+    out.push_str("[");
+    push_usize_dec_str(&mut out, idx);
+    out.push_str("]");
+    return out;
+}
+
 fn prepare_patterns_into<T: meta::Record>(
     owner_field_index: usize?,
     out: &mut ArrayList<CompiledFieldPattern>
@@ -627,6 +839,22 @@ fn prepare_patterns_into<T: meta::Record>(
     const for <ref F>(f in meta::fields<T>()) {
         if (err_opt == null) {
             if let pat = f.annotation<Pattern>() {
+                var wire = f.name();
+                if let ra = f.annotation<FromRouteAs>() {
+                    wire = ra.name;
+                } else if let qa = f.annotation<FromQueryAs>() {
+                    wire = qa.name;
+                } else if let ha = f.annotation<FromHeaderAs>() {
+                    wire = ha.name;
+                } else if let ca = f.annotation<FromCookieAs>() {
+                    wire = ca.name;
+                } else if let fa = f.annotation<FromFormAs>() {
+                    wire = fa.name;
+                } else if let jm = f.annotation<JsonRename>() {
+                    wire = jm.name;
+                } else if let sm = f.annotation<SerialRename>() {
+                    wire = sm.name;
+                }
                 match Regex::compile(pat.regex) {
                     ok(re) => {
                         let msg = if (pat.message.is_empty()) {
@@ -639,15 +867,16 @@ fn prepare_patterns_into<T: meta::Record>(
                                 owner_field_index: owner_field_index,
                                 field_index: f.index(),
                                 field_name: String::from(f.name()),
+                                wire_name: String::from(wire),
                                 regex: move re,
                                 message: move msg,
                             }
                         );
                     },
                     err(re_err) => {
-                        let detail = cat3("invalid @Pattern regex on '", f.name(), "'");
+                        let detail = cat3("invalid @Pattern regex on '", wire, "'");
                         re_err;
-                        err_opt = format_binding_cfg_err(f.name(), detail.view());
+                        err_opt = format_binding_cfg_err(wire, detail.view());
                     },
                 }
             }
@@ -677,9 +906,10 @@ type PrepareInputPlanSummaryFn = fn(
     bool
 ): Result<BindingPlanSummary, ConfigError>;
 
-fn prepare_binding_plan_summary_fields<T: meta::Record>(
+fn prepare_binding_plan_summary_with_validators_inner<T: meta::Record>(
     route_param_names: Slice<String>,
-    check_params: bool
+    check_params: bool,
+    validators: (&ValidatorRegistry)?
 ): BindingPlanSummary fails ConfigError {
     static_assert(
         !meta::has_hidden<T>(),
@@ -800,12 +1030,97 @@ fn prepare_binding_plan_summary_fields<T: meta::Record>(
         return err(ce);
     }
     var out = try prepare_patterns_for<T>();
+    var wire_specs = ArrayList<FieldWireSpec>::new();
     var body_pat_err: ConfigError? = null;
     const for <F: BindField>(f in meta::fields<T>()) {
+        var wire = f.name();
+        var src = FieldSource::implicit;
+        if (f.has<FromRoute>()) {
+            src = .route;
+        } else if let ra = f.annotation<FromRouteAs>() {
+            src = .route;
+            wire = ra.name;
+        } else if (f.has<FromQuery>()) {
+            src = .query;
+        } else if let qa = f.annotation<FromQueryAs>() {
+            src = .query;
+            wire = qa.name;
+        } else if (f.has<FromHeader>()) {
+            src = .header;
+        } else if let ha = f.annotation<FromHeaderAs>() {
+            src = .header;
+            wire = ha.name;
+        } else if (f.has<FromCookie>()) {
+            src = .cookie;
+        } else if let ca = f.annotation<FromCookieAs>() {
+            src = .cookie;
+            wire = ca.name;
+        } else if (f.has<FromForm>()) {
+            src = .form;
+        } else if let fa = f.annotation<FromFormAs>() {
+            src = .form;
+            wire = fa.name;
+        }
+        let has_explicit_def = f.annotation<DefaultStr>() != null ||
+            f.annotation<DefaultInt>() != null ||
+            f.annotation<DefaultFloat>() != null ||
+            f.annotation<DefaultBool>() != null;
+        let dup_pol: DuplicatePolicy = if let d = f.annotation<Duplicates>() {
+            d.policy
+        } else {
+            .first
+        };
+        wire_specs.push(
+            FieldWireSpec {
+                field_index: f.index(),
+                field_name: String::from(f.name()),
+                wire_name: String::from(wire),
+                source: src,
+                required: f.has<Required>(),
+                optional: F::is_optional_field(),
+                repeated: F::is_repeated_field(),
+                has_native_default: f.has_default(),
+                has_explicit_default: has_explicit_def,
+                duplicate_policy: dup_pol,
+            }
+        );
+        // Validate explicit @Default* range/type compatibility at startup (mount time).
+        if (body_pat_err == null && !F::is_service_field() && !F::is_body_field()) {
+            if let ds = f.annotation<DefaultStr>() {
+                match F::parse_field(wire, ds.value) {
+                    ok(_) => {},
+                    err(pe) => {
+                        let be = field_parse_error_to_binding(wire, move pe);
+                        body_pat_err = format_binding_cfg_err(wire, be.description());
+                    },
+                }
+            } else if let di = f.annotation<DefaultInt>() {
+                match F::default_from_int(di.value) {
+                    ok(_) => {},
+                    err(msg) => {
+                        body_pat_err = format_binding_cfg_err(wire, msg.view());
+                    },
+                }
+            } else if let df = f.annotation<DefaultFloat>() {
+                match F::default_from_float(df.value) {
+                    ok(_) => {},
+                    err(msg) => {
+                        body_pat_err = format_binding_cfg_err(wire, msg.view());
+                    },
+                }
+            } else if let db = f.annotation<DefaultBool>() {
+                match F::default_from_bool(db.value) {
+                    ok(_) => {},
+                    err(msg) => {
+                        body_pat_err = format_binding_cfg_err(wire, msg.view());
+                    },
+                }
+            }
+        }
         if (f.has<FromPrincipal>()) {
             if (body_pat_err == null && !F::is_principal_field()) {
                 body_pat_err = format_binding_cfg_err(
-                    f.name(),
+                    wire,
                     "@FromPrincipal requires Principal or Principal?"
                 );
             } else if (!F::is_optional_field()) {
@@ -830,13 +1145,74 @@ fn prepare_binding_plan_summary_fields<T: meta::Record>(
     if let ce = move body_pat_err {
         return err(ce);
     }
+    // Resolve single-dispatch validator hook once at plan build time (registry first, then reflection).
+    var struct_val = StructValidatorEntry::none();
+    if let vreg = validators {
+        if let found = vreg.lookup<T>() {
+            struct_val = found;
+        }
+    }
+    if (struct_val.kind == .none) {
+        const for (vm in meta::methods<T>()) {
+            if (vm.name() == "validate_struct") {
+                if let vf = vm.as_fn<fn(&T, &mut ValidationErrors)>() {
+                    /// SAFETY(owner): Function pointer ABI matches ErasedValidateFn for this exact T;
+                    /// invoke_struct_validator verifies `entry.type_id == reflect::type_id<T>()`.
+                    unsafe {
+                        struct_val = StructValidatorEntry {
+                            kind: .reflected,
+                            type_id: reflect::type_id<T>(),
+                            func: memory::transmute<ErasedValidateFn>(vf),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    if (meta::of<T>().has<RequiresValidator>() && struct_val.kind == .none) {
+        return err(
+            ConfigError::of(
+                .invalid_binding,
+                reflect::type_name<T>(),
+                "WEFT_BIND_VALIDATOR: type requires a validator hook but none is registered or reflected"
+            )
+        );
+    }
     return ok(
         BindingPlanSummary {
             patterns: move out,
+            fields: move wire_specs,
             bound_route_params: move bound_route_params,
             body_mode: body_mode,
             requires_auth: requires_auth,
+            struct_validator: struct_val,
         }
+    );
+}
+
+fn prepare_binding_plan_summary_fields<T: meta::Record>(
+    route_param_names: Slice<String>,
+    check_params: bool
+): BindingPlanSummary fails ConfigError {
+    return prepare_binding_plan_summary_with_validators_inner<T>(
+        route_param_names,
+        check_params,
+        null
+    );
+}
+
+/// Validates field sources and compiles patterns, checking `validators` for typed
+/// cross-module `Validate` hooks before falling back to reflection.
+/// @fails Reports invalid sources, route captures, defaults, patterns, or missing `@RequiresValidator`.
+pub fn prepare_binding_plan_summary_with_validators<T: meta::Record>(
+    route_param_names: Slice<String>,
+    check_params: bool,
+    validators: (&ValidatorRegistry)?
+): BindingPlanSummary fails ConfigError {
+    return prepare_binding_plan_summary_with_validators_inner<T>(
+        route_param_names,
+        check_params,
+        validators
     );
 }
 
@@ -908,11 +1284,12 @@ pub fn prepare_binding_plan<T: meta::Record>(
     return prepare_binding_plan_with_params<T>(template.param_names(), true);
 }
 
-fn check_pattern_text_for_owner(
+fn check_pattern_text_with_name(
     patterns: Slice<CompiledFieldPattern>,
     owner_field_index: usize?,
     field_idx: usize,
     sv: StringView,
+    path_override: StringView,
     out: &mut ValidationErrors
 ) {
     var pi: usize = 0;
@@ -927,14 +1304,28 @@ fn check_pattern_text_for_owner(
         }
         if (owner_match && patterns[pi].field_index == field_idx) {
             if (!patterns[pi].regex.is_match(sv)) {
-                out.push(
-                    patterns[pi].field_name.view(),
-                    patterns[pi].message.view()
-                );
+                let emit_name: StringView = if (!path_override.is_empty()) {
+                    path_override
+                } else if (!patterns[pi].wire_name.is_empty()) {
+                    patterns[pi].wire_name.view()
+                } else {
+                    patterns[pi].field_name.view()
+                };
+                out.push(emit_name, patterns[pi].message.view());
             }
         }
         pi += 1;
     }
+}
+
+fn check_pattern_text_for_owner(
+    patterns: Slice<CompiledFieldPattern>,
+    owner_field_index: usize?,
+    field_idx: usize,
+    sv: StringView,
+    out: &mut ValidationErrors
+) {
+    check_pattern_text_with_name(patterns, owner_field_index, field_idx, sv, "", out);
 }
 
 fn check_pattern_text(
@@ -1530,14 +1921,14 @@ pub interface BindField {
     }
 
     /// Parses repeated wire values with typed rejection classification.
-    /// Repeated binders (`is_repeated_field() == true`) default to `Self::parse_many`;
-    /// scalar binders default to calling `Self::parse_field` on the last value.
+    /// Checks `is_repeated_field()` before emptiness so custom repeated binders that
+    /// handle empty slices inside `parse_many` keep control.
     fn Self::parse_many_field(
         field: StringView,
         values: Slice<String>
     ): Self fails FieldParseError {
-        if (values.is_empty()) {
-            match Self::absent_value() {
+        if (Self::is_repeated_field()) {
+            match Self::parse_many(values) {
                 ok(v) => {
                     return ok(v);
                 },
@@ -1546,8 +1937,8 @@ pub interface BindField {
                 },
             }
         }
-        if (Self::is_repeated_field()) {
-            match Self::parse_many(values) {
+        if (values.is_empty()) {
+            match Self::absent_value() {
                 ok(v) => {
                     return ok(v);
                 },
@@ -1617,6 +2008,27 @@ pub interface BindField {
         owner_field_index: usize,
         patterns: Slice<CompiledFieldPattern>,
         out: &mut ValidationErrors
+    ) {}
+
+    /// Same as `validate_body_field` but passes a single-dispatch `StructValidatorEntry`
+    /// (for cross-module private `Validate` hooks on embedded `@FromBody JsonBody<B>`).
+    fn validate_body_field_with_validator(
+
+        owner_field_index: usize,
+        patterns: Slice<CompiledFieldPattern>,
+        _validator: &StructValidatorEntry,
+        out: &mut ValidationErrors
+    ) {
+        self.validate_body_field(owner_field_index, patterns, out);
+    }
+
+    /// Recursively validates nested records or lists using wire-aliased paths
+    /// (e.g. `addresses[2].postalCode`). Default is a no-op for scalars.
+    fn validate_nested(
+
+        _prefix: StringView,
+        _patterns: Slice<CompiledFieldPattern>,
+        _out: &mut ValidationErrors
     ) {}
 
     fn is_empty_required(): bool {
@@ -2029,6 +2441,17 @@ pub fn Option<T: BindField>::resolve_from_ctx(ctx: &RequestContext): Self fails 
     let value = try T::resolve_from_ctx(ctx);
     return ok(value);
 }
+/// Forward nested validation to the wrapped value when present.
+pub fn Option<T: BindField>.validate_nested(
+
+    prefix: StringView,
+    patterns: Slice<CompiledFieldPattern>,
+    out: &mut ValidationErrors
+) {
+    if let inner = self {
+        inner.validate_nested(prefix, patterns, out);
+    }
+}
 /// A required optional fails for absence or for an empty inner value.
 pub fn Option<T: BindField>.is_empty_required(): bool {
     if let inner = self {
@@ -2091,6 +2514,20 @@ pub fn array_list::ArrayList<T: BindField>::parse_many_field(
 /// @fails The missing list requires no item conversions and always succeeds.
 pub fn array_list::ArrayList<T: BindField>::absent_value(): Self fails String {
     return ok(ArrayList<T>::new());
+}
+/// Validate each element with indexed path prefix (`prefix[0]`, `prefix[1]`, ...).
+pub fn array_list::ArrayList<T: BindField>.validate_nested(
+
+    prefix: StringView,
+    patterns: Slice<CompiledFieldPattern>,
+    out: &mut ValidationErrors
+) {
+    var i: usize = 0;
+    while (i < self.len()) {
+        let elem_path = join_index_path(prefix, i);
+        self[i].validate_nested(elem_path.view(), patterns, out);
+        i += 1;
+    }
 }
 /// Treat a list containing no elements as empty for required-field checks.
 pub fn array_list::ArrayList<T: BindField>.is_empty_required(): bool {
@@ -2365,20 +2802,76 @@ pub fn JsonBody::prepare_input_plan(
     return prepare_patterns_for<T>();
 }
 
-/// Return full plan metadata for `JsonBody<T>`.
-/// @fails Reports the field whose pattern could not be compiled.
-pub fn JsonBody::prepare_input_plan_summary(
+fn resolve_struct_validator_for_record<T: meta::Record>(
+    validators: (&ValidatorRegistry)?
+): StructValidatorEntry fails ConfigError {
+    var struct_val = StructValidatorEntry::none();
+    if let vreg = validators {
+        if let found = vreg.lookup<T>() {
+            struct_val = found;
+        }
+    }
+    if (struct_val.kind == .none) {
+        const for (vm in meta::methods<T>()) {
+            if (vm.name() == "validate_struct") {
+                if let vf = vm.as_fn<fn(&T, &mut ValidationErrors)>() {
+                    /// SAFETY(owner): Function pointer ABI matches ErasedValidateFn for this exact T;
+                    /// invoke_struct_validator verifies `entry.type_id == reflect::type_id<T>()`.
+                    unsafe {
+                        struct_val = StructValidatorEntry {
+                            kind: .reflected,
+                            type_id: reflect::type_id<T>(),
+                            func: memory::transmute<ErasedValidateFn>(vf),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    if (meta::of<T>().has<RequiresValidator>() && struct_val.kind == .none) {
+        return err(
+            ConfigError::of(
+                .invalid_binding,
+                reflect::type_name<T>(),
+                "WEFT_BIND_VALIDATOR: type requires a validator hook but none is registered or reflected"
+            )
+        );
+    }
+    return ok(struct_val);
+}
+
+/// Return full plan metadata for `JsonBody<T>`, resolving and verifying any `@RequiresValidator`
+/// hook on `T` against `validators` (or reflection when `validators` is null).
+/// @fails Reports invalid patterns or missing `@RequiresValidator` hook on `T`.
+pub fn JsonBody::prepare_input_plan_summary_with_validators(
     _route_param_names: Slice<String>,
-    _check_params: bool
+    _check_params: bool,
+    validators: (&ValidatorRegistry)?
 ): BindingPlanSummary fails ConfigError {
     let pats = try prepare_patterns_for<T>();
+    let struct_val = try resolve_struct_validator_for_record<T>(validators);
     return ok(
         BindingPlanSummary {
             patterns: move pats,
+            fields: ArrayList<FieldWireSpec>::new(),
             bound_route_params: ArrayList<String>::new(),
             body_mode: .json,
             requires_auth: false,
+            struct_validator: struct_val,
         }
+    );
+}
+
+/// Return full plan metadata for `JsonBody<T>`.
+/// @fails Reports the field whose pattern could not be compiled or missing `@RequiresValidator`.
+pub fn JsonBody::prepare_input_plan_summary(
+    route_param_names: Slice<String>,
+    check_params: bool
+): BindingPlanSummary fails ConfigError {
+    return JsonBody<T>::prepare_input_plan_summary_with_validators(
+        route_param_names,
+        check_params,
+        null
     );
 }
 
@@ -2511,9 +3004,11 @@ pub fn Route::prepare_input_plan_summary(
     return ok(
         BindingPlanSummary {
             patterns: ArrayList<CompiledFieldPattern>::new(),
+            fields: ArrayList<FieldWireSpec>::new(),
             bound_route_params: move bound,
             body_mode: .none,
             requires_auth: false,
+            struct_validator: StructValidatorEntry::none(),
         }
     );
 }
@@ -2693,13 +3188,47 @@ pub fn JsonBody::collect_body_patterns(
     return prepare_patterns_into<T>(owner_field_index, out);
 }
 
-fn JsonBody.validate_body_impl(
+fn remap_record_validation_aliases<T: meta::Record>(errs: &mut ValidationErrors) {
+    var vi: usize = 0;
+    while (vi < errs.items.len()) {
+        var remapped = false;
+        const for <ref F>(f in meta::fields<T>()) {
+            if (!remapped && errs.items[vi].field.view() == f.name()) {
+                var wire = f.name();
+                if let ra = f.annotation<FromRouteAs>() {
+                    wire = ra.name;
+                } else if let qa = f.annotation<FromQueryAs>() {
+                    wire = qa.name;
+                } else if let ha = f.annotation<FromHeaderAs>() {
+                    wire = ha.name;
+                } else if let ca = f.annotation<FromCookieAs>() {
+                    wire = ca.name;
+                } else if let fa = f.annotation<FromFormAs>() {
+                    wire = fa.name;
+                } else if let jm = f.annotation<JsonRename>() {
+                    wire = jm.name;
+                } else if let sm = f.annotation<SerialRename>() {
+                    wire = sm.name;
+                }
+                if (wire != f.name()) {
+                    errs.items[vi].field = String::from(wire);
+                }
+                remapped = true;
+            }
+        }
+        vi += 1;
+    }
+}
+
+fn JsonBody.validate_body_with_validator(
 
     owner_field_index: usize?,
     patterns: Slice<CompiledFieldPattern>,
+    validator: &StructValidatorEntry,
     out: &mut ValidationErrors
 ) {
-    let f_errs = validate_fields<T>(&self.value);
+    var f_errs = validate_fields<T>(&self.value);
+    remap_record_validation_aliases<T>(&mut f_errs);
     var i: usize = 0;
     while (i < f_errs.items.len()) {
         out.items.push(
@@ -2710,14 +3239,59 @@ fn JsonBody.validate_body_impl(
         );
         i += 1;
     }
-    const for (vm in meta::methods<T>()) {
-        if (vm.name() == "validate_struct") {
-            if let vf = vm.as_fn<fn(&T, &mut ValidationErrors)>() {
-                vf(&self.value, out);
+    if (validator.kind != .none) {
+        // Explicit single-dispatch hook (typed or pre-resolved reflected) — never double-invoke.
+        invoke_struct_validator<T>(validator, &self.value, out);
+    } else {
+        const for (vm in meta::methods<T>()) {
+            if (vm.name() == "validate_struct") {
+                if let vf = vm.as_fn<fn(&T, &mut ValidationErrors)>() {
+                    vf(&self.value, out);
+                }
             }
         }
     }
     validate_record_patterns_for_owner<T>(&self.value, owner_field_index, patterns, out);
+}
+
+fn JsonBody.validate_body_impl(
+
+    owner_field_index: usize?,
+    patterns: Slice<CompiledFieldPattern>,
+    out: &mut ValidationErrors
+) {
+    let none_val = StructValidatorEntry::none();
+    self.validate_body_with_validator(owner_field_index, patterns, &none_val, out);
+}
+
+/// Decodes and validates `JsonBody<T>` using a `StructValidatorEntry` (typed or reflected,
+/// invoked at most once — supports cross-module private `Validate` hooks).
+/// @fails Reports body read, JSON decode, or validation failures.
+pub fn JsonBody::bind_body_with_plan(
+    ctx: &mut RequestContext,
+    patterns: Slice<CompiledFieldPattern>,
+    validator: &StructValidatorEntry
+): Self fails BindingError {
+    let val = try bind_json_body<T>(ctx);
+    var out = JsonBody<T> { value: move val };
+    var val_errs = ValidationErrors::new();
+    out.validate_body_with_validator(null, patterns, validator, &mut val_errs);
+    if (!val_errs.is_empty()) {
+        var berrs = ArrayList<BindingFieldError>::new();
+        var vi: usize = 0;
+        while (vi < val_errs.items.len()) {
+            berrs.push(
+                BindingFieldError {
+                    field: String::from(val_errs.items[vi].field.view()),
+                    code: String::from("validation"),
+                    message: String::from(val_errs.items[vi].message.view()),
+                }
+            );
+            vi += 1;
+        }
+        return err(BindingError::validation(move berrs));
+    }
+    return ok(out);
 }
 
 /// Append body validation issues using patterns selected by the owning field index.
@@ -2728,6 +3302,17 @@ pub fn JsonBody.validate_body_field(
     out: &mut ValidationErrors
 ) {
     self.validate_body_impl(owner_field_index, patterns, out);
+}
+
+/// Append body validation issues using patterns and a single-dispatch `StructValidatorEntry`.
+pub fn JsonBody.validate_body_field_with_validator(
+
+    owner_field_index: usize,
+    patterns: Slice<CompiledFieldPattern>,
+    validator: &StructValidatorEntry,
+    out: &mut ValidationErrors
+) {
+    self.validate_body_with_validator(owner_field_index, patterns, validator, out);
 }
 
 // --- JSON Body Binding Helper (shared by @FromBody & 3-arg controller actions) ---
@@ -2838,6 +3423,7 @@ ref struct FieldInput {
     source: FieldSource;
     required: bool;
     native_default: bool;
+    duplicates: DuplicatePolicy;
     fallback: FieldDefault;
 }
 
@@ -2919,12 +3505,27 @@ fn missing_field<X: BindField>(
             return FieldRead<X>::failed;
         }
     }
+    var text_def: StringView? = null;
+    match field.fallback {
+        .text { value } => {
+            text_def = value;
+        },
+        _ => {},
+    }
+    if let txt = text_def {
+        return parse_result_typed<X>(
+            X::parse_field(field.wire, txt),
+            field,
+            "missing",
+            check_empty,
+            issues
+        );
+    }
     let parsed = match field.fallback {
-        .text { value } => X::parse_single(value),
         .integer { value } => X::default_from_int(value),
         .number { value } => X::default_from_float(value),
         .boolean { value } => X::default_from_bool(value),
-        .absent => X::absent_value(),
+        _ => X::absent_value(),
     };
     return parse_result<X>(move parsed, field, "missing", check_empty, issues);
 }
@@ -2989,13 +3590,7 @@ fn bind_request_field<X: BindField>(
             var scratch = ArrayList<String>::new();
             let all = repeated_values(&ctx.req, field.wire, source, &mut scratch);
             if (all.is_empty()) {
-                if (field.native_default) {
-                    return FieldRead<X>::use_native;
-                }
-                if (field.required) {
-                    issues.required(field.name, "is required");
-                    return FieldRead<X>::failed;
-                }
+                return missing_field<X>(field, false, issues);
             }
             return parse_result_typed<X>(
                 X::parse_many_field(field.wire, all),
@@ -3006,15 +3601,21 @@ fn bind_request_field<X: BindField>(
             );
         }
     }
-    let raw = single_value(&ctx.req, field.source, field.wire);
-    if let value = raw {
-        return parse_result_typed<X>(
-            X::parse_field(field.wire, value),
-            field,
-            "parse",
-            true,
-            issues
-        );
+    match select_scalar_value(&ctx.req, field.source, field.wire, field.duplicates) {
+        .found { value } => {
+            return parse_result_typed<X>(
+                X::parse_field(field.wire, value),
+                field,
+                "parse",
+                true,
+                issues
+            );
+        },
+        .duplicate => {
+            issues.invalid(field.name, "duplicate", String::from("duplicate parameter"));
+            return FieldRead<X>::failed;
+        },
+        .absent => {},
     }
     if (
         match field.source {
@@ -3048,7 +3649,7 @@ fn check_bound_text(
     out: &mut ValidationErrors
 ) {
     if (pattern) {
-        check_pattern_text(patterns, index, value, out);
+        check_pattern_text_with_name(patterns, null, index, value, name, out);
     }
     if let rule = length {
         rule.check(value, name, out);
@@ -3079,7 +3680,22 @@ fn validate_partial_seen_fields<T: meta::Record>(
     var val_errs = ValidationErrors::new();
     const for <F: BindField>(f in meta::fields<T>()) {
         if (seen.get(f.index())) {
-            let fname = f.name();
+            var fname = f.name();
+            if let ra = f.annotation<FromRouteAs>() {
+                fname = ra.name;
+            } else if let qa = f.annotation<FromQueryAs>() {
+                fname = qa.name;
+            } else if let ha = f.annotation<FromHeaderAs>() {
+                fname = ha.name;
+            } else if let ca = f.annotation<FromCookieAs>() {
+                fname = ca.name;
+            } else if let fa = f.annotation<FromFormAs>() {
+                fname = fa.name;
+            } else if let jm = f.annotation<JsonRename>() {
+                fname = jm.name;
+            } else if let sm = f.annotation<SerialRename>() {
+                fname = sm.name;
+            }
             if (f.has<FromBody>()) {
                 /// SAFETY(init): the seen bit guarantees a live F at this reflected offset.
                 unsafe {
@@ -3287,6 +3903,187 @@ pub fn bind_record_unbounded<T: meta::Record>(
     return bind_record_fields<T>(ctx, compiled_patterns);
 }
 
+/// Validates `v` recursively using wire aliases and `prefix` (e.g. `addresses[2].postalCode`).
+/// Calls `BindField::validate_nested` on every field.
+pub fn validate_record_with_path<T: meta::Record>(
+    v: &T,
+    prefix: StringView,
+    patterns: Slice<CompiledFieldPattern>,
+    out: &mut ValidationErrors
+) {
+    const for <F: BindField>(f in meta::fields<T>()) {
+        var wire = f.name();
+        if let ra = f.annotation<FromRouteAs>() {
+            wire = ra.name;
+        } else if let qa = f.annotation<FromQueryAs>() {
+            wire = qa.name;
+        } else if let ha = f.annotation<FromHeaderAs>() {
+            wire = ha.name;
+        } else if let ca = f.annotation<FromCookieAs>() {
+            wire = ca.name;
+        } else if let fa = f.annotation<FromFormAs>() {
+            wire = fa.name;
+        } else if let jm = f.annotation<JsonRename>() {
+            wire = jm.name;
+        } else if let sm = f.annotation<SerialRename>() {
+            wire = sm.name;
+        }
+        let field_path = join_field_path(prefix, wire);
+        if let s = f.get_if<String>(v) {
+            check_bound_text(
+                s.view(),
+                field_path.view(),
+                patterns,
+                f.index(),
+                f.has<Pattern>(),
+                f.annotation<Length>(),
+                f.annotation<TrimmedLength>(),
+                f.has<NonBlank>(),
+                f.annotation<OneOf>(),
+                f.has<Email>(),
+                out
+            );
+        } else if let so = f.get_if<String?>(v) {
+            if let s = so {
+                check_bound_text(
+                    s.view(),
+                    field_path.view(),
+                    patterns,
+                    f.index(),
+                    f.has<Pattern>(),
+                    f.annotation<Length>(),
+                    f.annotation<TrimmedLength>(),
+                    f.has<NonBlank>(),
+                    f.annotation<OneOf>(),
+                    f.has<Email>(),
+                    out
+                );
+            }
+        }
+        if (f.has<Range>() || f.has<Positive>()) {
+            var signed_opt: i64? = null;
+            var unsigned_opt: u64? = null;
+            if let p = f.get_if<i8>(v) {
+                signed_opt = *p;
+            } else if let p = f.get_if<i16>(v) {
+                signed_opt = *p;
+            } else if let p = f.get_if<i32>(v) {
+                signed_opt = *p;
+            } else if let p = f.get_if<i64>(v) {
+                signed_opt = *p;
+            } else if let p = f.get_if<isize>(v) {
+                signed_opt = *p as i64;
+            } else if let po = f.get_if<i8?>(v) {
+                if let iv = *po {
+                    signed_opt = iv;
+                }
+            } else if let po = f.get_if<i16?>(v) {
+                if let iv = *po {
+                    signed_opt = iv;
+                }
+            } else if let po = f.get_if<i32?>(v) {
+                if let iv = *po {
+                    signed_opt = iv;
+                }
+            } else if let po = f.get_if<i64?>(v) {
+                if let lv = *po {
+                    signed_opt = lv;
+                }
+            } else if let po = f.get_if<isize?>(v) {
+                if let iv = *po {
+                    signed_opt = iv as i64;
+                }
+            } else if let p = f.get_if<u8>(v) {
+                unsigned_opt = *p;
+            } else if let p = f.get_if<u16>(v) {
+                unsigned_opt = *p;
+            } else if let p = f.get_if<u32>(v) {
+                unsigned_opt = *p;
+            } else if let p = f.get_if<u64>(v) {
+                unsigned_opt = *p;
+            } else if let p = f.get_if<usize>(v) {
+                unsigned_opt = *p as u64;
+            } else if let po = f.get_if<u8?>(v) {
+                if let uv = *po {
+                    unsigned_opt = uv;
+                }
+            } else if let po = f.get_if<u16?>(v) {
+                if let uv = *po {
+                    unsigned_opt = uv;
+                }
+            } else if let po = f.get_if<u32?>(v) {
+                if let uv = *po {
+                    unsigned_opt = uv;
+                }
+            } else if let po = f.get_if<u64?>(v) {
+                if let ulv = *po {
+                    unsigned_opt = ulv;
+                }
+            } else if let po = f.get_if<usize?>(v) {
+                if let uv = *po {
+                    unsigned_opt = uv as u64;
+                }
+            }
+            if let value = signed_opt {
+                if let rule = f.annotation<Range>() {
+                    rule.check_signed(value, field_path.view(), out);
+                }
+                if (f.has<Positive>()) {
+                    Positive::check_signed(value, field_path.view(), out);
+                }
+            }
+            if let value = unsigned_opt {
+                if let rule = f.annotation<Range>() {
+                    rule.check_unsigned(value, field_path.view(), out);
+                }
+                if (f.has<Positive>()) {
+                    Positive::check_unsigned(value, field_path.view(), out);
+                }
+            }
+        }
+        if (f.has<FloatRange>() || f.has<Positive>()) {
+            var float_opt: f64? = null;
+            if let p = f.get_if<f32>(v) {
+                float_opt = *p as f64;
+            } else if let p = f.get_if<f64>(v) {
+                float_opt = *p;
+            } else if let po = f.get_if<f32?>(v) {
+                if let fv = *po {
+                    float_opt = fv as f64;
+                }
+            } else if let po = f.get_if<f64?>(v) {
+                if let dv = *po {
+                    float_opt = dv;
+                }
+            }
+            if let value = float_opt {
+                if let rule = f.annotation<FloatRange>() {
+                    rule.check(value, field_path.view(), out);
+                }
+                if (f.has<Positive>()) {
+                    Positive::check_float(value, field_path.view(), out);
+                }
+            }
+        }
+        F::validate_nested(f.get(v), field_path.view(), patterns, out);
+    }
+}
+
+/// Binds a `meta::Record` using an explicit `BindingPlan` (pre-compiled patterns + single-dispatch
+/// `TypeId`-checked struct/body validators for cross-module private `Validate` hooks).
+/// @fails Returns binding or validation failures after releasing all initialized fields once.
+pub fn bind_request_with_plan<T: meta::Record>(
+    ctx: &mut RequestContext,
+    plan: &BindingPlan
+): T fails BindingError {
+    return bind_record_fields_with_plan<T>(
+        ctx,
+        plan.patterns.as_slice(),
+        &plan.struct_validator,
+        &plan.body_validator
+    );
+}
+
 // Both the reflected fallback and the interface default use this one initializer.
 // Every successful write marks exactly one field. Until all fields are present,
 // validation may inspect only marked fields and rollback owns their destruction.
@@ -3294,12 +4091,37 @@ fn bind_record_fields<T: meta::Record>(
     ctx: &mut RequestContext,
     compiled_patterns: Slice<CompiledFieldPattern>
 ): T fails BindingError {
+    let none_val = StructValidatorEntry::none();
+    return bind_record_fields_with_plan<T>(ctx, compiled_patterns, &none_val, &none_val);
+}
+
+fn bind_record_fields_with_plan<T: meta::Record>(
+    ctx: &mut RequestContext,
+    compiled_patterns: Slice<CompiledFieldPattern>,
+    struct_validator: &StructValidatorEntry,
+    body_validator: &StructValidatorEntry
+): T fails BindingError {
     var slot = memory::Uninit<T>::new();
     var seen = FieldMask::new();
     var issues = BindingIssues::new();
 
     const for <F: BindField>(f in meta::fields<T>()) {
-        let name = f.name();
+        var diag_name = f.name();
+        if let ra = f.annotation<FromRouteAs>() {
+            diag_name = ra.name;
+        } else if let qa = f.annotation<FromQueryAs>() {
+            diag_name = qa.name;
+        } else if let ha = f.annotation<FromHeaderAs>() {
+            diag_name = ha.name;
+        } else if let ca = f.annotation<FromCookieAs>() {
+            diag_name = ca.name;
+        } else if let fa = f.annotation<FromFormAs>() {
+            diag_name = fa.name;
+        } else if let jm = f.annotation<JsonRename>() {
+            diag_name = jm.name;
+        } else if let sm = f.annotation<SerialRename>() {
+            diag_name = sm.name;
+        }
         var read = FieldRead<F>::failed;
         if (f.has<FromBody>()) {
             match F::bind_body_from_ctx(ctx) {
@@ -3310,7 +4132,7 @@ fn bind_record_fields<T: meta::Record>(
                     if (fatal_body_error(be.kind)) {
                         issues.stop(move be);
                     } else {
-                        issues.invalid(name, "body", String::from(be.detail.view()));
+                        issues.invalid(diag_name, "body", String::from(be.detail.view()));
                     }
                 },
             }
@@ -3318,13 +4140,13 @@ fn bind_record_fields<T: meta::Record>(
             match F::resolve_from_ctx(&*ctx) {
                 ok(val) => {
                     if (f.has<Required>() && val.is_empty_required()) {
-                        issues.required(name, "required service missing");
+                        issues.required(diag_name, "required service missing");
                     }
                     read = FieldRead<F>::value { item: move val };
                 },
                 err(msg) => {
                     if (issues.fatal == null) {
-                        issues.stop(BindingError::invalid_service(name, msg.view()));
+                        issues.stop(BindingError::invalid_service(diag_name, msg.view()));
                     }
                 },
             }
@@ -3351,12 +4173,18 @@ fn bind_record_fields<T: meta::Record>(
                 },
             }
         } else {
+            let dup_pol: DuplicatePolicy = if let d = f.annotation<Duplicates>() {
+                d.policy
+            } else {
+                .first
+            };
             var input = FieldInput {
-                name: name,
-                wire: name,
+                name: diag_name,
+                wire: diag_name,
                 source: .implicit,
                 required: f.has<Required>(),
                 native_default: f.has_default(),
+                duplicates: dup_pol,
                 fallback: .absent,
             };
             if let ds = f.annotation<DefaultStr>() {
@@ -3406,7 +4234,7 @@ fn bind_record_fields<T: meta::Record>(
                 ) {
                     let val = f.default();
                     if (input.required && val.is_empty_required()) {
-                        issues.required(name, "is required");
+                        issues.required(diag_name, "is required");
                     }
                     read = FieldRead<F>::value { item: move val };
                 }
@@ -3483,22 +4311,48 @@ fn bind_record_fields<T: meta::Record>(
     }
     if let bound = move bound_opt {
         var val_errs = validate_fields<T>(&bound);
+        // Remap Agni field names to wire aliases once per entry (prevents a->b->c chain-rename).
+        remap_record_validation_aliases<T>(&mut val_errs);
         validate_record_patterns<T>(&bound, compiled_patterns, &mut val_errs);
-        const for (vm in meta::methods<T>()) {
-            if (vm.name() == "validate_struct") {
-                if let vf = vm.as_fn<fn(&T, &mut ValidationErrors)>() {
-                    vf(&bound, &mut val_errs);
-                }
-            }
-        }
         const for <F: BindField>(f in meta::fields<T>()) {
             if (f.has<FromBody>()) {
-                F::validate_body_field(
+                F::validate_body_field_with_validator(
                     f.get(&bound),
                     f.index(),
                     compiled_patterns,
+                    body_validator,
                     &mut val_errs
                 );
+            } else {
+                var wire = f.name();
+                if let ra = f.annotation<FromRouteAs>() {
+                    wire = ra.name;
+                } else if let qa = f.annotation<FromQueryAs>() {
+                    wire = qa.name;
+                } else if let ha = f.annotation<FromHeaderAs>() {
+                    wire = ha.name;
+                } else if let ca = f.annotation<FromCookieAs>() {
+                    wire = ca.name;
+                } else if let fa = f.annotation<FromFormAs>() {
+                    wire = fa.name;
+                } else if let jm = f.annotation<JsonRename>() {
+                    wire = jm.name;
+                } else if let sm = f.annotation<SerialRename>() {
+                    wire = sm.name;
+                }
+                F::validate_nested(f.get(&bound), wire, compiled_patterns, &mut val_errs);
+            }
+        }
+        // Single-dispatch struct validator (typed OR reflected, never both).
+        if (struct_validator.kind != .none) {
+            invoke_struct_validator<T>(struct_validator, &bound, &mut val_errs);
+        } else {
+            const for (vm in meta::methods<T>()) {
+                if (vm.name() == "validate_struct") {
+                    if let vf = vm.as_fn<fn(&T, &mut ValidationErrors)>() {
+                        vf(&bound, &mut val_errs);
+                    }
+                }
             }
         }
         if (!val_errs.is_empty()) {

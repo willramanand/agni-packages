@@ -1,0 +1,1345 @@
+module test_w08_async_endpoints;
+
+import quic;
+import http3 as std_h3;
+import std::collection::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::http::message::ChunkPoll;
+import std::http::message::Request;
+import std::http::message::Response;
+import std::http::server::Exchange;
+import std::http::types::Method;
+import std::io;
+import std::memory::core as memory;
+import std::net::addr;
+import std::net::tcp;
+import std::net::tls;
+import std::reflect;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::sys::vendor::nghttp2;
+import std::task;
+import std::task::erased::BoxedOp;
+import std::task::erased::boxed;
+import std::task::timer;
+import std::thread;
+import std::time::Duration;
+import weft::async_frame::AsyncAction;
+import weft::async_frame::AsyncFilter;
+import weft::async_frame::AsyncFilterNext;
+import weft::async_frame::AsyncRequestFrame;
+import weft::async_frame::is_sse_or_stream_response;
+import weft::h3 as wh3;
+import weft::middleware as mw;
+import weft::router::App;
+import weft::router::AsyncMiddlewareFn;
+import weft::router::AsyncNext;
+import weft::router::ConfigError;
+import weft::router::DiScopeHandle;
+import weft::router::Next;
+import weft::router::RequestContext;
+import weft::router::RouteMeta;
+import weft::router::async_resolve_service;
+
+struct DelayedGet: AsyncAction {
+    pub delay_ms: u64;
+    pub body: String;
+}
+
+async fn DelayedGet.handle(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    let _t = await timer::sleep(Duration::from_millis(self.delay_ms));
+    var out = String::from(self.body.view());
+    if let id = (*ex).req.path_param("id") {
+        out.push_str(":");
+        out.push_str(id);
+    }
+    if (!frame.route_pattern.is_empty()) {
+        out.push_str("|ok");
+    }
+    return Response::text(200, out.view());
+}
+
+struct EchoPost: AsyncAction {
+    pub delay_ms: u64;
+}
+
+async fn EchoPost.handle(
+    ex: &mut Exchange,
+    _frame: &mut AsyncRequestFrame
+): Response {
+    let _t = await timer::sleep(Duration::from_millis(self.delay_ms));
+    match await (*ex).read_body_async() {
+        ok(body) => {
+            if (body.is_empty()) {
+                return Response::problem(422, "Validation Failed", "body required");
+            }
+            let txt = String::from_utf8_lossy(body.as_slice());
+            var out = String::from("echo:");
+            out.push_str(txt.view());
+            return Response::text(200, out.view());
+        },
+        err(e) => {
+            return Response::problem(400, "Bad Request", e.description());
+        },
+    }
+}
+
+struct TraceAction: AsyncAction {
+    pub log: AtomicShared<Mutex<ArrayList<i32>>>;
+    pub marker: i32;
+}
+
+async fn TraceAction.handle(
+    _ex: &mut Exchange,
+    _frame: &mut AsyncRequestFrame
+): Response {
+    {
+        var g = self.log.get().lock();
+        g.get_mut().push(self.marker);
+    }
+    await task::yield_now();
+    return Response::text(200, "traced");
+}
+
+struct TraceFilter: AsyncFilter {
+    pub log: AtomicShared<Mutex<ArrayList<i32>>>;
+    pub id: i32;
+}
+
+async fn TraceFilter.run(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    next: &mut AsyncFilterNext
+): Response {
+    {
+        var g = self.log.get().lock();
+        g.get_mut().push(self.id);
+    }
+    await task::yield_now();
+    let resp = await next.run(ex, frame);
+    {
+        var g = self.log.get().lock();
+        g.get_mut().push(-self.id);
+    }
+    return resp;
+}
+
+struct DoubleNextFilter: AsyncFilter {}
+
+async fn DoubleNextFilter.run(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    next: &mut AsyncFilterNext
+): Response {
+    let _r1 = await next.run(ex, frame);
+    return await next.run(ex, frame);
+}
+
+struct CancelProbeAction: AsyncAction {
+    pub log: AtomicShared<Mutex<ArrayList<i32>>>;
+    pub post_ran: AtomicShared<Mutex<bool>>;
+}
+
+async fn CancelProbeAction.handle(
+    _ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    let l1 = self.log.clone();
+    frame.on_cleanup(
+        fn [move l1]() {
+            var g = l1.get().lock();
+            g.get_mut().push(10);
+        }
+    );
+    let l2 = self.log.clone();
+    frame.on_cleanup(
+        fn [move l2]() {
+            var g = l2.get().lock();
+            g.get_mut().push(20);
+        }
+    );
+    let _s = await timer::sleep(Duration::from_secs(5));
+    {
+        var pg = self.post_ran.get().lock();
+        *pg.get_mut() = true;
+    }
+    return Response::text(200, "should-not-run");
+}
+
+struct SseLikeAction: AsyncAction {}
+
+async fn SseLikeAction.handle(
+    _ex: &mut Exchange,
+    _frame: &mut AsyncRequestFrame
+): Response {
+    var done = false;
+    return Response::chunked_transfer(
+        200,
+        "text/event-stream; charset=utf-8",
+        fn [move done](buf: &mut ArrayList<u8>): ChunkPoll {
+            if (!done) {
+                done = true;
+                buf.extend_from_slice("data: hi\n\n".bytes());
+                return .ready;
+            }
+            return .done;
+        }
+    );
+}
+
+async fn run_mw_log(
+    log: AtomicShared<Mutex<ArrayList<i32>>>,
+    id: i32,
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    next: &mut AsyncNext
+): Response {
+    {
+        var g = log.get().lock();
+        g.get_mut().push(id);
+    }
+    let resp = await next.run(ex, frame);
+    {
+        var g = log.get().lock();
+        g.get_mut().push(-id);
+    }
+    return resp;
+}
+
+async fn run_double_next_mw(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    next: &mut AsyncNext
+): Response {
+    let _r1 = await next.run(ex, frame);
+    return await next.run(ex, frame);
+}
+
+fn make_req(m: Method, path: StringView): Request {
+    match Request::new(m, path) {
+        ok(r) => {
+            return r;
+        },
+        err(_) => {
+            assert(false, "Request::new failed");
+            while (true) {}
+        },
+    }
+}
+
+@task::local
+async fn dispatch_op(app: &App, req: Request): Response {
+    return await app.dispatch_async(move req);
+}
+
+@task::local
+async fn dispatch_join_pair(app: &App, r1: Request, r2: Request): (Response, Response) {
+    return await task::join(dispatch_op(app, move r1), dispatch_op(app, move r2));
+}
+
+@task::local
+async fn dispatch_timeout(app: &App, req: Request, span: Duration): Response? {
+    match await task::timeout(span, dispatch_op(app, move req)) {
+        ok(resp) => {
+            return resp;
+        },
+        err(_) => {
+            return null;
+        },
+    }
+}
+
+fn make_post(path: StringView, body: StringView): Request {
+    let r = make_req(.post, path);
+    return (move r).with_bytes_body(body.bytes());
+}
+
+fn test_w08_1_suspension_and_sync_reject(): i32 {
+    var app = App::new();
+    app.get_async("/items/{id}", DelayedGet { delay_ms: 15, body: String::from("got") });
+    app.post_async("/echo", EchoPost { delay_ms: 10 });
+    app.get(
+        "/sync",
+        fn(_ctx: &mut RequestContext): Response {
+            return Response::text(200, "sync-ok");
+        }
+    );
+    match app.validate_routes() {
+        ok() => {},
+        err(_) => {
+            return 1;
+        },
+    }
+
+    // Sync route still works on sync dispatch
+    let sr = app.dispatch(make_req(.get, "/sync"));
+    if (sr.status.code != 200 || String::from_utf8_lossy(sr.body_bytes()).view() != "sync-ok") {
+        return 2;
+    }
+
+    // Sync dispatch of async route MUST fail explicitly with 500 Configuration Error
+    let bad = app.dispatch(make_req(.get, "/items/9"));
+    let bad_body = String::from_utf8_lossy(bad.body_bytes());
+    if (bad.status.code != 500 || bad_body.view().find("dispatch_async") == null) {
+        return 3;
+    }
+
+    // Real concurrent suspension via task::join
+    let (r_get, r_post) = task::block_on(
+        dispatch_join_pair(
+            &app,
+            make_req(.get, "/items/42"),
+            make_post("/echo", "hello")
+        )
+    );
+    if (
+        r_get.status.code != 200 ||
+            String::from_utf8_lossy(r_get.body_bytes()).view() != "got:42|ok"
+    ) {
+        return 4;
+    }
+    if (
+        r_post.status.code != 200 ||
+            String::from_utf8_lossy(r_post.body_bytes()).view() != "echo:hello"
+    ) {
+        return 5;
+    }
+
+    // Fallible validation response (empty body -> 422)
+    let r_empty = task::block_on(dispatch_op(&app, make_post("/echo", "")));
+    if (r_empty.status.code != 422) {
+        return 6;
+    }
+    return 0;
+}
+
+fn test_w08_2_middleware_filters_and_guards(): i32 {
+    let log = AtomicShared::new(Mutex<ArrayList<i32>>::new(ArrayList<i32>::new()));
+    var app = App::new();
+
+    // Split built-in middleware works seamlessly on async routes
+    let sec = mw::SecurityHeadersConfig::default();
+    mw::install_security_headers(&mut app, move sec);
+    let comp = mw::CompressionConfig::default().with_min_bytes(1);
+    mw::install_compression(&mut app, move comp);
+    let cors = mw::CorsConfig::default().with_allow_all_origins(true);
+    match mw::install_cors(&mut app, move cors) {
+        ok() => {},
+        err(_) => {
+            return 10;
+        },
+    }
+
+    let l_mw = log.clone();
+    let mw_fn: AsyncMiddlewareFn = new fn [move l_mw](
+        ex: &mut Exchange,
+        frame: &mut AsyncRequestFrame,
+        next: &mut AsyncNext,
+        out: &mut BoxedOp<Response>
+    ) {
+        *out = boxed(run_mw_log(l_mw.clone(), 1, ex, frame, next));
+    };
+    app.use_async_middleware(move mw_fn);
+
+    var rm = RouteMeta::new();
+    let l_rm = log.clone();
+    rm.use_async_middleware(
+        new fn [move l_rm](
+            ex: &mut Exchange,
+            frame: &mut AsyncRequestFrame,
+            next: &mut AsyncNext,
+            out: &mut BoxedOp<Response>
+        ) {
+            *out = boxed(run_mw_log(l_rm.clone(), 2, ex, frame, next));
+        }
+    );
+    rm.add_async_filter(TraceFilter { log: log.clone(), id: 3 });
+    match app.route_async_action(
+        .get,
+        "/trace",
+        move rm,
+        TraceAction { log: log.clone(), marker: 99 }
+    ) {
+        ok() => {},
+        err(_) => {
+            return 11;
+        },
+    }
+    app.get_async("/sse", SseLikeAction {});
+    match app.validate_routes() {
+        ok() => {},
+        err(_) => {
+            return 12;
+        },
+    }
+
+    let req_raw = make_req(.get, "/trace");
+    let req = match (move req_raw).with_header("Origin", "https://example.com") {
+        ok(r) => move r,
+        err(_) => {
+            return 13;
+        },
+    };
+    let resp = task::block_on(dispatch_op(&app, move req));
+    if (resp.status.code != 200) {
+        return 14;
+    }
+    if (resp.headers.get("X-Content-Type-Options") == null) {
+        return 15;
+    }
+    if (resp.headers.get("Access-Control-Allow-Origin") == null) {
+        return 16;
+    }
+    {
+        let g = log.get().lock();
+        let sl = g.get().as_slice();
+        // Expect exact nested order: [1, 2, 3, 99, -3, -2, -1]
+        if (
+            sl.len() != 7 || sl[0] != 1 || sl[1] != 2 || sl[2] != 3 || sl[3] != 99 ||
+                sl[4] != -3 || sl[5] != -2 || sl[6] != -1
+        ) {
+            return 17;
+        }
+    }
+
+    // Compression middleware skips SSE responses
+    let sse_req_raw = make_req(.get, "/sse");
+    let sse_req = match (move sse_req_raw).with_header("Accept-Encoding", "gzip") {
+        ok(r) => move r,
+        err(_) => {
+            return 18;
+        },
+    };
+    let sse_resp = task::block_on(dispatch_op(&app, move sse_req));
+    if (!is_sse_or_stream_response(&sse_resp) || sse_resp.headers.get("Content-Encoding") != null) {
+        return 19;
+    }
+
+    // Double AsyncNext.run() returns 500 Configuration Error
+    var dup_mw_app = App::new();
+    dup_mw_app.use_async_middleware(
+        new fn(
+            ex: &mut Exchange,
+            frame: &mut AsyncRequestFrame,
+            next: &mut AsyncNext,
+            out: &mut BoxedOp<Response>
+        ) {
+            *out = boxed(run_double_next_mw(ex, frame, next));
+        }
+    );
+    dup_mw_app.get_async("/x", DelayedGet { delay_ms: 0, body: String::from("ok") });
+    let dm_r = task::block_on(dispatch_op(&dup_mw_app, make_req(.get, "/x")));
+    if (dm_r.status.code != 500 || String::from_utf8_lossy(dm_r.body_bytes()).view().find("single-use") == null) {
+        return 20;
+    }
+
+    // Double AsyncFilterNext.run() returns 500 Configuration Error
+    var dup_flt_app = App::new();
+    var fm = RouteMeta::new();
+    fm.add_async_filter(DoubleNextFilter {});
+    match dup_flt_app.route_async_action(
+        .get,
+        "/f",
+        move fm,
+        DelayedGet { delay_ms: 0, body: String::from("ok") }
+    ) {
+        ok() => {},
+        err(_) => {
+            return 21;
+        },
+    }
+    let df_r = task::block_on(dispatch_op(&dup_flt_app, make_req(.get, "/f")));
+    if (df_r.status.code != 500 || String::from_utf8_lossy(df_r.body_bytes()).view().find("single-use") == null) {
+        return 22;
+    }
+
+    // Global around_sync middleware rejected when any async route exists
+    var bad_global = App::new();
+    bad_global.use_middleware(
+        fn(ctx: &mut RequestContext, next: &mut Next): Response {
+            return next.run(ctx);
+        }
+    );
+    bad_global.get_async("/a", DelayedGet { delay_ms: 0, body: String::from("a") });
+    match bad_global.validate_routes() {
+        ok() => {
+            return 23;
+        },
+        err(ce) => {
+            if (match ce.kind {
+                .invalid_filter => false,
+                _ => true,
+            }) {
+                return 24;
+            }
+        },
+    }
+
+    // Route-local around_sync middleware rejected on async route
+    var bad_route = App::new();
+    var bm = RouteMeta::new();
+    bm.use_middleware(
+        fn(ctx: &mut RequestContext, next: &mut Next): Response {
+            return next.run(ctx);
+        }
+    );
+    match bad_route.route_async_action(
+        .get,
+        "/ba",
+        move bm,
+        DelayedGet { delay_ms: 0, body: String::from("a") }
+    ) {
+        ok() => {},
+        err(_) => {
+            return 25;
+        },
+    }
+    match bad_route.validate_routes() {
+        ok() => {
+            return 26;
+        },
+        err(ce) => {
+            if (match ce.kind {
+                .invalid_filter => false,
+                _ => true,
+            }) {
+                return 27;
+            }
+        },
+    }
+
+    // Route-local around_sync middleware on SYNC route stays ALLOWED alongside async route
+    var mixed = App::new();
+    var sm = RouteMeta::new();
+    sm.use_middleware(
+        fn(ctx: &mut RequestContext, next: &mut Next): Response {
+            return next.run(ctx);
+        }
+    );
+    match mixed.route_with_meta(
+        .get,
+        "/s",
+        move sm,
+        fn(_ctx: &mut RequestContext): Response {
+            return Response::text(200, "ok");
+        }
+    ) {
+        ok() => {},
+        err(_) => {
+            return 28;
+        },
+    }
+    mixed.get_async("/a", DelayedGet { delay_ms: 0, body: String::from("ok") });
+    match mixed.validate_routes() {
+        ok() => {},
+        err(_) => {
+            return 29;
+        },
+    }
+    return 0;
+}
+
+fn test_w08_3_cancel_unwind_and_auth_gate(): i32 {
+    let log = AtomicShared::new(Mutex<ArrayList<i32>>::new(ArrayList<i32>::new()));
+    let post_ran = AtomicShared::new(Mutex<bool>::new(false));
+    var app = App::new();
+    app.get_async(
+        "/cancel",
+        CancelProbeAction { log: log.clone(), post_ran: post_ran.clone() }
+    );
+    var auth_meta = RouteMeta::new();
+    auth_meta.set_tag("auth.required", "true");
+    match app.route_async_action(
+        .get,
+        "/protected",
+        move auth_meta,
+        DelayedGet { delay_ms: 0, body: String::from("secret") }
+    ) {
+        ok() => {},
+        err(_) => {
+            return 30;
+        },
+    }
+
+    // Mid-await timeout drops frame: cleanup runs LIFO [20, 10] exactly once, post-await never runs
+    let t_res = task::block_on(
+        dispatch_timeout(&app, make_req(.get, "/cancel"), Duration::from_millis(20))
+    );
+    if (t_res != null) {
+        return 31;
+    }
+    {
+        let g = log.get().lock();
+        let sl = g.get().as_slice();
+        if (sl.len() != 2 || sl[0] != 20 || sl[1] != 10) {
+            return 32;
+        }
+    }
+    {
+        let pg = post_ran.get().lock();
+        if (*pg.get()) {
+            return 33;
+        }
+    }
+
+    // Fail-closed auth gate blocks unauthenticated async route
+    let auth_r = task::block_on(dispatch_op(&app, make_req(.get, "/protected")));
+    if (auth_r.status.code != 500) {
+        return 34;
+    }
+    return 0;
+}
+
+struct ScopedVal {
+    pub id: i32;
+}
+
+struct FakeDiScope {
+    pub val: ScopedVal;
+    pub drops: AtomicShared<Mutex<i32>>;
+}
+
+fn release_fake_di_scope(raw: u8*) {
+    /// SAFETY(owner): Allocated exclusively by `box_fake_di_scope` and released once here.
+    unsafe {
+        let taken = memory::transmute<FakeDiScope*>(raw).read();
+        {
+            var g = taken.drops.get().lock();
+            *g.get_mut() += 1;
+        }
+        memory::free(raw, memory::size_of<FakeDiScope>(), memory::align_of<FakeDiScope>());
+    }
+}
+
+fn has_fake_di_id(_raw: u8*, tid: reflect::TypeId): bool {
+    return tid == reflect::type_id<ScopedVal>();
+}
+
+fn resolve_fake_di_borrow(
+    raw: u8*,
+    tid: reflect::TypeId,
+    name: StringView
+): Result<const u8*, ConfigError> {
+    if (tid == reflect::type_id<ScopedVal>()) {
+        /// SAFETY(owner): Points to live `FakeDiScope.val` owned by the request scope.
+        unsafe {
+            let p = memory::transmute<FakeDiScope*>(raw);
+            return ok(memory::transmute<const u8*>(&raw (*p).val));
+        }
+    }
+    return err(ConfigError::of(.missing_dependency, name, "not registered"));
+}
+
+fn resolve_fake_di_boxed(
+    _raw: u8*,
+    _tid: reflect::TypeId,
+    name: StringView
+): Result<u8*, ConfigError> {
+    return err(ConfigError::of(.missing_dependency, name, "not boxed"));
+}
+
+fn make_fake_di_handle(id: i32, drops: AtomicShared<Mutex<i32>>): DiScopeHandle {
+    if let raw = memory::alloc(memory::size_of<FakeDiScope>(), memory::align_of<FakeDiScope>()) {
+        /// SAFETY(alloc): Space and alignment match `FakeDiScope`. Initialize once before returning handle.
+        unsafe {
+            memory::transmute<FakeDiScope*>(raw).write(
+                FakeDiScope {
+                    val: ScopedVal { id: id },
+                    drops: move drops,
+                }
+            );
+        }
+        return DiScopeHandle {
+            scope_raw: raw,
+            release: release_fake_di_scope,
+            has_id: has_fake_di_id,
+            resolve_borrow: resolve_fake_di_borrow,
+            resolve_boxed: resolve_fake_di_boxed,
+        };
+    }
+    assert(false, "FakeDiScope alloc failed");
+    while (true) {}
+}
+
+struct ScopedAsyncAction: AsyncAction {}
+
+async fn ScopedAsyncAction.handle(
+    _ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    await task::yield_now();
+    match async_resolve_service<ScopedVal>(frame) {
+        ok(sv) => {
+            if (sv.id == 77) {
+                return Response::text(200, "scope:77");
+            }
+            return Response::text(200, "scope:other");
+        },
+        err(e) => {
+            return Response::problem(500, "DI Error", e.description());
+        },
+    }
+}
+
+struct BodyCancelAction: AsyncAction {
+    pub cleanup_count: AtomicShared<Mutex<i32>>;
+    pub post_ran: AtomicShared<Mutex<bool>>;
+}
+
+async fn BodyCancelAction.handle(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame
+): Response {
+    let cc = self.cleanup_count.clone();
+    frame.on_cleanup(
+        fn [move cc]() {
+            var g = cc.get().lock();
+            *g.get_mut() += 1;
+        }
+    );
+    let _s = await timer::sleep(Duration::from_secs(5));
+    discard await (*ex).read_body_async();
+    {
+        var pg = self.post_ran.get().lock();
+        *pg.get_mut() = true;
+    }
+    return Response::text(200, "unexpected");
+}
+
+async fn mw_cancel_unwind(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    next: &mut AsyncNext,
+    post_ran: AtomicShared<Mutex<bool>>,
+    mw_cleanups: AtomicShared<Mutex<i32>>
+): Response {
+    let mc = mw_cleanups.clone();
+    frame.on_cleanup(
+        fn [move mc]() {
+            var g = mc.get().lock();
+            *g.get_mut() += 1;
+        }
+    );
+    let resp = await next.run(ex, frame);
+    {
+        var pg = post_ran.get().lock();
+        *pg.get_mut() = true;
+    }
+    return resp;
+}
+
+fn test_w08_5_di_scope_mixed_and_unmatched(): i32 {
+    let drops = AtomicShared::new(Mutex<i32>::new(0));
+    let drops_f = drops.clone();
+    var app = App::new();
+    app.set_di_scope_factory(
+        fn [move drops_f](): DiScopeHandle {
+            return make_fake_di_handle(77, drops_f.clone());
+        }
+    );
+    app.set_unmatched_responder(
+        fn(_ctx: &mut RequestContext, _pm: bool, _allow: StringView): Response {
+            return Response::text(404, "custom-async-404");
+        }
+    );
+    let mw_post = AtomicShared::new(Mutex<bool>::new(false));
+    let mw_cleanups = AtomicShared::new(Mutex<i32>::new(0));
+    let mw_post_c = mw_post.clone();
+    let mw_clean_c = mw_cleanups.clone();
+    app.use_async_middleware(
+        new fn [move mw_post_c, move mw_clean_c](
+            ex: &mut Exchange,
+            frame: &mut AsyncRequestFrame,
+            next: &mut AsyncNext,
+            out: &mut BoxedOp<Response>
+        ) {
+            *out = boxed(mw_cancel_unwind(ex, frame, next, mw_post_c.clone(), mw_clean_c.clone()));
+        }
+    );
+    app.get_async("/api/v1/contacts/{id}", ScopedAsyncAction {});
+    app.get(
+        "/sync-mixed",
+        fn(_ctx: &mut RequestContext): Response {
+            return Response::text(200, "mixed-sync-ok");
+        }
+    );
+    let body_cc = AtomicShared::new(Mutex<i32>::new(0));
+    let body_post = AtomicShared::new(Mutex<bool>::new(false));
+    app.post_async(
+        "/cancel-body",
+        BodyCancelAction { cleanup_count: body_cc.clone(), post_ran: body_post.clone() }
+    );
+
+    // 1. Grouped async route resolves scoped DI value and drops scope EXACTLY ONCE
+    let r1 = task::block_on(dispatch_op(&app, make_req(.get, "/api/v1/contacts/9")));
+    if (r1.status.code != 200 || String::from_utf8_lossy(r1.body_bytes()).view() != "scope:77") {
+        return 60;
+    }
+    if (*drops.get().lock().get() != 1 || *mw_cleanups.get().lock().get() != 1) {
+        return 61;
+    }
+
+    // 2. Mixed sync route dispatched via dispatch_async under global async middleware
+    let r_mix = task::block_on(dispatch_op(&app, make_req(.get, "/sync-mixed")));
+    if (
+        r_mix.status.code != 200 ||
+            String::from_utf8_lossy(r_mix.body_bytes()).view() != "mixed-sync-ok"
+    ) {
+        return 62;
+    }
+    if (*drops.get().lock().get() != 2) {
+        return 63;
+    }
+
+    // 3. Unmatched responder runs on async 404
+    let r_404 = task::block_on(dispatch_op(&app, make_req(.get, "/does-not-exist")));
+    if (
+        r_404.status.code != 404 ||
+            String::from_utf8_lossy(r_404.body_bytes()).view() != "custom-async-404"
+    ) {
+        return 64;
+    }
+
+    // 4. Mid-await cancel unwinds DI scope + middleware cleanup hook ONCE; post-await NEVER runs
+    {
+        var pg = mw_post.get().lock();
+        *pg.get_mut() = false;
+    }
+    let drops_before = *drops.get().lock().get();
+    let mw_before = *mw_cleanups.get().lock().get();
+    let tc = task::block_on(
+        dispatch_timeout(&app, make_post("/cancel-body", "x"), Duration::from_millis(20))
+    );
+    if (tc != null) {
+        return 65;
+    }
+    if (
+        *drops.get().lock().get() != drops_before + 1 ||
+            *mw_cleanups.get().lock().get() != mw_before + 1 ||
+            *body_cc.get().lock().get() != 1 ||
+            *mw_post.get().lock().get() ||
+            *body_post.get().lock().get()
+    ) {
+        return 66;
+    }
+    return 0;
+}
+
+fn test_w08_6_live_h2_slow_fast(): i32 {
+    var app = App::new();
+    app.get_async("/slow-async", DelayedGet { delay_ms: 80, body: String::from("slow") });
+    app.get_async("/fast-async", DelayedGet { delay_ms: 0, body: String::from("fast") });
+
+    let hosts: StringView[1] = ["localhost"];
+    let ident = match tls::Identity::self_signed(&hosts[..], Duration::from_secs(3600)) {
+        ok(i) => move i,
+        err(_) => {
+            return 70;
+        },
+    };
+    let pin = ident.cert_hash();
+    let srv_alpns: StringView[2] = ["h2", "http/1.1"];
+    let scfg = match tls::ServerConfig::new(move ident).with_alpn(&srv_alpns[..]) {
+        ok(c) => move c,
+        err(_) => {
+            return 71;
+        },
+    };
+    let srv_ctx = match tls::ServerContext::new(move scfg) {
+        ok(c) => move c,
+        err(_) => {
+            return 72;
+        },
+    };
+    let ip = match addr::IpAddr::parse("127.0.0.1") {
+        ok(x) => x,
+        err(_) => {
+            return 73;
+        },
+    };
+    let listener = match tcp::TcpListener::bind(addr::SocketAddr::new(ip, 0)) {
+        ok(l) => move l,
+        err(_) => {
+            return 74;
+        },
+    };
+    let port = match listener.local_addr() {
+        ok(a) => a.port,
+        err(_) => {
+            return 75;
+        },
+    };
+    let shared_app = AtomicShared::new(move app);
+    let shared_tls = AtomicShared::new(move srv_ctx);
+    let shutdown = CancelSource::new();
+    let sa = shared_app.clone();
+    let stls = shared_tls.clone();
+    let sctx = shutdown.context();
+    let h_srv = thread::start(
+        fn [move sa, move stls, move listener, move sctx](): bool {
+            return App::serve_tls_with_drain(&sa, &listener, &stls, &sctx, Duration::from_secs(5));
+        }
+    );
+
+    let h2_a: StringView[1] = ["h2"];
+    let ccfg = match tls::ClientConfig::new(tls::Trust::pinned_one(pin)).with_alpn(&h2_a[..]) {
+        ok(c) => move c,
+        err(_) => {
+            shutdown.cancel();
+            discard (move h_srv).join();
+            return 76;
+        },
+    };
+    let cli_ctx = match tls::ClientContext::new(move ccfg) {
+        ok(c) => move c,
+        err(_) => {
+            shutdown.cancel();
+            discard (move h_srv).join();
+            return 77;
+        },
+    };
+    var ts = match cli_ctx.connect_tcp("localhost", port) {
+        ok(s) => move s,
+        err(_) => {
+            shutdown.cancel();
+            discard (move h_srv).join();
+            return 78;
+        },
+    };
+    var cbs: nghttp2::nghttp2_session_callbacks*? = null;
+    var sess: nghttp2::nghttp2_session*? = null;
+    var cst = new H2CliState { streams: ArrayList<H2CliStream>::new(), next_close_order: 0 };
+    var s_slow: i32 = -1;
+    var s_fast: i32 = -1;
+    /// SAFETY(ffi): Standard nghttp2 client session setup with live `cst` state.
+    unsafe {
+        if (nghttp2::nghttp2_session_callbacks_new(
+            (&raw mut cbs).cast<nghttp2::nghttp2_session_callbacks*>()
+        ) != 0) {
+            return 79;
+        }
+        nghttp2::nghttp2_session_callbacks_set_on_header_callback(cbs, h2_on_header);
+        nghttp2::nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, h2_on_data);
+        nghttp2::nghttp2_session_callbacks_set_on_stream_close_callback(cbs, h2_on_close);
+        var cbs_c: (const nghttp2::nghttp2_session_callbacks*)? = null;
+        if let cp = cbs {
+            cbs_c = cp.cast_const();
+        }
+        let rc = nghttp2::nghttp2_session_client_new(
+            (&raw mut sess).cast<nghttp2::nghttp2_session*>(),
+            cbs_c,
+            memory::transmute<void*>(&raw *cst)
+        );
+        nghttp2::nghttp2_session_callbacks_del(cbs);
+        if (rc != 0 || sess == null) {
+            return 80;
+        }
+        var iv: nghttp2::nghttp2_settings_entry[1] = [
+            nghttp2::nghttp2_settings_entry {
+                settings_id: nghttp2::nghttp2_settings_id::NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS.raw() as i32,
+                value: 100,
+            }
+        ];
+        nghttp2::nghttp2_submit_settings(
+            sess,
+            nghttp2::nghttp2_flag::NGHTTP2_FLAG_NONE.raw() as u8,
+            &raw iv[0],
+            1 as c_size
+        );
+        var hdrs_slow: nghttp2::nghttp2_nv[4] = [
+            h2_nv(":method", "GET"),
+            h2_nv(":scheme", "https"),
+            h2_nv(":authority", "localhost"),
+            h2_nv(":path", "/slow-async")
+        ];
+        s_slow = nghttp2::nghttp2_submit_request2(sess, null, &raw hdrs_slow[0], 4 as c_size, null, null);
+        var hdrs_fast: nghttp2::nghttp2_nv[4] = [
+            h2_nv(":method", "GET"),
+            h2_nv(":scheme", "https"),
+            h2_nv(":authority", "localhost"),
+            h2_nv(":path", "/fast-async")
+        ];
+        s_fast = nghttp2::nghttp2_submit_request2(sess, null, &raw hdrs_fast[0], 4 as c_size, null, null);
+    }
+    if (s_slow <= 0 || s_fast <= 0) {
+        return 81;
+    }
+    cst.streams.push(H2CliStream { id: s_slow, status: String::new(), body: ArrayList<u8>::new(), closed: false, close_order: 0 });
+    cst.streams.push(H2CliStream { id: s_fast, status: String::new(), body: ArrayList<u8>::new(), closed: false, close_order: 0 });
+    var rbuf: u8[4096] = [0; 4096];
+    var spins: i32 = 0;
+    while (spins < 200) {
+        spins += 1;
+        if (!h2_flush(sess, &mut ts)) {
+            break;
+        }
+        if (cst.streams[0].closed && cst.streams[1].closed) {
+            break;
+        }
+        match ts.read(&mut rbuf[..]) {
+            ok(n) => {
+                if (n == 0) {
+                    break;
+                }
+                /// SAFETY(ffi): Feed initialized prefix into live session.
+                unsafe {
+                    if ((nghttp2::nghttp2_session_mem_recv2(sess, &raw rbuf[0], n) as isize) < 0) {
+                        break;
+                    }
+                }
+            },
+            err(_) => {
+                break;
+            },
+        }
+    }
+    /// SAFETY(owner): Free nghttp2 session once before `cst` exits scope.
+    unsafe {
+        nghttp2::nghttp2_session_del(sess);
+    }
+    discard ts.shutdown();
+    shutdown.cancel();
+    let drained = (move h_srv).join();
+    if (!drained || !cst.streams[0].closed || !cst.streams[1].closed) {
+        return 82;
+    }
+    if (cst.streams[0].status.view() != "200" || cst.streams[1].status.view() != "200") {
+        discard io::println("H2_SLOW_STATUS:");
+        discard io::println(cst.streams[0].status.view());
+        discard io::println(String::from_utf8_lossy(cst.streams[0].body.as_slice()).view());
+        discard io::println("H2_FAST_STATUS:");
+        discard io::println(cst.streams[1].status.view());
+        discard io::println(String::from_utf8_lossy(cst.streams[1].body.as_slice()).view());
+        return 83;
+    }
+    // Fast async stream MUST finish BEFORE slow suspended async stream (multiplexing proof!)
+    if (cst.streams[1].close_order >= cst.streams[0].close_order) {
+        return 84;
+    }
+    return 0;
+}
+
+struct H2CliStream {
+    id: i32;
+    status: String;
+    body: ArrayList<u8>;
+    closed: bool;
+    close_order: i32;
+}
+
+struct H2CliState {
+    streams: ArrayList<H2CliStream>;
+    next_close_order: i32;
+}
+
+fn h2_find(st: &mut H2CliState, sid: i32): usize? {
+    var i: usize = 0;
+    while (i < st.streams.len()) {
+        if (st.streams[i].id == sid) {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn h2_state_ptr(ud: void*?): H2CliState*? {
+    if let p = ud {
+        /// SAFETY(ffi): Pointer points to live `H2CliState` owned by client function.
+        unsafe {
+            return memory::transmute<H2CliState*>(p);
+        }
+    }
+    return null;
+}
+
+extern C fn h2_on_header(
+    _s: nghttp2::nghttp2_session*?,
+    frame: (const nghttp2::nghttp2_frame*)?,
+    name: (const u8*)?,
+    namelen: c_size,
+    value: (const u8*)?,
+    valuelen: c_size,
+    _flags: u8,
+    ud: void*?
+): c_int {
+    if let sp = h2_state_ptr(ud) {
+        if let fp = frame {
+            /// SAFETY(ffi): nghttp2 synchronous callback with live state and header slices.
+            unsafe {
+                let st = &mut *sp;
+                let sid = (*fp).hd.stream_id;
+                if let idx = h2_find(st, sid) {
+                    var nb = ArrayList<u8>::new();
+                    if let np = name {
+                        var i: usize = 0;
+                        while (i < (namelen as usize)) {
+                            nb.push(*np.add(i));
+                            i += 1;
+                        }
+                    }
+                    var vb = ArrayList<u8>::new();
+                    if let vp = value {
+                        var i: usize = 0;
+                        while (i < (valuelen as usize)) {
+                            vb.push(*vp.add(i));
+                            i += 1;
+                        }
+                    }
+                    if (String::from_utf8_lossy(nb.as_slice()).view() == ":status") {
+                        st.streams[idx].status = String::from_utf8_lossy(vb.as_slice());
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+extern C fn h2_on_data(
+    _s: nghttp2::nghttp2_session*?,
+    _flags: u8,
+    sid: i32,
+    data: (const u8*)?,
+    len: c_size,
+    ud: void*?
+): c_int {
+    if let sp = h2_state_ptr(ud) {
+        /// SAFETY(ffi): Synchronous callback copying `len` bytes.
+        unsafe {
+            let st = &mut *sp;
+            if let idx = h2_find(st, sid) {
+                if let dp = data {
+                    var i: usize = 0;
+                    while (i < (len as usize)) {
+                        st.streams[idx].body.push(*dp.add(i));
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+extern C fn h2_on_close(
+    _s: nghttp2::nghttp2_session*?,
+    sid: i32,
+    _code: u32,
+    ud: void*?
+): c_int {
+    if let sp = h2_state_ptr(ud) {
+        /// SAFETY(ffi): Synchronous callback updating closed state.
+        unsafe {
+            let st = &mut *sp;
+            if let idx = h2_find(st, sid) {
+                st.next_close_order += 1;
+                st.streams[idx].closed = true;
+                st.streams[idx].close_order = st.next_close_order;
+            }
+        }
+    }
+    return 0;
+}
+
+fn h2_nv(n: StringView, v: StringView): nghttp2::nghttp2_nv {
+    let nb = n.bytes();
+    let vb = v.bytes();
+    /// SAFETY(ffi): Caller keeps literals live through submission.
+    unsafe {
+        return nghttp2::nghttp2_nv {
+            name: memory::transmute<u8*>(&raw nb[0]),
+            value: memory::transmute<u8*>(&raw vb[0]),
+            namelen: nb.len() as c_size,
+            valuelen: vb.len() as c_size,
+            flags: nghttp2::nghttp2_nv_flag::NGHTTP2_NV_FLAG_NONE.raw() as u8,
+        };
+    }
+}
+
+fn h2_flush<S: io::Write>(sess: nghttp2::nghttp2_session*?, s: &mut S): bool {
+    while (true) {
+        var dp: (const u8*)? = null;
+        var n: nghttp2::nghttp2_ssize = 0 as nghttp2::nghttp2_ssize;
+        /// SAFETY(ffi): Live session writing next frame bytes.
+        unsafe {
+            n = nghttp2::nghttp2_session_mem_send2(sess, (&raw mut dp).cast<const u8*>());
+        }
+        let ni = n as isize;
+        if (ni < 0) {
+            return false;
+        }
+        if (ni == 0) {
+            break;
+        }
+        if let p = dp {
+            /// SAFETY(parts): `ni > 0` bounds borrowed frame slice.
+            unsafe {
+                let anchor: u8 = 0;
+                let sl = Slice::from_raw_parts(&anchor, p, ni as usize);
+                match io::write_all(s, sl) {
+                    ok() => {},
+                    err(_) => {
+                        return false;
+                    },
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn test_w08_4_live_h1_and_h3_reject(): i32 {
+    var app = App::new();
+    app.get_async("/slow", DelayedGet { delay_ms: 15, body: String::from("async-h1") });
+    if (!app.has_async_routes()) {
+        return 40;
+    }
+
+    let ip = match addr::IpAddr::parse("127.0.0.1") {
+        ok(a) => a,
+        err(_) => {
+            return 41;
+        },
+    };
+    let listener = match tcp::TcpListener::bind(addr::SocketAddr::new(ip, 0)) {
+        ok(l) => move l,
+        err(_) => {
+            return 42;
+        },
+    };
+    let port = match listener.local_addr() {
+        ok(a) => a.port,
+        err(_) => {
+            return 43;
+        },
+    };
+    let shared_app = AtomicShared::new(move app);
+    let shutdown = CancelSource::new();
+    let srv_app = shared_app.clone();
+    let srv_ctx = shutdown.context();
+    let srv_thr = thread::start(
+        fn [move srv_app, move listener, move srv_ctx](): bool {
+            return App::serve_with_drain(
+                &srv_app,
+                &listener,
+                &srv_ctx,
+                Duration::from_secs(5)
+            );
+        }
+    );
+
+    var sock = match tcp::TcpStream::connect(&Context::none(), addr::SocketAddr::new(ip, port)) {
+        ok(s) => move s,
+        err(_) => {
+            shutdown.cancel();
+            discard (move srv_thr).join();
+            return 44;
+        },
+    };
+    discard sock.set_read_timeout(Duration::from_secs(5));
+    match io::write_all(
+        &mut sock,
+        "GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".bytes()
+    ) {
+        ok() => {},
+        err(_) => {
+            shutdown.cancel();
+            discard (move srv_thr).join();
+            return 45;
+        },
+    }
+    var out = ArrayList<u8>::new();
+    var buf: u8[1024] = [0; 1024];
+    while (true) {
+        match sock.read(&mut buf[..]) {
+            ok(n) => {
+                if (n == 0) {
+                    break;
+                }
+                out.extend_from_slice(buf[0..n]);
+            },
+            err(_) => {
+                break;
+            },
+        }
+    }
+    shutdown.cancel();
+    let drained = (move srv_thr).join();
+    let txt = String::from_utf8_lossy(out.as_slice());
+    if (!drained || txt.view().find("200 OK") == null || txt.view().find("async-h1|ok") == null) {
+        return 46;
+    }
+
+    // Explicit H3 rejection when async routes are registered
+    let hosts: StringView[1] = ["localhost"];
+    let ident = match quic::Identity::self_signed(&hosts[..], Duration::from_secs(3600)) {
+        ok(i) => move i,
+        err(_) => {
+            return 47;
+        },
+    };
+    let scfg = match std_h3::server_config(move ident) {
+        ok(c) => move c,
+        err(_) => {
+            return 48;
+        },
+    };
+    var ep = match quic::Endpoint::server(addr::SocketAddr::v4(127, 0, 0, 1, 0), move scfg) {
+        ok(e) => move e,
+        err(_) => {
+            return 49;
+        },
+    };
+    let h3_ctx = Context::none();
+    match wh3::serve_endpoint_with_drain(
+        &shared_app,
+        &mut ep,
+        &h3_ctx,
+        Duration::from_secs(1)
+    ) {
+        ok(_) => {
+            return 50;
+        },
+        err(qe) => {
+            if (qe.kind != quic::ErrorKind::unsupported) {
+                return 51;
+            }
+        },
+    }
+    return 0;
+}
+
+fn main(): i32 {
+    let r1 = test_w08_1_suspension_and_sync_reject();
+    if (r1 != 0) {
+        return r1;
+    }
+    let r2 = test_w08_2_middleware_filters_and_guards();
+    if (r2 != 0) {
+        return r2;
+    }
+    let r3 = test_w08_3_cancel_unwind_and_auth_gate();
+    if (r3 != 0) {
+        return r3;
+    }
+    let r4 = test_w08_4_live_h1_and_h3_reject();
+    if (r4 != 0) {
+        return r4;
+    }
+    let r5 = test_w08_5_di_scope_mixed_and_unmatched();
+    if (r5 != 0) {
+        return r5;
+    }
+    let r6 = test_w08_6_live_h2_slow_fast();
+    if (r6 != 0) {
+        return r6;
+    }
+    return 0;
+}

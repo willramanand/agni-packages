@@ -1,0 +1,1030 @@
+module test_w04_startup_scope;
+
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::http::message::Request;
+import std::http::message::Response;
+import std::memory::secret::SecretString;
+import std::net::addr::SocketAddr;
+import std::net::tcp::TcpListener;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import validate;
+import weft::auth::ApiKeyAuth;
+import weft::auth::Principal;
+import weft::auth;
+import weft::binding;
+import weft::config;
+import weft::controller as ctrl;
+import weft::di;
+import weft::filter;
+import weft::host;
+import weft::ops::OpsConfig;
+import weft::router::ConfigError;
+import weft::router::RequestContext;
+import weft::testkit::TestServer;
+import weft;
+
+// --- Shared Event Log ---
+
+struct EventLog: di::InjectField {
+    items: Mutex<ArrayList<String>>;
+}
+
+fn EventLog::new(): Self {
+    return EventLog { items: Mutex<ArrayList<String>>::new(ArrayList<String>::new()) };
+}
+
+fn EventLog.push(ev: StringView) {
+    var g = self.items.lock();
+    g.get_mut().push(String::from(ev));
+}
+
+fn EventLog.clear() {
+    var g = self.items.lock();
+    g.get_mut().clear();
+}
+
+fn EventLog.joined(): String {
+    var g = self.items.lock();
+    let list = g.get();
+    var out = String::new();
+    var i: usize = 0;
+    while (i < list.len()) {
+        if (i > 0) {
+            out.push_str(",");
+        }
+        out.push_str(list[i].view());
+        i += 1;
+    }
+    return out;
+}
+
+// --- W04.1 Config Sections (including move-only SecretString) ---
+
+@config::Section { name: "auth" }
+struct SecretAuthCfg: config::ConfigBind, validate::Validate {
+    @config::Secret
+    pub api_key: SecretString;
+}
+
+fn SecretAuthCfg.validate_struct(out: &mut validate::ValidationErrors) {
+    if (self.api_key.expose().byte_len() < 8) {
+        out.push("auth.api_key", "api_key must be at least 8 bytes");
+    }
+}
+
+@config::Section { name: "app" }
+struct AppCfg: config::ConfigBind, validate::Validate {
+    @config::DefaultStr { value: "default-env" }
+    pub env: String;
+    @config::DefaultBool { value: false }
+    pub fail_check: bool;
+}
+
+fn AppCfg.validate_struct(out: &mut validate::ValidationErrors) {
+    if (self.fail_check) {
+        out.push("app.fail_check", "app validation failed");
+    }
+}
+
+struct UnregisteredCfg: config::ConfigBind {
+    @config::DefaultStr { value: "x" }
+    pub val: String;
+}
+
+// --- W04.2 Scope / Singleton / Captive Fixtures ---
+
+struct ScopedResourceA: di::InjectField {
+    pub log: AtomicShared<EventLog>;
+    pub id: i32;
+}
+
+drop fn ScopedResourceA(self: &mut ScopedResourceA) {
+    if (self.id == 1) {
+        self.log.get().push("drop:A1");
+    } else if (self.id == 2) {
+        self.log.get().push("drop:A2");
+    } else {
+        self.log.get().push("drop:A3");
+    }
+}
+
+struct ScopedResourceB: di::InjectField {
+    pub log: AtomicShared<EventLog>;
+    pub dep_a: AtomicShared<ScopedResourceA>;
+}
+
+drop fn ScopedResourceB(self: &mut ScopedResourceB) {
+    self.log.get().push("drop:B");
+}
+
+struct TransientOverScoped: di::InjectField {
+    @di::Inject
+    pub dep: AtomicShared<ScopedResourceA>;
+}
+
+struct CaptiveSingletonDirect {
+    @di::Inject
+    pub bad: AtomicShared<ScopedResourceA>;
+}
+
+struct CaptiveSingletonViaTransient {
+    @di::Inject
+    pub mid: TransientOverScoped;
+}
+
+struct SingletonTracked: di::InjectField {
+    pub log: AtomicShared<EventLog>;
+    pub label: String;
+}
+
+drop fn SingletonTracked(self: &mut SingletonTracked) {
+    self.log.get().push(self.label.view());
+}
+
+struct SingletonFailDep: di::InjectField {
+    pub never: i32;
+}
+
+struct SingletonHitCount: di::InjectField {
+    pub hits: Atomic<i32>;
+}
+
+struct ValidQuery: binding::BindFromRequest {
+    @binding::FromQuery
+    @validate::Range { min: 1, max: 100 }
+    pub n: i32;
+}
+
+@ctrl::Controller { prefix: "/sc" }
+struct ScopedWorkCtrl: di::InjectField {
+    @di::Inject
+    pub b: AtomicShared<ScopedResourceB>;
+    @di::Inject
+    pub counter: AtomicShared<SingletonHitCount>;
+    @di::Inject
+    pub log: AtomicShared<EventLog>;
+}
+
+/// Exercise singleton reuse and scoped creation/drop across success, validation error, and short-circuit.
+@ctrl::Get { path: "/ok" }
+pub fn ScopedWorkCtrl.ok_op(_ctx: &mut RequestContext, q: ValidQuery): Response {
+    let n = self.counter.get().hits.fetch_add_wrapping_explicit(1, .acq_rel) + 1;
+    self.log.get().push("handler:ok");
+    if (n == 1 && q.n == 1) {
+        return Response::text(200, "1");
+    }
+    return Response::text(200, "n");
+}
+
+@ctrl::Get { path: "/fail" }
+pub fn ScopedWorkCtrl.fail_op(_ctx: &mut RequestContext): Response {
+    self.log.get().push("handler:fail");
+    return Response::text(500, "boom");
+}
+
+@ctrl::Controller { prefix: "/bad-cap" }
+struct CaptiveSingletonCtrl: di::InjectField {
+    @di::Inject
+    pub s: AtomicShared<ScopedResourceA>;
+}
+
+@ctrl::Get { path: "/x" }
+pub fn CaptiveSingletonCtrl.x(_ctx: &mut RequestContext): Response {
+    return Response::text(200, "never");
+}
+
+// --- W04.3 Policy / Filter / Auth Ordering Fixtures ---
+
+struct TraceFilter: filter::ActionFilter {
+    pub label: String;
+    pub ph: filter::FilterPhase;
+    pub ord: i32;
+    pub log: AtomicShared<EventLog>;
+    pub block_hdr: String;
+}
+
+fn TraceFilter.phase(): filter::FilterPhase {
+    return self.ph;
+}
+
+fn TraceFilter.order(): i32 {
+    return self.ord;
+}
+
+fn TraceFilter.before(ctx: &mut RequestContext, _fctx: &filter::FilterContext): Response? {
+    var msg = String::from(self.label.view());
+    msg.push_str(":before");
+    self.log.get().push(msg.view());
+    if (!self.block_hdr.is_empty() && ctx.req.header(self.block_hdr.view()) != null) {
+        return Response::text(403, "denied-by-filter");
+    }
+    return null;
+}
+
+fn TraceFilter.after(_ctx: &RequestContext, _fctx: &filter::FilterContext, _resp: &mut Response) {
+    var msg = String::from(self.label.view());
+    msg.push_str(":after");
+    self.log.get().push(msg.view());
+}
+
+@ctrl::Controller { prefix: "/auth-grp" }
+@auth::Authorize { schemes: "ApiKey" }
+@filter::UseFilter { name: "ctrl_f", arg: "", order: 0 }
+struct ProtectedCtrl: di::InjectField {
+    @di::Inject
+    pub log: AtomicShared<EventLog>;
+}
+
+@ctrl::Get { path: "/secret" }
+@filter::UseFilter { name: "act_f", arg: "", order: 0 }
+pub fn ProtectedCtrl.secret(_ctx: &mut RequestContext): Response {
+    self.log.get().push("handler:secret");
+    return Response::text(200, "secret-ok");
+}
+
+@ctrl::Get { path: "/public" }
+@auth::AllowAnonymous
+pub fn ProtectedCtrl.public_ep(_ctx: &mut RequestContext): Response {
+    self.log.get().push("handler:public");
+    return Response::text(200, "public-ok");
+}
+
+@ctrl::Controller { prefix: "/grp-c" }
+struct GroupOrderCtrl: di::InjectField {
+    @di::Inject
+    pub log: AtomicShared<EventLog>;
+}
+
+@ctrl::Get { path: "/run" }
+pub fn GroupOrderCtrl.run(_ctx: &mut RequestContext): Response {
+    self.log.get().push("handler:grp");
+    return Response::text(200, "grp-ok");
+}
+
+@ctrl::Controller { prefix: "/manual" }
+@auth::Authorize { schemes: "ApiKey" }
+struct ManualAuthCtrl {}
+
+fn manual_echo(_c: &ManualAuthCtrl, _ctx: &mut RequestContext): Response {
+    return Response::text(200, "manual-ok");
+}
+
+fn probe_free_port(): u16 {
+    let l = match TcpListener::bind(SocketAddr::v4(127, 0, 0, 1, 0)) {
+        ok(x) => move x,
+        err(_) => {
+            assert(false, "probe_free_port bind failed");
+            return 0;
+        },
+    };
+    return match l.local_addr() {
+        ok(a) => a.port,
+        err(_) => 0,
+    };
+}
+
+fn can_bind_port(port: u16): bool {
+    var ok_bind = false;
+    match TcpListener::bind(SocketAddr::v4(127, 0, 0, 1, port)) {
+        ok(l) => {
+            discard move l;
+            ok_bind = true;
+        },
+        err(_) => {},
+    }
+    return ok_bind;
+}
+
+fn is_config_bind(e: &ConfigError): bool {
+    return match e.kind {
+        .config_bind => true,
+        _ => false,
+    };
+}
+
+fn is_config_validation(e: &ConfigError): bool {
+    return match e.kind {
+        .config_validation => true,
+        _ => false,
+    };
+}
+
+fn is_captive_dep(e: &ConfigError): bool {
+    return match e.kind {
+        .captive_dependency => true,
+        _ => false,
+    };
+}
+
+fn is_policy_violation(e: &ConfigError): bool {
+    return match e.kind {
+        .policy_violation => true,
+        _ => false,
+    };
+}
+
+// --- W04.1 Tests ---
+
+fn test_w04_1_after_config_and_single_bind() {
+    let events = AtomicShared::new(EventLog::new());
+    let ev1 = events.clone();
+    let ev2 = events.clone();
+    let auth_ac_hits = AtomicShared::new(Atomic<i32>::new(0));
+    let app_ac_hits = AtomicShared::new(Atomic<i32>::new(0));
+    let ah_w = auth_ac_hits.clone();
+    let ph_w = app_ac_hits.clone();
+
+    var srv = match TestServer::configure(
+        fn [move ev1, move ev2, move ah_w, move ph_w](hb: &mut host::HostBuilder) {
+            hb.add_toml_str(
+                "[auth]\napi_key = \"secret-from-toml\"\n[app]\nenv = \"staging\"\n",
+                "base.toml"
+            );
+            // Override takes effect before single bind!
+            hb.config().set_str("app.env", "test-override");
+
+            hb.configure_validated<SecretAuthCfg>();
+            hb.configure_validated<AppCfg>();
+            hb.declare_api_key_auth("ApiKey", "X-API-Key");
+
+            // SecretString borrowed without cloning inside after_config!
+            hb.after_config<SecretAuthCfg>(
+                fn [move ev1, move ah_w](
+                    cfg: &SecretAuthCfg,
+                    reg: &mut host::ConfigRegistrar
+                ): void fails ConfigError {
+                    ah_w.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                    ev1.get().push("ac:auth");
+                    let auth_scheme = ApiKeyAuth::new().add_key(
+                        cfg.api_key.expose(),
+                        Principal::new("u1", "ApiKey")
+                    );
+                    reg.add_api_key_auth(move auth_scheme);
+                    return ok();
+                }
+            );
+            hb.after_config<AppCfg>(
+                fn [move ev2, move ph_w](
+                    cfg: &AppCfg,
+                    reg: &mut host::ConfigRegistrar
+                ): void fails ConfigError {
+                    ph_w.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                    var tag = String::from("ac:app:");
+                    tag.push_str(cfg.env.view());
+                    ev2.get().push(tag.view());
+                    var ops = OpsConfig::with_service("w04-test", "1.0.0");
+                    ops.log_requests = false;
+                    reg.enable_ops(move ops);
+                    return ok();
+                }
+            );
+            hb.services().add_singleton_instance<EventLog>(EventLog::new());
+            hb.add_named_filter(
+                "ctrl_f",
+                TraceFilter {
+                    label: String::from("c"),
+                    ph: .action,
+                    ord: 0,
+                    log: AtomicShared::new(EventLog::new()),
+                    block_hdr: String::new(),
+                }
+            );
+            hb.add_named_filter(
+                "act_f",
+                TraceFilter {
+                    label: String::from("a"),
+                    ph: .action,
+                    ord: 0,
+                    log: AtomicShared::new(EventLog::new()),
+                    block_hdr: String::new(),
+                }
+            );
+            hb.add_controller<ProtectedCtrl>();
+        }
+    ).start() {
+        ok(s) => move s,
+        err(e) => {
+            assert(false, e.description());
+            return;
+        },
+    };
+
+    // Single after_config invocation per section (and zero-clone SecretAuthCfg shared in DI)!
+    assert(auth_ac_hits.get().load_explicit(.acquire) == 1, "AuthCfg callback ran once");
+    assert(app_ac_hits.get().load_explicit(.acquire) == 1, "AppCfg callback ran once");
+    // Deterministic registration order + override applied!
+    assert(
+        events.get().joined().view() == "ac:auth,ac:app:test-override",
+        "after_config order & override"
+    );
+
+    var cli = srv.client();
+    cli.get("/auth-grp/secret").send().assert_status(401);
+    cli.get("/auth-grp/secret").header("X-API-Key", "secret-from-toml").send().assert_ok().assert_text("secret-ok");
+    cli.get("/auth-grp/public").send().assert_ok().assert_text("public-ok");
+    srv.shutdown();
+
+    // Invalid config: NO after_config runs, NO on_start runs, NO socket binds!
+    let free_port = probe_free_port();
+    let ran_ac = AtomicShared::new(Atomic<bool>::new(false));
+    let ran_ac_w = ran_ac.clone();
+    let ran_start = AtomicShared::new(Atomic<bool>::new(false));
+    let ran_start_w = ran_start.clone();
+    var hb_bad = host::Host::builder();
+    hb_bad.add_toml_str(
+        "[auth]\napi_key = \"valid-secret-key\"\n[app]\nfail_check = true\n",
+        "bad.toml"
+    );
+    hb_bad.configure_validated<SecretAuthCfg>();
+    hb_bad.configure_validated<AppCfg>();
+    hb_bad.bind_http_addr(SocketAddr::v4(127, 0, 0, 1, free_port));
+    hb_bad.after_config<SecretAuthCfg>(
+        fn [move ran_ac_w](
+            _cfg: &SecretAuthCfg,
+            _reg: &mut host::ConfigRegistrar
+        ): void fails ConfigError {
+            ran_ac_w.get().store_explicit(true, .release);
+            return ok();
+        }
+    );
+    hb_bad.on_start(
+        "never",
+        fn [move ran_start_w](
+            _sp: &di::ServiceProvider,
+            _ctx: &Context
+        ): void fails ConfigError {
+            ran_start_w.get().store_explicit(true, .release);
+            return ok();
+        }
+    );
+    match hb_bad.build() {
+        ok(_) => {
+            assert(false, "invalid AppCfg must fail build");
+        },
+        err(e) => {
+            assert(is_config_validation(&e), "expected config_validation");
+        },
+    }
+    assert(!ran_ac.get().load_explicit(.acquire), "after_config must not run on invalid config");
+    assert(!ran_start.get().load_explicit(.acquire), "on_start must not run on invalid config");
+    assert(can_bind_port(free_port), "listener port must remain unbound on build failure");
+
+    // Duplicate configure<T> fails .config_bind.
+    var hb_dup = host::Host::builder();
+    hb_dup.configure_validated<AppCfg>();
+    hb_dup.configure_validated<AppCfg>();
+    match hb_dup.build() {
+        ok(_) => {
+            assert(false, "duplicate configure<T> must fail");
+        },
+        err(e) => {
+            assert(is_config_bind(&e), "duplicate configure -> config_bind");
+        },
+    }
+
+    // after_config<T> without prior configure<T> fails .config_bind.
+    var hb_missing = host::Host::builder();
+    hb_missing.after_config<UnregisteredCfg>(
+        fn(_c: &UnregisteredCfg, _r: &mut host::ConfigRegistrar): void fails ConfigError {
+            return ok();
+        }
+    );
+    match hb_missing.build() {
+        ok(_) => {
+            assert(false, "after_config without configure must fail");
+        },
+        err(e) => {
+            assert(is_config_bind(&e), "missing configure -> config_bind");
+        },
+    }
+
+    // Offline inspect_plan() succeeds with ZERO secrets / config files / sockets / callbacks!
+    let insp_ac = AtomicShared::new(Atomic<bool>::new(false));
+    let insp_ac_w = insp_ac.clone();
+    var hb_insp = host::Host::builder();
+    hb_insp.configure_validated<SecretAuthCfg>();
+    hb_insp.declare_api_key_auth("ApiKey", "X-API-Key");
+    hb_insp.declare_auth_policy("contacts.read");
+    hb_insp.after_config<SecretAuthCfg>(
+        fn [move insp_ac_w](
+            _cfg: &SecretAuthCfg,
+            _reg: &mut host::ConfigRegistrar
+        ): void fails ConfigError {
+            insp_ac_w.get().store_explicit(true, .release);
+            return ok();
+        }
+    );
+    hb_insp.add_controller<ProtectedCtrl>();
+    match hb_insp.inspect_plan() {
+        ok(plan) => {
+            assert(plan.controller_count == 1, "inspect controller count");
+            assert(plan.auth_schemes.len() == 1, "inspect declared auth scheme");
+            assert(plan.auth_schemes[0].name.view() == "ApiKey", "inspect scheme name");
+            assert(plan.auth_policies.len() == 1, "inspect declared policy");
+            assert(plan.warnings.is_empty(), "declared scheme suppresses warning");
+        },
+        err(e) => {
+            assert(false, e.description());
+        },
+    }
+    assert(!insp_ac.get().load_explicit(.acquire), "inspect_plan must not execute after_config");
+
+    // Dynamic after_config without declare_*_auth warns explicitly.
+    var hb_warn = host::Host::builder();
+    hb_warn.configure_validated<SecretAuthCfg>();
+    hb_warn.after_config<SecretAuthCfg>(
+        fn(_c: &SecretAuthCfg, _r: &mut host::ConfigRegistrar): void fails ConfigError {
+            return ok();
+        }
+    );
+    match hb_warn.inspect_plan() {
+        ok(plan) => {
+            assert(!plan.warnings.is_empty(), "missing declare_*_auth emits warning");
+            assert(
+                plan.warnings[0].view().contains("WEFT_INSPECT_DYNAMIC_CONFIG"),
+                "warning code present"
+            );
+        },
+        err(e) => {
+            assert(false, e.description());
+        },
+    }
+}
+
+// --- W04.2 Tests ---
+
+struct ResolveScopedFilter: filter::ActionFilter {}
+
+fn ResolveScopedFilter.phase(): filter::FilterPhase {
+    return .resource;
+}
+
+fn ResolveScopedFilter.order(): i32 {
+    return 10;
+}
+
+fn ResolveScopedFilter.before(ctx: &mut RequestContext, _fctx: &filter::FilterContext): Response? {
+    // Resolve ScopedResourceB before binding so both 422 validation failures and 200 paths create
+    // and reverse-drop B -> A.
+    match ctx.shared_service<ScopedResourceB>() {
+        ok(_) => {
+            return null;
+        },
+        err(_) => {
+            return Response::text(500, "scoped resolve failed");
+        },
+    }
+}
+
+fn test_w04_2_captive_and_disposal() {
+    let log = AtomicShared::new(EventLog::new());
+
+    // 1. Direct singleton -> scoped fails .captive_dependency.
+    var sc_direct = di::ServiceCollection::new();
+    let lg1 = log.clone();
+    sc_direct.add_singleton_instance<EventLog>(EventLog::new());
+    sc_direct.add_scoped(
+        fn [move lg1](_s: &di::ServiceScope): ScopedResourceA {
+            return ScopedResourceA { log: lg1.clone(), id: 1 };
+        }
+    );
+    sc_direct.add_singleton_auto<CaptiveSingletonDirect>();
+    match (move sc_direct).build() {
+        ok(_) => {
+            assert(false, "direct captive must fail");
+        },
+        err(e) => {
+            assert(is_captive_dep(&e), "direct captive kind");
+        },
+    }
+
+    // 2. Transitive singleton -> transient -> scoped fails .captive_dependency.
+    var sc_trans = di::ServiceCollection::new();
+    let lg2 = log.clone();
+    sc_trans.add_scoped(
+        fn [move lg2](_s: &di::ServiceScope): ScopedResourceA {
+            return ScopedResourceA { log: lg2.clone(), id: 1 };
+        }
+    );
+    sc_trans.add_transient_auto<TransientOverScoped>();
+    sc_trans.add_singleton_auto<CaptiveSingletonViaTransient>();
+    match (move sc_trans).build() {
+        ok(_) => {
+            assert(false, "transitive captive must fail");
+        },
+        err(e) => {
+            assert(is_captive_dep(&e), "transitive captive kind");
+        },
+    }
+
+    // 3. Undeclared singleton -> manual_transient -> scoped caught by root-only scope!
+    var sc_undecl = di::ServiceCollection::new();
+    let lg3b = log.clone();
+    sc_undecl.add_scoped(
+        fn [move lg3b](_s: &di::ServiceScope): ScopedResourceA {
+            return ScopedResourceA { log: lg3b.clone(), id: 1 };
+        }
+    );
+    sc_undecl.add_transient_err(
+        fn(s: &di::ServiceScope): TransientOverScoped fails ConfigError {
+            let a = try s.shared<ScopedResourceA>();
+            return ok(TransientOverScoped { dep: move a });
+        }
+    );
+    sc_undecl.add_singleton_auto<CaptiveSingletonViaTransient>();
+    match (move sc_undecl).build() {
+        ok(_) => {
+            assert(false, "undeclared manual_transient captive must fail");
+        },
+        err(e) => {
+            assert(is_captive_dep(&e), "undeclared captive kind");
+        },
+    }
+
+    // 4. Singleton controller capturing scoped service fails .captive_dependency.
+    var hb_cap = host::Host::builder();
+    let lg4 = log.clone();
+    hb_cap.services().add_scoped(
+        fn [move lg4](_s: &di::ServiceScope): ScopedResourceA {
+            return ScopedResourceA { log: lg4.clone(), id: 1 };
+        }
+    );
+    hb_cap.add_controller<CaptiveSingletonCtrl>();
+    match hb_cap.build() {
+        ok(_) => {
+            assert(false, "singleton controller capturing scoped must fail");
+        },
+        err(e) => {
+            assert(is_captive_dep(&e), "singleton controller captive kind");
+        },
+    }
+
+    // 5. Failed singleton build drops already-built singletons in reverse order.
+    let drop_log = AtomicShared::new(EventLog::new());
+    let dl1 = drop_log.clone();
+    var sc_rb = di::ServiceCollection::new();
+    sc_rb.add_singleton(
+        fn [move dl1](_sp: &di::ServiceProvider): SingletonTracked {
+            return SingletonTracked { log: dl1.clone(), label: String::from("s1") };
+        }
+    );
+    sc_rb.add_singleton_err(
+        fn(_sp: &di::ServiceProvider): SingletonFailDep fails ConfigError {
+            return err(ConfigError::of(.service_build_failed, "fail_dep", "boom"));
+        }
+    );
+    match (move sc_rb).build() {
+        ok(_) => {
+            assert(false, "failing singleton build must fail");
+        },
+        err(_) => {},
+    }
+    assert(drop_log.get().joined().view() == "s1", "already-built singleton dropped");
+
+    // 6. Scoped disposal across success, 422 validation error, and 403 filter short-circuit.
+    let req_log = AtomicShared::new(EventLog::new());
+    let rl_a = req_log.clone();
+    let rl_b = req_log.clone();
+    let rl_svc = req_log.clone();
+    let rl_flt = req_log.clone();
+    let next_id = AtomicShared::new(Atomic<i32>::new(0));
+    let nid = next_id.clone();
+
+    var srv = match TestServer::configure(
+        fn [move rl_a, move rl_b, move rl_svc, move rl_flt, move nid](hb: &mut host::HostBuilder) {
+            hb.services().try_add_singleton_shared<EventLog>(move rl_svc);
+            hb.services().add_singleton_instance<SingletonHitCount>(
+                SingletonHitCount { hits: Atomic<i32>::new(0) }
+            );
+            hb.services().add_scoped(
+                fn [move rl_a, move nid](_s: &di::ServiceScope): ScopedResourceA {
+                    let id = nid.get().fetch_add_wrapping_explicit(1, .acq_rel) + 1;
+                    return ScopedResourceA { log: rl_a.clone(), id: id };
+                }
+            );
+            hb.services().add_scoped_err(
+                fn [move rl_b](s: &di::ServiceScope): ScopedResourceB fails ConfigError {
+                    let a = try s.shared<ScopedResourceA>();
+                    return ok(ScopedResourceB { log: rl_b.clone(), dep_a: move a });
+                }
+            );
+            hb.add_filter(
+                TraceFilter {
+                    label: String::from("g_res"),
+                    ph: .resource,
+                    ord: 0,
+                    log: move rl_flt,
+                    block_hdr: String::from("X-Block"),
+                }
+            );
+            hb.add_filter(ResolveScopedFilter {});
+            hb.add_scoped_controller<ScopedWorkCtrl>();
+        }
+    ).start() {
+        ok(s) => move s,
+        err(e) => {
+            assert(false, e.description());
+            return;
+        },
+    };
+
+    var cli = srv.client();
+
+    // Success request #1: A1 & B created pre-bind -> handler -> B drops before A1!
+    req_log.get().clear();
+    cli.get("/sc/ok").query("n", "1").send().assert_ok().assert_text("1");
+    assert(
+        req_log.get().joined().view() == "g_res:before,handler:ok,g_res:after,drop:B,drop:A1",
+        "scoped reverse drop on success #1"
+    );
+
+    // Success request #2: singleton reused (hits==2 -> body "n"), fresh scoped A2 created & dropped!
+    req_log.get().clear();
+    cli.get("/sc/ok").query("n", "1").send().assert_ok().assert_text("n");
+    assert(
+        req_log.get().joined().view() == "g_res:before,handler:ok,g_res:after,drop:B,drop:A2",
+        "singleton reuse + isolated scoped #2"
+    );
+
+    // Validation failure (422): ResolveScopedFilter created B->A3 pre-bind; reverse drop runs!
+    req_log.get().clear();
+    cli.get("/sc/ok").query("n", "0").send().assert_status(422);
+    assert(
+        req_log.get().joined().view() == "g_res:before,g_res:after,drop:B,drop:A3",
+        "scoped reverse drop on 422 validation failure"
+    );
+
+    // Filter short-circuit (403): runs before ResolveScopedFilter; handler never runs, no leak!
+    req_log.get().clear();
+    cli.get("/sc/ok").query("n", "1").header("X-Block", "1").send().assert_status(403);
+    assert(
+        req_log.get().joined().view() == "g_res:before",
+        "short-circuit skips handler & own after"
+    );
+
+    srv.shutdown();
+
+    // Cancelled-context scope disposal & Host teardown reverse singleton drop!
+    let td_log = AtomicShared::new(EventLog::new());
+    let td_s1 = td_log.clone();
+    let td_s2 = td_log.clone();
+    let td_sc = td_log.clone();
+    {
+        var hb_td = host::Host::builder();
+        hb_td.services().add_singleton(
+            fn [move td_s1](_sp: &di::ServiceProvider): SingletonTracked {
+                return SingletonTracked { log: td_s1.clone(), label: String::from("drop:S1") };
+            }
+        );
+        hb_td.services().add_singleton_err(
+            fn [move td_s2](sp: &di::ServiceProvider): SingletonFailDep fails ConfigError {
+                discard try sp.try_resolve<SingletonTracked>();
+                td_s2.get().push("built:S2");
+                return ok(SingletonFailDep { never: 0 });
+            }
+        ).depends_on<SingletonTracked>();
+        hb_td.services().add_scoped(
+            fn [move td_sc](_s: &di::ServiceScope): ScopedResourceA {
+                return ScopedResourceA { log: td_sc.clone(), id: 1 };
+            }
+        );
+        var host_td = match hb_td.build() {
+            ok(h) => move h,
+            err(e) => {
+                assert(false, e.description());
+                return;
+            },
+        };
+        let cancel_src = CancelSource::new();
+        cancel_src.cancel();
+        let cancelled_ctx = cancel_src.context();
+        {
+            let scope = host_td.services().create_scope();
+            discard scope.try_resolve<ScopedResourceA>();
+            discard move cancelled_ctx;
+        }
+        assert(
+            td_log.get().joined().view().contains("drop:A1"),
+            "cancelled scope drops scoped resource"
+        );
+        discard move host_td;
+    }
+    assert(
+        td_log.get().joined().view().contains("drop:S1"),
+        "host teardown drops singleton"
+    );
+}
+
+// --- W04.3 Tests ---
+
+fn test_w04_3_policy_order_and_fail_closed() {
+    let log = AtomicShared::new(EventLog::new());
+    let l_svc = log.clone();
+    let l_g = log.clone();
+    let l_c = log.clone();
+    let l_a = log.clone();
+    let l_p1 = log.clone();
+    let l_p2 = log.clone();
+
+    var srv = match TestServer::configure(
+        fn [move l_svc, move l_g, move l_c, move l_a, move l_p1, move l_p2](
+            hb: &mut host::HostBuilder
+        ) {
+            hb.services().try_add_singleton_shared<EventLog>(move l_svc);
+            hb.add_api_key_auth(
+                ApiKeyAuth::new().add_key("valid-k1", Principal::new("alice", "ApiKey"))
+            );
+            hb.add_filter(
+                TraceFilter {
+                    label: String::from("g"),
+                    ph: .action,
+                    ord: 0,
+                    log: move l_g,
+                    block_hdr: String::new(),
+                }
+            );
+            hb.add_named_filter(
+                "ctrl_f",
+                TraceFilter {
+                    label: String::from("c"),
+                    ph: .action,
+                    ord: 0,
+                    log: move l_c,
+                    block_hdr: String::new(),
+                }
+            );
+            hb.add_named_filter(
+                "act_f",
+                TraceFilter {
+                    label: String::from("a"),
+                    ph: .action,
+                    ord: 0,
+                    log: move l_a,
+                    block_hdr: String::new(),
+                }
+            );
+            hb.add_controller<ProtectedCtrl>();
+
+            // Nested ControllerGroup inheritance trace: outer -> inner -> handler.
+            var outer = ctrl::ControllerGroup::root().group("/outer");
+            outer.with_policy(
+                fn [move l_p1](_ctx: &mut RequestContext): Response? {
+                    l_p1.get().push("pol:outer");
+                    return null;
+                }
+            );
+            var inner = outer.group("/inner");
+            inner.with_policy(
+                fn [move l_p2](ctx: &mut RequestContext): Response? {
+                    l_p2.get().push("pol:inner");
+                    if (ctx.req.header("X-Inner") == null) {
+                        return Response::text(403, "inner-denied");
+                    }
+                    return null;
+                }
+            );
+            hb.add_controller_in<GroupOrderCtrl>(&inner);
+        }
+    ).start() {
+        ok(s) => move s,
+        err(e) => {
+            assert(false, e.description());
+            return;
+        },
+    };
+
+    var cli = srv.client();
+
+    // Exact action filter order: global -> controller -> action -> handler -> reverse after.
+    log.get().clear();
+    cli.get("/auth-grp/secret").header("X-API-Key", "valid-k1").send().assert_ok().assert_text("secret-ok");
+    assert(
+        log.get().joined().view() == "g:before,c:before,a:before,handler:secret,a:after,c:after,g:after",
+        "exact filter order"
+    );
+
+    // @AllowAnonymous overrides controller @Authorize while sibling stays 401.
+    cli.get("/auth-grp/secret").send().assert_status(401);
+    cli.get("/auth-grp/public").send().assert_ok().assert_text("public-ok");
+
+    // Nested ControllerGroup policy inheritance: deny stops before handler; allow runs outer -> inner -> handler.
+    log.get().clear();
+    cli.get("/outer/inner/grp-c/run").send().assert_status(403);
+    assert(
+        log.get().joined().view() == "pol:outer,pol:inner",
+        "nested group deny stops before handler"
+    );
+    log.get().clear();
+    cli.get("/outer/inner/grp-c/run").header("X-Inner", "1").send().assert_ok().assert_text("grp-ok");
+    assert(
+        log.get().joined().view() == "pol:outer,pol:inner,g:before,handler:grp,g:after",
+        "nested group allow full trace"
+    );
+    srv.shutdown();
+
+    // Fail-closed: HostBuilder with @Authorize controller and NO auth scheme fails build().
+    var hb_noauth = host::Host::builder();
+    hb_noauth.services().add_singleton_instance<EventLog>(EventLog::new());
+    hb_noauth.add_named_filter(
+        "ctrl_f",
+        TraceFilter {
+            label: String::from("c"),
+            ph: .action,
+            ord: 0,
+            log: AtomicShared::new(EventLog::new()),
+            block_hdr: String::new(),
+        }
+    );
+    hb_noauth.add_named_filter(
+        "act_f",
+        TraceFilter {
+            label: String::from("a"),
+            ph: .action,
+            ord: 0,
+            log: AtomicShared::new(EventLog::new()),
+            block_hdr: String::new(),
+        }
+    );
+    hb_noauth.add_controller<ProtectedCtrl>();
+    match hb_noauth.build() {
+        ok(_) => {
+            assert(false, "protected controller without auth must fail build");
+        },
+        err(e) => {
+            assert(is_policy_violation(&e), "no auth -> policy_violation");
+        },
+    }
+
+    // Fail-closed: manual ctrl::mount on bare App without AuthFilter rejects @Authorize controller.
+    var bare = weft::App::new();
+    let mc = AtomicShared::new(ManualAuthCtrl {});
+    match ctrl::mount_ctx(
+        &mut bare,
+        &mc,
+        ctrl::EndpointSpec::from_method(.get, "/x"),
+        manual_echo
+    ) {
+        ok() => {
+            assert(false, "manual mount of @Authorize without AuthFilter must fail");
+        },
+        err(e) => {
+            assert(is_policy_violation(&e), "manual mount missing AuthFilter -> policy_violation");
+        },
+    }
+
+    // Manual ctrl::mount_ctx WITH install_auth_registry enforces 401 / 200.
+    var authed_app = weft::App::new();
+    var reg = auth::AuthRegistry::new();
+    reg.add_scheme(
+        ApiKeyAuth::new().add_key("manual-k", Principal::new("bob", "ApiKey"))
+    );
+    auth::install_auth_registry(&mut authed_app, move reg);
+    match ctrl::mount_ctx(
+        &mut authed_app,
+        &mc,
+        ctrl::EndpointSpec::from_method(.get, "/x"),
+        manual_echo
+    ) {
+        ok() => {},
+        err(e) => {
+            assert(false, e.description());
+            return;
+        },
+    }
+    match Request::new(.get, "/manual/x") {
+        ok(r) => {
+            assert(authed_app.dispatch(move r).status.code == 401, "manual mount 401");
+        },
+        err(_) => {
+            assert(false, "req");
+        },
+    }
+    match Request::new(.get, "/manual/x") {
+        ok(r) => {
+            match (move r).with_header("X-API-Key", "manual-k") {
+                ok(r2) => {
+                    assert(authed_app.dispatch(move r2).status.code == 200, "manual mount 200");
+                },
+                err(_) => {
+                    assert(false, "hdr");
+                },
+            }
+        },
+        err(_) => {
+            assert(false, "req");
+        },
+    }
+}
+
+fn main(): i32 {
+    test_w04_1_after_config_and_single_bind();
+    test_w04_2_captive_and_disposal();
+    test_w04_3_policy_order_and_fail_closed();
+    return 0;
+}

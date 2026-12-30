@@ -1,15 +1,17 @@
-/// D9 Test Kit (`weft::testkit`):
+/// Test Kit (`weft::testkit`):
 /// Dual-mode `TestHostBuilder` / `TestServer` (`in_memory` and `live_http`), `TestClient`,
-/// RFC 6265 `CookieJar`, `TestRequestBuilder`, and fluent `TestResponse` assertions.
+/// RFC 6265 `CookieJar`, `TestRequestBuilder`, and fluent `TestResponse` contract assertions.
 module testkit;
 
 import di::ServiceProvider;
 import di::ServiceScope;
 import host::Host;
 import host::HostBuilder;
+import openapi;
 import router::App;
 import router::ConfigError;
 import router::ConfigErrorKind;
+import router::RouteTemplate;
 import std::collection::ArrayList;
 import std::context::CancelSource;
 import std::context::Context;
@@ -38,6 +40,7 @@ import std::string::ascii;
 import std::string::utf8;
 import std::sync::AtomicShared;
 import std::thread;
+import std::time::clock::ManualClock;
 import std::time::system::SystemTime;
 
 fn sv_from_slice(raw: Slice<u8>): StringView {
@@ -312,7 +315,15 @@ pub move fn TestHostBuilder.replace_scoped<
     return next;
 }
 
-/// Validates config, DI, and routes (D7), runs forward `on_start` hooks, and starts serving.
+/// Installs a deterministic `ManualClock` handle into DI so handlers, rate limiters, and tests
+/// share the same controllable clock source.
+pub move fn TestHostBuilder.with_clock(clock: ManualClock): Self {
+    var next = move self;
+    next.inner.services().replace_singleton_instance<ManualClock>(clock.clone());
+    return next;
+}
+
+/// Validates config, DI, and routes, runs forward `on_start` hooks, and starts serving.
 ///
 /// In `.live_http` mode, binds the TCP socket synchronously during `build()` before spawning the
 /// accept thread so clients can connect immediately with zero sleep/retry races.
@@ -435,6 +446,11 @@ pub fn TestServer.services(): &ServiceProvider {
 /// Returns the server's base URL (`"http://test.local"` in-memory or `"http://127.0.0.1:<port>"` live).
 pub fn TestServer.base_url(): StringView {
     return self.base_url_val.view();
+}
+
+/// Builds the frozen `OpenApiDoc` from the running server's `App`, or `null` if OpenAPI is disabled.
+pub fn TestServer.openapi_doc(): openapi::OpenApiDoc? {
+    return openapi::openapi_document(self.app_shared.get());
 }
 
 /// Creates a `TestClient` with an empty RFC 6265 `CookieJar` bound to `self`.
@@ -903,6 +919,40 @@ pub mut fn TestClient.delete(path: StringView): TestRequestBuilder {
     return self.request(.delete, path);
 }
 
+/// Follows the `Location` header on `resp` with a `GET` request.
+/// Resolves relative URIs and same-origin absolute URIs against `base_url`; rejects missing or
+/// cross-origin locations cleanly.
+pub mut fn TestClient.follow_location(resp: &TestResponse): TestRequestBuilder {
+    if let loc = resp.location() {
+        var target = String::new();
+        if (loc.starts_with("http://") || loc.starts_with("https://")) {
+            let base = self.base_url.view();
+            if (loc == base) {
+                target = String::from("/");
+            } else if (
+                loc.starts_with(base) && loc.byte_len() > base.byte_len() &&
+                    (loc.bytes()[base.byte_len()] == b'/' ||
+                        loc.bytes()[base.byte_len()] == b'?')
+            ) {
+                target = String::from(sv_from_slice(loc.bytes()[base.byte_len()..loc.byte_len()]));
+            } else {
+                var msg = String::from("follow_location rejected cross-origin Location '");
+                msg.push_str(loc);
+                msg.push_str("' (base='");
+                msg.push_str(base);
+                msg.push_str("')");
+                fail_assertion(msg.view());
+                return self.get("/");
+            }
+        } else {
+            target = String::from(loc);
+        }
+        return self.get(target.view());
+    }
+    fail_assertion("follow_location called on response missing Location header");
+    return self.get("/");
+}
+
 /// Appends query parameter `(key, val)` (URL-encoded on send).
 pub move fn TestRequestBuilder.query(key: StringView, val: StringView): Self {
     var next = move self;
@@ -1141,11 +1191,233 @@ pub struct TestResponse {
     pub body: ArrayList<u8>;
 }
 
+/// Maximum number of response body bytes embedded in assertion failure diagnostics.
+const MAX_DIAG_BODY_BYTES: usize = 512;
+
+/// Returns `true` for headers whose values must be redacted in diagnostic output.
+pub fn is_sensitive_header(name: StringView): bool {
+    return name.eq_ignore_ascii_case("authorization") ||
+        name.eq_ignore_ascii_case("proxy-authorization") ||
+        name.eq_ignore_ascii_case("cookie") ||
+        name.eq_ignore_ascii_case("set-cookie") ||
+        name.eq_ignore_ascii_case("x-api-key");
+}
+
+/// Returns `"[REDACTED]"` for sensitive header names and `value` otherwise.
+pub fn redact_header_value(name: StringView, value: StringView): StringView {
+    if (is_sensitive_header(name)) {
+        return "[REDACTED]";
+    }
+    return value;
+}
+
+/// Formats `headers` as `"Name: Value\n"` lines with sensitive values redacted.
+pub fn format_headers_redacted(headers: &Headers): String {
+    var out = String::new();
+    let list = headers.as_slice();
+    var i: usize = 0;
+    while (i < list.len()) {
+        let nm = list[i].name.view();
+        out.push_str(nm);
+        out.push_str(": ");
+        out.push_str(redact_header_value(nm, list[i].value.view()));
+        out.push_str("\n");
+        i += 1;
+    }
+    return out;
+}
+
+/// Truncates `text` to at most `max_bytes` UTF-8 bytes, appending a truncation marker when clipped.
+pub fn truncate_body(text: StringView, max_bytes: usize): String {
+    let b = text.bytes();
+    if (b.len() <= max_bytes) {
+        return String::from(text);
+    }
+    var cut = max_bytes;
+    while (cut > 0 && (b[cut] & 0xC0) == 0x80) {
+        cut -= 1;
+    }
+    var out = String::from(sv_from_slice(b[0..cut]));
+    var tail: u8[64] = [0; 64];
+    var buf = fmt::Buffer::over(&mut tail);
+    discard buf.try_write($"...(truncated, total={b.len()})");
+    out.push_str(String::from_utf8_lossy(buf.as_bytes()).view());
+    return out;
+}
+
 fn fail_assertion(msg: StringView) {
     discard io::stderr().write_str("weft::testkit assertion failed: ");
     discard io::stderr().write_str(msg);
     discard io::stderr().write_str("\n");
     assert(false, "weft::testkit assertion failed");
+}
+
+/// Formats a `TestResponse.assert_status` mismatch message (truncating body & redacting headers).
+pub fn format_status_mismatch(resp: &TestResponse, expected: u16): String {
+    var out = String::new();
+    var hdr_buf: u8[128] = [0; 128];
+    var h = fmt::Buffer::over(&mut hdr_buf);
+    discard h.try_write($"expected status {expected}, got {resp.status}");
+    out.push_str(String::from_utf8_lossy(h.as_bytes()).view());
+    if (utf8::validate(resp.body.as_slice())) {
+        let trunc = truncate_body(sv_from_slice(resp.body.as_slice()), MAX_DIAG_BODY_BYTES);
+        out.push_str("; body=");
+        out.push_str(trunc.view());
+    } else {
+        var lb: u8[64] = [0; 64];
+        var l = fmt::Buffer::over(&mut lb);
+        discard l.try_write($" (binary body len={resp.body.len()})");
+        out.push_str(String::from_utf8_lossy(l.as_bytes()).view());
+    }
+    let redacted = format_headers_redacted(&resp.headers);
+    if (!redacted.is_empty()) {
+        out.push_str("; headers=[");
+        let list = resp.headers.as_slice();
+        var i: usize = 0;
+        while (i < list.len()) {
+            if (i > 0) {
+                out.push_str(", ");
+            }
+            let nm = list[i].name.view();
+            out.push_str(nm);
+            out.push_str("=");
+            out.push_str(redact_header_value(nm, list[i].value.view()));
+            i += 1;
+        }
+        out.push_str("]");
+    }
+    return out;
+}
+
+/// Result of resolving a dot/index JSON path expression.
+pub ref struct JsonPathLookup {
+    /// Resolved JSON value (meaningful when `bad_path` is empty and `!malformed`).
+    pub value: doc::Value;
+    /// First missing/mismatched path prefix, or the full path when `malformed`.
+    pub bad_path: String;
+    /// True when the path expression syntax itself is invalid (e.g. `"a[abc]"`, `"a["`).
+    pub malformed: bool;
+}
+
+const MAX_JSON_PATH_DEPTH: usize = 64;
+
+fn walk_json_path_rec(
+    cur: doc::Value,
+    path: StringView,
+    pos: usize,
+    walked: &mut String,
+    depth: usize
+): JsonPathLookup from cur {
+    let b = path.bytes();
+    var i = pos;
+    while (i < b.len() && b[i] == b'.') {
+        i += 1;
+    }
+    if (i >= b.len()) {
+        return JsonPathLookup { value: cur, bad_path: String::new(), malformed: false };
+    }
+    if (depth >= MAX_JSON_PATH_DEPTH) {
+        return JsonPathLookup {
+            value: cur,
+            bad_path: String::from(path),
+            malformed: true,
+        };
+    }
+    if (b[i] == b'[') {
+        i += 1;
+        let num_start = i;
+        while (i < b.len() && b[i] != b']') {
+            i += 1;
+        }
+        if (i >= b.len() || i == num_start) {
+            return JsonPathLookup {
+                value: cur,
+                bad_path: String::from(path),
+                malformed: true,
+            };
+        }
+        let idx_sv = sv_from_slice(b[num_start..i]);
+        let next_pos = i + 1;
+        walked.push_str("[");
+        walked.push_str(idx_sv);
+        walked.push_str("]");
+        match idx_sv.parse<usize>() {
+            ok(idx) => {
+                if (cur.kind() != .array || idx >= cur.len()) {
+                    return JsonPathLookup {
+                        value: cur.at(idx),
+                        bad_path: String::from(walked.view()),
+                        malformed: false,
+                    };
+                }
+                return walk_json_path_rec(cur.at(idx), path, next_pos, walked, depth + 1);
+            },
+            err(_) => {
+                return JsonPathLookup {
+                    value: cur,
+                    bad_path: String::from(path),
+                    malformed: true,
+                };
+            },
+        }
+    }
+    let key_start = i;
+    while (i < b.len() && b[i] != b'.' && b[i] != b'[') {
+        if (b[i] == b']') {
+            return JsonPathLookup {
+                value: cur,
+                bad_path: String::from(path),
+                malformed: true,
+            };
+        }
+        i += 1;
+    }
+    let key_sv = sv_from_slice(b[key_start..i]);
+    if (!walked.is_empty()) {
+        walked.push_str(".");
+    }
+    walked.push_str(key_sv);
+    if (cur.kind() != .object) {
+        return JsonPathLookup {
+            value: cur.get(key_sv),
+            bad_path: String::from(walked.view()),
+            malformed: false,
+        };
+    }
+    let next = cur.get(key_sv);
+    if (next.kind() == .missing) {
+        return JsonPathLookup {
+            value: next,
+            bad_path: String::from(walked.view()),
+            malformed: false,
+        };
+    }
+    return walk_json_path_rec(next, path, i, walked, depth + 1);
+}
+
+/// Navigates dot/index JSON path (e.g. `"addresses[2].postalCode"`), distinguishing missing
+/// segments (`!malformed && !bad_path.is_empty()`) from syntax errors (`malformed == true`).
+pub fn resolve_json_path_checked(
+    root: doc::Value,
+    path: StringView
+): JsonPathLookup from root {
+    var walked = String::new();
+    return walk_json_path_rec(root, path, 0, &mut walked, 0);
+}
+
+/// Navigates dot/index JSON path (e.g. `"addresses[2].postalCode"`), returning `(value, "")`
+/// on success or `(missing, first_mismatched_path)` when a segment cannot be resolved.
+pub fn resolve_json_path(
+    root: doc::Value,
+    path: StringView
+): (doc::Value, String) from root {
+    let lu = resolve_json_path_checked(root, path);
+    return (lu.value, move lu.bad_path);
+}
+
+/// Returns the `Location` response header if present.
+pub fn TestResponse.location(): StringView? {
+    return self.headers.get("Location");
 }
 
 /// Borrows the response body as validated UTF-8 `StringView`.
@@ -1170,22 +1442,8 @@ pub fn TestResponse.json<T: Decode>(): T fails JsonError {
 /// Asserts that `self.status == expected`, returning `self` for fluent chaining.
 pub fn TestResponse.assert_status(expected: u16): &Self {
     if (self.status != expected) {
-        var storage: u8[1024] = [0; 1024];
-        var buf = fmt::Buffer::over(&mut storage);
-        match buf.try_write($"expected status {expected}, got {self.status}; body={self.text()}") {
-            ok() => {
-                fail_assertion(String::from_utf8_lossy(buf.as_bytes()).view());
-            },
-            // When the body exceeds the diagnostic buffer, report its length instead.
-            err(_) => {
-                var small: u8[128] = [0; 128];
-                var sbuf = fmt::Buffer::over(&mut small);
-                discard sbuf.try_write(
-                    $"expected status {expected}, got {self.status} (body len={self.body.len()})"
-                );
-                fail_assertion(String::from_utf8_lossy(sbuf.as_bytes()).view());
-            },
-        }
+        let msg = format_status_mismatch(self, expected);
+        fail_assertion(msg.view());
     }
     return self;
 }
@@ -1205,39 +1463,51 @@ pub fn TestResponse.assert_no_content(): &Self {
     return self.assert_status(204);
 }
 
-/// Asserts that response header `name` exists and equals `expected`.
+/// Asserts that response header `name` exists and equals `expected` (redacting sensitive values in failures).
 pub fn TestResponse.assert_header(name: StringView, expected: StringView): &Self {
     if let got = self.headers.get(name) {
         if (got == expected) {
             return self;
         }
-        var storage: u8[256] = [0; 256];
-        var buf = fmt::Buffer::over(&mut storage);
-        discard buf.try_write($"header '{name}' expected '{expected}', got '{got}'");
-        fail_assertion(String::from_utf8_lossy(buf.as_bytes()).view());
+        let exp_safe = redact_header_value(name, expected);
+        let got_safe = redact_header_value(name, got);
+        var msg = String::from("header '");
+        msg.push_str(name);
+        msg.push_str("' expected '");
+        msg.push_str(exp_safe);
+        msg.push_str("', got '");
+        msg.push_str(got_safe);
+        msg.push_str("'");
+        fail_assertion(msg.view());
     }
-    var storage: u8[192] = [0; 192];
-    var buf = fmt::Buffer::over(&mut storage);
-    discard buf.try_write($"missing response header '{name}'");
-    fail_assertion(String::from_utf8_lossy(buf.as_bytes()).view());
+    var msg = String::from("missing response header '");
+    msg.push_str(name);
+    msg.push_str("'");
+    fail_assertion(msg.view());
     return self;
 }
 
-/// Asserts that response header `name` contains substring `substr`.
+/// Asserts that response header `name` contains substring `substr` (redacting sensitive values in failures).
 pub fn TestResponse.assert_header_contains(name: StringView, substr: StringView): &Self {
     if let got = self.headers.get(name) {
         if (got.contains(substr)) {
             return self;
         }
-        var storage: u8[256] = [0; 256];
-        var buf = fmt::Buffer::over(&mut storage);
-        discard buf.try_write($"header '{name}'='{got}' missing '{substr}'");
-        fail_assertion(String::from_utf8_lossy(buf.as_bytes()).view());
+        let got_safe = redact_header_value(name, got);
+        let sub_safe = redact_header_value(name, substr);
+        var msg = String::from("header '");
+        msg.push_str(name);
+        msg.push_str("'='");
+        msg.push_str(got_safe);
+        msg.push_str("' missing '");
+        msg.push_str(sub_safe);
+        msg.push_str("'");
+        fail_assertion(msg.view());
     }
-    var storage: u8[192] = [0; 192];
-    var buf = fmt::Buffer::over(&mut storage);
-    discard buf.try_write($"missing response header '{name}'");
-    fail_assertion(String::from_utf8_lossy(buf.as_bytes()).view());
+    var msg = String::from("missing response header '");
+    msg.push_str(name);
+    msg.push_str("'");
+    fail_assertion(msg.view());
     return self;
 }
 
@@ -1355,11 +1625,453 @@ pub fn TestResponse.assert_validation_error(field: StringView): &Self {
             idx += 1;
         }
     }
-    var storage: u8[256] = [0; 256];
-    var buf = fmt::Buffer::over(&mut storage);
-    discard buf.try_write(
-        $"validation error response missing field '{field}'; body={self.text()}"
-    );
-    fail_assertion(String::from_utf8_lossy(buf.as_bytes()).view());
+    var msg = String::from("validation error response missing field '");
+    msg.push_str(field);
+    msg.push_str("'; body=");
+    msg.push_str(truncate_body(self.text(), MAX_DIAG_BODY_BYTES).view());
+    fail_assertion(msg.view());
+    return self;
+}
+
+/// Checks `json_path` and returns the parsed diagnostic error string if invalid, or `null` if OK.
+pub fn TestResponse.check_json_path_str(path: StringView, expected: StringView): String? {
+    let opts = JsonOptions::default();
+    let document = match doc::parse_bytes(self.body.as_slice(), &opts) {
+        ok(d) => move d,
+        err(je) => {
+            return String::from(je.description());
+        },
+    };
+    let (val, bad_path) = resolve_json_path(document.root(), path);
+    if (!bad_path.is_empty()) {
+        var msg = String::from("missing JSON path '");
+        msg.push_str(bad_path.view());
+        msg.push_str("' (while checking '");
+        msg.push_str(path);
+        msg.push_str("')");
+        return msg;
+    }
+    if let got = val.as_str() {
+        if (got == expected) {
+            return null;
+        }
+        var msg = String::from("JSON path '");
+        msg.push_str(path);
+        msg.push_str("' expected '");
+        msg.push_str(expected);
+        msg.push_str("', got '");
+        msg.push_str(got);
+        msg.push_str("'");
+        return msg;
+    }
+    var msg = String::from("JSON path '");
+    msg.push_str(path);
+    msg.push_str("' expected string '");
+    msg.push_str(expected);
+    msg.push_str("', got non-string");
+    return msg;
+}
+
+/// Asserts that nested JSON `path` exists and equals string `expected`.
+pub fn TestResponse.assert_json_path_str(path: StringView, expected: StringView): &Self {
+    if let err_msg = self.check_json_path_str(path, expected) {
+        fail_assertion(err_msg.view());
+    }
+    return self;
+}
+
+/// Asserts that nested JSON `path` exists and equals integer `expected`.
+pub fn TestResponse.assert_json_path_int(path: StringView, expected: i64): &Self {
+    let opts = JsonOptions::default();
+    let document = match doc::parse_bytes(self.body.as_slice(), &opts) {
+        ok(d) => move d,
+        err(je) => {
+            fail_assertion(je.description());
+            return self;
+        },
+    };
+    let (val, bad_path) = resolve_json_path(document.root(), path);
+    if (!bad_path.is_empty()) {
+        var msg = String::from("missing JSON path '");
+        msg.push_str(bad_path.view());
+        msg.push_str("'");
+        fail_assertion(msg.view());
+        return self;
+    }
+    if let got = val.as_i64() {
+        if (got == expected) {
+            return self;
+        }
+        var storage: u8[256] = [0; 256];
+        var buf = fmt::Buffer::over(&mut storage);
+        discard buf.try_write($"JSON path '{path}' expected {expected}, got {got}");
+        fail_assertion(String::from_utf8_lossy(buf.as_bytes()).view());
+        return self;
+    }
+    var msg = String::from("JSON path '");
+    msg.push_str(path);
+    msg.push_str("' expected integer");
+    fail_assertion(msg.view());
+    return self;
+}
+
+/// Asserts that nested JSON `path` exists and equals bool `expected`.
+pub fn TestResponse.assert_json_path_bool(path: StringView, expected: bool): &Self {
+    let opts = JsonOptions::default();
+    let document = match doc::parse_bytes(self.body.as_slice(), &opts) {
+        ok(d) => move d,
+        err(je) => {
+            fail_assertion(je.description());
+            return self;
+        },
+    };
+    let (val, bad_path) = resolve_json_path(document.root(), path);
+    if (!bad_path.is_empty()) {
+        var msg = String::from("missing JSON path '");
+        msg.push_str(bad_path.view());
+        msg.push_str("'");
+        fail_assertion(msg.view());
+        return self;
+    }
+    if let got = val.as_bool() {
+        if (got == expected) {
+            return self;
+        }
+        var storage: u8[256] = [0; 256];
+        var buf = fmt::Buffer::over(&mut storage);
+        discard buf.try_write($"JSON path '{path}' expected {expected}, got {got}");
+        fail_assertion(String::from_utf8_lossy(buf.as_bytes()).view());
+        return self;
+    }
+    var msg = String::from("JSON path '");
+    msg.push_str(path);
+    msg.push_str("' expected bool");
+    fail_assertion(msg.view());
+    return self;
+}
+
+/// Asserts that nested JSON `path` exists and is JSON `null`.
+pub fn TestResponse.assert_json_path_null(path: StringView): &Self {
+    let opts = JsonOptions::default();
+    let document = match doc::parse_bytes(self.body.as_slice(), &opts) {
+        ok(d) => move d,
+        err(je) => {
+            fail_assertion(je.description());
+            return self;
+        },
+    };
+    let (val, bad_path) = resolve_json_path(document.root(), path);
+    if (!bad_path.is_empty()) {
+        var msg = String::from("missing JSON path '");
+        msg.push_str(bad_path.view());
+        msg.push_str("'");
+        fail_assertion(msg.view());
+        return self;
+    }
+    if (val.kind() != .null_value) {
+        var msg = String::from("JSON path '");
+        msg.push_str(path);
+        msg.push_str("' expected null");
+        fail_assertion(msg.view());
+    }
+    return self;
+}
+
+/// Checks whether nested JSON `path` is absent; returns diagnostic message if present or malformed.
+pub fn TestResponse.check_json_absent(path: StringView): String? {
+    let opts = JsonOptions::default();
+    let document = match doc::parse_bytes(self.body.as_slice(), &opts) {
+        ok(d) => move d,
+        err(je) => {
+            return String::from(je.description());
+        },
+    };
+    let lu = resolve_json_path_checked(document.root(), path);
+    if (lu.malformed) {
+        var msg = String::from("malformed JSON path '");
+        msg.push_str(path);
+        msg.push_str("'");
+        return msg;
+    }
+    if (!lu.bad_path.is_empty() || lu.value.kind() == .missing) {
+        return null;
+    }
+    var msg = String::from("expected JSON path '");
+    msg.push_str(path);
+    msg.push_str("' to be absent, but it is present");
+    return msg;
+}
+
+/// Asserts that nested JSON `path` is absent.
+pub fn TestResponse.assert_json_absent(path: StringView): &Self {
+    if let err_msg = self.check_json_absent(path) {
+        fail_assertion(err_msg.view());
+    }
+    return self;
+}
+
+/// Asserts RFC 9457 problem response matching `status_code` and `"code"` extension.
+pub fn TestResponse.assert_problem_code(
+    status_code: u16,
+    expected_code: StringView
+): &Self {
+    self.assert_status(status_code);
+    self.assert_content_type("application/problem+json");
+    return self.assert_json_path_str("code", expected_code);
+}
+
+/// Asserts RFC 9457 problem response matching `status_code` and `"type"` URI.
+pub fn TestResponse.assert_problem_type(
+    status_code: u16,
+    expected_type: StringView
+): &Self {
+    self.assert_status(status_code);
+    self.assert_content_type("application/problem+json");
+    return self.assert_json_path_str("type", expected_type);
+}
+
+/// Asserts an exact `(field_path, expected_code)` match inside RFC 9457 `"errorDetails"`.
+pub fn TestResponse.assert_validation_error_at(
+    field_path: StringView,
+    expected_code: StringView
+): &Self {
+    self.assert_content_type("application/problem+json");
+    let opts = JsonOptions::default();
+    let document = match doc::parse_bytes(self.body.as_slice(), &opts) {
+        ok(d) => move d,
+        err(je) => {
+            fail_assertion(je.description());
+            return self;
+        },
+    };
+    let details = document.root().get("errorDetails");
+    var saw_field = false;
+    var first_other_code = String::new();
+    if (details.kind() == .array) {
+        var idx: usize = 0;
+        let len = details.len();
+        while (idx < len) {
+            let item = details.at(idx);
+            if let fname = item.get("field").as_str() {
+                if (fname == field_path) {
+                    if let code = item.get("code").as_str() {
+                        if (code == expected_code) {
+                            return self;
+                        }
+                        if (!saw_field) {
+                            saw_field = true;
+                            first_other_code = String::from(code);
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+    var msg = String::new();
+    if (saw_field) {
+        msg.push_str("validation field '");
+        msg.push_str(field_path);
+        msg.push_str("' expected code '");
+        msg.push_str(expected_code);
+        msg.push_str("', got '");
+        msg.push_str(first_other_code.view());
+        msg.push_str("'");
+    } else {
+        msg.push_str("validation errorDetails missing field='");
+        msg.push_str(field_path);
+        msg.push_str("' code='");
+        msg.push_str(expected_code);
+        msg.push_str("'; body=");
+        msg.push_str(truncate_body(self.text(), MAX_DIAG_BODY_BYTES).view());
+    }
+    fail_assertion(msg.view());
+    return self;
+}
+
+fn route_specificity_score(pattern: StringView): (usize, usize, usize) {
+    var literals: usize = 0;
+    var params: usize = 0;
+    var is_wild: usize = 0;
+    for (seg in pattern.split("/")) {
+        if (seg.is_empty()) {
+            continue;
+        }
+        if (seg.starts_with("{*")) {
+            is_wild = 1;
+        } else if (seg.starts_with("{") && seg.ends_with("}")) {
+            params += 1;
+        } else {
+            literals += 1;
+        }
+    }
+    return (1 - is_wild, literals, params);
+}
+
+fn specificity_beats(a: (usize, usize, usize), b: (usize, usize, usize)): bool {
+    if (a.0 != b.0) {
+        return a.0 > b.0;
+    }
+    if (a.1 != b.1) {
+        return a.1 > b.1;
+    }
+    return a.2 > b.2;
+}
+
+fn find_openapi_operation_index(
+    oa_doc: &openapi::OpenApiDoc,
+    method: Method,
+    raw_path: StringView
+): usize? {
+    let path = strip_query_from_path(raw_path);
+    var best_idx: usize? = null;
+    var best_score: (usize, usize, usize) = (0, 0, 0);
+    var i: usize = 0;
+    while (i < oa_doc.operations.len()) {
+        let op = &oa_doc.operations[i];
+        if (op.method == method) {
+            if (op.path.view() == path) {
+                return i;
+            }
+            match RouteTemplate::parse(op.path.view()) {
+                ok(tmpl) => {
+                    if (tmpl.matches(path) != null) {
+                        let sc = route_specificity_score(op.path.view());
+                        if (best_idx == null || specificity_beats(sc, best_score)) {
+                            best_idx = i;
+                            best_score = sc;
+                        }
+                    }
+                },
+                err(_) => {},
+            }
+        }
+        i += 1;
+    }
+    return best_idx;
+}
+
+/// Asserts the matched OpenAPI operation for `(method, path)` has `operationId == expected_op_id`.
+pub fn TestResponse.assert_operation_id(
+    srv: &TestServer,
+    method: Method,
+    path: StringView,
+    expected_op_id: StringView
+): &Self {
+    if let oa_doc = srv.openapi_doc() {
+        if let oi = find_openapi_operation_index(&oa_doc, method, path) {
+            let op = &oa_doc.operations[oi];
+            if (op.operation_id.view() == expected_op_id) {
+                return self;
+            }
+            var msg = String::from("operationId expected '");
+            msg.push_str(expected_op_id);
+            msg.push_str("', got '");
+            msg.push_str(op.operation_id.view());
+            msg.push_str("'");
+            fail_assertion(msg.view());
+            return self;
+        }
+        var msg = String::from("OpenAPI document missing operation for path '");
+        msg.push_str(path);
+        msg.push_str("'");
+        fail_assertion(msg.view());
+        return self;
+    }
+    fail_assertion("OpenAPI is not enabled on TestServer");
+    return self;
+}
+
+/// Asserts that `self` (status, Content-Type, and required headers such as `Location`) matches
+/// a response documented in `srv`'s OpenAPI document for `(method, path)`.
+pub fn TestResponse.assert_matches_documented_response(
+    srv: &TestServer,
+    method: Method,
+    path: StringView
+): &Self {
+    if let oa_doc = srv.openapi_doc() {
+        if let oi = find_openapi_operation_index(&oa_doc, method, path) {
+            let op = &oa_doc.operations[oi];
+            var sbuf: u8[16] = [0; 16];
+            var sb = fmt::Buffer::over(&mut sbuf);
+            discard sb.try_write($"{self.status}");
+            let status_str = String::from_utf8_lossy(sb.as_bytes());
+            var matched_idx: usize? = null;
+            var default_idx: usize? = null;
+            var ri: usize = 0;
+            while (ri < op.responses.len()) {
+                let rs = op.responses[ri].status.view();
+                if (rs == status_str.view()) {
+                    matched_idx = ri;
+                    break;
+                }
+                if (rs == "default" && self.status >= 400) {
+                    default_idx = ri;
+                }
+                ri += 1;
+            }
+            let use_idx = if let mi = matched_idx { mi } else if let di = default_idx { di } else {
+                var msg = String::from("response status ");
+                msg.push_str(status_str.view());
+                msg.push_str(" is not documented for '");
+                msg.push_str(path);
+                msg.push_str("' (opId=");
+                msg.push_str(op.operation_id.view());
+                msg.push_str(")");
+                fail_assertion(msg.view());
+                return self;
+            };
+            let entry = &op.responses[use_idx];
+            if (self.status == 204 && !self.body.is_empty()) {
+                fail_assertion("documented 204 response must have an empty body");
+                return self;
+            }
+            if (!entry.content.is_empty()) {
+                if let ct = self.headers.get("Content-Type") {
+                    let ct_low = ct.to_ascii_lowercase();
+                    var ct_ok = false;
+                    var ci: usize = 0;
+                    while (ci < entry.content.len()) {
+                        let dm = entry.content[ci].media_type.view().to_ascii_lowercase();
+                        if (ct_low.view().contains(dm.view())) {
+                            ct_ok = true;
+                            break;
+                        }
+                        ci += 1;
+                    }
+                    if (!ct_ok) {
+                        var msg = String::from("response Content-Type '");
+                        msg.push_str(ct);
+                        msg.push_str("' not documented for status ");
+                        msg.push_str(status_str.view());
+                        fail_assertion(msg.view());
+                        return self;
+                    }
+                } else {
+                    fail_assertion("documented response with content is missing Content-Type");
+                    return self;
+                }
+            }
+            var hi: usize = 0;
+            while (hi < entry.headers.len()) {
+                let hname = entry.headers[hi].name.view();
+                if (self.headers.get(hname) == null) {
+                    var msg = String::from("documented response missing required header '");
+                    msg.push_str(hname);
+                    msg.push_str("'");
+                    fail_assertion(msg.view());
+                    return self;
+                }
+                hi += 1;
+            }
+            return self;
+        }
+        var msg = String::from("OpenAPI document missing operation for path '");
+        msg.push_str(path);
+        msg.push_str("'");
+        fail_assertion(msg.view());
+        return self;
+    }
+    fail_assertion("OpenAPI is not enabled on TestServer");
     return self;
 }
