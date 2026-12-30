@@ -12,7 +12,7 @@ Or add to `agni.toml`:
 
 ```toml
 [dependencies]
-sql-sqlite = "0.14.0"
+sql-sqlite = "0.15.0"
 ```
 
 Import as `sql_sqlite` in Agni source files.

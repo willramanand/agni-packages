@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.15.0
+
+- chore(ci): format enterprise veyl/seam additions and update audit/policy limits ([669213c89](https://github.com/willramanand/agni-packages/commit/669213c8928ace2abe574fced7d1da4ef982456f))
+- fix(seam): allow full-frame rounded region crops in capture\_png ([a20a5cdc4](https://github.com/willramanand/agni-packages/commit/a20a5cdc4adbcfca8838880ad0a38f9598e65caf))
+- fix(seam): harden driver dirty matching, capture\_png bounds, IPC parsing, and window\_id override ([287b752d3](https://github.com/willramanand/agni-packages/commit/287b752d38ba868b1a9d8c8e4252f46674d3aa59))
+- feat(seam): add SeamTestDriver automation/visual QA, JSONL IPC, and full enterprise acceptance tests ([6b555ef91](https://github.com/willramanand/agni-packages/commit/6b555ef9195366d44bcb82a0c24d9b07feba46aa))
+- fix(seam): guard headless secondary scale\_in\_place, native closed-window capture\_rgba error, and pre-step dirty\_canvas\_ids snapshot ([baee3f54e](https://github.com/willramanand/agni-packages/commit/baee3f54edc030b55da5c8dc5f04a11d3080dd70))
+- feat(seam): add WindowOptions, CursorKind, ChromeHitConfig, tagged WindowEvents, reload\_uix, inspection &amp; stall watchdog ([304be2ff0](https://github.com/willramanand/agni-packages/commit/304be2ff0a83ffcebc3d39c641ccfedb8cbc11c7))
+- fix(veyl/win32): guard scale\_in\_place on live nonzero scene and check offscreen dims before prepare ([a97d9a90e](https://github.com/willramanand/agni-packages/commit/a97d9a90e662405a104b20ee5f76849017862ea1))
+- feat(veyl/win32): wire tool/owner/frameless windows, DPIv2 cache rebuild, drop files, eviction telemetry, and offscreen capture ([8d7cf009f](https://github.com/willramanand/agni-packages/commit/8d7cf009f1969ca9e27e74881e5e016f31a4e2e2))
+- feat(veyl/linux): wire inspect\_tree, canvas inspection, offscreen capture, and DPI/drop drains ([1715f9a85](https://github.com/willramanand/agni-packages/commit/1715f9a852556af091b252a5f82b18c29681860d))
+- fix(veyl): clear stale layout/encode/dirty\_canvases timings after snapshot and on early/idle paths ([d4c7dda37](https://github.com/willramanand/agni-packages/commit/d4c7dda37b6d2c8c374b7e62bc25362bff1ca8f3))
+- feat(veyl): wire SceneNodeInfo inspect\_tree, canvas inspection, layout/encode telemetry, and exports ([1d72bd732](https://github.com/willramanand/agni-packages/commit/1d72bd7328f8fee6b674ffaf79456e313e457d88))
+- feat(seam): add SeamRecorder and SeamReplayer deterministic JSONL trace API ([abbae6e85](https://github.com/willramanand/agni-packages/commit/abbae6e850f38c9b3cdd5dbcc65b34ce98451215))
+- fix(veyl): guard node\_class\_list against stale nodes and OOB comp\_idx ([d59703074](https://github.com/willramanand/agni-packages/commit/d5970307470558fc516cfebc1576f1e677afcabf))
+- fix(veyl/win32): address review findings on bounds overflow, DPIv2 ordering, CW\_USEDEFAULT, and SWP\_NOSIZE ([25cc64ed7](https://github.com/willramanand/agni-packages/commit/25cc64ed7cab1c4c6864807c4546f824bd4b32c7))
+- feat(veyl): preserve element class\_list metadata via compile sidecar ([40946812d](https://github.com/willramanand/agni-packages/commit/40946812d1b47f760e24d83342d00200cbb6941e))
+- fix(veyl/image): avoid u64 overflow in diff\_rgba\_buffers length check ([187e21432](https://github.com/willramanand/agni-packages/commit/187e21432c4139439f295f3417dfe9a8afe2648d))
+- feat(veyl/image): add deterministic encode\_png and PngDiffReport pixel diffing ([f5c0821ce](https://github.com/willramanand/agni-packages/commit/f5c0821ce18226e66fe98aa511c888c4c02b0932))
+- feat(veyl/canvas): add semantic draw regions, text-run inspection, and full CursorShape variants ([965aeff11](https://github.com/willramanand/agni-packages/commit/965aeff11dd7b43faf8faf2932e9e85fcc9054f3))
+- feat(veyl/win32): add chrome exclusions, DPIv2 rect resize, tool/owner windows, full cursors, and dwrite eviction counter ([37b92f3ac](https://github.com/willramanand/agni-packages/commit/37b92f3ac8864cc993287b1f3f5b1aec44e2ef7a))
+- feat(veyl): extend FrameStats, add SceneNodeInfo inspect\_scene\_tree, and inspector highlight ([e6246e787](https://github.com/willramanand/agni-packages/commit/e6246e787d5893c1378eec24cd02fa0e8c3a5af1))
+
 ## 0.14.0
 
 - chore(ci): format new veyl/seam files and update audit/policy limits ([0bf5621f3](https://github.com/willramanand/agni-packages/commit/0bf5621f31fe81229f22915ec65cb8bc89a9ab5d))
