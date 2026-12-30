@@ -783,6 +783,21 @@ struct FormatCacheEntry {
 }
 
 @target::os("windows")
+const DEFAULT_SHAPE_CACHE_CAP: usize = 4096;
+
+@target::os("windows")
+const MIN_SHAPE_CACHE_CAP: usize = 64;
+
+@target::os("windows")
+const MAX_SHAPE_CACHE_CAP: usize = 65536;
+
+@target::os("windows")
+const BUCKET_EMPTY: i32 = -1;
+
+@target::os("windows")
+const BUCKET_TOMBSTONE: i32 = -2;
+
+@target::os("windows")
 struct ShapeCacheEntry {
     hash: u64;
     text: String;
@@ -797,6 +812,7 @@ struct ShapeCacheEntry {
     font_italic: bool;
     letter_spacing: f32;
     dpi_scale: f32;
+    referenced: bool;
     para: ShapedParagraph;
 }
 
@@ -821,6 +837,12 @@ pub struct DirectWriteBackend: TextBackend {
     format_cache: ArrayList<FormatCacheEntry>;
     shape_buckets: ArrayList<i32>;
     shape_entries: ArrayList<ShapeCacheEntry>;
+    shape_cap: usize;
+    shape_bucket_mask: usize;
+    shape_clock_hand: usize;
+    shape_tombstones: usize;
+    shape_hits: u64;
+    shape_misses: u64;
 }
 
 @target::os("windows")
@@ -839,8 +861,115 @@ mut fn DirectWriteBackend.clear_format_cache() {
 mut fn DirectWriteBackend.clear_shape_cache() {
     self.shape_entries.clear();
     for (var i: usize = 0; i < self.shape_buckets.len(); i += 1) {
-        self.shape_buckets[i] = -1;
+        self.shape_buckets[i] = BUCKET_EMPTY;
     }
+    self.shape_clock_hand = 0;
+    self.shape_tombstones = 0;
+}
+
+@target::os("windows")
+mut fn DirectWriteBackend.rebuild_shape_buckets(skip_idx: i32) {
+    let bucket_len = self.shape_buckets.len();
+    for (i in 0..bucket_len) {
+        self.shape_buckets[i] = BUCKET_EMPTY;
+    }
+    self.shape_tombstones = 0;
+    for (var i: usize = 0; i < self.shape_entries.len(); i += 1) {
+        let eidx = i.checked_to_i32().expect("shape cache index exceeds i32");
+        if (eidx == skip_idx) {
+            continue;
+        }
+        let base = (self.shape_entries[i].hash as usize) & self.shape_bucket_mask;
+        for (probe in 0..bucket_len) {
+            let bidx = (base + probe) & self.shape_bucket_mask;
+            if (self.shape_buckets[bidx] == BUCKET_EMPTY) {
+                self.shape_buckets[bidx] = eidx;
+                break;
+            }
+        }
+    }
+}
+
+@target::os("windows")
+mut fn DirectWriteBackend.remove_shape_bucket_entry(entry_idx: i32, hash: u64) {
+    let bucket_len = self.shape_buckets.len();
+    let base = (hash as usize) & self.shape_bucket_mask;
+    for (probe in 0..bucket_len) {
+        let bidx = (base + probe) & self.shape_bucket_mask;
+        let slot = self.shape_buckets[bidx];
+        if (slot == entry_idx) {
+            self.shape_buckets[bidx] = BUCKET_TOMBSTONE;
+            self.shape_tombstones += 1;
+            return;
+        }
+        if (slot == BUCKET_EMPTY) {
+            break;
+        }
+    }
+    self.rebuild_shape_buckets(entry_idx);
+}
+
+@target::os("windows")
+mut fn DirectWriteBackend.insert_shape_bucket_entry(entry_idx: i32, hash: u64) {
+    let bucket_len = self.shape_buckets.len();
+    if (self.shape_tombstones > (bucket_len / 4)) {
+        self.rebuild_shape_buckets(-1);
+        return;
+    }
+    let base = (hash as usize) & self.shape_bucket_mask;
+    for (probe in 0..bucket_len) {
+        let bidx = (base + probe) & self.shape_bucket_mask;
+        let slot = self.shape_buckets[bidx];
+        if (slot == BUCKET_EMPTY) {
+            self.shape_buckets[bidx] = entry_idx;
+            return;
+        }
+        if (slot == BUCKET_TOMBSTONE) {
+            self.shape_buckets[bidx] = entry_idx;
+            if (self.shape_tombstones > 0) {
+                self.shape_tombstones -= 1;
+            }
+            return;
+        }
+    }
+    self.rebuild_shape_buckets(-1);
+}
+
+/// Configures the maximum number of cached shaped paragraphs and resets the cache buckets.
+@target::os("windows")
+pub mut fn DirectWriteBackend.set_shape_cache_capacity(cap: usize) {
+    let clamped = clamp_shape_cache_cap(cap);
+    let bucket_count = shape_bucket_count_for_cap(clamped);
+    self.shape_cap = clamped;
+    self.shape_bucket_mask = bucket_count - 1;
+    self.shape_entries.clear();
+    self.shape_buckets = new_shape_buckets(bucket_count);
+    self.shape_clock_hand = 0;
+    self.shape_tombstones = 0;
+}
+
+/// Returns the configured maximum number of cached shaped paragraphs.
+@target::os("windows")
+pub fn DirectWriteBackend.shape_cache_capacity(): usize {
+    return self.shape_cap;
+}
+
+/// Returns the current number of cached shaped paragraphs.
+@target::os("windows")
+pub fn DirectWriteBackend.shape_cache_len(): usize {
+    return self.shape_entries.len();
+}
+
+/// Returns the cumulative number of shape-cache hits.
+@target::os("windows")
+pub fn DirectWriteBackend.shape_cache_hits(): u64 {
+    return self.shape_hits;
+}
+
+/// Returns the cumulative number of shape-cache misses.
+@target::os("windows")
+pub fn DirectWriteBackend.shape_cache_misses(): u64 {
+    return self.shape_misses;
 }
 
 @target::os("windows")
@@ -1152,6 +1281,7 @@ pub fn DirectWriteBackend::new(default_family: StringView): DirectWriteBackend f
                     }
                     return err(.factory_failed);
                 }
+                let init_buckets = shape_bucket_count_for_cap(DEFAULT_SHAPE_CACHE_CAP);
                 return ok(
                     DirectWriteBackend {
                         dwrite_dll: move lib,
@@ -1169,8 +1299,14 @@ pub fn DirectWriteBackend::new(default_family: StringView): DirectWriteBackend f
                         locale_w: to_wide_nul("en-US"),
                         family_cache: ArrayList<FamilyCacheEntry>::new(),
                         format_cache: ArrayList<FormatCacheEntry>::new(),
-                        shape_buckets: new_shape_buckets(),
+                        shape_buckets: new_shape_buckets(init_buckets),
                         shape_entries: ArrayList<ShapeCacheEntry>::new(),
+                        shape_cap: DEFAULT_SHAPE_CACHE_CAP,
+                        shape_bucket_mask: init_buckets - 1,
+                        shape_clock_hand: 0,
+                        shape_tombstones: 0,
+                        shape_hits: 0,
+                        shape_misses: 0,
                     }
                 );
             }
@@ -1462,10 +1598,32 @@ fn DirectWriteBackend.resolve_family_for_req(font_family: StringView,): Resolved
 }
 
 @target::os("windows")
-fn new_shape_buckets(): ArrayList<i32> {
+fn clamp_shape_cache_cap(cap: usize): usize {
+    if (cap < MIN_SHAPE_CACHE_CAP) {
+        return MIN_SHAPE_CACHE_CAP;
+    }
+    if (cap > MAX_SHAPE_CACHE_CAP) {
+        return MAX_SHAPE_CACHE_CAP;
+    }
+    return cap;
+}
+
+@target::os("windows")
+fn shape_bucket_count_for_cap(cap: usize): usize {
+    let clamped = clamp_shape_cache_cap(cap);
+    let target = clamped * 2;
+    var buckets: usize = 128;
+    while (buckets < target) {
+        buckets = buckets * 2;
+    }
+    return buckets;
+}
+
+@target::os("windows")
+fn new_shape_buckets(count: usize): ArrayList<i32> {
     var b = ArrayList<i32>::new();
-    for (var i: usize = 0; i < 1024; i += 1) {
-        b.push(-1);
+    for (_ in 0..count) {
+        b.push(BUCKET_EMPTY);
     }
     return b;
 }
@@ -1898,14 +2056,19 @@ pub mut fn DirectWriteBackend.shape_paragraph(req: &ParagraphReq, out: &mut Shap
         mw = w;
     }
     let req_h = hash_shape_req(req, has_mw, mw);
-    let bucket_base = (req_h as usize) & 1023;
-    for (var probe: usize = 0; probe < 8; probe += 1) {
-        let bidx = (bucket_base + probe) & 1023;
+    let bucket_len = self.shape_buckets.len();
+    let bucket_base = (req_h as usize) & self.shape_bucket_mask;
+    for (probe in 0..bucket_len) {
+        let bidx = (bucket_base + probe) & self.shape_bucket_mask;
         let eidx = self.shape_buckets[bidx];
-        if (eidx < 0) {
+        if (eidx == BUCKET_EMPTY) {
             break;
         }
-        let ce = &self.shape_entries[eidx as usize];
+        if (eidx == BUCKET_TOMBSTONE || eidx < 0) {
+            continue;
+        }
+        let entry_i = eidx as usize;
+        let ce = &self.shape_entries[entry_i];
         if (
             ce.hash == req_h && ce.font_size == req.font_size &&
                 ce.font_weight == req.font_weight && ce.nowrap == req.nowrap &&
@@ -1916,6 +2079,8 @@ pub mut fn DirectWriteBackend.shape_paragraph(req: &ParagraphReq, out: &mut Shap
                 ce.text == req.text
         ) {
             copy_shaped_paragraph(&ce.para, out);
+            self.shape_entries[entry_i].referenced = true;
+            self.shape_hits += 1;
             return;
         }
     }
@@ -2098,41 +2263,54 @@ pub mut fn DirectWriteBackend.shape_paragraph(req: &ParagraphReq, out: &mut Shap
             com_release(lay);
         }
     }
-    if (self.shape_entries.len() >= 512) {
-        self.clear_shape_cache();
-    }
+    self.shape_misses += 1;
     var cached_p = ShapedParagraph::new();
     copy_shaped_paragraph(&*out, &mut cached_p);
-    let new_idx = self.shape_entries.len().checked_to_i32().expect("512-entry shape cache");
-    self.shape_entries.push(
-        ShapeCacheEntry {
-            hash: req_h,
-            text: String::from(req.text),
-            font_family: String::from(req.font_family),
-            font_size: req.font_size,
-            font_weight: req.font_weight,
-            has_max_w: has_mw,
-            max_width: mw,
-            nowrap: req.nowrap,
-            tabular_nums: req.tabular_nums,
-            lining_nums: req.lining_nums,
-            font_italic: req.font_italic,
-            letter_spacing: req.letter_spacing,
-            dpi_scale: req.dpi_scale,
-            para: move cached_p,
+    // Start newly inserted entries unreferenced; cache hits promote `referenced = true`
+    // so Clock eviction preserves reused hot runs ahead of single-use cold runs.
+    let new_entry = ShapeCacheEntry {
+        hash: req_h,
+        text: String::from(req.text),
+        font_family: String::from(req.font_family),
+        font_size: req.font_size,
+        font_weight: req.font_weight,
+        has_max_w: has_mw,
+        max_width: mw,
+        nowrap: req.nowrap,
+        tabular_nums: req.tabular_nums,
+        lining_nums: req.lining_nums,
+        font_italic: req.font_italic,
+        letter_spacing: req.letter_spacing,
+        dpi_scale: req.dpi_scale,
+        referenced: false,
+        para: move cached_p,
+    };
+    if (self.shape_entries.len() < self.shape_cap) {
+        let new_idx = self.shape_entries.len().checked_to_i32().expect(
+            "shape cache index exceeds i32"
+        );
+        self.shape_entries.push(move new_entry);
+        self.insert_shape_bucket_entry(new_idx, req_h);
+    } else {
+        let entry_len = self.shape_entries.len();
+        var victim: usize = 0;
+        var hand = self.shape_clock_hand % entry_len;
+        let max_steps = (entry_len * 2) + 1;
+        for (_ in 0..max_steps) {
+            if (self.shape_entries[hand].referenced) {
+                self.shape_entries[hand].referenced = false;
+                hand = (hand + 1) % entry_len;
+            } else {
+                victim = hand;
+                self.shape_clock_hand = (hand + 1) % entry_len;
+                break;
+            }
         }
-    );
-    var placed = false;
-    for (var probe: usize = 0; probe < 8; probe += 1) {
-        let bidx = (bucket_base + probe) & 1023;
-        if (self.shape_buckets[bidx] < 0) {
-            self.shape_buckets[bidx] = new_idx;
-            placed = true;
-            break;
-        }
-    }
-    if (!placed) {
-        self.shape_buckets[bucket_base] = new_idx;
+        let old_hash = self.shape_entries[victim].hash;
+        let victim_i32 = victim.checked_to_i32().expect("shape cache index exceeds i32");
+        self.remove_shape_bucket_entry(victim_i32, old_hash);
+        self.shape_entries[victim] = move new_entry;
+        self.insert_shape_bucket_entry(victim_i32, req_h);
     }
 }
 
@@ -2595,4 +2773,171 @@ pub fn DirectWriteBackend.rasterize_paragraph_into_atlas(
     atlas: &mut GlyphAtlas,
 ) {
     self.rasterize_paragraph_into_atlas_at(para, font_size, 1.0, 0.0, atlas);
+}
+
+@target::os("windows")
+test "dwrite_shape_cache_holds_over_512_runs_without_wipe" {
+    var dw_opt: DirectWriteBackend? = null;
+    match DirectWriteBackend::new("Segoe UI") {
+        ok(d) => {
+            dw_opt = move d;
+        },
+        err(_) => {
+            assert(false, "DirectWriteBackend.new failed");
+        },
+    };
+    if let dw0 = move dw_opt {
+        var dw = move dw0;
+        assert(dw.shape_cache_capacity() == DEFAULT_SHAPE_CACHE_CAP, "default cap is 4096");
+        assert(dw.shape_cache_len() == 0, "shape cache starts empty");
+        let hits0 = dw.shape_cache_hits();
+        let misses0 = dw.shape_cache_misses();
+
+        var labels = ArrayList<String>::new();
+        for (var i: usize = 0; i < 700; i += 1) {
+            var buf = ArrayList<u8>::new();
+            buf.push(114);
+            buf.push(117);
+            buf.push(110);
+            buf.push(95);
+            let d0 = (i / 100) % 10;
+            let d1 = (i / 10) % 10;
+            let d2 = i % 10;
+            buf.push((48 + d0).saturating_to_u8());
+            buf.push((48 + d1).saturating_to_u8());
+            buf.push((48 + d2).saturating_to_u8());
+            labels.push(String::from_utf8_lossy(buf.as_slice()));
+        }
+
+        var out = ShapedParagraph::new();
+        for (i in 0..labels.len()) {
+            let req = ParagraphReq {
+                text: labels[i].view(),
+                font_id: FontId::default_ui(),
+                font_size: 14.0,
+                max_width: null,
+                nowrap: true,
+            };
+            dw.shape_paragraph(&req, &mut out);
+        }
+        assert(
+            dw.shape_cache_len() == 700,
+            "shape cache holds all 700 distinct runs without wipe"
+        );
+        assert(dw.shape_cache_misses() == misses0 + 700, "700 initial misses recorded");
+        assert(dw.shape_cache_hits() == hits0, "no initial hits");
+
+        let hits1 = dw.shape_cache_hits();
+        let misses1 = dw.shape_cache_misses();
+        for (i in 0..labels.len()) {
+            let req = ParagraphReq {
+                text: labels[i].view(),
+                font_id: FontId::default_ui(),
+                font_size: 14.0,
+                max_width: null,
+                nowrap: true,
+            };
+            dw.shape_paragraph(&req, &mut out);
+        }
+        assert(dw.shape_cache_len() == 700, "shape cache stays at 700 entries");
+        assert(dw.shape_cache_hits() == hits1 + 700, "re-shaping all 700 runs hits cache");
+        assert(dw.shape_cache_misses() == misses1, "zero extra misses on cached re-shape");
+    }
+}
+
+@target::os("windows")
+test "dwrite_shape_cache_clock_eviction_preserves_hot_entries" {
+    var dw_opt: DirectWriteBackend? = null;
+    match DirectWriteBackend::new("Segoe UI") {
+        ok(d) => {
+            dw_opt = move d;
+        },
+        err(_) => {
+            assert(false, "DirectWriteBackend.new failed");
+        },
+    };
+    if let dw0 = move dw_opt {
+        var dw = move dw0;
+        dw.set_shape_cache_capacity(1);
+        assert(dw.shape_cache_capacity() == MIN_SHAPE_CACHE_CAP, "capacity clamps to min");
+        dw.set_shape_cache_capacity(64);
+        assert(dw.shape_cache_capacity() == 64, "capacity set to 64");
+
+        var labels = ArrayList<String>::new();
+        for (var i: usize = 0; i < 88; i += 1) {
+            var buf = ArrayList<u8>::new();
+            buf.push(101);
+            buf.push(118);
+            buf.push(95);
+            let d0 = (i / 10) % 10;
+            let d1 = i % 10;
+            buf.push((48 + d0).saturating_to_u8());
+            buf.push((48 + d1).saturating_to_u8());
+            labels.push(String::from_utf8_lossy(buf.as_slice()));
+        }
+
+        var out = ShapedParagraph::new();
+        for (var i: usize = 0; i < 64; i += 1) {
+            let req = ParagraphReq {
+                text: labels[i].view(),
+                font_id: FontId::default_ui(),
+                font_size: 14.0,
+                max_width: null,
+                nowrap: true,
+            };
+            dw.shape_paragraph(&req, &mut out);
+        }
+        assert(dw.shape_cache_len() == 64, "cache filled to capacity 64");
+
+        let hits_touch = dw.shape_cache_hits();
+        let misses_touch = dw.shape_cache_misses();
+        for (var i: usize = 0; i < 32; i += 1) {
+            let req = ParagraphReq {
+                text: labels[i].view(),
+                font_id: FontId::default_ui(),
+                font_size: 14.0,
+                max_width: null,
+                nowrap: true,
+            };
+            dw.shape_paragraph(&req, &mut out);
+        }
+        assert(dw.shape_cache_hits() == hits_touch + 32, "re-touching hot runs hits cache");
+        assert(dw.shape_cache_misses() == misses_touch, "re-touching hot runs has no misses");
+
+        for (var i: usize = 64; i < 88; i += 1) {
+            let req = ParagraphReq {
+                text: labels[i].view(),
+                font_id: FontId::default_ui(),
+                font_size: 14.0,
+                max_width: null,
+                nowrap: true,
+            };
+            dw.shape_paragraph(&req, &mut out);
+        }
+        assert(
+            dw.shape_cache_len() == 64,
+            "clock eviction preserves capacity without full wipe"
+        );
+
+        let hits_hot = dw.shape_cache_hits();
+        let misses_hot = dw.shape_cache_misses();
+        for (var i: usize = 0; i < 32; i += 1) {
+            let req = ParagraphReq {
+                text: labels[i].view(),
+                font_id: FontId::default_ui(),
+                font_size: 14.0,
+                max_width: null,
+                nowrap: true,
+            };
+            dw.shape_paragraph(&req, &mut out);
+        }
+        assert(
+            dw.shape_cache_hits() == hits_hot + 32,
+            "all 32 hot entries survive clock eviction"
+        );
+        assert(
+            dw.shape_cache_misses() == misses_hot,
+            "zero misses when re-shaping hot entries"
+        );
+    }
 }
