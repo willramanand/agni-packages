@@ -24,7 +24,9 @@ import async_frame::sync_dispatch_async_route_error;
 import std::collection::ArrayList;
 import std::collection::Map;
 import std::context::Context;
+import std::encoding::hex;
 import std::fmt;
+import std::fs;
 import std::hash::SipHash13;
 import std::http::events::ServerEvent;
 import std::http::events::ServerEventFn;
@@ -33,6 +35,7 @@ import std::http::h2;
 import std::http::message::Request;
 import std::http::message::Response;
 import std::http::message::ResponseWriteOptions;
+import std::http::multipart::MultipartPart;
 import std::http::parser::HttpReader;
 import std::http::server::AsyncHandler;
 import std::http::server::AsyncWebSocket;
@@ -50,6 +53,7 @@ import std::http::types::ServerLimits;
 import std::http::types::Status;
 import std::http::websocket::server::WsServerConfig;
 import std::io::error::IoError;
+import std::io::stream as io_stream;
 import std::io;
 import std::math;
 import std::memory::core as memory;
@@ -57,6 +61,8 @@ import std::meta;
 import std::net::tcp::TcpListener;
 import std::net::tls::ServerContext;
 import std::net::tls::TlsError;
+import std::ops;
+import std::random::os as os_rand;
 import std::reflect;
 import std::string::String;
 import std::string::StringView;
@@ -1366,6 +1372,7 @@ pub type AsyncMiddlewareFn = own Fn(
 enum MiddlewareEntry {
     around_sync { pub f: MiddlewareFn },
     around_async { pub f: AsyncMiddlewareFn },
+    dual { pub sync_f: MiddlewareFn, pub async_f: AsyncMiddlewareFn },
     split { pub before: SplitBeforeFn?, pub after: SplitAfterFn? },
 }
 
@@ -1682,6 +1689,9 @@ pub mut fn Next.run(ctx: &mut RequestContext): Response {
                 .around_sync { f } => {
                     return f(ctx, self);
                 },
+                .dual { sync_f, async_f: _ } => {
+                    return sync_f(ctx, self);
+                },
                 .around_async { f: _ } => {
                     return sync_dispatch_async_route_error(ctx.route_pattern.view());
                 },
@@ -1833,6 +1843,25 @@ pub mut fn App.prepend_middleware<F: Fn(
         let b = (&raw self.middlewares[i - 1]).cast_mut();
         /// SAFETY(raw-rw): The two adjacent middleware positions are distinct and in bounds. No
         /// insertion or growth occurs during the swap.
+        unsafe {
+            memory::swap(&mut *a, &mut *b);
+        }
+    }
+}
+
+/// Prepends a dual sync/async middleware ahead of existing middlewares.
+/// Runs `sync_mw` on sync dispatch (preserving the sync-only fast path) and `async_mw` natively
+/// on async dispatch without triggering `around_sync` route validation errors.
+pub mut fn App.prepend_dual_middleware(sync_mw: MiddlewareFn, async_mw: AsyncMiddlewareFn) {
+    self.middlewares.push(
+        MiddlewareEntry::dual { sync_f: move sync_mw, async_f: move async_mw }
+    );
+    var i = self.middlewares.len();
+    while (i > 1) {
+        i -= 1;
+        let a = (&raw self.middlewares[i]).cast_mut();
+        let b = (&raw self.middlewares[i - 1]).cast_mut();
+        /// SAFETY(raw-rw): Distinct adjacent slots, no growth during swap.
         unsafe {
             memory::swap(&mut *a, &mut *b);
         }
@@ -2284,6 +2313,23 @@ async fn run_async_pipeline_step(
                     };
                     var op = boxed(noop_async_resp());
                     f(ex, frame, &mut child, &mut op);
+                    resp = await move op;
+                    break;
+                },
+                .dual { sync_f: _, async_f } => {
+                    var child = AsyncNext {
+                        app: app_ptr,
+                        matched_idx: matched_idx,
+                        global_idx: gi,
+                        route_idx: route_idx,
+                        filter_idx: filter_idx,
+                        path_matched: path_matched,
+                        allow_header: clone_sv_to_string(allow_header),
+                        hooks_ran: false,
+                        called: false,
+                    };
+                    var op = boxed(noop_async_resp());
+                    async_f(ex, frame, &mut child, &mut op);
                     resp = await move op;
                     break;
                 },
@@ -3967,4 +4013,322 @@ pub fn App.serve_tls_listener(
     ctx: &Context
 ) {
     transport::serve_tls_listener(self, listener, tls_ctx, ctx);
+}
+
+// ============================================================================
+// W11.2 Bounded Streaming Upload Sink & Honest Protocol Capability Matrix
+// ============================================================================
+
+/// Transport upload streaming capability verified on `agni 0.19.0`.
+pub enum ProtocolStreamingCap: u8 impl Copy, ops::Eq {
+    /// Body bytes stream directly to the handler / sink without full request buffering.
+    streaming = 0,
+    /// Transport buffers request body up to `max_body_bytes` before handler dispatch.
+    buffered,
+}
+
+/// Equality for `ProtocolStreamingCap`.
+pub fn ProtocolStreamingCap.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Returns `"streaming"` or `"buffered"`.
+pub fn ProtocolStreamingCap.as_str(): StringView {
+    return match *self {
+        .streaming => "streaming",
+        .buffered => "buffered",
+    };
+}
+
+/// One row of the honest per-protocol upload streaming capability matrix.
+pub struct UploadCapability {
+    pub protocol: String;
+    pub cap: ProtocolStreamingCap;
+    pub note: String;
+}
+
+/// Returns the verified upload streaming capability matrix for `agni 0.19.0`.
+pub fn upload_capabilities(): ArrayList<UploadCapability> {
+    var out = ArrayList<UploadCapability>::with_capacity(4);
+    out.push(
+        UploadCapability {
+            protocol: String::from("h1"),
+            cap: .streaming,
+            note: String::from("pull-based BodyStream and chunked multipart reader"),
+        }
+    );
+    out.push(
+        UploadCapability {
+            protocol: String::from("h2_sync"),
+            cap: .buffered,
+            note: String::from("AsyncAppAdapter prereads HTTP/2 body up to max_body_bytes for sync routes"),
+        }
+    );
+    out.push(
+        UploadCapability {
+            protocol: String::from("h2_async"),
+            cap: .streaming,
+            note: String::from("zero HTTP/2 preread on async routes via handle_async / AsyncAppAdapter"),
+        }
+    );
+    out.push(
+        UploadCapability {
+            protocol: String::from("h3"),
+            cap: .buffered,
+            note: String::from("packages/http3 buffers req.body_buf up to limits.max_body_bytes (sync-only)"),
+        }
+    );
+    return out;
+}
+
+/// Configuration for staging uploaded multipart parts directly to disk.
+pub struct StagedUploadConfig {
+    /// Directory where temporary `.part` files and published files are written.
+    pub staging_dir: String;
+    /// Hard byte limit enforced while streaming a single part.
+    pub max_bytes: usize;
+    /// Chunk buffer size used when copying from reader to file (defaults to `16384`).
+    pub chunk_bytes: usize;
+}
+
+/// Creates a `StagedUploadConfig`.
+pub fn StagedUploadConfig::new(
+    staging_dir: StringView,
+    max_bytes: usize,
+    chunk_bytes: usize
+): Self {
+    return StagedUploadConfig {
+        staging_dir: String::from(staging_dir),
+        max_bytes: max_bytes,
+        chunk_bytes: if (chunk_bytes == 0) { 16384 } else { chunk_bytes },
+    };
+}
+
+/// Handle to a staged upload file written via OS-random server-generated storage names.
+/// Dropping an unpublished `StagedUploadFile` removes `temp_path` automatically.
+pub struct StagedUploadFile {
+    /// Temporary staged file path (removed on drop when `!published`).
+    pub temp_path: String;
+    /// Destination path used by `publish()`.
+    pub final_path: String;
+    /// Total bytes written and flushed to disk.
+    pub bytes_written: u64;
+    /// Sanitized client-supplied filename kept strictly as display metadata (never a disk path).
+    pub display_filename: String?;
+    /// Optional part `Content-Type` header.
+    pub content_type: String?;
+    /// True once `publish()` renamed `temp_path` to `final_path`.
+    pub published: bool;
+}
+
+drop fn StagedUploadFile(self: &mut StagedUploadFile) {
+    if (!self.published && !self.temp_path.is_empty()) {
+        discard fs::remove_file(self.temp_path.view());
+    }
+}
+
+/// Atomically renames `temp_path` to `final_path` and disables temp cleanup on drop.
+///
+/// @fails Returns `IoError` if the rename fails (temp file remains tracked for drop cleanup).
+pub mut fn StagedUploadFile.publish() fails IoError {
+    if (self.published) {
+        return ok();
+    }
+    try fs::rename(self.temp_path.view(), self.final_path.view());
+    self.published = true;
+    return ok();
+}
+
+fn push_safe_token(dst: &mut String, raw: StringView) {
+    let b = raw.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        let is_alnum = (ch >= b'a' && ch <= b'z') ||
+            (ch >= b'A' && ch <= b'Z') ||
+            (ch >= b'0' && ch <= b'9');
+        if (is_alnum || ch == b'-' || ch == b'_') {
+            var one: u8[1] = [ch];
+            dst.push_utf8_lossy((&one)[..]);
+        }
+        i += 1;
+    }
+}
+
+/// Generates a collision-resistant server-side storage filename using OS randomness (`prefix-<32hex>.<ext>`).
+/// Client filenames must never be concatenated into filesystem paths.
+pub fn generate_safe_storage_name(prefix: StringView, ext: StringView): String {
+    var raw: u8[16] = [0; 16];
+    os_rand::fill(&mut raw[..]);
+    var hex_buf: u8[32] = [0; 32];
+    discard hex::encode_to((&raw)[..], (&mut hex_buf)[0..32]);
+    var out = String::new();
+    push_safe_token(&mut out, prefix);
+    if (out.is_empty()) {
+        out.push_str("upload");
+    }
+    out.push_str("-");
+    out.push_utf8_lossy((&hex_buf)[..]);
+    var clean_ext = String::new();
+    push_safe_token(&mut clean_ext, ext);
+    if (!clean_ext.is_empty()) {
+        out.push_str(".");
+        out.push_str(clean_ext.view());
+    }
+    return out;
+}
+
+fn join_dir_leaf(dir: StringView, leaf: StringView): String {
+    var out = String::from(dir);
+    let b = dir.bytes();
+    if (!b.is_empty()) {
+        let last = b[b.len() - 1];
+        if (last != b'/' && last != b'\\') {
+            out.push_str("/");
+        }
+    }
+    out.push_str(leaf);
+    return out;
+}
+
+/// Streams bytes from `part` directly to `dst_path` without buffering the whole upload in memory.
+/// Checks `ctx.check()` and `max_bytes` on every chunk; removes any partial file on error,
+/// overflow, or cancellation.
+///
+/// @fails Returns `HttpError` (`.cancelled`, `.body_too_large`, or `.io`).
+pub fn copy_part_to_sink<ref R: io::Read>(
+    part: &mut R,
+    dst_path: StringView,
+    max_bytes: usize,
+    chunk_bytes: usize,
+    ctx: &Context
+): u64 fails HttpError {
+    if (ctx.is_done()) {
+        return err(HttpError::of(.cancelled));
+    }
+    let buf_cap = if (chunk_bytes == 0) { 16384 } else { chunk_bytes };
+    var buf = ArrayList<u8>::with_capacity(buf_cap);
+    var i: usize = 0;
+    while (i < buf_cap) {
+        buf.push(0);
+        i += 1;
+    }
+    var total: u64 = 0;
+    let limit_u64 = max_bytes as u64;
+    var failed: HttpError? = null;
+    var has_err = false;
+    {
+        var file = match fs::File::create(dst_path) {
+            ok(f) => move f,
+            err(_) => {
+                return err(HttpError::with_detail(.io, "failed to create upload sink file"));
+            },
+        };
+        while (true) {
+            if (ctx.is_done()) {
+                failed = HttpError::of(.cancelled);
+                has_err = true;
+                break;
+            }
+            match part.read(buf.as_mut_slice()) {
+                ok(n) => {
+                    if (n == 0) {
+                        break;
+                    }
+                    if (ctx.is_done()) {
+                        failed = HttpError::of(.cancelled);
+                        has_err = true;
+                        break;
+                    }
+                    let n_u64 = n as u64;
+                    if (max_bytes > 0 && (n_u64 > limit_u64 || total > limit_u64 - n_u64)) {
+                        failed = HttpError::with_detail(
+                            .body_too_large,
+                            "streaming upload exceeded max_bytes"
+                        );
+                        has_err = true;
+                        break;
+                    }
+                    match io_stream::write_all(&mut file, buf.as_slice()[0..n]) {
+                        ok() => {
+                            total += n_u64;
+                        },
+                        err(_) => {
+                            failed = HttpError::with_detail(
+                                .io,
+                                "failed writing upload chunk to sink"
+                            );
+                            has_err = true;
+                            break;
+                        },
+                    }
+                },
+                err(_) => {
+                    failed = HttpError::with_detail(
+                        .io,
+                        "failed reading upload chunk from stream"
+                    );
+                    has_err = true;
+                    break;
+                },
+            }
+        }
+        if (!has_err) {
+            match file.flush() {
+                ok() => {},
+                err(_) => {
+                    failed = HttpError::with_detail(.io, "failed flushing upload sink file");
+                    has_err = true;
+                },
+            }
+        }
+        // `file` closes deterministically at end of this block before any `remove_file`.
+    }
+    if let e = move failed {
+        discard fs::remove_file(dst_path);
+        return err(e);
+    }
+    return ok(total);
+}
+
+/// Streams a `MultipartPart` directly into a newly generated staged file under `cfg.staging_dir`.
+/// Client `filename` is stored only in `display_filename` metadata and never used as a disk path.
+///
+/// @fails Returns `HttpError` on cancellation, limit overflow, or I/O failure (removing partial file).
+pub fn copy_multipart_part_to_staged_file(
+    part: &mut MultipartPart,
+    cfg: &StagedUploadConfig,
+    ext: StringView,
+    ctx: &Context
+): StagedUploadFile fails HttpError {
+    let storage_name = generate_safe_storage_name("upload", ext);
+    var temp_name = storage_name.clone();
+    temp_name.push_str(".part");
+    let temp_path = join_dir_leaf(cfg.staging_dir.view(), temp_name.view());
+    let final_path = join_dir_leaf(cfg.staging_dir.view(), storage_name.view());
+    let written = try copy_part_to_sink(
+        part,
+        temp_path.view(),
+        cfg.max_bytes,
+        cfg.chunk_bytes,
+        ctx
+    );
+    var disp_fn: String? = null;
+    if let sf = part.sanitized_filename() {
+        disp_fn = String::from(sf);
+    }
+    var ct_s: String? = null;
+    if let ct = part.content_type() {
+        ct_s = String::from(ct);
+    }
+    return ok(
+        StagedUploadFile {
+            temp_path: move temp_path,
+            final_path: move final_path,
+            bytes_written: written,
+            display_filename: move disp_fn,
+            content_type: move ct_s,
+            published: false,
+        }
+    );
 }

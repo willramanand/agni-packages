@@ -1,0 +1,581 @@
+/// Typed Server-Sent Events (`text/event-stream`) encoder, bounded queue, keepalive,
+/// disconnect cancellation, and streaming `Response` adapter (`weft::sse`).
+///
+/// Transport capability note (agni 0.19.0):
+/// - `std::http::message::Response::chunked_transfer` currently polls `ChunkPoll::pending` on a
+///   1 ms sleep loop on HTTP/1.1 (`server.agni:4069`), HTTP/2 (`server.agni:4730`), and HTTP/3
+///   (`http3/src/lib.agni:2497`).
+/// - HTTP/2 (`server.agni:4715`) ignores `h2_conn_write_data` backpressure/disconnect errors until
+///   the producer ends.
+/// Producer cancellation and `.stream` permit release run deterministically inside the producer's
+/// `drop fn` regardless of normal EOF, error, or client disconnect.
+module sse;
+
+import router::ConfigError;
+import std::collection::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::http::message::ChunkPoll;
+import std::http::message::Request;
+import std::http::message::Response;
+import std::memory::core as memory;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::time::Duration;
+import std::time::Instant;
+
+/// Policy applied when a subscriber's bounded queue reaches `queue_cap`.
+/// Never silently drops events.
+pub enum SlowConsumerPolicy: u8 impl Copy, ops::Eq {
+    /// Terminate the slow stream and expose the last delivered event ID for resumable reconnect.
+    disconnect_with_cursor = 0,
+    /// Leave the stream open and reject the overflowing `try_send` with a `ConfigError`.
+    fail_enqueue,
+}
+
+/// Equality for `SlowConsumerPolicy`.
+pub fn SlowConsumerPolicy.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Configuration for a bounded SSE subscriber channel.
+pub struct SseConfig {
+    /// Maximum encoded events buffered before triggering `slow_consumer_policy` (default `64`).
+    pub queue_cap: usize;
+    /// Optional keepalive comment interval (`0` disables automatic keepalive comments).
+    pub heartbeat_interval: Duration;
+    /// Slow-consumer overflow behavior (default `.disconnect_with_cursor`).
+    pub slow_consumer_policy: SlowConsumerPolicy;
+    /// Maximum encoded byte length for a single event (default `65536`).
+    pub max_event_bytes: usize;
+    /// Maximum accepted byte length for `Last-Event-ID` header (default `1024`).
+    pub max_last_event_id_bytes: usize;
+}
+
+/// Returns default bounded SSE configuration.
+pub fn SseConfig::default(): Self {
+    return SseConfig {
+        queue_cap: 64,
+        heartbeat_interval: Duration::from_secs(15),
+        slow_consumer_policy: .disconnect_with_cursor,
+        max_event_bytes: 65536,
+        max_last_event_id_bytes: 1024,
+    };
+}
+
+/// Typed Server-Sent Event record.
+pub struct SseEvent {
+    /// Optional event ID (`id:`). Must not contain CR, LF, NUL, or C0 control bytes.
+    pub id: String?;
+    /// Optional event type (`event:`). Must not contain CR, LF, NUL, or C0 control bytes.
+    pub event: String?;
+    /// Event payload (`data:`). Multiline CR/CRLF/LF sequences are split into separate `data:` lines.
+    pub data: String;
+    /// Optional client reconnect delay in milliseconds (`retry:`).
+    pub retry_ms: u64?;
+    /// Optional extra custom field pairs `(name, value)`. Names forbid C0/CR/LF/NUL/`:`.
+    pub extra_fields: ArrayList<(String, String)>;
+}
+
+/// Constructs an SSE event carrying `data`.
+pub fn SseEvent::from_data(data: StringView): Self {
+    return SseEvent {
+        id: null,
+        event: null,
+        data: String::from(data),
+        retry_ms: null,
+        extra_fields: ArrayList<(String, String)>::new(),
+    };
+}
+
+/// Attaches an event ID (`id:`).
+pub move fn SseEvent.with_id(id: StringView): Self {
+    var next = move self;
+    next.id = String::from(id);
+    return next;
+}
+
+/// Attaches an event type (`event:`).
+pub move fn SseEvent.with_event(event: StringView): Self {
+    var next = move self;
+    next.event = String::from(event);
+    return next;
+}
+
+/// Attaches a reconnect interval (`retry:`).
+pub move fn SseEvent.with_retry_ms(ms: u64): Self {
+    var next = move self;
+    next.retry_ms = ms;
+    return next;
+}
+
+/// Attaches a custom SSE field `(name, value)`.
+pub move fn SseEvent.with_field(name: StringView, value: StringView): Self {
+    var next = move self;
+    next.extra_fields.push((String::from(name), String::from(value)));
+    return next;
+}
+
+fn has_unsafe_value_ctrl(s: StringView): bool {
+    let b = s.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch < 0x20 || ch == 0x7F) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn is_valid_field_name(name: StringView): bool {
+    let b = name.bytes();
+    if (b.is_empty()) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch < 0x20 || ch == 0x7F || ch == b':') {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn append_u64_dec(dst: &mut String, v: u64) {
+    if (v == 0) {
+        dst.push_str("0");
+        return;
+    }
+    var digits: u8[24] = [0; 24];
+    var len: usize = 0;
+    var n = v;
+    while (n > 0) {
+        digits[len] = b'0' + ((n % 10) as u8);
+        n = n / 10;
+        len += 1;
+    }
+    var out = ArrayList<u8>::with_capacity(len);
+    while (len > 0) {
+        len -= 1;
+        out.push(digits[len]);
+    }
+    dst.push_utf8_lossy(out.as_slice());
+}
+
+/// Encodes `ev` into UTF-8 WHATWG `text/event-stream` wire syntax with trailing blank line.
+///
+/// @fails Returns `ConfigError` on unsafe control characters, invalid field names, or oversize payload.
+pub fn encode_sse_event(ev: &SseEvent, max_bytes: usize): String fails ConfigError {
+    var out = String::new();
+    if let id = &ev.id {
+        if (has_unsafe_value_ctrl(id.view())) {
+            return err(
+                ConfigError::of(.invalid_binding, "sse.id", "SSE id contains unsafe control byte")
+            );
+        }
+        out.push_str("id: ");
+        out.push_str(id.view());
+        out.push_str("\n");
+    }
+    if let ev_name = &ev.event {
+        if (has_unsafe_value_ctrl(ev_name.view())) {
+            return err(
+                ConfigError::of(
+                    .invalid_binding,
+                    "sse.event",
+                    "SSE event name contains unsafe control byte"
+                )
+            );
+        }
+        out.push_str("event: ");
+        out.push_str(ev_name.view());
+        out.push_str("\n");
+    }
+    if let ms = ev.retry_ms {
+        out.push_str("retry: ");
+        append_u64_dec(&mut out, ms);
+        out.push_str("\n");
+    }
+    var fi: usize = 0;
+    while (fi < ev.extra_fields.len()) {
+        let k = ev.extra_fields[fi].0.view();
+        let v = ev.extra_fields[fi].1.view();
+        if (!is_valid_field_name(k)) {
+            return err(
+                ConfigError::of(
+                    .invalid_binding,
+                    "sse.field",
+                    "SSE field name must be non-empty and exclude C0/DEL/':'"
+                )
+            );
+        }
+        if (has_unsafe_value_ctrl(v)) {
+            return err(
+                ConfigError::of(
+                    .invalid_binding,
+                    "sse.field",
+                    "SSE field value contains unsafe control byte"
+                )
+            );
+        }
+        out.push_str(k);
+        out.push_str(": ");
+        out.push_str(v);
+        out.push_str("\n");
+        fi += 1;
+    }
+
+    // Normalize CR, CRLF, and LF inside `data` into separate `data:` lines.
+    let db = ev.data.view().bytes();
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i < db.len()) {
+        if (db[i] == b'\r' || db[i] == b'\n') {
+            out.push_str("data: ");
+            out.push_utf8_lossy(db[line_start..i]);
+            out.push_str("\n");
+            if (db[i] == b'\r' && i + 1 < db.len() && db[i + 1] == b'\n') {
+                i += 1;
+            }
+            line_start = i + 1;
+        }
+        i += 1;
+    }
+    out.push_str("data: ");
+    out.push_utf8_lossy(db[line_start..db.len()]);
+    out.push_str("\n\n");
+
+    if (max_bytes > 0 && out.view().byte_len() > max_bytes) {
+        return err(
+            ConfigError::of(.invalid_binding, "sse.event", "encoded SSE event exceeds max_event_bytes")
+        );
+    }
+    return ok(out);
+}
+
+/// Formats an SSE comment / keepalive frame (`: <text>\n\n`), replacing CR/LF/NUL with space.
+pub fn encode_sse_comment(text: StringView): String {
+    var out = String::from(": ");
+    let b = text.bytes();
+    var clean = ArrayList<u8>::with_capacity(b.len());
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        clean.push(if (ch < 0x20 || ch == 0x7F) { b' ' } else { ch });
+        i += 1;
+    }
+    out.push_utf8_lossy(clean.as_slice());
+    out.push_str("\n\n");
+    return out;
+}
+
+/// Reads `Last-Event-ID` as an opaque bounded token.
+///
+/// @fails Returns `ConfigError` when the header exceeds `max_bytes` (caller must return `400`).
+pub fn parse_last_event_id(req: &Request, max_bytes: usize): StringView? fails ConfigError {
+    if let raw = req.header("Last-Event-ID") {
+        if (max_bytes > 0 && raw.byte_len() > max_bytes) {
+            return err(
+                ConfigError::of(
+                    .invalid_binding,
+                    "Last-Event-ID",
+                    "Last-Event-ID header exceeds configured max_last_event_id_bytes"
+                )
+            );
+        }
+        if (has_unsafe_value_ctrl(raw)) {
+            return err(
+                ConfigError::of(
+                    .invalid_binding,
+                    "Last-Event-ID",
+                    "Last-Event-ID contains unsafe control byte"
+                )
+            );
+        }
+        return ok(raw);
+    }
+    return ok(null);
+}
+
+struct SseFrame {
+    id: String?;
+    wire: String;
+}
+
+struct SseQueueState {
+    queue: ArrayList<SseFrame>;
+    head: usize;
+    cap: usize;
+    high_water_mark: usize;
+    closed: bool;
+    slow_disconnected: bool;
+    max_event_bytes: usize;
+    slow_policy: SlowConsumerPolicy;
+    last_enqueued_id: String?;
+    last_delivered_id: String?;
+    cancel_src: CancelSource;
+}
+
+/// Thread-safe, cloneable bounded SSE publisher handle.
+pub struct SseSender {
+    state: AtomicShared<Mutex<SseQueueState>>;
+    heartbeat_interval: Duration;
+}
+
+/// Clones a publisher handle targeting the same subscriber queue.
+pub fn SseSender.clone(): Self {
+    return SseSender {
+        state: self.state.clone(),
+        heartbeat_interval: self.heartbeat_interval,
+    };
+}
+
+/// Returns the cancellation `Context` triggered on client disconnect, slow disconnect, or drop.
+pub fn SseSender.context(): Context {
+    let g = self.state.get().lock();
+    return g.get().cancel_src.context();
+}
+
+/// Returns `true` when the subscriber disconnected, closed, or overflowed.
+pub fn SseSender.is_cancelled(): bool {
+    let g = self.state.get().lock();
+    return g.get().cancel_src.context().is_done() || g.get().closed;
+}
+
+/// Returns the peak number of buffered frames observed on this queue.
+pub fn SseSender.high_water_mark(): usize {
+    let g = self.state.get().lock();
+    return g.get().high_water_mark;
+}
+
+/// Returns current queued frame count.
+pub fn SseSender.queue_len(): usize {
+    let g = self.state.get().lock();
+    let st = g.get();
+    return st.queue.len() - st.head;
+}
+
+/// Returns `true` if the stream was terminated due to `.disconnect_with_cursor`.
+pub fn SseSender.was_slow_disconnected(): bool {
+    let g = self.state.get().lock();
+    return g.get().slow_disconnected;
+}
+
+/// Returns the last event ID emitted onto the wire (safe resumable cursor; never skips
+/// buffered undelivered events on disconnect).
+pub fn SseSender.last_event_id(): String? {
+    let g = self.state.get().lock();
+    if let id = &g.get().last_delivered_id {
+        return String::from(id.view());
+    }
+    return null;
+}
+
+/// Returns the last event ID enqueued into the subscriber buffer.
+pub fn SseSender.last_enqueued_id(): String? {
+    let g = self.state.get().lock();
+    if let id = &g.get().last_enqueued_id {
+        return String::from(id.view());
+    }
+    return null;
+}
+
+/// Encodes and enqueues `ev` without silently dropping events.
+///
+/// @fails Returns `ConfigError` on invalid framing, closed stream, or queue overflow.
+pub fn SseSender.try_send(ev: &SseEvent) fails ConfigError {
+    var cancel_now = false;
+    var overflow_err: ConfigError? = null;
+    {
+        var g = self.state.get().lock();
+        let st = g.get_mut();
+        if (st.closed || st.cancel_src.context().is_done()) {
+            return err(ConfigError::of(.host_lifecycle, "sse", "SSE stream is closed"));
+        }
+        let encoded = try encode_sse_event(ev, st.max_event_bytes);
+        let cur_len = st.queue.len() - st.head;
+        if (cur_len >= st.cap) {
+            if (st.slow_policy == .disconnect_with_cursor) {
+                st.closed = true;
+                st.slow_disconnected = true;
+                cancel_now = true;
+                overflow_err = ConfigError::of(
+                    .host_lifecycle,
+                    "sse",
+                    "SSE slow consumer exceeded queue_cap; disconnected with resumable cursor"
+                );
+            } else {
+                overflow_err = ConfigError::of(
+                    .host_lifecycle,
+                    "sse",
+                    "SSE queue_cap reached; event rejected without dropping"
+                );
+            }
+        } else {
+            var frame_id: String? = null;
+            if let id = &ev.id {
+                frame_id = String::from(id.view());
+                st.last_enqueued_id = String::from(id.view());
+            }
+            st.queue.push(SseFrame { id: move frame_id, wire: move encoded });
+            let new_len = st.queue.len() - st.head;
+            if (new_len > st.high_water_mark) {
+                st.high_water_mark = new_len;
+            }
+        }
+    }
+    if (cancel_now) {
+        let g = self.state.get().lock();
+        g.get().cancel_src.cancel();
+    }
+    if let e = move overflow_err {
+        return err(e);
+    }
+    return ok();
+}
+
+/// Closes the queue gracefully (queued events are still flushed before `.done`).
+pub fn SseSender.close() {
+    var g = self.state.get().lock();
+    g.get_mut().closed = true;
+}
+
+/// Cancels the stream immediately (disconnect / shutdown).
+pub fn SseSender.cancel() {
+    let g = self.state.get().lock();
+    g.get().cancel_src.cancel();
+}
+
+/// Receiver side of a bounded SSE channel, consumed by `sse_response`.
+pub struct SseReceiver {
+    state: AtomicShared<Mutex<SseQueueState>>;
+    heartbeat_interval: Duration;
+}
+
+/// Creates a bounded `(SseSender, SseReceiver)` channel enforcing `cfg`.
+pub fn sse_channel(cfg: SseConfig): (SseSender, SseReceiver) {
+    let cap = if (cfg.queue_cap == 0) { 1 as usize } else { cfg.queue_cap };
+    let st = AtomicShared::new(
+        Mutex<SseQueueState>::new(
+            SseQueueState {
+                queue: ArrayList<SseFrame>::new(),
+                head: 0,
+                cap: cap,
+                high_water_mark: 0,
+                closed: false,
+                slow_disconnected: false,
+                max_event_bytes: cfg.max_event_bytes,
+                slow_policy: cfg.slow_consumer_policy,
+                last_enqueued_id: null,
+                last_delivered_id: null,
+                cancel_src: CancelSource::new(),
+            }
+        )
+    );
+    let tx = SseSender { state: st.clone(), heartbeat_interval: cfg.heartbeat_interval };
+    let rx = SseReceiver { state: move st, heartbeat_interval: cfg.heartbeat_interval };
+    return (move tx, move rx);
+}
+
+/// Transfer-safe release hook moved into the SSE response producer and executed once on drop.
+pub struct SseReleaseHook {
+    f: own Fn(): void;
+}
+
+/// SAFETY(carried): Constructed solely via `SseReleaseHook::new` which requires `F: Transfer`,
+/// and invoked/dropped exclusively by the owning `SseProducerState`.
+SseReleaseHook impl unsafe Transfer;
+
+/// Wraps a `Transfer` release callback for `sse_response`.
+pub fn SseReleaseHook::new<F: Fn(): void + Transfer>(f: F): Self {
+    return SseReleaseHook { f: new fn [move f]() { f(); } };
+}
+
+struct SseProducerState {
+    state: AtomicShared<Mutex<SseQueueState>>;
+    heartbeat_interval: Duration;
+    heartbeat_frame: String;
+    last_emit: Instant;
+    release_hook: SseReleaseHook?;
+    released: bool;
+}
+
+drop fn SseProducerState(self: &mut SseProducerState) {
+    if (self.released) {
+        return;
+    }
+    self.released = true;
+    {
+        let g = self.state.get().lock();
+        g.get().cancel_src.cancel();
+    }
+    if let hook = memory::replace(&mut self.release_hook, null) {
+        (hook.f)();
+    }
+}
+
+/// Builds a streaming `200 OK` `text/event-stream; charset=utf-8` `Response` with
+/// `Cache-Control: no-cache`, `X-Accel-Buffering: no`, optional keepalive comments, and
+/// guaranteed producer cancellation + permit release on drop.
+pub fn sse_response(
+    rx: SseReceiver,
+    heartbeat_comment: StringView,
+    release_hook: SseReleaseHook?
+): Response {
+    var prod = SseProducerState {
+        state: move rx.state,
+        heartbeat_interval: rx.heartbeat_interval,
+        heartbeat_frame: encode_sse_comment(heartbeat_comment),
+        last_emit: Instant::now(),
+        release_hook: move release_hook,
+        released: false,
+    };
+    var resp = Response::chunked_transfer(
+        200,
+        "text/event-stream; charset=utf-8",
+        fn [move prod](buf: &mut ArrayList<u8>): ChunkPoll {
+            var g = prod.state.get().lock();
+            let st = g.get_mut();
+            // Explicit cancellation stops draining buffered frames immediately.
+            if (st.cancel_src.context().is_done() && !st.slow_disconnected) {
+                return .done;
+            }
+            if (st.head < st.queue.len()) {
+                let frame = &st.queue[st.head];
+                buf.extend_from_slice(frame.wire.view().bytes());
+                if let fid = &frame.id {
+                    st.last_delivered_id = String::from(fid.view());
+                }
+                st.head += 1;
+                if (st.head >= st.queue.len()) {
+                    st.queue.clear();
+                    st.head = 0;
+                }
+                prod.last_emit = Instant::now();
+                return .ready;
+            }
+            if (st.closed || st.cancel_src.context().is_done()) {
+                return .done;
+            }
+            if (
+                !prod.heartbeat_interval.is_zero() &&
+                    prod.last_emit.elapsed() >= prod.heartbeat_interval
+            ) {
+                buf.extend_from_slice(prod.heartbeat_frame.view().bytes());
+                prod.last_emit = Instant::now();
+                return .ready;
+            }
+            return .pending;
+        }
+    );
+    discard resp.headers.set("Cache-Control", "no-cache");
+    discard resp.headers.set("X-Accel-Buffering", "no");
+    return resp;
+}

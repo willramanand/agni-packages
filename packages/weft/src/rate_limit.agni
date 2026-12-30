@@ -1,0 +1,1556 @@
+/// Opt-in token-bucket rate limiting (`weft::rate_limit`, W10.1):
+/// - Zero global default quota; all policies are named and opt-in.
+/// - Bounded partition table with intrusive LRU and idle-only eviction (never evicts non-expired
+///   active buckets under key-cycling pressure; excess new keys route to a shared overflow bucket).
+/// - Verified principal partitioning via `auth::principal(ctx)` only (never raw identity headers).
+/// - Client IP partitioning via `proxy::normalize_client_ip` only (never raw forwarding headers).
+/// - Atomic two-phase check-all then commit-all across deduplicated, canonically sorted stacked
+///   policy names (zero deadlock, zero wasted tokens on sibling rejection).
+/// - `429 Too Many Requests` `ProblemDetails` (`rate_limit.exceeded`) with truthful integer
+///   `Retry-After` (omitted when unknown or overflow disabled).
+/// - Bounded `{policy}` metrics counters + snapshot API.
+module rate_limit;
+
+import advice::ErrorAdviceRegistry;
+import advice::ProblemConfig;
+import advice::ProblemDetails;
+import advice::normalize_and_respond;
+import async_frame::SplitBeforeFn;
+import auth::AuthError;
+import auth::InstalledAuthRegistry;
+import auth::principal;
+import filter::ActionFilter;
+import filter::FilterContext;
+import filter::FilterPhase;
+import filter::FilterRegistry;
+import filter::install_filter_registry;
+import proxy::normalize_client_ip;
+import router::App;
+import router::ConfigError;
+import router::ConfigErrorKind;
+import router::RequestContext;
+import router::RouteMeta;
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::collection::Map;
+import std::diag::metric;
+import std::diag::value::Tag;
+import std::http::message::Request;
+import std::http::message::Response;
+import std::http::types::Method;
+import std::memory::core as memory;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::time::clock::ManualClock;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+/// Route metadata tag listing comma-separated opt-in rate-limit policy names.
+pub const RATE_LIMIT_TAG: StringView = "limit.rate";
+
+/// Internal route tag set when a route's filter plan includes `RateLimitFilter`.
+pub const RATE_LIMIT_FILTER_TAG: StringView = "limit.rate_filter";
+
+/// Stable RFC 9457 `ProblemDetails` extension code emitted on rate-limit rejections.
+pub const RATE_LIMIT_EXCEEDED_CODE: StringView = "rate_limit.exceeded";
+
+const DEFAULT_MAX_PARTITIONS: usize = 10000;
+const DEFAULT_IDLE_TTL_SECS: u64 = 300;
+const FALLBACK_CHALLENGE: StringView = "Bearer realm=\"weft\"";
+const U64_MAX_RETRY_CAP: u64 = 18446744073709551615;
+
+// --- Declarative Controller/Action Annotations ---
+
+/// Attaches a named rate-limit policy to a controller struct or action method.
+@meta::annotation("struct", "fn")
+pub ref struct UseRateLimit: Copy {
+    /// Registered name of the `RateLimitPolicy`.
+    pub name: StringView;
+}
+
+/// Replaces inherited rate-limit policies on a controller struct or action method with `name`.
+@meta::annotation("struct", "fn")
+pub ref struct ReplaceRateLimit: Copy {
+    /// Registered name of the `RateLimitPolicy`.
+    pub name: StringView;
+}
+
+// --- Enums ---
+
+/// Partitioning strategy used to isolate rate-limit buckets and admission slots.
+pub enum PartitionBy: u8 impl Copy, Eq {
+    /// Single shared bucket/slot per policy.
+    global = 0,
+    /// Normalized `ctx.req.remote_addr` (resolved by `trusted_proxies` only; never raw headers).
+    client_ip = 1,
+    /// Verified `auth::principal(ctx)` identity only (never raw identity headers).
+    verified_principal = 2,
+    /// Matched `method + route_pattern` template (bounded cardinality).
+    route = 3,
+}
+
+/// Structural equality for `PartitionBy`.
+pub fn PartitionBy.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Eviction strategy when partition table reaches `max_partitions` (only idle-expired entries).
+pub enum EvictionPolicy: u8 impl Copy, Eq {
+    lru = 0,
+    idle_expiry = 1,
+}
+
+/// Structural equality for `EvictionPolicy`.
+pub fn EvictionPolicy.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Behavior when a `.verified_principal` policy runs on an unauthenticated request.
+pub enum MissingPrincipalMode: u8 impl Copy, Eq {
+    /// Reject with `401 Unauthorized` and a truthful `WWW-Authenticate` header.
+    deny_401 = 0,
+    /// Partition by normalized client IP instead.
+    fallback_ip = 1,
+    /// Route to the policy's shared overflow bucket.
+    overflow = 2,
+}
+
+/// Structural equality for `MissingPrincipalMode`.
+pub fn MissingPrincipalMode.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+// --- Helpers ---
+
+/// True for tag keys reserved to rate limiting and concurrency admission (`limit.*`).
+pub fn is_reserved_limit_tag_key(key: StringView): bool {
+    return key.starts_with_ignore_ascii_case("limit.");
+}
+
+/// Splits a comma-separated policy name list, trimming whitespace and dropping empties.
+pub fn parse_limit_names(csv: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    let trimmed = csv.trim();
+    if (trimmed.is_empty()) {
+        return out;
+    }
+    for (piece in trimmed.split(",")) {
+        let seg = piece.trim();
+        if (!seg.is_empty()) {
+            out.push(String::from(seg));
+        }
+    }
+    return out;
+}
+
+fn sv_gt(a: StringView, b: StringView): bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let min_len = if (ab.len() < bb.len()) { ab.len() } else { bb.len() };
+    var i: usize = 0;
+    while (i < min_len) {
+        if (ab[i] != bb[i]) {
+            return ab[i] > bb[i];
+        }
+        i += 1;
+    }
+    return ab.len() > bb.len();
+}
+
+fn swap_strings(names: &mut ArrayList<String>, a: usize, b: usize) {
+    if (a == b) {
+        return;
+    }
+    let tmp = memory::replace(&mut names[a], String::new());
+    let tmp_b = memory::replace(&mut names[b], move tmp);
+    names[a] = move tmp_b;
+}
+
+pub(pkg) fn sort_and_dedup_names(names: &mut ArrayList<String>) {
+    // Insertion sort (stacked policy lists are small) followed by in-place dedup.
+    var i: usize = 1;
+    while (i < names.len()) {
+        var j = i;
+        while (j > 0 && sv_gt(names[j - 1].view(), names[j].view())) {
+            swap_strings(names, j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    if (names.len() <= 1) {
+        return;
+    }
+    var write: usize = 1;
+    var read: usize = 1;
+    while (read < names.len()) {
+        if (names[read].view() != names[write - 1].view()) {
+            if (write != read) {
+                swap_strings(names, write, read);
+            }
+            write += 1;
+        }
+        read += 1;
+    }
+    while (names.len() > write) {
+        discard names.pop();
+    }
+}
+
+pub(pkg) fn push_u64_str(dst: &mut String, val: u64) {
+    if (val == 0) {
+        dst.push_str("0");
+        return;
+    }
+    var buf: u8[20] = [0; 20];
+    var pos: usize = 20;
+    var cur = val;
+    while (cur > 0) {
+        pos -= 1;
+        buf[pos] = (48 + (cur % 10)) as u8;
+        cur = cur / 10;
+    }
+    dst.push_utf8_lossy(buf[pos..20]);
+}
+
+pub(pkg) fn format_u64(val: u64): String {
+    var s = String::new();
+    push_u64_str(&mut s, val);
+    return s;
+}
+
+fn ceil_retry_after_secs(deficit: f64, refill_per_sec: f64): u64? {
+    if (!deficit.is_finite() || !refill_per_sec.is_finite() || refill_per_sec <= 0.0) {
+        return null;
+    }
+    if (deficit <= 0.0) {
+        return 1;
+    }
+    let ratio = deficit / refill_per_sec;
+    if (!ratio.is_finite() || ratio <= 0.0) {
+        return null;
+    }
+    if (ratio >= 18446744073709551000.0) {
+        return U64_MAX_RETRY_CAP;
+    }
+    let whole = ratio as u64;
+    let rounded = if ((whole as f64) < ratio) { whole + 1 } else { whole };
+    return if (rounded == 0) { 1 } else { rounded };
+}
+
+pub(pkg) fn make_problem_response(
+    ctx: &RequestContext,
+    status: u16,
+    title: StringView,
+    code: StringView,
+    detail: StringView,
+    retry_after_secs: u64?
+): Response {
+    var cfg = ProblemConfig::default();
+    if let active = ctx.app_extension<ErrorAdviceRegistry>() {
+        cfg = active.config.clone();
+    }
+    // Intentional public 503 overload responses carry a stable public code/detail
+    // (admission.overloaded); keep unexpected 500s subject to redaction policy.
+    if (status == 503) {
+        cfg.expose_internal_details = true;
+    }
+    let pd = ProblemDetails::new(status, title).with_code(code).with_detail(detail);
+    var resp = normalize_and_respond(move pd, &cfg, ctx);
+    if let ra = retry_after_secs {
+        let ra_str = format_u64(ra);
+        discard resp.headers.set("Retry-After", ra_str.view());
+    }
+    return resp;
+}
+
+pub(pkg) fn make_unauthenticated_response(ctx: &RequestContext): Response {
+    var ch = String::from(FALLBACK_CHALLENGE);
+    if let installed = ctx.app_extension<InstalledAuthRegistry>() {
+        let infos = installed.shared.get().scheme_infos();
+        var buf = String::new();
+        var i: usize = 0;
+        while (i < infos.len()) {
+            let k = infos[i].kind;
+            let scheme_part: StringView = match k {
+                .bearer => "Bearer realm=\"weft\"",
+                .basic => "Basic realm=\"weft\"",
+                .api_key_header => "ApiKey realm=\"weft\"",
+                .cookie => "Cookie realm=\"weft\"",
+                _ => "Bearer realm=\"weft\"",
+            };
+            if (!buf.is_empty()) {
+                buf.push_str(", ");
+            }
+            buf.push_str(scheme_part);
+            i += 1;
+        }
+        if (!buf.is_empty()) {
+            ch = move buf;
+        }
+    }
+    let e = AuthError::unauthorized(
+        .missing_credentials,
+        ch.view(),
+        "Authentication required"
+    );
+    return e.to_response(ctx);
+}
+
+// --- Monotonic Clock Wrapper ---
+
+type ClockNowFn = own Fn(): Instant;
+
+/// Thread-safe cloneable monotonic clock wrapper supporting `SystemClock` and `ManualClock`.
+///
+/// SAFETY(carried): inner closure is constructed from `Share + Transfer` clock handles.
+pub struct RateLimitClock: unsafe Share, unsafe Transfer {
+    now_fn: AtomicShared<ClockNowFn>;
+}
+
+/// Uses the live operating-system monotonic clock (`Instant::now()`).
+pub fn RateLimitClock::system(): Self {
+    let boxed: ClockNowFn = new fn(): Instant {
+        return Instant::now();
+    };
+    return RateLimitClock { now_fn: AtomicShared::new(move boxed) };
+}
+
+/// Uses a deterministic `std::time::clock::ManualClock` (sharing its underlying state).
+pub fn RateLimitClock::manual(clock: ManualClock): Self {
+    let boxed: ClockNowFn = new fn [move clock](): Instant {
+        return clock.now_instant();
+    };
+    return RateLimitClock { now_fn: AtomicShared::new(move boxed) };
+}
+
+/// Returns the current monotonic instant.
+pub fn RateLimitClock.now_instant(): Instant {
+    return (self.now_fn.get())();
+}
+
+/// Clones a shared handle to this clock.
+pub fn RateLimitClock.clone(): Self {
+    return RateLimitClock { now_fn: self.now_fn.clone() };
+}
+
+// --- Policy Definition ---
+
+/// Opt-in token-bucket rate-limit policy configuration.
+pub struct RateLimitPolicy {
+    pub name: String;
+    pub capacity: u64;
+    pub refill_per_sec: f64;
+    pub cost: u64;
+    pub partition: PartitionBy;
+    pub max_partitions: usize;
+    pub idle_ttl: Duration;
+    pub eviction: EvictionPolicy;
+    pub overflow_capacity: u64;
+    pub overflow_refill_per_sec: f64;
+    pub missing_principal_mode: MissingPrincipalMode;
+    pub status_code: u16;
+    pub emit_retry_after: bool;
+}
+
+/// Creates a named token-bucket policy partitioning by normalized client IP by default.
+pub fn RateLimitPolicy::token_bucket(
+    name: StringView,
+    capacity: u64,
+    refill_per_sec: f64
+): Self {
+    return RateLimitPolicy {
+        name: String::from(name),
+        capacity: capacity,
+        refill_per_sec: refill_per_sec,
+        cost: 1,
+        partition: .client_ip,
+        max_partitions: DEFAULT_MAX_PARTITIONS,
+        idle_ttl: Duration::from_secs(DEFAULT_IDLE_TTL_SECS),
+        eviction: .lru,
+        overflow_capacity: capacity,
+        overflow_refill_per_sec: refill_per_sec,
+        missing_principal_mode: .deny_401,
+        status_code: 429,
+        emit_retry_after: true,
+    };
+}
+
+/// Returns a deep copy of `self`.
+pub fn RateLimitPolicy.clone(): Self {
+    return RateLimitPolicy {
+        name: String::from(self.name.view()),
+        capacity: self.capacity,
+        refill_per_sec: self.refill_per_sec,
+        cost: self.cost,
+        partition: self.partition,
+        max_partitions: self.max_partitions,
+        idle_ttl: self.idle_ttl,
+        eviction: self.eviction,
+        overflow_capacity: self.overflow_capacity,
+        overflow_refill_per_sec: self.overflow_refill_per_sec,
+        missing_principal_mode: self.missing_principal_mode,
+        status_code: self.status_code,
+        emit_retry_after: self.emit_retry_after,
+    };
+}
+
+pub move fn RateLimitPolicy.with_partition(partition: PartitionBy): Self {
+    var next = move self;
+    next.partition = partition;
+    return next;
+}
+
+pub move fn RateLimitPolicy.with_cost(cost: u64): Self {
+    var next = move self;
+    next.cost = cost;
+    return next;
+}
+
+pub move fn RateLimitPolicy.with_max_partitions(max_partitions: usize): Self {
+    var next = move self;
+    next.max_partitions = max_partitions;
+    return next;
+}
+
+pub move fn RateLimitPolicy.with_idle_ttl(idle_ttl: Duration): Self {
+    var next = move self;
+    next.idle_ttl = idle_ttl;
+    return next;
+}
+
+pub move fn RateLimitPolicy.with_eviction(eviction: EvictionPolicy): Self {
+    var next = move self;
+    next.eviction = eviction;
+    return next;
+}
+
+pub move fn RateLimitPolicy.with_overflow(capacity: u64, refill_per_sec: f64): Self {
+    var next = move self;
+    next.overflow_capacity = capacity;
+    next.overflow_refill_per_sec = refill_per_sec;
+    return next;
+}
+
+pub move fn RateLimitPolicy.with_missing_principal_mode(mode: MissingPrincipalMode): Self {
+    var next = move self;
+    next.missing_principal_mode = mode;
+    return next;
+}
+
+pub move fn RateLimitPolicy.with_status(status_code: u16): Self {
+    var next = move self;
+    next.status_code = status_code;
+    return next;
+}
+
+pub move fn RateLimitPolicy.with_retry_after(emit: bool): Self {
+    var next = move self;
+    next.emit_retry_after = emit;
+    return next;
+}
+
+/// Validates numeric and naming invariants before runtime activation.
+/// @fails Returns `ConfigError` (`config_validation`) on invalid policy configuration.
+pub fn RateLimitPolicy.validate() fails ConfigError {
+    let pname = self.name.view().trim();
+    if (pname.is_empty()) {
+        return err(
+            ConfigError::of(.config_validation, "rate_limit", "policy name must not be empty")
+        );
+    }
+    if (pname.find(",") != null) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "rate limit policy name must not contain ','"
+            )
+        );
+    }
+    if (self.capacity == 0) {
+        return err(
+            ConfigError::of(.config_validation, pname, "capacity must be greater than 0")
+        );
+    }
+    if (self.cost == 0 || self.cost > self.capacity) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "cost must be between 1 and capacity"
+            )
+        );
+    }
+    if (self.max_partitions == 0) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "max_partitions must be greater than 0"
+            )
+        );
+    }
+    if (!self.refill_per_sec.is_finite() || self.refill_per_sec <= 0.0) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "refill_per_sec must be finite and greater than 0"
+            )
+        );
+    }
+    if (!self.overflow_refill_per_sec.is_finite() || self.overflow_refill_per_sec < 0.0) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "overflow_refill_per_sec must be finite and non-negative"
+            )
+        );
+    }
+    if (self.overflow_capacity > 0 && self.overflow_refill_per_sec <= 0.0) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "overflow_refill_per_sec must be greater than 0 when overflow_capacity > 0"
+            )
+        );
+    }
+    if (self.status_code < 400 || self.status_code >= 600) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "rate limit status_code must be in 400..599"
+            )
+        );
+    }
+    return ok();
+}
+
+// --- Metrics ---
+
+/// Point-in-time snapshot of bounded per-policy rate-limit counters.
+pub struct RateLimitMetricsSnapshot: Copy {
+    pub accepted: u64;
+    pub rejected: u64;
+    pub overflow_accepted: u64;
+    pub overflow_rejected: u64;
+    pub evicted_idle: u64;
+    pub active_partitions: u64;
+}
+
+struct RateLimitCounters {
+    policy_name: String;
+    accepted: Atomic<u64>;
+    rejected: Atomic<u64>;
+    overflow_accepted: Atomic<u64>;
+    overflow_rejected: Atomic<u64>;
+    evicted_idle: Atomic<u64>;
+    active_partitions: Atomic<u64>;
+    c_accepted: metric::Counter;
+    c_rejected: metric::Counter;
+    c_overflow_accepted: metric::Counter;
+    c_overflow_rejected: metric::Counter;
+    c_evicted_idle: metric::Counter;
+    g_active_partitions: metric::Gauge;
+}
+
+fn RateLimitCounters::new(policy_name: StringView): Self {
+    let meter = metric::Meter::new("weft.rate_limit", "1");
+    return RateLimitCounters {
+        policy_name: String::from(policy_name),
+        accepted: Atomic<u64>::new(0),
+        rejected: Atomic<u64>::new(0),
+        overflow_accepted: Atomic<u64>::new(0),
+        overflow_rejected: Atomic<u64>::new(0),
+        evicted_idle: Atomic<u64>::new(0),
+        active_partitions: Atomic<u64>::new(0),
+        c_accepted: meter.counter(
+            "weft.rate_limit.accepted",
+            "{request}",
+            "Requests admitted by rate limit policy"
+        ),
+        c_rejected: meter.counter(
+            "weft.rate_limit.rejected",
+            "{request}",
+            "Requests rejected by rate limit policy"
+        ),
+        c_overflow_accepted: meter.counter(
+            "weft.rate_limit.overflow_accepted",
+            "{request}",
+            "Requests admitted via shared overflow bucket"
+        ),
+        c_overflow_rejected: meter.counter(
+            "weft.rate_limit.overflow_rejected",
+            "{request}",
+            "Requests rejected via shared overflow bucket"
+        ),
+        c_evicted_idle: meter.counter(
+            "weft.rate_limit.evicted_idle",
+            "{partition}",
+            "Idle-expired rate limit partitions evicted"
+        ),
+        g_active_partitions: meter.gauge(
+            "weft.rate_limit.active_partitions",
+            "{partition}",
+            "Tracked partitions in rate limit policy"
+        ),
+    };
+}
+
+fn RateLimitCounters.inc_accepted() {
+    self.accepted.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[1] = [Tag::str("policy", self.policy_name.view())];
+    self.c_accepted.inc(tags[..]);
+}
+
+fn RateLimitCounters.inc_rejected() {
+    self.rejected.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[1] = [Tag::str("policy", self.policy_name.view())];
+    self.c_rejected.inc(tags[..]);
+}
+
+fn RateLimitCounters.inc_overflow_accepted() {
+    self.overflow_accepted.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[1] = [Tag::str("policy", self.policy_name.view())];
+    self.c_overflow_accepted.inc(tags[..]);
+}
+
+fn RateLimitCounters.inc_overflow_rejected() {
+    self.overflow_rejected.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[1] = [Tag::str("policy", self.policy_name.view())];
+    self.c_overflow_rejected.inc(tags[..]);
+}
+
+fn RateLimitCounters.inc_evicted_idle() {
+    self.evicted_idle.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[1] = [Tag::str("policy", self.policy_name.view())];
+    self.c_evicted_idle.inc(tags[..]);
+}
+
+fn RateLimitCounters.set_active_partitions(count: usize) {
+    let v = count as u64;
+    self.active_partitions.store_explicit(v, .relaxed);
+    let tags: Tag[1] = [Tag::str("policy", self.policy_name.view())];
+    self.g_active_partitions.set(v as i64, tags[..]);
+}
+
+fn RateLimitCounters.snapshot(): RateLimitMetricsSnapshot {
+    return RateLimitMetricsSnapshot {
+        accepted: self.accepted.load_explicit(.relaxed),
+        rejected: self.rejected.load_explicit(.relaxed),
+        overflow_accepted: self.overflow_accepted.load_explicit(.relaxed),
+        overflow_rejected: self.overflow_rejected.load_explicit(.relaxed),
+        evicted_idle: self.evicted_idle.load_explicit(.relaxed),
+        active_partitions: self.active_partitions.load_explicit(.relaxed),
+    };
+}
+
+// --- Bounded Intrusive LRU Token Bucket Table ---
+
+struct BucketSlot {
+    key: String;
+    tokens: f64;
+    last_refill: Instant;
+    last_seen: Instant;
+    prev: usize?;
+    next: usize?;
+    active: bool;
+}
+
+struct BucketTable {
+    entries: Map<String, usize>;
+    slots: ArrayList<BucketSlot>;
+    free_list: ArrayList<usize>;
+    lru_head: usize?;
+    lru_tail: usize?;
+    overflow_tokens: f64;
+    overflow_last_refill: Instant;
+}
+
+fn BucketTable::new(policy: &RateLimitPolicy, now: Instant): Self {
+    return BucketTable {
+        entries: Map<String, usize>::new(),
+        slots: ArrayList<BucketSlot>::new(),
+        free_list: ArrayList<usize>::new(),
+        lru_head: null,
+        lru_tail: null,
+        overflow_tokens: policy.overflow_capacity as f64,
+        overflow_last_refill: now,
+    };
+}
+
+mut fn BucketTable.lru_remove(idx: usize) {
+    let p = self.slots[idx].prev;
+    let n = self.slots[idx].next;
+    if let pi = p {
+        self.slots[pi].next = n;
+    } else {
+        self.lru_head = n;
+    }
+    if let ni = n {
+        self.slots[ni].prev = p;
+    } else {
+        self.lru_tail = p;
+    }
+    self.slots[idx].prev = null;
+    self.slots[idx].next = null;
+}
+
+mut fn BucketTable.lru_push_head(idx: usize) {
+    self.slots[idx].prev = null;
+    self.slots[idx].next = self.lru_head;
+    if let h = self.lru_head {
+        self.slots[h].prev = idx;
+    } else {
+        self.lru_tail = idx;
+    }
+    self.lru_head = idx;
+}
+
+mut fn BucketTable.refill_slot(idx: usize, policy: &RateLimitPolicy, now: Instant) {
+    let elapsed = now.duration_since(self.slots[idx].last_refill).as_secs_f64();
+    if (elapsed > 0.0) {
+        let cap = policy.capacity as f64;
+        let next = self.slots[idx].tokens + elapsed * policy.refill_per_sec;
+        self.slots[idx].tokens = next.min(cap);
+        self.slots[idx].last_refill = now;
+    }
+}
+
+mut fn BucketTable.refill_overflow(policy: &RateLimitPolicy, now: Instant) {
+    let elapsed = now.duration_since(self.overflow_last_refill).as_secs_f64();
+    if (elapsed > 0.0) {
+        let cap = policy.overflow_capacity as f64;
+        let next = self.overflow_tokens + elapsed * policy.overflow_refill_per_sec;
+        self.overflow_tokens = next.min(cap);
+        self.overflow_last_refill = now;
+    }
+}
+
+enum SlotTarget: u8 {
+    slot = 0,
+    overflow = 1,
+}
+
+struct PreparedCheck {
+    target: SlotTarget;
+    slot_idx: usize;
+    allowed: bool;
+    retry_after: u64?;
+    overflow_disabled: bool;
+}
+
+/// Under `table` mutex: looks up or allocates/evicts a bucket, refills, checks admission WITHOUT
+/// deducting tokens. Returns `PreparedCheck` so two-phase commit can reject with zero wasted cost.
+mut fn BucketTable.prepare_check(
+    policy: &RateLimitPolicy,
+    counters: &RateLimitCounters,
+    key: StringView,
+    force_overflow: bool,
+    now: Instant
+): PreparedCheck {
+    let cost_f = policy.cost as f64;
+    if (!force_overflow) {
+        if let idx_ref = self.entries.get(&String::from(key)) {
+            let idx = *idx_ref;
+            self.refill_slot(idx, policy, now);
+            self.slots[idx].last_seen = now;
+            self.lru_remove(idx);
+            self.lru_push_head(idx);
+            let allowed = self.slots[idx].tokens >= cost_f;
+            let ra = if (!allowed && policy.emit_retry_after) {
+                ceil_retry_after_secs(
+                    cost_f - self.slots[idx].tokens,
+                    policy.refill_per_sec
+                )
+            } else {
+                null
+            };
+            return PreparedCheck {
+                target: .slot,
+                slot_idx: idx,
+                allowed: allowed,
+                retry_after: ra,
+                overflow_disabled: false,
+            };
+        }
+        if (self.entries.len() < policy.max_partitions) {
+            let idx = if let recycled = self.free_list.pop() {
+                self.slots[recycled] = BucketSlot {
+                    key: String::from(key),
+                    tokens: policy.capacity as f64,
+                    last_refill: now,
+                    last_seen: now,
+                    prev: null,
+                    next: null,
+                    active: true,
+                };
+                recycled
+            } else {
+                let ni = self.slots.len();
+                self.slots.push(
+                    BucketSlot {
+                        key: String::from(key),
+                        tokens: policy.capacity as f64,
+                        last_refill: now,
+                        last_seen: now,
+                        prev: null,
+                        next: null,
+                        active: true,
+                    }
+                );
+                ni
+            };
+            self.entries.insert(String::from(key), idx);
+            self.lru_push_head(idx);
+            counters.set_active_partitions(self.entries.len());
+            return PreparedCheck {
+                target: .slot,
+                slot_idx: idx,
+                allowed: true,
+                retry_after: null,
+                overflow_disabled: false,
+            };
+        }
+        // At max_partitions: only evict LRU tail if idle-expired (never evict active buckets).
+        if let tail = self.lru_tail {
+            if (now.duration_since(self.slots[tail].last_seen) >= policy.idle_ttl) {
+                let old_key = String::from(self.slots[tail].key.view());
+                discard self.entries.remove(&old_key);
+                self.lru_remove(tail);
+                self.slots[tail] = BucketSlot {
+                    key: String::from(key),
+                    tokens: policy.capacity as f64,
+                    last_refill: now,
+                    last_seen: now,
+                    prev: null,
+                    next: null,
+                    active: true,
+                };
+                self.entries.insert(String::from(key), tail);
+                self.lru_push_head(tail);
+                counters.inc_evicted_idle();
+                counters.set_active_partitions(self.entries.len());
+                return PreparedCheck {
+                    target: .slot,
+                    slot_idx: tail,
+                    allowed: true,
+                    retry_after: null,
+                    overflow_disabled: false,
+                };
+            }
+        }
+    }
+
+    // Overflow bucket path (disabled or smaller than cost -> reject immediately, omit Retry-After).
+    if (
+        policy.overflow_capacity == 0 || policy.overflow_capacity < policy.cost ||
+            policy.overflow_refill_per_sec <= 0.0
+    ) {
+        return PreparedCheck {
+            target: .overflow,
+            slot_idx: 0,
+            allowed: false,
+            retry_after: null,
+            overflow_disabled: true,
+        };
+    }
+    self.refill_overflow(policy, now);
+    let allowed = self.overflow_tokens >= cost_f;
+    let ra = if (!allowed && policy.emit_retry_after) {
+        ceil_retry_after_secs(
+            cost_f - self.overflow_tokens,
+            policy.overflow_refill_per_sec
+        )
+    } else {
+        null
+    };
+    return PreparedCheck {
+        target: .overflow,
+        slot_idx: 0,
+        allowed: allowed,
+        retry_after: ra,
+        overflow_disabled: false,
+    };
+}
+
+mut fn BucketTable.commit_check(
+    policy: &RateLimitPolicy,
+    counters: &RateLimitCounters,
+    chk: &PreparedCheck
+) {
+    let cost_f = policy.cost as f64;
+    match chk.target {
+        .slot => {
+            if (self.slots[chk.slot_idx].tokens >= cost_f) {
+                self.slots[chk.slot_idx].tokens -= cost_f;
+            } else {
+                self.slots[chk.slot_idx].tokens = 0.0;
+            }
+            counters.inc_accepted();
+        },
+        .overflow => {
+            if (self.overflow_tokens >= cost_f) {
+                self.overflow_tokens -= cost_f;
+            } else {
+                self.overflow_tokens = 0.0;
+            }
+            counters.inc_overflow_accepted();
+        },
+    }
+}
+
+fn record_reject(counters: &RateLimitCounters, chk: &PreparedCheck) {
+    match chk.target {
+        .slot => {
+            counters.inc_rejected();
+        },
+        .overflow => {
+            counters.inc_overflow_rejected();
+        },
+    }
+}
+
+// --- Runtime Policy Entry ---
+
+struct PolicyRuntime {
+    policy: RateLimitPolicy;
+    clock: RateLimitClock;
+    counters: RateLimitCounters;
+    table: Mutex<BucketTable>;
+}
+
+fn PolicyRuntime::new(policy: RateLimitPolicy, clock: RateLimitClock): Self {
+    let now = clock.now_instant();
+    let tbl = BucketTable::new(&policy, now);
+    let ctr = RateLimitCounters::new(policy.name.view());
+    return PolicyRuntime {
+        policy: move policy,
+        clock: move clock,
+        counters: move ctr,
+        table: Mutex<BucketTable>::new(move tbl),
+    };
+}
+
+enum KeyResolution {
+    key { value: String },
+    overflow,
+    deny_401,
+}
+
+fn resolve_rate_limit_key(policy: &RateLimitPolicy, ctx: &RequestContext): KeyResolution {
+    match policy.partition {
+        .global => {
+            return KeyResolution::key { value: String::from("__global") };
+        },
+        .route => {
+            var k = String::from(ctx.req.method.as_str());
+            k.push_str(" ");
+            if (ctx.route_pattern.is_empty()) {
+                k.push_str("__unmatched");
+            } else {
+                k.push_str(ctx.route_pattern.view());
+            }
+            return KeyResolution::key { value: move k };
+        },
+        .client_ip => {
+            if let ip = normalize_client_ip(ctx.req.remote_addr.view()) {
+                var k = String::from("ip:");
+                k.push_str(ip.view());
+                return KeyResolution::key { value: move k };
+            }
+            return KeyResolution::overflow;
+        },
+        .verified_principal => {
+            if let p = principal(ctx) {
+                var k = String::from("p:");
+                k.push_str(p.scheme.view());
+                k.push_str(":");
+                k.push_str(p.subject.view());
+                return KeyResolution::key { value: move k };
+            }
+            match policy.missing_principal_mode {
+                .deny_401 => {
+                    return KeyResolution::deny_401;
+                },
+                .fallback_ip => {
+                    if let ip = normalize_client_ip(ctx.req.remote_addr.view()) {
+                        var k = String::from("ip:");
+                        k.push_str(ip.view());
+                        return KeyResolution::key { value: move k };
+                    }
+                    return KeyResolution::overflow;
+                },
+                .overflow => {
+                    return KeyResolution::overflow;
+                },
+            }
+        },
+    }
+}
+
+struct ResolvedRateCheck {
+    runtime: AtomicShared<PolicyRuntime>;
+    key: String;
+    force_overflow: bool;
+}
+
+struct AtomicDecision {
+    admitted: bool;
+    reject_idx: usize;
+    status: u16;
+    retry_after: u64?;
+    policy_name: String;
+}
+
+/// Recursive lock acquisition across DISTINCT sorted runtimes:
+/// - Phase 1 (descending into recursion): acquires each mutex in canonical name order and runs
+///   `prepare_check` (refill + check without consuming tokens).
+/// - Base case: decides admit vs reject across ALL policies simultaneously.
+/// - Phase 2 (unwinding recursion): commits token deduction ONLY if every policy admitted, or
+///   records rejection on the single rejecting policy while consuming zero tokens from siblings.
+fn eval_stacked_rec(
+    items: Slice<ResolvedRateCheck>,
+    idx: usize,
+    first_reject: usize?,
+    rej_status: u16,
+    rej_ra: u64?,
+    rej_name: StringView
+): AtomicDecision {
+    if (idx >= items.len()) {
+        if let ridx = first_reject {
+            return AtomicDecision {
+                admitted: false,
+                reject_idx: ridx,
+                status: rej_status,
+                retry_after: rej_ra,
+                policy_name: String::from(rej_name),
+            };
+        }
+        return AtomicDecision {
+            admitted: true,
+            reject_idx: 0,
+            status: 200,
+            retry_after: null,
+            policy_name: String::new(),
+        };
+    }
+
+    let item = &items[idx];
+    let rt = item.runtime.get();
+    let now = rt.clock.now_instant();
+    var guard = rt.table.lock();
+    let chk = guard.get_mut().prepare_check(
+        &rt.policy,
+        &rt.counters,
+        item.key.view(),
+        item.force_overflow,
+        now
+    );
+
+    var next_rej = first_reject;
+    var next_status = rej_status;
+    var next_ra = rej_ra;
+    var next_name = rej_name;
+    if (!chk.allowed && next_rej == null) {
+        next_rej = idx;
+        next_status = rt.policy.status_code;
+        next_ra = chk.retry_after;
+        next_name = rt.policy.name.view();
+    }
+
+    let decision = eval_stacked_rec(
+        items,
+        idx + 1,
+        next_rej,
+        next_status,
+        next_ra,
+        next_name
+    );
+
+    if (decision.admitted) {
+        guard.get_mut().commit_check(&rt.policy, &rt.counters, &chk);
+    } else if (decision.reject_idx == idx) {
+        record_reject(&rt.counters, &chk);
+    }
+    return decision;
+}
+
+// --- Registry & Installation ---
+
+/// Named opt-in rate-limit policy registry.
+pub struct RateLimitRegistry {
+    clock: RateLimitClock;
+    runtimes: Map<String, AtomicShared<PolicyRuntime>>;
+    names: ArrayList<String>;
+    global_policy: String?;
+}
+
+/// Creates an empty `RateLimitRegistry` using the live system monotonic clock.
+pub fn RateLimitRegistry::new(): Self {
+    return RateLimitRegistry::with_clock(RateLimitClock::system());
+}
+
+/// Creates an empty `RateLimitRegistry` using an injected `RateLimitClock` (e.g. `ManualClock`).
+pub fn RateLimitRegistry::with_clock(clock: RateLimitClock): Self {
+    return RateLimitRegistry {
+        clock: move clock,
+        runtimes: Map<String, AtomicShared<PolicyRuntime>>::new(),
+        names: ArrayList<String>::new(),
+        global_policy: null,
+    };
+}
+
+/// Replaces the clock used for newly registered policies.
+pub mut fn RateLimitRegistry.set_clock(clock: RateLimitClock) {
+    self.clock = move clock;
+}
+
+/// Registers a named opt-in `RateLimitPolicy` after strict validation.
+/// @fails Rejects invalid parameters or duplicate policy names.
+pub mut fn RateLimitRegistry.add_policy(policy: RateLimitPolicy) fails ConfigError {
+    try policy.validate();
+    let key = String::from(policy.name.view().trim());
+    if (self.runtimes.get(&key) != null) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                key.view(),
+                "duplicate rate limit policy name"
+            )
+        );
+    }
+    var normalized = move policy;
+    normalized.name = String::from(key.view());
+    let rt = AtomicShared::new(PolicyRuntime::new(move normalized, self.clock.clone()));
+    self.names.push(String::from(key.view()));
+    self.runtimes.insert(move key, move rt);
+    return ok();
+}
+
+fn make_problem_response_for_request(
+    req: &Request,
+    status: u16,
+    title: StringView,
+    code: StringView,
+    detail: StringView,
+    retry_after_secs: u64?
+): Response {
+    var pd = ProblemDetails::new(status, title).with_code(code).with_detail(detail);
+    if (!req.uri.path.is_empty()) {
+        pd.instance = String::from(req.uri.path.view());
+    }
+    var resp = Response::problem_json(status, pd.to_json_string());
+    if let ra = retry_after_secs {
+        let ra_str = format_u64(ra);
+        discard resp.headers.set("Retry-After", ra_str.view());
+    }
+    return resp;
+}
+
+fn check_single_runtime_request(
+    rt: &PolicyRuntime,
+    req: &Request
+): Response? {
+    var key_s = String::new();
+    var force_ov = false;
+    match rt.policy.partition {
+        .global => {
+            key_s = String::from("__global");
+        },
+        .client_ip => {
+            if let ip = normalize_client_ip(req.remote_addr.view()) {
+                var k = String::from("ip:");
+                k.push_str(ip.view());
+                key_s = move k;
+            } else {
+                force_ov = true;
+            }
+        },
+        _ => {
+            return make_problem_response_for_request(
+                req,
+                500,
+                "Internal Server Error",
+                "rate_limit.unconfigured",
+                "Global pre-auth rate limit supports only global or client_ip partitioning",
+                null
+            );
+        },
+    }
+    let now = rt.clock.now_instant();
+    var guard = rt.table.lock();
+    let chk = guard.get_mut().prepare_check(
+        &rt.policy,
+        &rt.counters,
+        key_s.view(),
+        force_ov,
+        now
+    );
+    if (chk.allowed) {
+        guard.get_mut().commit_check(&rt.policy, &rt.counters, &chk);
+        return null;
+    }
+    record_reject(&rt.counters, &chk);
+    let detail = if (chk.overflow_disabled) {
+        String::from("Rate limit overflow capacity exceeded")
+    } else {
+        var d = String::from("Rate limit exceeded for policy '");
+        d.push_str(rt.policy.name.view());
+        d.push_str("'");
+        move d
+    };
+    return make_problem_response_for_request(
+        req,
+        rt.policy.status_code,
+        "Too Many Requests",
+        RATE_LIMIT_EXCEEDED_CODE,
+        detail.view(),
+        chk.retry_after
+    );
+}
+
+/// Selects a registered policy as pre-auth global rate-limit middleware (zero permits held).
+/// @fails Rejects unknown policy names, `.verified_principal`, or `.route` policies.
+pub mut fn RateLimitRegistry.use_global(name: StringView) fails ConfigError {
+    let key = String::from(name.trim());
+    if let rt = self.runtimes.get(&key) {
+        let part = rt.get().policy.partition;
+        if (part == PartitionBy::verified_principal || part == PartitionBy::route) {
+            return err(
+                ConfigError::of(
+                    .policy_violation,
+                    key.view(),
+                    "pre-auth global rate limit supports only global or client_ip partitioning"
+                )
+            );
+        }
+        self.global_policy = move key;
+        return ok();
+    }
+    return err(
+        ConfigError::of(.policy_violation, key.view(), "unknown global rate limit policy")
+    );
+}
+
+/// Returns `true` if no rate-limit policies are registered.
+pub fn RateLimitRegistry.is_empty(): bool {
+    return self.names.is_empty();
+}
+
+/// Returns `true` if a global pre-auth rate-limit policy is selected.
+pub fn RateLimitRegistry.has_global_policy(): bool {
+    return self.global_policy != null;
+}
+
+/// Returns the configured global pre-auth rate-limit policy name, if any.
+pub fn RateLimitRegistry.global_policy_name(): StringView? {
+    if let g = &self.global_policy {
+        return g.view();
+    }
+    return null;
+}
+
+/// Returns `true` if `name` is registered.
+pub fn RateLimitRegistry.has_policy(name: StringView): bool {
+    return self.runtimes.get(&String::from(name)) != null;
+}
+
+/// Borrows the configuration of named policy `name`, or `null` if unknown.
+pub fn RateLimitRegistry.policy(name: StringView): &RateLimitPolicy? {
+    if let rt = self.runtimes.get(&String::from(name)) {
+        return &rt.get().policy;
+    }
+    return null;
+}
+
+/// Returns a cloned list of all registered policy names.
+pub fn RateLimitRegistry.policy_names(): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    var i: usize = 0;
+    while (i < self.names.len()) {
+        out.push(String::from(self.names[i].view()));
+        i += 1;
+    }
+    return out;
+}
+
+/// Returns a point-in-time metrics snapshot for `name`, or `null` if unknown.
+pub fn RateLimitRegistry.snapshot(name: StringView): RateLimitMetricsSnapshot? {
+    if let rt = self.runtimes.get(&String::from(name)) {
+        return rt.get().counters.snapshot();
+    }
+    return null;
+}
+
+/// Evaluates a list of policy names atomically against `ctx` (sorted + deduplicated).
+/// Returns `null` when all policies admit (and commits their token deductions), or a
+/// `401`/`429`/`500` `Response` while consuming zero tokens from any sibling policy.
+pub fn RateLimitRegistry.check_and_commit(
+    names: &ArrayList<String>,
+    ctx: &RequestContext
+): Response? {
+    if (names.is_empty()) {
+        return null;
+    }
+    var unique = ArrayList<String>::new();
+    var i: usize = 0;
+    while (i < names.len()) {
+        let trimmed = names[i].view().trim();
+        if (!trimmed.is_empty()) {
+            unique.push(String::from(trimmed));
+        }
+        i += 1;
+    }
+    sort_and_dedup_names(&mut unique);
+    if (unique.is_empty()) {
+        return null;
+    }
+    var resolved = ArrayList<ResolvedRateCheck>::new();
+    var ui: usize = 0;
+    while (ui < unique.len()) {
+        if let rt = self.runtimes.get(&unique[ui]) {
+            var key_s = String::new();
+            var force_ov = false;
+            match resolve_rate_limit_key(&rt.get().policy, ctx) {
+                .key { value } => {
+                    key_s = move value;
+                },
+                .overflow => {
+                    force_ov = true;
+                },
+                .deny_401 => {
+                    return make_unauthenticated_response(ctx);
+                },
+            }
+            resolved.push(
+                ResolvedRateCheck {
+                    runtime: rt.clone(),
+                    key: move key_s,
+                    force_overflow: force_ov,
+                }
+            );
+        } else {
+            var detail = String::from("Unknown rate limit policy '");
+            detail.push_str(unique[ui].view());
+            detail.push_str("'");
+            return make_problem_response(
+                ctx,
+                500,
+                "Internal Server Error",
+                "rate_limit.unconfigured",
+                detail.view(),
+                null
+            );
+        }
+        ui += 1;
+    }
+
+    let decision = eval_stacked_rec(resolved.as_slice(), 0, null, 429, null, "");
+    if (decision.admitted) {
+        return null;
+    }
+    var d = String::from("Rate limit exceeded for policy '");
+    d.push_str(decision.policy_name.view());
+    d.push_str("'");
+    return make_problem_response(
+        ctx,
+        decision.status,
+        "Too Many Requests",
+        RATE_LIMIT_EXCEEDED_CODE,
+        d.view(),
+        decision.retry_after
+    );
+}
+
+/// `App` extension wrapping the shared immutable `RateLimitRegistry`.
+///
+/// SAFETY: `AtomicShared<RateLimitRegistry>` is `Share + Transfer`; all runtime mutation is behind per-policy `Mutex`.
+pub struct InstalledRateLimits: unsafe Share, unsafe Transfer {
+    pub shared: AtomicShared<RateLimitRegistry>;
+}
+
+/// Global D4 `ActionFilter` enforcing `limit.rate` policies after `AuthFilter` (`-1000`) and
+/// before `AdmissionFilter` (`-500`), resource filters, and body reading.
+pub struct RateLimitFilter: ActionFilter {}
+
+pub fn RateLimitFilter.phase(): FilterPhase {
+    return .authorization;
+}
+
+pub fn RateLimitFilter.order(): i32 {
+    return -600;
+}
+
+pub fn RateLimitFilter.before(ctx: &mut RequestContext, fctx: &FilterContext): Response? {
+    let route = fctx.route();
+    var csv_opt: StringView? = null;
+    var i: usize = 0;
+    while (i < route.tags.len()) {
+        if (route.tags[i].key.view() == RATE_LIMIT_TAG) {
+            csv_opt = route.tags[i].value.view();
+            break;
+        }
+        i += 1;
+    }
+    let csv = if let c = csv_opt { c } else { return null; };
+    let names = parse_limit_names(csv);
+    if (names.is_empty()) {
+        return null;
+    }
+    if let installed = ctx.app_extension<InstalledRateLimits>() {
+        let reg_shared = installed.shared.clone();
+        return reg_shared.get().check_and_commit(&names, ctx);
+    }
+    // Fail-closed defense-in-depth when a bare App bypasses validate_routes().
+    return make_problem_response(
+        ctx,
+        500,
+        "Internal Server Error",
+        "rate_limit.unconfigured",
+        "Route declares limit.rate but no RateLimitRegistry is installed",
+        null
+    );
+}
+
+/// Validates a single route's `limit.rate` tag against `reg` and filter availability.
+pub fn validate_rate_limit_route(
+    reg: &RateLimitRegistry,
+    _method: Method,
+    pattern: StringView,
+    meta: &RouteMeta,
+    has_filter: bool
+): ConfigError? {
+    let csv = if let c = meta.get_tag(RATE_LIMIT_TAG) { c } else { return null; };
+    let names = parse_limit_names(csv);
+    if (names.is_empty()) {
+        return ConfigError::of(
+            .policy_violation,
+            pattern,
+            "limit.rate tag must list at least one policy name"
+        );
+    }
+    if (!has_filter) {
+        return ConfigError::of(
+            .policy_violation,
+            pattern,
+            "route declares limit.rate without an installed RateLimitFilter"
+        );
+    }
+    if (meta.uses_filter_pipeline && meta.get_tag(RATE_LIMIT_FILTER_TAG) == null) {
+        return ConfigError::of(
+            .policy_violation,
+            pattern,
+            "controller route declares limit.rate without RateLimitFilter in its filter plan"
+        );
+    }
+    let is_anon = if let a = meta.get_tag("auth.anonymous") { a == "true" } else { false };
+    var i: usize = 0;
+    while (i < names.len()) {
+        if let pol = reg.policy(names[i].view()) {
+            if (
+                pol.partition == PartitionBy::verified_principal &&
+                    pol.missing_principal_mode == MissingPrincipalMode::deny_401 && is_anon
+            ) {
+                return ConfigError::of(
+                    .policy_violation,
+                    pattern,
+                    "cannot combine verified_principal + deny_401 rate limit policy with @AllowAnonymous"
+                );
+            }
+        } else {
+            var msg = String::from("unknown rate limit policy '");
+            msg.push_str(names[i].view());
+            msg.push_str("'");
+            return ConfigError::of(.policy_violation, pattern, msg.view());
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Registers D7 fail-closed route checks for `limit.rate` tags.
+pub fn register_rate_limit_route_checks(
+    app: &mut App,
+    shared: AtomicShared<RateLimitRegistry>,
+    has_filter: bool
+) {
+    app.add_route_check(
+        fn [move shared, move has_filter](
+            method: Method,
+            pattern: StringView,
+            meta: &RouteMeta
+        ): ConfigError? {
+            return validate_rate_limit_route(
+                shared.get(),
+                method,
+                pattern,
+                meta,
+                has_filter
+            );
+        }
+    );
+}
+
+/// Installs `shared` onto `app`, ensures one global `RateLimitFilter`, and registers D7 checks.
+pub fn install_shared_rate_limits(app: &mut App, shared: AtomicShared<RateLimitRegistry>) {
+    app.set_extension<InstalledRateLimits>(InstalledRateLimits { shared: shared.clone() });
+    var has_freg = false;
+    if let fr = app.get_extension_mut<FilterRegistry>() {
+        fr.ensure_global<RateLimitFilter>(RateLimitFilter {});
+        has_freg = true;
+    }
+    if (!has_freg) {
+        var fr = FilterRegistry::new();
+        fr.add_global<RateLimitFilter>(RateLimitFilter {});
+        install_filter_registry(app, move fr);
+    }
+    register_rate_limit_route_checks(app, move shared, true);
+}
+
+/// Prepends pre-auth global IP/global rate-limit split middleware (zero permits held;
+/// compatible with both sync and async routes).
+/// @fails Rejects unknown policy names, `.verified_principal`, or `.route` policies.
+pub fn install_global_rate_limit_middleware(
+    app: &mut App,
+    shared: AtomicShared<RateLimitRegistry>,
+    policy_name: StringView
+) fails ConfigError {
+    let key = String::from(policy_name.trim());
+    var rt_opt: AtomicShared<PolicyRuntime>? = null;
+    if let rt = shared.get().runtimes.get(&key) {
+        let part = rt.get().policy.partition;
+        if (part == PartitionBy::verified_principal || part == PartitionBy::route) {
+            return err(
+                ConfigError::of(
+                    .policy_violation,
+                    key.view(),
+                    "pre-auth global rate limit supports only global or client_ip partitioning"
+                )
+            );
+        }
+        rt_opt = rt.clone();
+    }
+    let rt_shared = if let r = move rt_opt {
+        move r
+    } else {
+        return err(
+            ConfigError::of(
+                .policy_violation,
+                key.view(),
+                "unknown global rate limit policy"
+            )
+        );
+    };
+    let before: SplitBeforeFn = new fn [move rt_shared](req: &Request): Response? {
+        return check_single_runtime_request(rt_shared.get(), req);
+    };
+    app.prepend_split_middleware(move before, null);
+    return ok();
+}

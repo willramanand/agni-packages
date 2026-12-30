@@ -1,0 +1,800 @@
+/// Monotonic request deadlines, fake-clock-aware waits, failure taxonomy, and bounded
+/// cancellation-safe worker/pool-acquire helpers (`weft::budget`).
+///
+/// Weft core keeps ZERO SQL-driver or Warp dependencies; `acquire_cancellable<T>` is generic.
+module budget;
+
+import advice::ProblemDetails;
+import std::collection::ArrayList;
+import std::context::Context;
+import std::fmt;
+import std::memory::core as memory;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::task::notify::Notified;
+import std::task::notify::Notify;
+import std::task::timer;
+import std::task;
+import std::thread;
+import std::time::Duration;
+import std::time::Instant;
+import std::time::clock::Clock;
+import std::time::clock::ManualClock;
+import std::time::clock::SystemClock;
+
+/// Explicit request budget / timeout / cancellation failure taxonomy.
+pub enum BudgetFailureKind: u8 impl Copy, ops::Eq, fmt::Describe {
+    queue_rejected = 0,
+    request_expired,
+    upstream_timeout,
+    client_abandoned,
+    internal_failure,
+}
+
+/// Equality for `BudgetFailureKind`.
+pub fn BudgetFailureKind.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Human-readable description for `BudgetFailureKind`.
+pub fn BudgetFailureKind.description(): StringView {
+    return match *self {
+        .queue_rejected => "request rejected because execution queue or abandoned-worker cap is full",
+        .request_expired => "request deadline expired",
+        .upstream_timeout => "upstream dependency timed out",
+        .client_abandoned => "client disconnected or cancelled request",
+        .internal_failure => "internal execution failure",
+    };
+}
+
+/// Default HTTP status code corresponding to `self`.
+pub fn BudgetFailureKind.http_status(): u16 {
+    return match *self {
+        .queue_rejected => 503,
+        .request_expired => 504,
+        .upstream_timeout => 504,
+        .client_abandoned => 499,
+        .internal_failure => 500,
+    };
+}
+
+/// Returns `true` for transient failures safe to retry only for idempotent operations.
+pub fn BudgetFailureKind.is_retryable(): bool {
+    return match *self {
+        .queue_rejected => true,
+        .upstream_timeout => true,
+        _ => false,
+    };
+}
+
+/// Typed budget error carrying classification, stage label, and safe detail text.
+pub struct BudgetError: fmt::Describe {
+    /// Failure classification.
+    pub kind: BudgetFailureKind;
+    /// Bounded stage name (`admission_wait`, `body_read`, `pool_wait`, `sql_exec`, etc.).
+    pub stage: String;
+    /// Human-readable detail (redacted for `.internal_failure` in `to_problem()`).
+    pub detail: String;
+}
+
+/// Constructs a `BudgetError`.
+pub fn BudgetError::of(kind: BudgetFailureKind, stage: StringView, detail: StringView): Self {
+    return BudgetError {
+        kind: kind,
+        stage: String::from(stage),
+        detail: String::from(detail),
+    };
+}
+
+/// Human-readable description for `BudgetError`.
+pub fn BudgetError.description(): StringView {
+    if (!self.detail.is_empty()) {
+        return self.detail.view();
+    }
+    return self.kind.description();
+}
+
+/// Converts `BudgetError` into RFC 9457 `ProblemDetails`, redacting `.internal_failure`.
+pub fn BudgetError.to_problem(): ProblemDetails {
+    if (self.kind == .internal_failure) {
+        return ProblemDetails::internal_redacted();
+    }
+    let code = self.kind.http_status();
+    let title = match self.kind {
+        .queue_rejected => "Service Unavailable",
+        .request_expired => "Gateway Timeout",
+        .upstream_timeout => "Gateway Timeout",
+        .client_abandoned => "Client Closed Request",
+        .internal_failure => "Internal Server Error",
+    };
+    return ProblemDetails::new(code, title).with_detail(self.description());
+}
+
+/// Transaction commit outcome classification. Never retry `.uncertain`.
+pub enum TxOutcome: u8 impl Copy, ops::Eq {
+    committed = 0,
+    rolled_back,
+    uncertain,
+}
+
+/// Equality for `TxOutcome`.
+pub fn TxOutcome.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Returns `true` only when a transaction is known to have rolled back cleanly.
+pub fn TxOutcome.can_retry(): bool {
+    return self == .rolled_back;
+}
+
+/// Policy for handling a failure discovered after HTTP response headers are already sent.
+/// Always terminates the stream rather than appending a JSON error payload.
+pub fn post_headers_failure_action(): StringView {
+    return "terminate_stream";
+}
+
+struct ManualWaiter {
+    id: u64;
+    waker: task::Waker;
+}
+
+struct ManualClockWaitState {
+    clock: ManualClock;
+    next_id: u64;
+    waiters: ArrayList<ManualWaiter>;
+}
+
+enum BudgetClockInner {
+    system,
+    manual { pub state: AtomicShared<Mutex<ManualClockWaitState>> },
+}
+
+/// Monotonic clock handle supporting `SystemClock` in production and `ManualClock`
+/// with mutex-synchronized waker registration in deterministic tests (zero busy-polling,
+/// zero lost wakeups).
+pub struct BudgetClock {
+    inner: BudgetClockInner;
+}
+
+/// Returns a live monotonic system clock handle.
+pub fn BudgetClock::system(): Self {
+    return BudgetClock { inner: BudgetClockInner::system };
+}
+
+/// Returns a fake-clock handle backed by `clock` where `advance(...)` updates the clock and wakes
+/// all registered `ManualClockWaitOp` waiters under the same mutex (no lost wakeups).
+pub fn BudgetClock::manual(clock: ManualClock): Self {
+    let st = AtomicShared::new(
+        Mutex<ManualClockWaitState>::new(
+            ManualClockWaitState {
+                clock: move clock,
+                next_id: 1,
+                waiters: ArrayList<ManualWaiter>::new(),
+            }
+        )
+    );
+    return BudgetClock { inner: BudgetClockInner::manual { state: move st } };
+}
+
+/// Clones this clock handle (sharing the underlying `ManualClock` and waiter registry).
+pub fn BudgetClock.clone(): Self {
+    return match &self.inner {
+        .system => BudgetClock::system(),
+        .manual { state } => BudgetClock {
+            inner: BudgetClockInner::manual { state: state.clone() },
+        },
+    };
+}
+
+/// Returns the current monotonic `Instant`.
+pub fn BudgetClock.now(): Instant {
+    match &self.inner {
+        .system => {
+            return SystemClock::new().now_instant();
+        },
+        .manual { state } => {
+            let g = state.get().lock();
+            return g.get().clock.now_instant();
+        },
+    }
+}
+
+/// Advances a `ManualClock` by `span` and wakes all suspended `wait_until` waiters atomically
+/// (zero lost wakeups; no-op for `SystemClock`).
+pub fn BudgetClock.advance(span: Duration) {
+    match &self.inner {
+        .system => {},
+        .manual { state } => {
+            var to_wake = ArrayList<task::Waker>::new();
+            {
+                var g = state.get().lock();
+                let st = g.get_mut();
+                st.clock.advance_instant(span);
+                var i: usize = 0;
+                while (i < st.waiters.len()) {
+                    to_wake.push(st.waiters[i].waker.clone());
+                    i += 1;
+                }
+                st.waiters.clear();
+            }
+            var j: usize = 0;
+            while (j < to_wake.len()) {
+                to_wake[j].wake();
+                j += 1;
+            }
+        },
+    }
+}
+
+/// Wakes any waiters after external `ManualClock` mutation.
+pub fn BudgetClock.notify_waiters() {
+    match &self.inner {
+        .system => {},
+        .manual { state } => {
+            var to_wake = ArrayList<task::Waker>::new();
+            {
+                var g = state.get().lock();
+                let st = g.get_mut();
+                var i: usize = 0;
+                while (i < st.waiters.len()) {
+                    to_wake.push(st.waiters[i].waker.clone());
+                    i += 1;
+                }
+                st.waiters.clear();
+            }
+            var j: usize = 0;
+            while (j < to_wake.len()) {
+                to_wake[j].wake();
+                j += 1;
+            }
+        },
+    }
+}
+
+/// Race-free `task::Operation` that checks `clock.now_instant() >= deadline` and registers
+/// `cx.waker()` under the same `Mutex` that `BudgetClock.advance` locks before waking.
+struct ManualClockWaitOp: task::Operation {
+    state: AtomicShared<Mutex<ManualClockWaitState>>;
+    deadline: Instant;
+    waiter_id: u64;
+}
+
+type ManualClockWaitOp::Output = bool;
+
+fn ManualClockWaitOp.poll(pin self: &mut Self, cx: &mut task::Cx): task::Poll<bool> {
+    var g = self.state.get().lock();
+    let st = g.get_mut();
+    if (st.clock.now_instant() >= self.deadline) {
+        return task::Poll<bool>::ready { value: true };
+    }
+    if (self.waiter_id == 0) {
+        self.waiter_id = st.next_id;
+        st.next_id += 1;
+    }
+    var i: usize = 0;
+    while (i < st.waiters.len()) {
+        if (st.waiters[i].id == self.waiter_id) {
+            st.waiters[i].waker = cx.waker().clone();
+            return task::Poll<bool>::pending;
+        }
+        i += 1;
+    }
+    st.waiters.push(ManualWaiter { id: self.waiter_id, waker: cx.waker().clone() });
+    return task::Poll<bool>::pending;
+}
+
+drop fn ManualClockWaitOp(self: &mut ManualClockWaitOp) {
+    if (self.waiter_id == 0) {
+        return;
+    }
+    var g = self.state.get().lock();
+    let st = g.get_mut();
+    var i: usize = 0;
+    while (i < st.waiters.len()) {
+        if (st.waiters[i].id == self.waiter_id) {
+            discard st.waiters.swap_remove(i);
+            break;
+        }
+        i += 1;
+    }
+}
+
+/// Suspends until `self.now() >= deadline` with zero busy-polling and zero lost wakeups.
+pub async fn BudgetClock.wait_until(deadline: Instant) {
+    match &self.inner {
+        .system => {
+            let now = Instant::now();
+            if (deadline > now) {
+                discard await timer::sleep(deadline.duration_since(now));
+            }
+        },
+        .manual { state } => {
+            discard await ManualClockWaitOp {
+                state: state.clone(),
+                deadline: deadline,
+                waiter_id: 0,
+            };
+        },
+    }
+}
+
+fn earliest_instant(a: Instant, b: Instant): Instant {
+    return if (a <= b) { a } else { b };
+}
+
+fn half_duration(d: Duration): Duration {
+    let s = d.as_secs();
+    let ns = d.subsec_nanos() as u64;
+    let carry: u64 = if ((s & 1) != 0) { 500000000 } else { 0 };
+    return Duration::from_secs(s / 2) + Duration::from_nanos(carry + ns / 2);
+}
+
+fn add_duration_sat(base: Instant, span: Duration): Instant {
+    if let next = base.checked_add(span) {
+        return next;
+    }
+    // Binary-step remaining span without relying on `pub(pkg) Instant::from_nanos`.
+    var cur = base;
+    var step = half_duration(span);
+    while (!step.is_zero()) {
+        if let next = cur.checked_add(step) {
+            cur = next;
+        }
+        step = half_duration(step);
+    }
+    return cur;
+}
+
+/// Immutable per-request monotonic deadline budget propagated across all pipeline stages
+/// without resetting at `await` boundaries.
+pub struct RequestBudget {
+    /// Absolute monotonic deadline (`min` of parent, host, group, and endpoint limits).
+    pub deadline: Instant;
+    /// Bounded cleanup grace retained after cancellation/expiry.
+    pub cleanup_grace: Duration;
+    /// Cancellation context linked to client disconnect / host shutdown.
+    pub scope: Context;
+    /// Monotonic clock source (`SystemClock` or `ManualClock`).
+    pub clock: BudgetClock;
+}
+
+/// Creates a `RequestBudget` taking the earliest of `parent_ctx.deadline()` and `clock.now() + limit`.
+pub fn RequestBudget::new(
+    parent_ctx: &Context,
+    limit: Duration,
+    cleanup_grace: Duration,
+    clock: BudgetClock
+): Self {
+    var dl = add_duration_sat(clock.now(), limit);
+    if let pdl = parent_ctx.deadline() {
+        dl = earliest_instant(dl, pdl);
+    }
+    return RequestBudget {
+        deadline: dl,
+        cleanup_grace: cleanup_grace,
+        scope: parent_ctx.clone(),
+        clock: move clock,
+    };
+}
+
+/// Clones this budget handle sharing the same deadline, scope, and clock.
+pub fn RequestBudget.clone(): Self {
+    return RequestBudget {
+        deadline: self.deadline,
+        cleanup_grace: self.cleanup_grace,
+        scope: self.scope.clone(),
+        clock: self.clock.clone(),
+    };
+}
+
+/// Returns a tightened child budget. Never extends `self.deadline`.
+pub fn RequestBudget.tighten(limit: Duration): Self {
+    let candidate = add_duration_sat(self.clock.now(), limit);
+    return RequestBudget {
+        deadline: earliest_instant(self.deadline, candidate),
+        cleanup_grace: self.cleanup_grace,
+        scope: self.scope.clone(),
+        clock: self.clock.clone(),
+    };
+}
+
+/// Returns remaining monotonic budget (zero when expired).
+pub fn RequestBudget.remaining(): Duration {
+    let now = self.clock.now();
+    if (now >= self.deadline) {
+        return Duration::from_millis(0);
+    }
+    return self.deadline.duration_since(now);
+}
+
+/// True when `clock.now() >= deadline`.
+pub fn RequestBudget.is_expired(): bool {
+    return self.clock.now() >= self.deadline;
+}
+
+/// True when the linked cancellation context is done.
+pub fn RequestBudget.is_cancelled(): bool {
+    return self.scope.is_done();
+}
+
+/// Returns `client_abandoned` if cancelled, `request_expired` if past deadline, else `null`.
+pub fn RequestBudget.failure_kind(): BudgetFailureKind? {
+    if (self.is_cancelled()) {
+        return .client_abandoned;
+    }
+    if (self.is_expired()) {
+        return .request_expired;
+    }
+    return null;
+}
+
+/// Checks whether the budget is still live for `stage`.
+pub fn RequestBudget.check(stage: StringView) fails BudgetError {
+    if let fk = self.failure_kind() {
+        return err(BudgetError::of(fk, stage, fk.description()));
+    }
+    return ok();
+}
+
+/// Returns remaining duration or fails with `BudgetError` for `stage`.
+pub fn RequestBudget.remaining_or_err(stage: StringView): Duration fails BudgetError {
+    try self.check(stage);
+    return ok(self.remaining());
+}
+
+async fn wait_clock_done(clock: BudgetClock, deadline: Instant): bool {
+    await clock.wait_until(deadline);
+    return true;
+}
+
+async fn wait_budget_or_cancel(clock: BudgetClock, deadline: Instant, scope: Context): bool {
+    match await task::select(wait_clock_done(move clock, deadline), scope.done()) {
+        .left { value: _ } => {
+            return true;
+        },
+        .right { value: _ } => {
+            return true;
+        },
+    }
+}
+
+/// Awaits `op` bounded by `self.deadline` and `self.scope` using `self.clock` (`ManualClock` or
+/// `SystemClock`, zero busy-polling).
+pub async fn RequestBudget.run_op<O: task::Operation + Transfer>(
+    stage: StringView,
+    op: O
+): O::Output fails BudgetError {
+    try self.check(stage);
+    let clock = self.clock.clone();
+    let dl = self.deadline;
+    let scope = self.scope.clone();
+    match await task::select(move op, wait_budget_or_cancel(move clock, dl, move scope)) {
+        .left { value } => {
+            return ok(move value);
+        },
+        .right { value: _ } => {
+            let fk = if (self.is_cancelled()) {
+                BudgetFailureKind::client_abandoned
+            } else {
+                BudgetFailureKind::request_expired
+            };
+            return err(BudgetError::of(fk, stage, fk.description()));
+        },
+    }
+}
+
+struct GateState {
+    max_abandoned: usize;
+    in_flight: usize;
+    abandoned: usize;
+}
+
+/// Bounded gate tracking in-flight and abandoned blocking workers (e.g. sync SQLite /
+/// non-preemptible I/O). Atomically reserves capacity (`in_flight + abandoned < max_abandoned`)
+/// so concurrent cancellations cannot overshoot `max_abandoned` (zero TOCTOU).
+pub struct BoundedAbandonedGate {
+    state: AtomicShared<Mutex<GateState>>;
+}
+
+/// Creates a `BoundedAbandonedGate` permitting at most `max_abandoned` in-flight/orphaned workers.
+pub fn BoundedAbandonedGate::new(max_abandoned: usize): Self {
+    return BoundedAbandonedGate {
+        state: AtomicShared::new(
+            Mutex<GateState>::new(
+                GateState {
+                    max_abandoned: max_abandoned,
+                    in_flight: 0,
+                    abandoned: 0,
+                }
+            )
+        ),
+    };
+}
+
+/// Clones a handle sharing the same abandoned-worker gate state.
+pub fn BoundedAbandonedGate.clone(): Self {
+    return BoundedAbandonedGate { state: self.state.clone() };
+}
+
+/// Returns current number of abandoned workers still draining.
+pub fn BoundedAbandonedGate.abandoned_count(): usize {
+    let g = self.state.get().lock();
+    return g.get().abandoned;
+}
+
+/// Non-reserving check (`abandoned + in_flight < max_abandoned`). Prefer `try_reserve_in_flight()`.
+pub fn BoundedAbandonedGate.try_admit(): bool {
+    let g = self.state.get().lock();
+    let st = g.get();
+    return st.abandoned + st.in_flight < st.max_abandoned;
+}
+
+/// Atomically reserves one worker slot (`abandoned + in_flight < max_abandoned`).
+pub fn BoundedAbandonedGate.try_reserve_in_flight(): bool {
+    var g = self.state.get().lock();
+    let st = g.get_mut();
+    if (st.abandoned + st.in_flight >= st.max_abandoned) {
+        return false;
+    }
+    st.in_flight += 1;
+    return true;
+}
+
+/// Releases one reserved in-flight slot that completed without becoming orphaned.
+pub fn BoundedAbandonedGate.finish_in_flight() {
+    var g = self.state.get().lock();
+    let st = g.get_mut();
+    if (st.in_flight > 0) {
+        st.in_flight -= 1;
+    }
+}
+
+/// Transitions one reserved in-flight slot into the abandoned count.
+pub fn BoundedAbandonedGate.mark_abandoned_from_in_flight() {
+    var g = self.state.get().lock();
+    let st = g.get_mut();
+    if (st.in_flight > 0) {
+        st.in_flight -= 1;
+    }
+    st.abandoned += 1;
+}
+
+/// Increments the abandoned-worker counter directly.
+pub fn BoundedAbandonedGate.mark_abandoned() {
+    var g = self.state.get().lock();
+    g.get_mut().abandoned += 1;
+}
+
+/// Decrements the abandoned-worker counter after a late worker finishes cleanup.
+pub fn BoundedAbandonedGate.release_abandoned() {
+    var g = self.state.get().lock();
+    let st = g.get_mut();
+    if (st.abandoned > 0) {
+        st.abandoned -= 1;
+    }
+}
+
+struct CheckoutSlot<T> {
+    ready: bool;
+    abandoned: bool;
+    value: T?;
+    err_msg: String?;
+    done: Notify;
+}
+
+struct AcquireCancelGuard<T: Transfer> {
+    slot: AtomicShared<Mutex<CheckoutSlot<T>>>;
+    gate: BoundedAbandonedGate;
+    reset_ctx: fn(&mut T): bool;
+    discard_val: fn(T);
+    armed: bool;
+}
+
+drop fn AcquireCancelGuard(self: &mut AcquireCancelGuard<T>) {
+    if (!self.armed) {
+        return;
+    }
+    self.armed = false;
+    var late_val: T? = null;
+    var finished_ready = false;
+    {
+        var g = self.slot.get().lock();
+        let st = g.get_mut();
+        if (st.ready) {
+            late_val = memory::replace(&mut st.value, null);
+            finished_ready = true;
+        } else {
+            st.abandoned = true;
+            // Transition under `slot` lock so worker cannot observe `st.abandoned` and call
+            // `release_abandoned()` before `abandoned` is incremented (lock order: slot -> gate).
+            self.gate.mark_abandoned_from_in_flight();
+        }
+    }
+    if (finished_ready) {
+        if let v = move late_val {
+            var mv = move v;
+            if (!(self.reset_ctx)(&mut mv)) {
+                (self.discard_val)(move mv);
+            }
+        }
+        self.gate.finish_in_flight();
+    }
+}
+
+async fn wait_checkout_slot<T: Transfer>(slot: AtomicShared<Mutex<CheckoutSlot<T>>>): bool {
+    while (true) {
+        var notified: Notified? = null;
+        {
+            let g = slot.get().lock();
+            if (g.get().ready) {
+                return true;
+            }
+            notified = g.get().done.notified();
+        }
+        if let n = move notified {
+            discard await move n;
+        }
+    }
+}
+
+fn spawn_checkout_worker<T: Transfer, F: FnOnce(): Result<T, String> + Transfer>(
+    slot_w: AtomicShared<Mutex<CheckoutSlot<T>>>,
+    gate_w: BoundedAbandonedGate,
+    do_acquire: F,
+    reset_ctx: fn(&mut T): bool,
+    discard_val: fn(T)
+): bool {
+    let spawned = thread::Builder::new().name("weft-budget-acq").start(
+        fn [move slot_w, move gate_w, move do_acquire, move reset_ctx, move discard_val](): i32 {
+            let res = do_acquire();
+            var drop_late: T? = null;
+            var notify_to_wake: Notify? = null;
+            var was_abandoned = false;
+            {
+                var g = slot_w.get().lock();
+                let st = g.get_mut();
+                st.ready = true;
+                if (st.abandoned) {
+                    was_abandoned = true;
+                    match move res {
+                        ok(v) => {
+                            drop_late = move v;
+                        },
+                        err(_) => {},
+                    }
+                } else {
+                    match move res {
+                        ok(v) => {
+                            st.value = move v;
+                        },
+                        err(msg) => {
+                            st.err_msg = move msg;
+                        },
+                    }
+                    notify_to_wake = st.done.clone();
+                }
+            }
+            if (was_abandoned) {
+                if let v = move drop_late {
+                    var mv = move v;
+                    if (!reset_ctx(&mut mv)) {
+                        discard_val(move mv);
+                    }
+                }
+                gate_w.release_abandoned();
+            } else if let n = move notify_to_wake {
+                n.notify_one();
+            }
+            return 0;
+        }
+    );
+    match move spawned {
+        ok(handle) => {
+            discard move handle;
+            return true;
+        },
+        err(_) => {
+            return false;
+        },
+    }
+}
+
+/// Runs a blocking resource/pool checkout `do_acquire` on a detached worker bounded by `budget`
+/// and `gate`. If `budget` expires, cancels, or the caller drops this future mid-`await`:
+/// - `AcquireCancelGuard` marks the slot abandoned (or cleans up immediately if worker raced ready).
+/// - When a late worker finishes, it runs `reset_ctx(&mut val)`; if reset fails it calls
+///   `discard_val(val)` and releases the orphaned checkout immediately (never leaking a pool slot),
+///   then decrements `gate`.
+pub async fn acquire_cancellable<T: Transfer, F: FnOnce(): Result<T, String> + Transfer>(
+    gate: &BoundedAbandonedGate,
+    budget: &RequestBudget,
+    stage: StringView,
+    do_acquire: F,
+    reset_ctx: fn(&mut T): bool,
+    discard_val: fn(T)
+): T fails BudgetError {
+    if (!gate.try_reserve_in_flight()) {
+        return err(
+            BudgetError::of(
+                .queue_rejected,
+                stage,
+                "abandoned blocking worker cap reached"
+            )
+        );
+    }
+    match budget.check(stage) {
+        ok() => {},
+        err(be) => {
+            gate.finish_in_flight();
+            return err(be);
+        },
+    }
+
+    let done_notify = Notify::new();
+    let slot = AtomicShared::new(
+        Mutex<CheckoutSlot<T>>::new(
+            CheckoutSlot<T> {
+                ready: false,
+                abandoned: false,
+                value: null,
+                err_msg: null,
+                done: done_notify.clone(),
+            }
+        )
+    );
+    let slot_w = slot.clone();
+    let gate_w = gate.clone();
+    if (!spawn_checkout_worker(move slot_w, move gate_w, move do_acquire, reset_ctx, discard_val)) {
+        gate.finish_in_flight();
+        return err(BudgetError::of(.queue_rejected, stage, "failed to spawn checkout worker"));
+    }
+
+    var cancel_guard = AcquireCancelGuard<T> {
+        slot: slot.clone(),
+        gate: gate.clone(),
+        reset_ctx: reset_ctx,
+        discard_val: discard_val,
+        armed: true,
+    };
+
+    let wait_res = await budget.run_op(stage, wait_checkout_slot<T>(slot.clone()));
+    match move wait_res {
+        ok(_) => {
+            cancel_guard.armed = false;
+            gate.finish_in_flight();
+            var val_opt: T? = null;
+            var err_opt: String? = null;
+            {
+                var g = slot.get().lock();
+                let st = g.get_mut();
+                val_opt = memory::replace(&mut st.value, null);
+                err_opt = memory::replace(&mut st.err_msg, null);
+            }
+            if let v = move val_opt {
+                var mv = move v;
+                if (!reset_ctx(&mut mv)) {
+                    discard_val(move mv);
+                    return err(
+                        BudgetError::of(
+                            .internal_failure,
+                            stage,
+                            "acquired resource failed context reset"
+                        )
+                    );
+                }
+                return ok(move mv);
+            }
+            if let em = move err_opt {
+                return err(BudgetError::of(.upstream_timeout, stage, em.view()));
+            }
+            return err(BudgetError::of(.internal_failure, stage, "empty checkout slot"));
+        },
+        err(be) => {
+            // `cancel_guard` drop handles `st.abandoned`, late-ready cleanup, and gate transition.
+            return err(be);
+        },
+    }
+}

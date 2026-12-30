@@ -1,0 +1,511 @@
+// W09.1-W09.3: Monotonic RequestBudget (fake clock + zero busy-poll), BoundedAbandonedGate,
+// late-checkout reset/discard, TxOutcome safety, and async-safe OpsFrameState/stage metrics.
+// Exit = bitmask (0 = pass).
+module test_w09_budget_sql_telemetry;
+
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::diag::listener::ListenerGuard;
+import std::diag::listener::TraceListener;
+import std::diag::listener::register_trace_listener_shared;
+import std::diag::trace::SpanRecord;
+import std::diag::trace;
+import std::http::message::Request;
+import std::http::types::Method;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::task::notify::Notify;
+import std::task;
+import std::thread;
+import std::time::Duration;
+import std::time::clock::ManualClock;
+import weft::budget::BoundedAbandonedGate;
+import weft::budget::BudgetClock;
+import weft::budget::BudgetError;
+import weft::budget::BudgetFailureKind;
+import weft::budget::RequestBudget;
+import weft::budget::TxOutcome;
+import weft::budget::acquire_cancellable;
+import weft::budget::post_headers_failure_action;
+import weft::ops::OpsConfig;
+import weft::ops::OpsFrameState;
+import weft::ops::OpsMetrics;
+import weft::ops::OpsMetricsListenerState;
+import weft::ops::PrometheusMetricStore;
+import weft::ops::RequestStage;
+import weft::ops::start_ops_frame_state;
+import weft::router::RequestContext;
+
+struct TestConn {
+    id: u64;
+    dirty: bool;
+    resets: AtomicShared<Atomic<u64>>;
+    discards: AtomicShared<Atomic<u64>>;
+}
+
+fn reset_test_conn(c: &mut TestConn): bool {
+    c.resets.get().fetch_add_wrapping_explicit(1, .acq_rel);
+    if (c.dirty) {
+        return false;
+    }
+    return true;
+}
+
+fn discard_test_conn(c: TestConn) {
+    c.discards.get().fetch_add_wrapping_explicit(1, .acq_rel);
+}
+
+fn make_get_req(path: StringView, traceparent: StringView?, query: StringView?): Request {
+    match Request::new(Method::get, path) {
+        ok(r) => {
+            var req = move r;
+            if let q = query {
+                req.uri.raw_query = String::from(q);
+            }
+            if let tp = traceparent {
+                discard req.headers.set("traceparent", tp);
+            }
+            return req;
+        },
+        err(_) => {
+            assert(false, "Request::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn check_taxonomy_and_outcomes(): bool {
+    if (BudgetFailureKind::queue_rejected.http_status() != 503) {
+        return false;
+    }
+    if (BudgetFailureKind::request_expired.http_status() != 504) {
+        return false;
+    }
+    if (BudgetFailureKind::upstream_timeout.http_status() != 504) {
+        return false;
+    }
+    if (BudgetFailureKind::client_abandoned.http_status() != 499) {
+        return false;
+    }
+    if (BudgetFailureKind::internal_failure.http_status() != 500) {
+        return false;
+    }
+    if (!BudgetFailureKind::queue_rejected.is_retryable()) {
+        return false;
+    }
+    if (!BudgetFailureKind::upstream_timeout.is_retryable()) {
+        return false;
+    }
+    if (BudgetFailureKind::request_expired.is_retryable()) {
+        return false;
+    }
+    if (BudgetFailureKind::client_abandoned.is_retryable()) {
+        return false;
+    }
+    let secret = BudgetError::of(.internal_failure, "sql_exec", "db_password_leak");
+    let prob = secret.to_problem();
+    if (prob.status != 500) {
+        return false;
+    }
+    if (prob.detail.view().contains("db_password_leak")) {
+        return false;
+    }
+    if (TxOutcome::uncertain.can_retry()) {
+        return false;
+    }
+    if (TxOutcome::committed.can_retry()) {
+        return false;
+    }
+    if (!TxOutcome::rolled_back.can_retry()) {
+        return false;
+    }
+    if (post_headers_failure_action() != "terminate_stream") {
+        return false;
+    }
+    return true;
+}
+
+async fn never_finishes(n: Notify): bool {
+    discard await n.notified();
+    return true;
+}
+
+@task::local
+async fn run_fake_clock_expire(budget: RequestBudget, n: Notify): BudgetFailureKind? {
+    match await budget.run_op("service_time", never_finishes(move n)) {
+        ok(_) => {
+            return null;
+        },
+        err(be) => {
+            return be.kind;
+        },
+    }
+}
+
+fn check_fake_clock_and_cancel(): bool {
+    // 1. Tighten never extends parent deadline.
+    let mc = ManualClock::zero();
+    let clock = BudgetClock::manual(mc.clone());
+    let root_ctx = Context::none();
+    let parent = RequestBudget::new(&root_ctx, Duration::from_secs(5), Duration::from_secs(1), clock.clone());
+    let wider = parent.tighten(Duration::from_secs(60));
+    if (wider.deadline != parent.deadline) {
+        return false;
+    }
+    let tighter = parent.tighten(Duration::from_secs(2));
+    if (tighter.deadline >= parent.deadline) {
+        return false;
+    }
+
+    // 2. Fake clock advance wakes suspended `run_op` immediately (10-hour deadline would hang if polling wall clock).
+    let b_exp = RequestBudget::new(&root_ctx, Duration::from_secs(36000), Duration::from_secs(1), clock.clone());
+    let c_adv = clock.clone();
+    let adv_thread = thread::Builder::new().name("w09-adv").start(
+        fn [move c_adv](): i32 {
+            thread::sleep(Duration::from_millis(25));
+            c_adv.advance(Duration::from_secs(36001));
+            return 0;
+        }
+    );
+    let n1 = Notify::new();
+    let fk1 = task::block_on(run_fake_clock_expire(move b_exp, move n1));
+    match move adv_thread {
+        ok(h) => {
+            discard (move h).join();
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    if let k = fk1 {
+        if (k != .request_expired) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // 3. Cancellation wakes suspended `run_op` immediately even with 10-hour fake deadline.
+    let mc2 = ManualClock::zero();
+    let clock2 = BudgetClock::manual(move mc2);
+    let cs = CancelSource::new();
+    let cs_ctx = cs.context();
+    let b_can = RequestBudget::new(&cs_ctx, Duration::from_secs(36000), Duration::from_secs(1), move clock2);
+    let cancel_thread = thread::Builder::new().name("w09-cancel").start(
+        fn [move cs](): i32 {
+            thread::sleep(Duration::from_millis(25));
+            cs.cancel();
+            return 0;
+        }
+    );
+    let n2 = Notify::new();
+    let fk2 = task::block_on(run_fake_clock_expire(move b_can, move n2));
+    match move cancel_thread {
+        ok(h) => {
+            discard (move h).join();
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    if let k = fk2 {
+        if (k != .client_abandoned) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
+@task::local
+async fn run_acquire_once(
+    gate: BoundedAbandonedGate,
+    budget: RequestBudget,
+    dirty: bool,
+    late_gate: AtomicShared<Atomic<u64>>?,
+    resets: AtomicShared<Atomic<u64>>,
+    discards: AtomicShared<Atomic<u64>>
+): Result<TestConn, BudgetError> {
+    return await acquire_cancellable(
+        &gate,
+        &budget,
+        "pool_wait",
+        fn [move dirty, move late_gate, move resets, move discards](): Result<TestConn, String> {
+            if let lg = &late_gate {
+                while (lg.get().load_explicit(.acquire) == 0) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            return ok(
+                TestConn {
+                    id: 7,
+                    dirty: dirty,
+                    resets: move resets,
+                    discards: move discards,
+                }
+            );
+        },
+        reset_test_conn,
+        discard_test_conn
+    );
+}
+
+fn check_abandoned_gate_and_late_checkout(): bool {
+    let resets = AtomicShared::new(Atomic<u64>::new(0));
+    let discards = AtomicShared::new(Atomic<u64>::new(0));
+    let late_gate = AtomicShared::new(Atomic<u64>::new(0));
+
+    let gate = BoundedAbandonedGate::new(1);
+    let root_ctx = Context::none();
+
+    // Expire first checkout while worker is blocked on `late_gate`.
+    let b1 = RequestBudget::new(
+        &root_ctx,
+        Duration::from_millis(40),
+        Duration::from_secs(1),
+        BudgetClock::system()
+    );
+    match task::block_on(
+        run_acquire_once(
+            gate.clone(),
+            move b1,
+            true,
+            late_gate.clone(),
+            resets.clone(),
+            discards.clone()
+        )
+    ) {
+        ok(_) => {
+            return false;
+        },
+        err(be) => {
+            if (be.kind != .request_expired) {
+                return false;
+            }
+        },
+    }
+
+    // While abandoned worker is still blocked, gate must reject with 503 queue_rejected immediately.
+    if (gate.abandoned_count() != 1) {
+        return false;
+    }
+    let b2 = RequestBudget::new(
+        &root_ctx,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        BudgetClock::system()
+    );
+    match task::block_on(
+        run_acquire_once(gate.clone(), move b2, false, null, resets.clone(), discards.clone())
+    ) {
+        ok(_) => {
+            return false;
+        },
+        err(be) => {
+            if (be.kind != .queue_rejected || be.to_problem().status != 503) {
+                return false;
+            }
+        },
+    }
+
+    // Release delayed worker; verify reset ran, dirty conn discarded, and abandoned_count returned to 0.
+    late_gate.get().store_explicit(1, .release);
+    var waited: usize = 0;
+    while (gate.abandoned_count() > 0 && waited < 200) {
+        thread::sleep(Duration::from_millis(5));
+        waited += 1;
+    }
+    if (gate.abandoned_count() != 0) {
+        return false;
+    }
+    if (
+        resets.get().load_explicit(.acquire) < 1 ||
+            discards.get().load_explicit(.acquire) < 1
+    ) {
+        return false;
+    }
+
+    // Next healthy checkout succeeds immediately.
+    let b3 = RequestBudget::new(
+        &root_ctx,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        BudgetClock::system()
+    );
+    match task::block_on(
+        run_acquire_once(gate.clone(), move b3, false, null, resets.clone(), discards.clone())
+    ) {
+        ok(conn) => {
+            if (conn.id != 7 || conn.dirty) {
+                return false;
+            }
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    return true;
+}
+
+struct CapturedSpan {
+    trace_hex: String;
+    op_id: String;
+    cancelled_tag: bool;
+}
+
+struct SpanCaptureState {
+    spans: ArrayList<CapturedSpan>;
+}
+
+struct TestTraceListener: TraceListener {
+    state: AtomicShared<Mutex<SpanCaptureState>>;
+}
+
+fn TestTraceListener.on_span_end(span: &SpanRecord) {
+    var op_id = String::new();
+    var cancelled = false;
+    var i: usize = 0;
+    while (i < span.tags.len()) {
+        let t = &span.tags[i];
+        if (t.key.view() == "weft.operation_id") {
+            match &t.value {
+                .str { value } => {
+                    op_id = String::from(value.view());
+                },
+                _ => {},
+            }
+        } else if (t.key.view() == "weft.cancelled") {
+            match &t.value {
+                .bool { value } => {
+                    cancelled = *value;
+                },
+                _ => {},
+            }
+        }
+        i += 1;
+    }
+    var g = self.state.get().lock();
+    g.get_mut().spans.push(
+        CapturedSpan {
+            trace_hex: span.context.trace_id.to_hex(),
+            op_id: move op_id,
+            cancelled_tag: cancelled,
+        }
+    );
+}
+
+fn check_telemetry_interleaved_and_cancel_drop(): bool {
+    let cap_state = AtomicShared::new(
+        Mutex<SpanCaptureState>::new(SpanCaptureState { spans: ArrayList<CapturedSpan>::new() })
+    );
+    let trace_listener = AtomicShared::new(TestTraceListener { state: cap_state.clone() });
+    let _trace_guard: ListenerGuard = register_trace_listener_shared(move trace_listener);
+
+    let store = AtomicShared::new(PrometheusMetricStore::new(64));
+    let mstate = OpsMetricsListenerState::new(store.clone());
+    mstate.start();
+
+    var cfg = OpsConfig::default();
+    cfg.log_requests = false;
+    cfg.trace_requests = true;
+    cfg.metrics_enabled = true;
+    cfg.trust_incoming_traceparent = true;
+    let metrics = OpsMetrics::new("test-0.1");
+    let tracer = trace::Tracer::new("weft.test", "test-0.1");
+
+    let tp_a = "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01";
+    let tp_b = "00-22222222222222222222222222222222-bbbbbbbbbbbbbbbb-01";
+
+    var ctx_a = RequestContext::from_request(make_get_req("/contacts/1", tp_a, "secret=xyz"), 4096);
+    ctx_a.route_pattern = String::from("/contacts/{id}");
+    var ctx_b = RequestContext::from_request(make_get_req("/contacts/2", tp_b, "token=abc"), 4096);
+    ctx_b.route_pattern = String::from("/contacts/{id}");
+
+    {
+        var frame_a = start_ops_frame_state(&mut ctx_a, &cfg, &metrics, &tracer, "contacts.get");
+        var frame_b = start_ops_frame_state(&mut ctx_b, &cfg, &metrics, &tracer, "contacts.list");
+        if (metrics.active_requests.get().load_explicit(.acquire) != 2) {
+            mstate.stop();
+            return false;
+        }
+        if (frame_a.trace_id == frame_b.trace_id) {
+            mstate.stop();
+            return false;
+        }
+        // Finish A normally twice (idempotent check).
+        frame_a.finish_if_active(200, false);
+        frame_a.finish_if_active(500, true);
+        if (metrics.active_requests.get().load_explicit(.acquire) != 1) {
+            mstate.stop();
+            return false;
+        }
+        // Leave frame_b unfinished so `drop fn OpsFrameState` handles cancel unwind.
+    }
+
+    if (metrics.active_requests.get().load_explicit(.acquire) != 0) {
+        mstate.stop();
+        return false;
+    }
+
+    metrics.record_stage(.pool_wait, "/contacts/{id}", 0.012);
+    metrics.observe_gauges();
+    let prom = store.get().render_prometheus();
+    mstate.stop();
+
+    if (!prom.view().contains("http_server_stage_duration")) {
+        return false;
+    }
+    if (!prom.view().contains("stage=\"pool_wait\"")) {
+        return false;
+    }
+    if (!prom.view().contains("http_route=\"/contacts/{id}\"")) {
+        return false;
+    }
+    // Verify raw query secrets never leaked into metric labels.
+    if (prom.view().contains("secret=xyz") || prom.view().contains("token=abc")) {
+        return false;
+    }
+
+    // Verify exact span count (2), distinct trace IDs, and cancelled tag on dropped frame B.
+    let g = cap_state.get().lock();
+    let spans = &g.get().spans;
+    if (spans.len() != 2) {
+        return false;
+    }
+    var saw_a = false;
+    var saw_b_cancelled = false;
+    var i: usize = 0;
+    while (i < spans.len()) {
+        let s = &spans[i];
+        if (s.op_id == "contacts.get" && !s.cancelled_tag && s.trace_hex == "11111111111111111111111111111111") {
+            saw_a = true;
+        }
+        if (s.op_id == "contacts.list" && s.cancelled_tag && s.trace_hex == "22222222222222222222222222222222") {
+            saw_b_cancelled = true;
+        }
+        i += 1;
+    }
+    return saw_a && saw_b_cancelled;
+}
+
+pub fn main(): i32 {
+    var fail_mask: i32 = 0;
+    if (!check_taxonomy_and_outcomes()) {
+        fail_mask = fail_mask | 1;
+    }
+    if (!check_fake_clock_and_cancel()) {
+        fail_mask = fail_mask | 2;
+    }
+    if (!check_abandoned_gate_and_late_checkout()) {
+        fail_mask = fail_mask | 4;
+    }
+    if (!check_telemetry_interleaved_and_cancel_drop()) {
+        fail_mask = fail_mask | 8;
+    }
+    return fail_mask;
+}

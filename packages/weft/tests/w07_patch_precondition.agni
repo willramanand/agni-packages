@@ -1,0 +1,632 @@
+module w07_patch_precondition;
+
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::http::message::Request;
+import std::json::document as json;
+import std::json::Options as JsonOptions;
+import std::memory;
+import std::option;
+import std::result;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::thread;
+import validate;
+import weft::binding;
+import weft::describe;
+import weft::patch;
+import weft::precondition;
+import weft::router::ConfigError;
+import weft::router::RequestContext;
+
+// --- W07.3 PATCH Record ---
+
+struct ProfilePatch: patch::PatchValue {
+    @patch::PatchName { name: "bio" }
+    @validate::Length { min: 0, max: 64 }
+    pub bio: patch::PatchField<String>;
+
+    @patch::NonClearable
+    @validate::NonBlank
+    pub locale: patch::PatchField<String>;
+}
+
+fn ProfilePatch::collect_patch_patterns(
+    owner_field_index: usize,
+    out: &mut ArrayList<binding::CompiledFieldPattern>
+) fails ConfigError {
+    return patch::collect_nested_patch_patterns<ProfilePatch>(owner_field_index, out);
+}
+
+fn ProfilePatch::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    owner_field_index: usize?,
+    opts: &patch::PatchOptions,
+    patterns: Slice<binding::CompiledFieldPattern>,
+    supplied: &mut ArrayList<String>,
+    issues: &mut patch::PatchIssues
+): Self fails bool {
+    return patch::decode_patch_object<ProfilePatch>(
+        val,
+        path,
+        owner_field_index,
+        opts,
+        patterns,
+        supplied,
+        issues
+    );
+}
+
+struct ContactPatch {
+    @patch::NonClearable
+    @validate::Length { min: 1, max: 40 }
+    pub name: patch::PatchField<String>;
+
+    pub nickname: patch::PatchField<String>;
+
+    pub note: patch::PatchField<String>;
+
+    @patch::PatchName { name: "isActive" }
+    pub is_active: patch::PatchField<bool>;
+
+    @validate::Range { min: 0, max: 100 }
+    pub score: patch::PatchField<i32>;
+
+    @patch::NonClearable
+    @validate::OneOf { values: "user||admin" }
+    pub role: patch::PatchField<String>;
+
+    @binding::Pattern { regex: "^[a-z0-9-]+$", message: "must be slug" }
+    pub slug: patch::PatchField<String>;
+
+    pub profile: patch::PatchField<ProfilePatch>;
+}
+
+static PATCH_LIVE: Atomic<i32> = Atomic::new(0);
+
+struct TrackedPatchVal: patch::PatchValue {
+    pub text: String;
+}
+
+drop fn TrackedPatchVal(self: &mut TrackedPatchVal) {
+    PATCH_LIVE.fetch_add_wrapping_explicit(-1, .acq_rel);
+}
+
+fn TrackedPatchVal::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    _owner_field_index: usize?,
+    _opts: &patch::PatchOptions,
+    _patterns: Slice<binding::CompiledFieldPattern>,
+    _supplied: &mut ArrayList<String>,
+    issues: &mut patch::PatchIssues
+): Self fails bool {
+    if (val.kind() == .string) {
+        PATCH_LIVE.fetch_add_wrapping_explicit(1, .acq_rel);
+        return ok(TrackedPatchVal { text: String::from(val.as_str() ?? "") });
+    }
+    issues.parse_err(path, "invalid_type", "expected string");
+    return err(true);
+}
+
+struct PartialTrackedPatch {
+    pub first: patch::PatchField<TrackedPatchVal>;
+    @patch::NonClearable
+    pub second: patch::PatchField<TrackedPatchVal>;
+    pub third: patch::PatchField<TrackedPatchVal>;
+}
+
+// --- W07.4 Concurrent Store ---
+
+struct StoredDoc {
+    pub version: u64;
+    pub variant: String;
+    pub title: String;
+}
+
+struct DocStore {
+    mu: Mutex<StoredDoc?>;
+}
+
+fn DocStore::new(title: StringView): Self {
+    return DocStore {
+        mu: Mutex::new(
+            StoredDoc {
+                version: 1,
+                variant: String::from("json"),
+                title: String::from(title),
+            }
+        ),
+    };
+}
+
+fn DocStore.conditional_update(
+    if_match: &precondition::IfMatch,
+    new_title: StringView,
+    is_authorized: bool,
+    policy: precondition::PreconditionPolicy
+): u64 fails precondition::PreconditionError {
+    if (!is_authorized) {
+        return err(precondition::PreconditionError::of(.forbidden, "denied"));
+    }
+    var guard = self.mu.lock();
+    if let d = memory::replace(guard.get_mut(), null) {
+        var doc = move d;
+        let cur_etag = precondition::EntityTag::strong_for_version(
+            doc.version,
+            doc.variant.view()
+        ).ok().expect("valid etag");
+        let eval = precondition::evaluate_if_match(if_match, &cur_etag, policy);
+        match move eval {
+            ok() => {
+                doc.title = String::from(new_title);
+                doc.version += 1;
+                let new_ver = doc.version;
+                *guard.get_mut() = move doc;
+                return ok(new_ver);
+            },
+            err(e) => {
+                *guard.get_mut() = move doc;
+                return err(e);
+            },
+        }
+    }
+    try precondition::evaluate_if_match(if_match, null, policy);
+    return err(precondition::PreconditionError::of(.not_found, "missing"));
+}
+
+fn test_w07_3_patch() {
+    let pats = patch::prepare_patch_patterns<ContactPatch>().ok().expect("patch patterns");
+    let opts = patch::PatchOptions::json_partial();
+
+    // 1. Omitted, explicit null, false, 0, "" all distinct! (empty "" on unpatterned note)
+    let p1 = patch::decode_patch_bytes<ContactPatch>(
+        "{\"nickname\":null,\"note\":\"\",\"isActive\":false,\"score\":0,\"slug\":\"ada-1\",\"profile\":{\"bio\":null}}".bytes(),
+        &opts,
+        pats.as_slice()
+    ).ok().expect("patch 1");
+    assert(p1.value.name.is_missing());
+    assert(p1.value.role.is_missing());
+    assert(p1.value.nickname.is_null());
+    assert(p1.value.note.is_value());
+    assert(p1.value.is_active.is_value());
+    assert(p1.value.score.is_value());
+    assert(p1.value.slug.is_value());
+    if let active = p1.value.is_active.as_ref() {
+        assert(!*active);
+    } else {
+        assert(false);
+    }
+    if let sc = p1.value.score.as_ref() {
+        assert(*sc == 0);
+    } else {
+        assert(false);
+    }
+    if let nt = p1.value.note.as_ref() {
+        assert(nt.view() == "");
+    } else {
+        assert(false);
+    }
+    if let sl = p1.value.slug.as_ref() {
+        assert(sl.view() == "ada-1");
+    } else {
+        assert(false);
+    }
+    // Check nested profile.bio is null while profile.locale is missing
+    if let prof = p1.value.profile.as_ref() {
+        assert(prof.bio.is_null());
+        assert(prof.locale.is_missing());
+    } else {
+        assert(false);
+    }
+    // supplied_fields records BOTH .value and .null_val (incl. nested profile.bio), never .missing
+    assert(p1.was_supplied("nickname"));
+    assert(p1.was_supplied("note"));
+    assert(p1.was_supplied("isActive"));
+    assert(p1.was_supplied("score"));
+    assert(p1.was_supplied("slug"));
+    assert(p1.was_supplied("profile.bio"));
+    assert(!p1.was_supplied("name"));
+    assert(!p1.was_supplied("role"));
+    assert(!p1.was_supplied("profile.locale"));
+
+    // 2. Field-level authorization: omitting "role" passes; setting OR clearing "role" -> 403
+    assert(
+        match p1.authorize_supplied(fn(p: StringView): bool { return p != "role"; }) {
+            ok() => true,
+            err(_) => false,
+        }
+    );
+    let p_role = patch::decode_patch_bytes<ContactPatch>(
+        "{\"role\":\"admin\"}".bytes(),
+        &opts,
+        pats.as_slice()
+    ).ok().expect("role patch");
+    assert(
+        match p_role.authorize_supplied(fn(p: StringView): bool { return p != "role"; }) {
+            ok() => false,
+            err(pd) => pd.status == 403,
+        }
+    );
+    let p_clear_bio = patch::decode_patch_bytes<ContactPatch>(
+        "{\"profile\":{\"bio\":null}}".bytes(),
+        &opts,
+        pats.as_slice()
+    ).ok().expect("clear bio patch");
+    assert(
+        match p_clear_bio.authorize_supplied(
+            fn(p: StringView): bool { return p != "profile.bio"; }
+        ) {
+            ok() => false,
+            err(pd) => pd.status == 403,
+        }
+    );
+
+    // 3. @NonClearable rejects explicit null with 422 "not_nullable"
+    match patch::decode_patch_bytes<ContactPatch>(
+        "{\"name\":null,\"profile\":{\"locale\":null}}".bytes(),
+        &opts,
+        pats.as_slice()
+    ) {
+        ok(_) => {
+            assert(false);
+        },
+        err(be) => {
+            assert(be.status == 422);
+            var saw_name = false;
+            var saw_locale = false;
+            var i: usize = 0;
+            while (i < be.errors.len()) {
+                if (be.errors[i].field == "name" && be.errors[i].code == "not_nullable") {
+                    saw_name = true;
+                }
+                if (
+                    be.errors[i].field == "profile.locale" &&
+                        be.errors[i].code == "not_nullable"
+                ) {
+                    saw_locale = true;
+                }
+                i += 1;
+            }
+            assert(saw_name && saw_locale);
+        },
+    }
+
+    // 4. Invalid supplied value -> 422; omitted invalid fields skipped
+    match patch::decode_patch_bytes<ContactPatch>(
+        "{\"score\":999,\"slug\":\"BAD!\"}".bytes(),
+        &opts,
+        pats.as_slice()
+    ) {
+        ok(_) => {
+            assert(false);
+        },
+        err(be) => {
+            assert(be.status == 422 && be.errors.len() == 2);
+        },
+    }
+
+    // 5. Duplicate JSON object key rejected with 400 (raw AND Unicode-escaped \u006eame)
+    assert(
+        match patch::decode_patch_bytes<ContactPatch>(
+            "{\"name\":\"a\",\"name\":\"b\"}".bytes(),
+            &opts,
+            pats.as_slice()
+        ) {
+            ok(_) => false,
+            err(be) => be.status == 400,
+        }
+    );
+    assert(
+        match patch::decode_patch_bytes<ContactPatch>(
+            "{\"name\":\"a\",\"\\u006eame\":\"b\"}".bytes(),
+            &opts,
+            pats.as_slice()
+        ) {
+            ok(_) => false,
+            err(be) => be.status == 400,
+        }
+    );
+
+    // 5b. Partial-init drop rollback (@NonClearable leaves slot unmarked; first & third dropped once)
+    PATCH_LIVE.store_explicit(0, .release);
+    let tpats = ArrayList<binding::CompiledFieldPattern>::new();
+    assert(
+        match patch::decode_patch_bytes<PartialTrackedPatch>(
+            "{\"first\":\"one\",\"second\":null,\"third\":\"three\"}".bytes(),
+            &opts,
+            tpats.as_slice()
+        ) {
+            ok(_) => false,
+            err(be) => be.status == 422,
+        }
+    );
+    assert(PATCH_LIVE.load_explicit(.acquire) == 0);
+
+    // 6. Media type enforcement: merge_patch rejects application/json with 415
+    var req415 = Request::new(.patch, "/contacts/1").ok().expect("req");
+    discard req415.headers.append("Content-Type", "application/json");
+    req415.body_buf.extend_from_slice("{\"nickname\":\"ada\"}".bytes());
+    req415.body_loaded = true;
+    var ctx415 = RequestContext::from_request(move req415, 1024);
+    assert(
+        match patch::PatchBody<ContactPatch>::from_ctx_merge_patch(
+            &mut ctx415,
+            pats.as_slice()
+        ) {
+            ok(_) => false,
+            err(be) => be.status == 415,
+        }
+    );
+
+    // 7. True RFC 7396 JSON Merge Patch (nested removal + recursive merge + array replacement)
+    let jopts = JsonOptions::default();
+    let doc_base = json::parse_bytes(
+        "{\"a\":\"b\",\"c\":{\"d\":\"e\",\"f\":\"g\"},\"arr\":[1,2,3]}".bytes(),
+        &jopts
+    ).ok().expect("base doc");
+    var merged = patch::merge_node_from_json(doc_base.root());
+    let doc_patch = json::parse_bytes(
+        "{\"c\":{\"f\":null,\"h\":\"i\"},\"arr\":[9]}".bytes(),
+        &jopts
+    ).ok().expect("patch doc");
+    patch::apply_rfc7396_merge_patch(&mut merged, doc_patch.root());
+    let c_obj = merged.get("c").expect("c obj");
+    assert(c_obj.get("d") != null);
+    assert(c_obj.get("f") == null);
+    assert(c_obj.get("h") != null);
+    if let arr = merged.get("arr") {
+        match arr {
+            .array_val { items } => {
+                assert(items.len() == 1);
+            },
+            _ => {
+                assert(false);
+            },
+        }
+    } else {
+        assert(false);
+    }
+
+    // 8. OpenAPI schema metadata: PatchField unwrapped to inner T, never required, nullable iff not @NonClearable
+    var descs = ArrayList<describe::RecordSchemaDesc>::new();
+    patch::PatchBody<ContactPatch>::describe_body_schema(&mut descs);
+    assert(descs.len() == 1);
+    assert(descs[0].fields[0].type_name.view().find("PatchField") == null);
+    let schema_info = patch::describe_patch_schema<ContactPatch>();
+    assert(!schema_info[0].required && !schema_info[0].nullable); // name (@NonClearable)
+    assert(!schema_info[1].required && schema_info[1].nullable);  // nickname (clearable)
+    assert(schema_info[3].wire_name == "isActive");
+}
+
+fn test_w07_4_if_match() {
+    // 1. Strict RFC 9110 EntityTag parsing (incl. literal backslash `\` 0x5C, empty "", W/ case)
+    let e_empty = precondition::EntityTag::parse("\"\"").ok().expect("empty tag");
+    assert(!e_empty.is_weak && e_empty.opaque == "");
+    let e_bs = precondition::EntityTag::parse("\"a\\b\"").ok().expect("backslash tag");
+    assert(!e_bs.is_weak && e_bs.opaque == "a\\b");
+    let e_bs_end = precondition::EntityTag::parse("\"a\\\"").ok().expect("trailing backslash");
+    assert(!e_bs_end.is_weak && e_bs_end.opaque == "a\\");
+    let e_weak = precondition::EntityTag::parse("W/\"1\"").ok().expect("weak tag");
+    assert(e_weak.is_weak && e_weak.opaque == "1");
+    // Lowercase w/, unquoted, trailing text, unclosed quote, space inside opaque-tag -> 400
+    let bad_tags: StringView[5] = ["w/\"1\"", "abc", "\"a\"junk", "\"unclosed", "\"a b\""];
+    var bi: usize = 0;
+    while (bi < 5) {
+        assert(
+            match precondition::EntityTag::parse(bad_tags[bi]) {
+                ok(_) => false,
+                err(pe) => pe.status == 400,
+            }
+        );
+        bi += 1;
+    }
+
+    // 2. Weak tag NEVER satisfies strong comparison
+    let s1 = precondition::EntityTag::strong("1").ok().expect("s1");
+    assert(!e_weak.strong_eq(&s1));
+    assert(e_weak.weak_eq(&s1));
+    assert(s1.strong_eq(&s1));
+
+    // 3. Quoted commas + multi-header combine + wildcard rules
+    var r_list = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_list.headers.append("If-Match", "\"a,b\", \"c\"");
+    discard r_list.headers.append("If-Match", "\"v1-json\"");
+    let im_list = precondition::parse_if_match(&r_list).ok().expect("list");
+    match &im_list {
+        .tags { items } => {
+            assert(items.len() == 3);
+            assert(items[0].opaque == "a,b");
+            assert(items[2].opaque == "v1-json");
+        },
+        _ => {
+            assert(false);
+        },
+    }
+
+    var r_bad_wc = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_bad_wc.headers.append("If-Match", "*, \"a\"");
+    assert(
+        match precondition::parse_if_match(&r_bad_wc) {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+    var r_dup_wc = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_dup_wc.headers.append("If-Match", "*, *");
+    assert(
+        match precondition::parse_if_match(&r_dup_wc) {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+
+    // 4. Optional If-Match: absent ok, malformed 400, weak 412
+    let r_abs = Request::new(.patch, "/doc").ok().expect("req");
+    let im_abs = precondition::parse_if_match(&r_abs).ok().expect("absent");
+    assert(
+        match precondition::evaluate_if_match(
+            &im_abs,
+            &s1,
+            precondition::PreconditionPolicy::optional()
+        ) {
+            ok() => true,
+            err(_) => false,
+        }
+    );
+    // Required If-Match: absent -> 428
+    assert(
+        match precondition::evaluate_if_match(
+            &im_abs,
+            &s1,
+            precondition::PreconditionPolicy::required()
+        ) {
+            ok() => false,
+            err(pe) => pe.status == 428,
+        }
+    );
+    // Weak tag on If-Match -> 412
+    var r_weak = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_weak.headers.append("If-Match", "W/\"1\"");
+    let im_weak = precondition::parse_if_match(&r_weak).ok().expect("weak header");
+    assert(
+        match precondition::evaluate_if_match(
+            &im_weak,
+            &s1,
+            precondition::PreconditionPolicy::optional()
+        ) {
+            ok() => false,
+            err(pe) => pe.status == 412,
+        }
+    );
+
+    // 5. Wildcard `*` on existing (200) vs absent (404 / 412)
+    var r_wc = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_wc.headers.append("If-Match", "*");
+    let im_wc = precondition::parse_if_match(&r_wc).ok().expect("wc");
+    assert(
+        match precondition::evaluate_if_match(
+            &im_wc,
+            &s1,
+            precondition::PreconditionPolicy::required()
+        ) {
+            ok() => true,
+            err(_) => false,
+        }
+    );
+    assert(
+        match precondition::evaluate_if_match(
+            &im_wc,
+            null,
+            precondition::PreconditionPolicy::required()
+        ) {
+            ok() => false,
+            err(pe) => pe.status == 404,
+        }
+    );
+    let pol_412 = precondition::PreconditionPolicy {
+        require_if_match: true,
+        missing_resource_as_412_for_wildcard: true,
+    };
+    assert(
+        match precondition::evaluate_if_match(&im_wc, null, pol_412) {
+            ok() => false,
+            err(pe) => pe.status == 412,
+        }
+    );
+
+    // 6. Auth-first check (403 before revealing missing/412)
+    assert(
+        match precondition::evaluate_if_match_authorized(
+            false,
+            &im_weak,
+            null,
+            precondition::PreconditionPolicy::required()
+        ) {
+            ok() => false,
+            err(pe) => pe.status == 403,
+        }
+    );
+
+    // 7. Representation-aware ETag: same version, different encoding variant -> 412
+    let e_json = precondition::EntityTag::strong_for_version(1, "json").ok().expect("json etag");
+    let e_gzip = precondition::EntityTag::strong_for_version(1, "gzip-json").ok().expect("gzip etag");
+    assert(!e_json.strong_eq(&e_gzip));
+
+    // 8. Independent 409 business conflict
+    let c409 = precondition::business_conflict("contacts.duplicate_email", "email already in use");
+    assert(c409.status == 409);
+
+    // 9. Two concurrent writers racing against version 1: EXACTLY ONE succeeds, other gets 412!
+    let store = AtomicShared::new(DocStore::new("initial"));
+    let wins = AtomicShared::new(Atomic<u32>::new(0));
+    let failed_412 = AtomicShared::new(Atomic<u32>::new(0));
+
+    let s_t1 = store.clone();
+    let w_t1 = wins.clone();
+    let f_t1 = failed_412.clone();
+    let t1 = thread::start(
+        fn [move s_t1, move w_t1, move f_t1](): i32 {
+            var r = Request::new(.patch, "/doc").ok().expect("r1");
+            discard r.headers.append("If-Match", "\"v1-json\"");
+            let im = precondition::parse_if_match(&r).ok().expect("im1");
+            match s_t1.get().conditional_update(
+                &im,
+                "writer-1",
+                true,
+                precondition::PreconditionPolicy::required()
+            ) {
+                ok(v) => {
+                    assert(v == 2);
+                    w_t1.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                },
+                err(pe) => {
+                    assert(pe.status == 412);
+                    f_t1.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                },
+            }
+            return 0;
+        }
+    );
+
+    let s_t2 = store.clone();
+    let w_t2 = wins.clone();
+    let f_t2 = failed_412.clone();
+    let t2 = thread::start(
+        fn [move s_t2, move w_t2, move f_t2](): i32 {
+            var r = Request::new(.patch, "/doc").ok().expect("r2");
+            discard r.headers.append("If-Match", "\"v1-json\"");
+            let im = precondition::parse_if_match(&r).ok().expect("im2");
+            match s_t2.get().conditional_update(
+                &im,
+                "writer-2",
+                true,
+                precondition::PreconditionPolicy::required()
+            ) {
+                ok(v) => {
+                    assert(v == 2);
+                    w_t2.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                },
+                err(pe) => {
+                    assert(pe.status == 412);
+                    f_t2.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                },
+            }
+            return 0;
+        }
+    );
+
+    discard (move t1).join();
+    discard (move t2).join();
+    assert(wins.get().load_explicit(.acquire) == 1);
+    assert(failed_412.get().load_explicit(.acquire) == 1);
+}
+
+fn main(): i32 {
+    test_w07_3_patch();
+    test_w07_4_if_match();
+    return 0;
+}

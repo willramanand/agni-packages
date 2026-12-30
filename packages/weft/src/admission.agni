@@ -1,0 +1,1658 @@
+/// Opt-in concurrency admission limiting (`weft::admission`, W10.2):
+/// - Tracks active in-flight permits and bounded FIFO wait queues (separate from token buckets).
+/// - NEVER evicts active partitions (`in_flight > 0 || queued > 0`); excess new partitions route
+///   to a bounded shared overflow partition.
+/// - At most ONE queued (`max_queue > 0`) policy allowed per route (enforced at build time).
+/// - Acquires the single queued policy FIRST (holding zero permits), then immediate policies with
+///   LIFO reverse rollback on any rejection (zero nested-permit deadlock, zero permit leak).
+/// - `PermitSet` releases `.standard` permits in reverse order on `RequestContext` drop.
+/// - `StreamPermitSet` moves `.stream` permits into SSE/WS/chunked producer drop guards via
+///   `take_stream_permits(ctx)` so stream permits stay held past handler return.
+/// - Bounded FIFO wait uses per-waiter `CancelSource` + `ctx.context().on_done(...)` clamped to
+///   request deadline, immediately dropping `done_hook` after `wait()`, and handing off a permit
+///   if `granted && ctx.context().is_done()`.
+/// - `503 Service Unavailable` `ProblemDetails` (`admission.overloaded`); `Retry-After` emitted
+///   only when explicitly known/configured (never fabricated).
+module admission;
+
+import auth::principal;
+import filter::ActionFilter;
+import filter::FilterContext;
+import filter::FilterPhase;
+import filter::FilterRegistry;
+import filter::install_filter_registry;
+import proxy::normalize_client_ip;
+import rate_limit::MissingPrincipalMode;
+import rate_limit::PartitionBy;
+import rate_limit::RateLimitClock;
+import rate_limit::make_problem_response;
+import rate_limit::make_unauthenticated_response;
+import rate_limit::parse_limit_names;
+import rate_limit::sort_and_dedup_names;
+import router::App;
+import router::ConfigError;
+import router::ConfigErrorKind;
+import router::RequestContext;
+import router::RouteMeta;
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::collection::Map;
+import std::context::CancelSource;
+import std::context::Canceller;
+import std::context::Reason as ContextReason;
+import std::diag::metric;
+import std::diag::value::Tag;
+import std::http::message::Response;
+import std::http::types::Method;
+import std::ops::Eq;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::time::duration::Duration;
+import std::time::instant::Instant;
+
+/// Route metadata tag listing comma-separated opt-in admission policy names.
+pub const ADMISSION_TAG: StringView = "limit.admission";
+
+/// Route metadata tag declaring `"standard"` or `"stream"` admission class.
+pub const ADMISSION_CLASS_TAG: StringView = "limit.class";
+
+/// Internal route tag set when a route's filter plan includes `AdmissionFilter`.
+pub const ADMISSION_FILTER_TAG: StringView = "limit.admission_filter";
+
+/// Stable RFC 9457 `ProblemDetails` extension code emitted on admission saturation.
+pub const ADMISSION_OVERLOADED_CODE: StringView = "admission.overloaded";
+
+const DEFAULT_MAX_PARTITIONS: usize = 10000;
+const DEFAULT_IDLE_TTL_SECS: u64 = 300;
+const DEFAULT_QUEUE_TIMEOUT_SECS: u64 = 5;
+
+// --- Declarative Controller/Action Annotations ---
+
+/// Attaches a named concurrency admission policy to a controller struct or action method.
+@meta::annotation("struct", "fn")
+pub ref struct UseAdmission: Copy {
+    /// Registered name of the `AdmissionPolicy`.
+    pub name: StringView;
+}
+
+/// Declares the admission lifetime class (`"standard"` or `"stream"`) for a controller or action.
+@meta::annotation("struct", "fn")
+pub ref struct AdmissionClassAttr: Copy {
+    /// `"standard"` (short RPC) or `"stream"` (long-lived SSE/WS/chunked stream).
+    pub class: StringView;
+}
+
+// --- Enums ---
+
+/// Lifetime class controlling when acquired admission permits are released.
+pub enum AdmissionClass: u8 impl Copy, Eq {
+    /// Short request/response RPCs: released in reverse order when `RequestContext` drops.
+    standard = 0,
+    /// Long-lived SSE/WS/chunked streams: moved into stream producer drop guard via `take_stream_permits`.
+    stream = 1,
+}
+
+/// Structural equality for `AdmissionClass`.
+pub fn AdmissionClass.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Returns the canonical lowercase label for `self`.
+pub fn AdmissionClass.as_str(): StringView {
+    return match *self {
+        .standard => "standard",
+        .stream => "stream",
+    };
+}
+
+/// Parses `"standard"` or `"stream"` (ASCII case-insensitive).
+pub fn AdmissionClass::parse(raw: StringView): AdmissionClass? {
+    let t = raw.trim();
+    if (t.eq_ignore_ascii_case("standard")) {
+        return .standard;
+    }
+    if (t.eq_ignore_ascii_case("stream")) {
+        return .stream;
+    }
+    return null;
+}
+
+// --- Policy Definition ---
+
+/// Opt-in concurrency admission policy configuration.
+pub struct AdmissionPolicy {
+    pub name: String;
+    pub class: AdmissionClass;
+    pub max_in_flight: usize;
+    pub max_queue: usize;
+    pub queue_timeout: Duration;
+    pub status_code: u16;
+    pub retry_after_secs: u64?;
+    pub partition: PartitionBy;
+    pub max_partitions: usize;
+    pub idle_ttl: Duration;
+    pub missing_principal_mode: MissingPrincipalMode;
+}
+
+/// Creates a named admission policy with `max_queue = 0` (immediate rejection) and `.global` partition.
+pub fn AdmissionPolicy::new(name: StringView, max_in_flight: usize): Self {
+    return AdmissionPolicy {
+        name: String::from(name),
+        class: .standard,
+        max_in_flight: max_in_flight,
+        max_queue: 0,
+        queue_timeout: Duration::from_secs(DEFAULT_QUEUE_TIMEOUT_SECS),
+        status_code: 503,
+        retry_after_secs: null,
+        partition: .global,
+        max_partitions: DEFAULT_MAX_PARTITIONS,
+        idle_ttl: Duration::from_secs(DEFAULT_IDLE_TTL_SECS),
+        missing_principal_mode: .deny_401,
+    };
+}
+
+/// Returns a deep copy of `self`.
+pub fn AdmissionPolicy.clone(): Self {
+    return AdmissionPolicy {
+        name: String::from(self.name.view()),
+        class: self.class,
+        max_in_flight: self.max_in_flight,
+        max_queue: self.max_queue,
+        queue_timeout: self.queue_timeout,
+        status_code: self.status_code,
+        retry_after_secs: self.retry_after_secs,
+        partition: self.partition,
+        max_partitions: self.max_partitions,
+        idle_ttl: self.idle_ttl,
+        missing_principal_mode: self.missing_principal_mode,
+    };
+}
+
+pub move fn AdmissionPolicy.with_class(class: AdmissionClass): Self {
+    var next = move self;
+    next.class = class;
+    return next;
+}
+
+pub move fn AdmissionPolicy.with_queue(max_queue: usize, timeout: Duration): Self {
+    var next = move self;
+    next.max_queue = max_queue;
+    next.queue_timeout = timeout;
+    return next;
+}
+
+pub move fn AdmissionPolicy.with_status(status_code: u16): Self {
+    var next = move self;
+    next.status_code = status_code;
+    return next;
+}
+
+pub move fn AdmissionPolicy.with_retry_after(secs: u64?): Self {
+    var next = move self;
+    next.retry_after_secs = secs;
+    return next;
+}
+
+pub move fn AdmissionPolicy.with_partition(partition: PartitionBy): Self {
+    var next = move self;
+    next.partition = partition;
+    return next;
+}
+
+pub move fn AdmissionPolicy.with_max_partitions(max_partitions: usize): Self {
+    var next = move self;
+    next.max_partitions = max_partitions;
+    return next;
+}
+
+pub move fn AdmissionPolicy.with_idle_ttl(idle_ttl: Duration): Self {
+    var next = move self;
+    next.idle_ttl = idle_ttl;
+    return next;
+}
+
+pub move fn AdmissionPolicy.with_missing_principal_mode(mode: MissingPrincipalMode): Self {
+    var next = move self;
+    next.missing_principal_mode = mode;
+    return next;
+}
+
+/// Validates admission policy invariants before runtime activation.
+/// @fails Returns `ConfigError` (`config_validation`) on invalid configuration.
+pub fn AdmissionPolicy.validate() fails ConfigError {
+    let pname = self.name.view().trim();
+    if (pname.is_empty()) {
+        return err(
+            ConfigError::of(.config_validation, "admission", "policy name must not be empty")
+        );
+    }
+    if (pname.find(",") != null) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "admission policy name must not contain ','"
+            )
+        );
+    }
+    if (self.max_in_flight == 0) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "max_in_flight must be greater than 0"
+            )
+        );
+    }
+    if (self.max_partitions == 0) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "max_partitions must be greater than 0"
+            )
+        );
+    }
+    if (self.status_code < 400 || self.status_code >= 600) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                pname,
+                "admission status_code must be in 400..599"
+            )
+        );
+    }
+    return ok();
+}
+
+// --- Metrics ---
+
+/// Point-in-time snapshot of bounded `{policy, class}` admission counters and gauges.
+pub struct AdmissionMetricsSnapshot: Copy {
+    pub accepted: u64;
+    pub rejected: u64;
+    pub queued_total: u64;
+    pub cancelled: u64;
+    pub timed_out: u64;
+    pub active: u64;
+    pub queued_now: u64;
+    pub overflow_active: u64;
+    pub evicted_idle: u64;
+}
+
+struct AdmissionCounters {
+    policy_name: String;
+    class_label: String;
+    accepted: Atomic<u64>;
+    rejected: Atomic<u64>;
+    queued_total: Atomic<u64>;
+    cancelled: Atomic<u64>;
+    timed_out: Atomic<u64>;
+    active: Atomic<u64>;
+    queued_now: Atomic<u64>;
+    overflow_active: Atomic<u64>;
+    evicted_idle: Atomic<u64>;
+    c_accepted: metric::Counter;
+    c_rejected: metric::Counter;
+    c_queued_total: metric::Counter;
+    c_cancelled: metric::Counter;
+    c_timed_out: metric::Counter;
+    c_evicted_idle: metric::Counter;
+    g_active: metric::Gauge;
+    g_queued_now: metric::Gauge;
+    g_overflow_active: metric::Gauge;
+}
+
+fn AdmissionCounters::new(policy_name: StringView, class: AdmissionClass): Self {
+    let meter = metric::Meter::new("weft.admission", "1");
+    return AdmissionCounters {
+        policy_name: String::from(policy_name),
+        class_label: String::from(class.as_str()),
+        accepted: Atomic<u64>::new(0),
+        rejected: Atomic<u64>::new(0),
+        queued_total: Atomic<u64>::new(0),
+        cancelled: Atomic<u64>::new(0),
+        timed_out: Atomic<u64>::new(0),
+        active: Atomic<u64>::new(0),
+        queued_now: Atomic<u64>::new(0),
+        overflow_active: Atomic<u64>::new(0),
+        evicted_idle: Atomic<u64>::new(0),
+        c_accepted: meter.counter(
+            "weft.admission.accepted",
+            "{request}",
+            "Requests granted an admission permit"
+        ),
+        c_rejected: meter.counter(
+            "weft.admission.rejected",
+            "{request}",
+            "Requests rejected immediately due to saturation"
+        ),
+        c_queued_total: meter.counter(
+            "weft.admission.queued_total",
+            "{request}",
+            "Requests entered into bounded FIFO wait queue"
+        ),
+        c_cancelled: meter.counter(
+            "weft.admission.cancelled",
+            "{request}",
+            "Queued requests cancelled before handler entry"
+        ),
+        c_timed_out: meter.counter(
+            "weft.admission.timed_out",
+            "{request}",
+            "Queued requests timed out waiting for a permit"
+        ),
+        c_evicted_idle: meter.counter(
+            "weft.admission.evicted_idle",
+            "{partition}",
+            "Idle-expired admission partitions evicted"
+        ),
+        g_active: meter.gauge(
+            "weft.admission.active",
+            "{permit}",
+            "Active in-flight admission permits"
+        ),
+        g_queued_now: meter.gauge(
+            "weft.admission.queued_now",
+            "{request}",
+            "Currently queued waiters"
+        ),
+        g_overflow_active: meter.gauge(
+            "weft.admission.overflow_active",
+            "{permit}",
+            "Active permits in shared overflow partition"
+        ),
+    };
+}
+
+fn AdmissionCounters.inc_accepted() {
+    self.accepted.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.c_accepted.inc(tags[..]);
+}
+
+fn AdmissionCounters.inc_rejected() {
+    self.rejected.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.c_rejected.inc(tags[..]);
+}
+
+fn AdmissionCounters.inc_queued_total() {
+    self.queued_total.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.c_queued_total.inc(tags[..]);
+}
+
+fn AdmissionCounters.inc_cancelled() {
+    self.cancelled.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.c_cancelled.inc(tags[..]);
+}
+
+fn AdmissionCounters.inc_timed_out() {
+    self.timed_out.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.c_timed_out.inc(tags[..]);
+}
+
+fn AdmissionCounters.inc_evicted_idle() {
+    self.evicted_idle.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.c_evicted_idle.inc(tags[..]);
+}
+
+fn AdmissionCounters.inc_active(is_overflow: bool) {
+    let prev = self.active.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.g_active.set((prev + 1) as i64, tags[..]);
+    if (is_overflow) {
+        let po = self.overflow_active.fetch_add_wrapping_explicit(1, .relaxed);
+        self.g_overflow_active.set((po + 1) as i64, tags[..]);
+    }
+}
+
+fn AdmissionCounters.dec_active(is_overflow: bool) {
+    let prev = self.active.fetch_sub_wrapping_explicit(1, .relaxed);
+    let next = if (prev > 0) { prev - 1 } else { 0 };
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.g_active.set(next as i64, tags[..]);
+    if (is_overflow) {
+        let po = self.overflow_active.fetch_sub_wrapping_explicit(1, .relaxed);
+        let no = if (po > 0) { po - 1 } else { 0 };
+        self.g_overflow_active.set(no as i64, tags[..]);
+    }
+}
+
+fn AdmissionCounters.inc_queued_now() {
+    let prev = self.queued_now.fetch_add_wrapping_explicit(1, .relaxed);
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.g_queued_now.set((prev + 1) as i64, tags[..]);
+}
+
+fn AdmissionCounters.dec_queued_now() {
+    let prev = self.queued_now.fetch_sub_wrapping_explicit(1, .relaxed);
+    let next = if (prev > 0) { prev - 1 } else { 0 };
+    let tags: Tag[2] = [
+        Tag::str("policy", self.policy_name.view()),
+        Tag::str("class", self.class_label.view()),
+    ];
+    self.g_queued_now.set(next as i64, tags[..]);
+}
+
+fn AdmissionCounters.snapshot(): AdmissionMetricsSnapshot {
+    return AdmissionMetricsSnapshot {
+        accepted: self.accepted.load_explicit(.relaxed),
+        rejected: self.rejected.load_explicit(.relaxed),
+        queued_total: self.queued_total.load_explicit(.relaxed),
+        cancelled: self.cancelled.load_explicit(.relaxed),
+        timed_out: self.timed_out.load_explicit(.relaxed),
+        active: self.active.load_explicit(.relaxed),
+        queued_now: self.queued_now.load_explicit(.relaxed),
+        overflow_active: self.overflow_active.load_explicit(.relaxed),
+        evicted_idle: self.evicted_idle.load_explicit(.relaxed),
+    };
+}
+
+// --- FIFO Waiter & Partition Table ---
+
+struct WaiterEntry {
+    granted: AtomicShared<Atomic<bool>>;
+    cancelled: AtomicShared<Atomic<bool>>;
+    wake: Canceller;
+}
+
+struct AdmSlot {
+    key: String;
+    in_flight: usize;
+    queued_live: usize;
+    last_seen: Instant;
+    idle_linked: bool;
+    idle_prev: usize?;
+    idle_next: usize?;
+    waiters: ArrayList<WaiterEntry>;
+    waiter_head: usize;
+}
+
+fn AdmSlot::new(key: StringView, now: Instant): Self {
+    return AdmSlot {
+        key: String::from(key),
+        in_flight: 0,
+        queued_live: 0,
+        last_seen: now,
+        idle_linked: false,
+        idle_prev: null,
+        idle_next: null,
+        waiters: ArrayList<WaiterEntry>::new(),
+        waiter_head: 0,
+    };
+}
+
+mut fn AdmSlot.compact_cancelled_head() {
+    while (self.waiter_head < self.waiters.len()) {
+        if (self.waiters[self.waiter_head].cancelled.get().load_explicit(.acquire)) {
+            self.waiter_head += 1;
+        } else {
+            break;
+        }
+    }
+    self.compact_waiters_if_needed();
+}
+
+mut fn AdmSlot.compact_waiters_if_needed() {
+    if (self.waiter_head == 0) {
+        return;
+    }
+    if (self.waiter_head >= self.waiters.len()) {
+        self.waiters.clear();
+        self.waiter_head = 0;
+        return;
+    }
+    if (self.waiter_head >= 32 && self.waiter_head * 2 >= self.waiters.len()) {
+        var remaining = ArrayList<WaiterEntry>::new();
+        var i = self.waiter_head;
+        while (i < self.waiters.len()) {
+            remaining.push(
+                WaiterEntry {
+                    granted: self.waiters[i].granted.clone(),
+                    cancelled: self.waiters[i].cancelled.clone(),
+                    wake: self.waiters[i].wake.clone(),
+                }
+            );
+            i += 1;
+        }
+        self.waiters = move remaining;
+        self.waiter_head = 0;
+    }
+}
+
+struct AdmissionTable {
+    entries: Map<String, usize>;
+    slots: ArrayList<AdmSlot>;
+    idle_head: usize?;
+    idle_tail: usize?;
+    overflow: AdmSlot;
+}
+
+fn AdmissionTable::new(now: Instant): Self {
+    return AdmissionTable {
+        entries: Map<String, usize>::new(),
+        slots: ArrayList<AdmSlot>::new(),
+        idle_head: null,
+        idle_tail: null,
+        overflow: AdmSlot::new("__overflow", now),
+    };
+}
+
+mut fn AdmissionTable.idle_unlink(idx: usize) {
+    if (!self.slots[idx].idle_linked) {
+        return;
+    }
+    let p = self.slots[idx].idle_prev;
+    let n = self.slots[idx].idle_next;
+    if let pi = p {
+        self.slots[pi].idle_next = n;
+    } else {
+        self.idle_head = n;
+    }
+    if let ni = n {
+        self.slots[ni].idle_prev = p;
+    } else {
+        self.idle_tail = p;
+    }
+    self.slots[idx].idle_prev = null;
+    self.slots[idx].idle_next = null;
+    self.slots[idx].idle_linked = false;
+}
+
+mut fn AdmissionTable.idle_push_head(idx: usize, now: Instant) {
+    if (self.slots[idx].idle_linked) {
+        self.idle_unlink(idx);
+    }
+    self.slots[idx].last_seen = now;
+    self.slots[idx].idle_prev = null;
+    self.slots[idx].idle_next = self.idle_head;
+    if let h = self.idle_head {
+        self.slots[h].idle_prev = idx;
+    } else {
+        self.idle_tail = idx;
+    }
+    self.idle_head = idx;
+    self.slots[idx].idle_linked = true;
+}
+
+/// Transfers permit directly to next live FIFO waiter, or decrements `in_flight` and re-links
+/// the slot onto the idle list if `in_flight == 0 && queued_live == 0`.
+mut fn AdmissionTable.release_locked(
+    counters: &AdmissionCounters,
+    is_overflow: bool,
+    slot_idx: usize,
+    now: Instant
+) {
+    let slot = if (is_overflow) { &mut self.overflow } else { &mut self.slots[slot_idx] };
+    while (slot.waiter_head < slot.waiters.len()) {
+        let hi = slot.waiter_head;
+        slot.waiter_head += 1;
+        let is_cancelled = slot.waiters[hi].cancelled.get().load_explicit(.acquire);
+        if (!is_cancelled) {
+            if (slot.queued_live > 0) {
+                slot.queued_live -= 1;
+            }
+            counters.dec_queued_now();
+            // Direct handoff: `in_flight` stays unchanged so bargers cannot steal this permit.
+            slot.waiters[hi].granted.get().store_explicit(true, .release);
+            slot.waiters[hi].wake.cancel();
+            slot.compact_waiters_if_needed();
+            return;
+        }
+    }
+    slot.compact_waiters_if_needed();
+    if (slot.in_flight > 0) {
+        slot.in_flight -= 1;
+    }
+    counters.dec_active(is_overflow);
+    if (!is_overflow && slot.in_flight == 0 && slot.queued_live == 0) {
+        self.idle_push_head(slot_idx, now);
+    }
+}
+
+/// Selects existing slot, allocates new slot, evicts an idle-expired (zero-active, zero-queued)
+/// slot, or falls back to the bounded shared overflow partition. NEVER evicts active slots.
+mut fn AdmissionTable.select_slot(
+    policy: &AdmissionPolicy,
+    counters: &AdmissionCounters,
+    key: StringView,
+    force_overflow: bool,
+    now: Instant
+): (bool, usize) {
+    if (force_overflow) {
+        return (true, 0);
+    }
+    let key_owned = String::from(key);
+    if let existing = self.entries.get(&key_owned) {
+        return (false, *existing);
+    }
+    if (self.entries.len() < policy.max_partitions) {
+        let ni = self.slots.len();
+        self.slots.push(AdmSlot::new(key, now));
+        self.entries.insert(move key_owned, ni);
+        return (false, ni);
+    }
+    // Only entries with in_flight == 0 && queued_live == 0 exist in the idle list.
+    if let tail = self.idle_tail {
+        if (
+            self.slots[tail].in_flight == 0 && self.slots[tail].queued_live == 0 &&
+                now.duration_since(self.slots[tail].last_seen) >= policy.idle_ttl
+        ) {
+            let old_key = String::from(self.slots[tail].key.view());
+            discard self.entries.remove(&old_key);
+            self.idle_unlink(tail);
+            self.slots[tail] = AdmSlot::new(key, now);
+            self.entries.insert(move key_owned, tail);
+            counters.inc_evicted_idle();
+            return (false, tail);
+        }
+    }
+    return (true, 0);
+}
+
+// --- Runtime & Permits ---
+
+struct AdmissionRuntime {
+    policy: AdmissionPolicy;
+    clock: RateLimitClock;
+    counters: AdmissionCounters;
+    table: Mutex<AdmissionTable>;
+}
+
+fn AdmissionRuntime::new(policy: AdmissionPolicy, clock: RateLimitClock): Self {
+    let now = clock.now_instant();
+    let tbl = AdmissionTable::new(now);
+    let ctr = AdmissionCounters::new(policy.name.view(), policy.class);
+    return AdmissionRuntime {
+        policy: move policy,
+        clock: move clock,
+        counters: move ctr,
+        table: Mutex<AdmissionTable>::new(move tbl),
+    };
+}
+
+/// Idempotent RAII permit releasing exactly once on drop (transferring directly to next FIFO waiter).
+///
+/// SAFETY(carried): holds `AtomicShared<AdmissionRuntime>` and plain scalar slot coordinates.
+pub struct AdmissionPermit: unsafe Transfer {
+    runtime: AtomicShared<AdmissionRuntime>;
+    is_overflow: bool;
+    slot_idx: usize;
+    released: bool;
+}
+
+/// Releases this permit immediately if not already released (safe to call multiple times).
+pub mut fn AdmissionPermit.release_once() {
+    if (self.released) {
+        return;
+    }
+    self.released = true;
+    let rt = self.runtime.get();
+    let now = rt.clock.now_instant();
+    var guard = rt.table.lock();
+    guard.get_mut().release_locked(&rt.counters, self.is_overflow, self.slot_idx, now);
+}
+
+drop fn AdmissionPermit(self: &mut AdmissionPermit) {
+    self.release_once();
+}
+
+/// Holds ALL stacked `.standard` admission permits for a request, dropping in strict LIFO order.
+pub struct PermitSet {
+    permits: ArrayList<AdmissionPermit>;
+}
+
+/// Creates an empty `PermitSet`.
+pub fn PermitSet::new(): Self {
+    return PermitSet { permits: ArrayList<AdmissionPermit>::new() };
+}
+
+/// Appends a permit to `self` (released in reverse push order on drop).
+pub mut fn PermitSet.push(permit: AdmissionPermit) {
+    self.permits.push(move permit);
+}
+
+/// Number of permits currently held in `self`.
+pub fn PermitSet.len(): usize {
+    return self.permits.len();
+}
+
+drop fn PermitSet(self: &mut PermitSet) {
+    while (!self.permits.is_empty()) {
+        if let p = self.permits.pop() {
+            discard move p;
+        }
+    }
+}
+
+/// Holds ALL stacked `.stream` admission permits for an SSE/WS/chunked stream.
+/// Move out of `RequestContext` via `take_stream_permits(ctx)` into the producer drop guard.
+pub struct StreamPermitSet {
+    permits: ArrayList<AdmissionPermit>;
+}
+
+/// Creates an empty `StreamPermitSet`.
+pub fn StreamPermitSet::new(): Self {
+    return StreamPermitSet { permits: ArrayList<AdmissionPermit>::new() };
+}
+
+/// Appends a permit to `self` (released in reverse push order on drop).
+pub mut fn StreamPermitSet.push(permit: AdmissionPermit) {
+    self.permits.push(move permit);
+}
+
+/// Number of stream permits currently held in `self`.
+pub fn StreamPermitSet.len(): usize {
+    return self.permits.len();
+}
+
+drop fn StreamPermitSet(self: &mut StreamPermitSet) {
+    while (!self.permits.is_empty()) {
+        if let p = self.permits.pop() {
+            discard move p;
+        }
+    }
+}
+
+/// Moves the request's `.stream` permits out of `ctx` into a long-lived producer/session drop guard.
+pub fn take_stream_permits(ctx: &mut RequestContext): StreamPermitSet? {
+    return ctx.remove<StreamPermitSet>();
+}
+
+/// Returns the number of `.stream` permits currently attached to `ctx`.
+pub fn stream_permit_count(ctx: &RequestContext): usize {
+    if let s = ctx.get<StreamPermitSet>() {
+        return s.len();
+    }
+    return 0;
+}
+
+/// Returns the number of `.standard` permits currently attached to `ctx`.
+pub fn active_permit_count(ctx: &RequestContext): usize {
+    if let s = ctx.get<PermitSet>() {
+        return s.len();
+    }
+    return 0;
+}
+
+enum KeyResolution {
+    key { value: String },
+    overflow,
+    deny_401,
+}
+
+fn resolve_admission_key(policy: &AdmissionPolicy, ctx: &RequestContext): KeyResolution {
+    match policy.partition {
+        .global => {
+            return KeyResolution::key { value: String::from("__global") };
+        },
+        .route => {
+            var k = String::from(ctx.req.method.as_str());
+            k.push_str(" ");
+            if (ctx.route_pattern.is_empty()) {
+                k.push_str("__unmatched");
+            } else {
+                k.push_str(ctx.route_pattern.view());
+            }
+            return KeyResolution::key { value: move k };
+        },
+        .client_ip => {
+            if let ip = normalize_client_ip(ctx.req.remote_addr.view()) {
+                var k = String::from("ip:");
+                k.push_str(ip.view());
+                return KeyResolution::key { value: move k };
+            }
+            return KeyResolution::overflow;
+        },
+        .verified_principal => {
+            if let p = principal(ctx) {
+                var k = String::from("p:");
+                k.push_str(p.scheme.view());
+                k.push_str(":");
+                k.push_str(p.subject.view());
+                return KeyResolution::key { value: move k };
+            }
+            match policy.missing_principal_mode {
+                .deny_401 => {
+                    return KeyResolution::deny_401;
+                },
+                .fallback_ip => {
+                    if let ip = normalize_client_ip(ctx.req.remote_addr.view()) {
+                        var k = String::from("ip:");
+                        k.push_str(ip.view());
+                        return KeyResolution::key { value: move k };
+                    }
+                    return KeyResolution::overflow;
+                },
+                .overflow => {
+                    return KeyResolution::overflow;
+                },
+            }
+        },
+    }
+}
+
+enum AcquireOutcome {
+    granted { permit: AdmissionPermit },
+    rejected { status: u16, retry_after: u64?, detail: String },
+    cancelled { status: u16, detail: String },
+    deny_401,
+}
+
+fn acquire_from_runtime(
+    rt_shared: AtomicShared<AdmissionRuntime>,
+    ctx: &RequestContext
+): AcquireOutcome {
+    let rt = rt_shared.get();
+    var key_s = String::new();
+    var force_ov = false;
+    match resolve_admission_key(&rt.policy, ctx) {
+        .key { value } => {
+            key_s = move value;
+        },
+        .overflow => {
+            force_ov = true;
+        },
+        .deny_401 => {
+            return .deny_401;
+        },
+    }
+
+    var is_overflow = false;
+    var slot_idx: usize = 0;
+    var wake_src_opt: CancelSource? = null;
+    var granted_flag_opt: AtomicShared<Atomic<bool>>? = null;
+    var cancelled_flag_opt: AtomicShared<Atomic<bool>>? = null;
+    var wait_dur = rt.policy.queue_timeout;
+
+    // Step 1: Try immediate acquire or enqueue under mutex.
+    {
+        let now = rt.clock.now_instant();
+        var guard = rt.table.lock();
+        let (ov, sidx) = guard.get_mut().select_slot(
+            &rt.policy,
+            &rt.counters,
+            key_s.view(),
+            force_ov,
+            now
+        );
+        is_overflow = ov;
+        slot_idx = sidx;
+        let (cur_in_flight, cur_queued) = if (is_overflow) {
+            (guard.get().overflow.in_flight, guard.get().overflow.queued_live)
+        } else {
+            (
+                guard.get().slots[slot_idx].in_flight,
+                guard.get().slots[slot_idx].queued_live,
+            )
+        };
+
+        if (cur_in_flight < rt.policy.max_in_flight && cur_queued == 0) {
+            if (!is_overflow) {
+                guard.get_mut().idle_unlink(slot_idx);
+            }
+            if (is_overflow) {
+                guard.get_mut().overflow.in_flight += 1;
+            } else {
+                guard.get_mut().slots[slot_idx].in_flight += 1;
+            }
+            rt.counters.inc_active(is_overflow);
+            rt.counters.inc_accepted();
+            return AcquireOutcome::granted {
+                permit: AdmissionPermit {
+                    runtime: rt_shared.clone(),
+                    is_overflow: is_overflow,
+                    slot_idx: slot_idx,
+                    released: false,
+                },
+            };
+        }
+
+        if (rt.policy.max_queue == 0 || cur_queued >= rt.policy.max_queue) {
+            rt.counters.inc_rejected();
+            var d = String::from("Server concurrency limit exceeded for policy '");
+            d.push_str(rt.policy.name.view());
+            d.push_str("'");
+            return AcquireOutcome::rejected {
+                status: rt.policy.status_code,
+                retry_after: rt.policy.retry_after_secs,
+                detail: move d,
+            };
+        }
+
+        if (ctx.context().is_done()) {
+            rt.counters.inc_cancelled();
+            return AcquireOutcome::cancelled {
+                status: rt.policy.status_code,
+                detail: String::from("Request cancelled before admission queue entry"),
+            };
+        }
+        if let rem = ctx.context().remaining() {
+            if (rem.is_zero()) {
+                rt.counters.inc_cancelled();
+                return AcquireOutcome::cancelled {
+                    status: rt.policy.status_code,
+                    detail: String::from("Request deadline elapsed before admission queue entry"),
+                };
+            }
+            if (rem < wait_dur) {
+                wait_dur = rem;
+            }
+        }
+        if (wait_dur.is_zero()) {
+            rt.counters.inc_timed_out();
+            var d = String::from("Admission queue timeout for policy '");
+            d.push_str(rt.policy.name.view());
+            d.push_str("'");
+            return AcquireOutcome::rejected {
+                status: rt.policy.status_code,
+                retry_after: rt.policy.retry_after_secs,
+                detail: move d,
+            };
+        }
+
+        let wake_src = CancelSource::new();
+        let granted_f = AtomicShared::new(Atomic<bool>::new(false));
+        let cancelled_f = AtomicShared::new(Atomic<bool>::new(false));
+        if (!is_overflow) {
+            guard.get_mut().idle_unlink(slot_idx);
+        }
+        let entry = WaiterEntry {
+            granted: granted_f.clone(),
+            cancelled: cancelled_f.clone(),
+            wake: wake_src.canceller(),
+        };
+        if (is_overflow) {
+            let s = &mut guard.get_mut().overflow;
+            s.queued_live += 1;
+            s.waiters.push(move entry);
+        } else {
+            let s = &mut guard.get_mut().slots[slot_idx];
+            s.queued_live += 1;
+            s.waiters.push(move entry);
+        }
+        rt.counters.inc_queued_total();
+        rt.counters.inc_queued_now();
+        wake_src_opt = move wake_src;
+        granted_flag_opt = move granted_f;
+        cancelled_flag_opt = move cancelled_f;
+    }
+
+    // Step 2: Block outside mutex on per-waiter CancelSource clamped to request deadline.
+    if let wake_src = move wake_src_opt {
+        let waiter_ctx = wake_src.context();
+        let cancel_cb = wake_src.canceller();
+        let done_hook = ctx.context().on_done(
+            fn [move cancel_cb](_r: ContextReason) {
+                cancel_cb.cancel();
+            }
+        );
+        discard waiter_ctx.wait(wait_dur);
+        // Drop immediately so no done callback lingers on the request context.
+        discard move done_hook;
+    }
+
+    // Step 3: Re-lock and resolve grant / cancel-after-grant / timeout.
+    // Re-read `ctx.context().is_done()` INSIDE the mutex so a cancel arriving concurrently with
+    // `raced_grant` never enters the handler.
+    let now = rt.clock.now_instant();
+    var guard = rt.table.lock();
+    let req_done = ctx.context().is_done();
+    let was_granted = if let gf = &granted_flag_opt {
+        gf.get().load_explicit(.acquire)
+    } else {
+        false
+    };
+    if (was_granted) {
+        if (req_done) {
+            // Permit arrived after cancellation: never enter handler; hand off immediately.
+            guard.get_mut().release_locked(&rt.counters, is_overflow, slot_idx, now);
+            rt.counters.inc_cancelled();
+            return AcquireOutcome::cancelled {
+                status: rt.policy.status_code,
+                detail: String::from("Request cancelled while waiting for admission permit"),
+            };
+        }
+        rt.counters.inc_accepted();
+        return AcquireOutcome::granted {
+            permit: AdmissionPermit {
+                runtime: rt_shared.clone(),
+                is_overflow: is_overflow,
+                slot_idx: slot_idx,
+                released: false,
+            },
+        };
+    }
+    if let cf = &cancelled_flag_opt {
+        cf.get().store_explicit(true, .release);
+    }
+    var became_idle = false;
+    if (is_overflow) {
+        let s = &mut guard.get_mut().overflow;
+        if (s.queued_live > 0) {
+            s.queued_live -= 1;
+        }
+        s.compact_cancelled_head();
+    } else {
+        let s = &mut guard.get_mut().slots[slot_idx];
+        if (s.queued_live > 0) {
+            s.queued_live -= 1;
+        }
+        s.compact_cancelled_head();
+        became_idle = s.in_flight == 0 && s.queued_live == 0;
+    }
+    rt.counters.dec_queued_now();
+    if (!is_overflow && became_idle) {
+        guard.get_mut().idle_push_head(slot_idx, now);
+    }
+
+    if (req_done) {
+        rt.counters.inc_cancelled();
+        return AcquireOutcome::cancelled {
+            status: rt.policy.status_code,
+            detail: String::from("Request cancelled while waiting in admission queue"),
+        };
+    }
+    rt.counters.inc_timed_out();
+    var d = String::from("Admission queue timeout for policy '");
+    d.push_str(rt.policy.name.view());
+    d.push_str("'");
+    return AcquireOutcome::rejected {
+        status: rt.policy.status_code,
+        retry_after: rt.policy.retry_after_secs,
+        detail: move d,
+    };
+}
+
+// --- Registry & Installation ---
+
+/// Named opt-in concurrency admission policy registry.
+pub struct AdmissionRegistry {
+    clock: RateLimitClock;
+    runtimes: Map<String, AtomicShared<AdmissionRuntime>>;
+    names: ArrayList<String>;
+    global_policies: ArrayList<String>;
+}
+
+/// Creates an empty `AdmissionRegistry` using the live system monotonic clock.
+pub fn AdmissionRegistry::new(): Self {
+    return AdmissionRegistry::with_clock(RateLimitClock::system());
+}
+
+/// Creates an empty `AdmissionRegistry` using an injected `RateLimitClock`.
+pub fn AdmissionRegistry::with_clock(clock: RateLimitClock): Self {
+    return AdmissionRegistry {
+        clock: move clock,
+        runtimes: Map<String, AtomicShared<AdmissionRuntime>>::new(),
+        names: ArrayList<String>::new(),
+        global_policies: ArrayList<String>::new(),
+    };
+}
+
+/// Replaces the clock used for newly registered policies.
+pub mut fn AdmissionRegistry.set_clock(clock: RateLimitClock) {
+    self.clock = move clock;
+}
+
+/// Registers a named opt-in `AdmissionPolicy` after validation.
+/// @fails Rejects invalid parameters or duplicate policy names.
+pub mut fn AdmissionRegistry.add_policy(policy: AdmissionPolicy) fails ConfigError {
+    try policy.validate();
+    let key = String::from(policy.name.view().trim());
+    if (self.runtimes.get(&key) != null) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                key.view(),
+                "duplicate admission policy name"
+            )
+        );
+    }
+    var normalized = move policy;
+    normalized.name = String::from(key.view());
+    let rt = AtomicShared::new(AdmissionRuntime::new(move normalized, self.clock.clone()));
+    self.names.push(String::from(key.view()));
+    self.runtimes.insert(move key, move rt);
+    return ok();
+}
+
+/// Applies a registered admission policy globally (executed post-match inside `AdmissionFilter`).
+/// @fails Rejects unknown policy names.
+pub mut fn AdmissionRegistry.use_global(name: StringView) fails ConfigError {
+    let key = String::from(name.trim());
+    if (self.runtimes.get(&key) == null) {
+        return err(
+            ConfigError::of(.policy_violation, key.view(), "unknown global admission policy")
+        );
+    }
+    var i: usize = 0;
+    while (i < self.global_policies.len()) {
+        if (self.global_policies[i].view() == key.view()) {
+            return ok();
+        }
+        i += 1;
+    }
+    self.global_policies.push(move key);
+    return ok();
+}
+
+/// Returns `true` if no admission policies are registered.
+pub fn AdmissionRegistry.is_empty(): bool {
+    return self.names.is_empty();
+}
+
+/// Returns `true` if any global admission policies are configured.
+pub fn AdmissionRegistry.has_global_policies(): bool {
+    return !self.global_policies.is_empty();
+}
+
+/// Borrows the slice of global admission policy names.
+pub fn AdmissionRegistry.global_policy_names(): Slice<String> {
+    return self.global_policies.as_slice();
+}
+
+/// Returns `true` if `name` is registered.
+pub fn AdmissionRegistry.has_policy(name: StringView): bool {
+    return self.runtimes.get(&String::from(name)) != null;
+}
+
+/// Borrows the configuration of named policy `name`, or `null` if unknown.
+pub fn AdmissionRegistry.policy(name: StringView): &AdmissionPolicy? {
+    if let rt = self.runtimes.get(&String::from(name)) {
+        return &rt.get().policy;
+    }
+    return null;
+}
+
+/// Returns a cloned list of all registered policy names.
+pub fn AdmissionRegistry.policy_names(): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    var i: usize = 0;
+    while (i < self.names.len()) {
+        out.push(String::from(self.names[i].view()));
+        i += 1;
+    }
+    return out;
+}
+
+/// Returns a point-in-time metrics snapshot for `name`, or `null` if unknown.
+pub fn AdmissionRegistry.snapshot(name: StringView): AdmissionMetricsSnapshot? {
+    if let rt = self.runtimes.get(&String::from(name)) {
+        return rt.get().counters.snapshot();
+    }
+    return null;
+}
+
+fn collect_effective_names(
+    reg: &AdmissionRegistry,
+    route_names: &ArrayList<String>,
+    route_class: AdmissionClass
+): ArrayList<String> {
+    var all = ArrayList<String>::new();
+    var i: usize = 0;
+    while (i < reg.global_policies.len()) {
+        if let pol = reg.policy(reg.global_policies[i].view()) {
+            // Only apply global policies matching the route's admission class so long-lived
+            // streams never consume short-RPC global permits (and vice versa).
+            if (pol.class == route_class) {
+                all.push(String::from(reg.global_policies[i].view()));
+            }
+        } else {
+            all.push(String::from(reg.global_policies[i].view()));
+        }
+        i += 1;
+    }
+    var j: usize = 0;
+    while (j < route_names.len()) {
+        let t = route_names[j].view().trim();
+        if (!t.is_empty()) {
+            all.push(String::from(t));
+        }
+        j += 1;
+    }
+    sort_and_dedup_names(&mut all);
+    return all;
+}
+
+/// Acquires all effective admission policies for `ctx`:
+/// - Filters global policies by `route_class` (so `.stream` routes never starve `.standard`).
+/// - Enforces at most 1 queued (`max_queue > 0`) policy per route.
+/// - Acquires the single queued policy FIRST (holding zero permits), then immediate policies.
+/// - Rolls back any acquired permits in LIFO reverse order on immediate rejection.
+/// - Attaches `.standard` permits to `PermitSet` and `.stream` permits to `StreamPermitSet`.
+pub fn AdmissionRegistry.acquire_for_request(
+    route_names: &ArrayList<String>,
+    route_class: AdmissionClass,
+    ctx: &mut RequestContext
+): Response? {
+    let eff = collect_effective_names(self, route_names, route_class);
+    if (eff.is_empty()) {
+        return null;
+    }
+
+    var queued_rt: AtomicShared<AdmissionRuntime>? = null;
+    var immediate_rts = ArrayList<AtomicShared<AdmissionRuntime>>::new();
+    var queued_count: usize = 0;
+    var route_is_stream = route_class == AdmissionClass::stream;
+
+    var i: usize = 0;
+    while (i < eff.len()) {
+        if let rt = self.runtimes.get(&eff[i]) {
+            if (rt.get().policy.class == AdmissionClass::stream) {
+                route_is_stream = true;
+            }
+            if (rt.get().policy.max_queue > 0) {
+                queued_count += 1;
+                if (queued_count > 1) {
+                    return make_problem_response(
+                        ctx,
+                        500,
+                        "Internal Server Error",
+                        "admission.invalid_stack",
+                        "More than one queued admission policy configured on route",
+                        null
+                    );
+                }
+                queued_rt = rt.clone();
+            } else {
+                immediate_rts.push(rt.clone());
+            }
+        } else {
+            var d = String::from("Unknown admission policy '");
+            d.push_str(eff[i].view());
+            d.push_str("'");
+            return make_problem_response(
+                ctx,
+                500,
+                "Internal Server Error",
+                "admission.unconfigured",
+                d.view(),
+                null
+            );
+        }
+        i += 1;
+    }
+
+    var acquired = ArrayList<AdmissionPermit>::new();
+
+    // 1. Acquire the single queued policy FIRST while holding zero permits.
+    if let qrt = move queued_rt {
+        match acquire_from_runtime(move qrt, ctx) {
+            .granted { permit } => {
+                acquired.push(move permit);
+            },
+            .rejected { status, retry_after, detail } => {
+                return make_problem_response(
+                    ctx,
+                    status,
+                    "Service Unavailable",
+                    ADMISSION_OVERLOADED_CODE,
+                    detail.view(),
+                    retry_after
+                );
+            },
+            .cancelled { status, detail } => {
+                return make_problem_response(
+                    ctx,
+                    status,
+                    "Service Unavailable",
+                    ADMISSION_OVERLOADED_CODE,
+                    detail.view(),
+                    null
+                );
+            },
+            .deny_401 => {
+                return make_unauthenticated_response(ctx);
+            },
+        }
+    }
+
+    // 2. Acquire all immediate (max_queue == 0) policies; LIFO rollback on any reject.
+    var ii: usize = 0;
+    while (ii < immediate_rts.len()) {
+        match acquire_from_runtime(immediate_rts[ii].clone(), ctx) {
+            .granted { permit } => {
+                acquired.push(move permit);
+            },
+            .rejected { status, retry_after, detail } => {
+                while (!acquired.is_empty()) {
+                    if let p = acquired.pop() {
+                        discard move p;
+                    }
+                }
+                return make_problem_response(
+                    ctx,
+                    status,
+                    "Service Unavailable",
+                    ADMISSION_OVERLOADED_CODE,
+                    detail.view(),
+                    retry_after
+                );
+            },
+            .cancelled { status, detail } => {
+                while (!acquired.is_empty()) {
+                    if let p = acquired.pop() {
+                        discard move p;
+                    }
+                }
+                return make_problem_response(
+                    ctx,
+                    status,
+                    "Service Unavailable",
+                    ADMISSION_OVERLOADED_CODE,
+                    detail.view(),
+                    null
+                );
+            },
+            .deny_401 => {
+                while (!acquired.is_empty()) {
+                    if let p = acquired.pop() {
+                        discard move p;
+                    }
+                }
+                return make_unauthenticated_response(ctx);
+            },
+        }
+        ii += 1;
+    }
+
+    // 3. Move permits into PermitSet (.standard) or StreamPermitSet (.stream) without overwriting.
+    if (route_is_stream) {
+        if (ctx.get<StreamPermitSet>() == null) {
+            ctx.set<StreamPermitSet>(StreamPermitSet::new());
+        }
+        if let sps = ctx.get_mut<StreamPermitSet>() {
+            var rev = ArrayList<AdmissionPermit>::new();
+            while (!acquired.is_empty()) {
+                if let p = acquired.pop() {
+                    rev.push(move p);
+                }
+            }
+            while (!rev.is_empty()) {
+                if let p = rev.pop() {
+                    sps.push(move p);
+                }
+            }
+        }
+    } else {
+        if (ctx.get<PermitSet>() == null) {
+            ctx.set<PermitSet>(PermitSet::new());
+        }
+        if let ps = ctx.get_mut<PermitSet>() {
+            var rev = ArrayList<AdmissionPermit>::new();
+            while (!acquired.is_empty()) {
+                if let p = acquired.pop() {
+                    rev.push(move p);
+                }
+            }
+            while (!rev.is_empty()) {
+                if let p = rev.pop() {
+                    ps.push(move p);
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// `App` extension wrapping the shared `AdmissionRegistry`.
+///
+/// SAFETY: `AtomicShared<AdmissionRegistry>` is `Share + Transfer`; all runtime mutation is behind per-policy `Mutex`.
+pub struct InstalledAdmissions: unsafe Share, unsafe Transfer {
+    pub shared: AtomicShared<AdmissionRegistry>;
+}
+
+/// Global D4 `ActionFilter` enforcing concurrency admission after `RateLimitFilter` (`-600`)
+/// and before resource filters / body reading so `.stream` routes are accurately classified.
+pub struct AdmissionFilter: ActionFilter {}
+
+pub fn AdmissionFilter.phase(): FilterPhase {
+    return .authorization;
+}
+
+pub fn AdmissionFilter.order(): i32 {
+    return -500;
+}
+
+pub fn AdmissionFilter.before(ctx: &mut RequestContext, fctx: &FilterContext): Response? {
+    let route = fctx.route();
+    var csv_opt: StringView? = null;
+    var class_opt: StringView? = null;
+    var i: usize = 0;
+    while (i < route.tags.len()) {
+        let k = route.tags[i].key.view();
+        if (k == ADMISSION_TAG) {
+            csv_opt = route.tags[i].value.view();
+        } else if (k == ADMISSION_CLASS_TAG) {
+            class_opt = route.tags[i].value.view();
+        }
+        i += 1;
+    }
+
+    var route_class = AdmissionClass::standard;
+    if let cv = class_opt {
+        if let parsed = AdmissionClass::parse(cv) {
+            route_class = parsed;
+        } else {
+            return make_problem_response(
+                ctx,
+                500,
+                "Internal Server Error",
+                "admission.invalid_class",
+                "Invalid limit.class route tag",
+                null
+            );
+        }
+    }
+
+    let names = if let c = csv_opt {
+        parse_limit_names(c)
+    } else {
+        ArrayList<String>::new()
+    };
+
+    if let installed = ctx.app_extension<InstalledAdmissions>() {
+        let reg_shared = installed.shared.clone();
+        if (names.is_empty() && !reg_shared.get().has_global_policies()) {
+            return null;
+        }
+        return reg_shared.get().acquire_for_request(&names, route_class, ctx);
+    }
+
+    if (!names.is_empty() || class_opt != null) {
+        return make_problem_response(
+            ctx,
+            500,
+            "Internal Server Error",
+            "admission.unconfigured",
+            "Route declares limit.admission/limit.class but no AdmissionRegistry is installed",
+            null
+        );
+    }
+    return null;
+}
+
+/// Validates a single route's `limit.admission` and `limit.class` tags against `reg`.
+pub fn validate_admission_route(
+    reg: &AdmissionRegistry,
+    _method: Method,
+    pattern: StringView,
+    meta: &RouteMeta,
+    has_filter: bool
+): ConfigError? {
+    let csv_opt = meta.get_tag(ADMISSION_TAG);
+    let class_opt = meta.get_tag(ADMISSION_CLASS_TAG);
+    var route_class = AdmissionClass::standard;
+    if let cv = class_opt {
+        if let parsed = AdmissionClass::parse(cv) {
+            route_class = parsed;
+        } else {
+            return ConfigError::of(
+                .policy_violation,
+                pattern,
+                "limit.class must be 'standard' or 'stream'"
+            );
+        }
+    }
+    let route_names = if let c = csv_opt {
+        let parsed = parse_limit_names(c);
+        if (parsed.is_empty()) {
+            return ConfigError::of(
+                .policy_violation,
+                pattern,
+                "limit.admission tag must list at least one policy name"
+            );
+        }
+        move parsed
+    } else {
+        ArrayList<String>::new()
+    };
+
+    let has_route_tag = csv_opt != null || class_opt != null;
+    if (has_route_tag && !has_filter) {
+        return ConfigError::of(
+            .policy_violation,
+            pattern,
+            "route declares limit.admission/limit.class without an installed AdmissionFilter"
+        );
+    }
+    if (
+        csv_opt != null && meta.uses_filter_pipeline &&
+            meta.get_tag(ADMISSION_FILTER_TAG) == null
+    ) {
+        return ConfigError::of(
+            .policy_violation,
+            pattern,
+            "controller route declares limit.admission without AdmissionFilter in its filter plan"
+        );
+    }
+
+    let eff = collect_effective_names(reg, &route_names, route_class);
+    if (eff.is_empty()) {
+        return null;
+    }
+    if (!has_filter) {
+        return ConfigError::of(
+            .policy_violation,
+            pattern,
+            "effective admission policy requires an installed AdmissionFilter"
+        );
+    }
+    let is_anon = if let a = meta.get_tag("auth.anonymous") { a == "true" } else { false };
+    var queued_count: usize = 0;
+    var i: usize = 0;
+    while (i < eff.len()) {
+        if let pol = reg.policy(eff[i].view()) {
+            if (pol.class != route_class) {
+                var msg = String::from("admission policy '");
+                msg.push_str(eff[i].view());
+                msg.push_str("' class '");
+                msg.push_str(pol.class.as_str());
+                msg.push_str("' does not match route limit.class '");
+                msg.push_str(route_class.as_str());
+                msg.push_str("'");
+                return ConfigError::of(.policy_violation, pattern, msg.view());
+            }
+            if (pol.max_queue > 0) {
+                queued_count += 1;
+                if (queued_count > 1) {
+                    return ConfigError::of(
+                        .policy_violation,
+                        pattern,
+                        "at most one queued (max_queue > 0) admission policy allowed per route"
+                    );
+                }
+            }
+            if (
+                pol.partition == PartitionBy::verified_principal &&
+                    pol.missing_principal_mode == MissingPrincipalMode::deny_401 && is_anon
+            ) {
+                return ConfigError::of(
+                    .policy_violation,
+                    pattern,
+                    "cannot combine verified_principal + deny_401 admission policy with @AllowAnonymous"
+                );
+            }
+        } else {
+            var msg = String::from("unknown admission policy '");
+            msg.push_str(eff[i].view());
+            msg.push_str("'");
+            return ConfigError::of(.policy_violation, pattern, msg.view());
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Registers D7 fail-closed route checks for `limit.admission` and `limit.class` tags.
+pub fn register_admission_route_checks(
+    app: &mut App,
+    shared: AtomicShared<AdmissionRegistry>,
+    has_filter: bool
+) {
+    app.add_route_check(
+        fn [move shared, move has_filter](
+            method: Method,
+            pattern: StringView,
+            meta: &RouteMeta
+        ): ConfigError? {
+            return validate_admission_route(
+                shared.get(),
+                method,
+                pattern,
+                meta,
+                has_filter
+            );
+        }
+    );
+}
+
+/// Installs `shared` onto `app`, ensures one global `AdmissionFilter`, and registers D7 checks.
+pub fn install_shared_admissions(app: &mut App, shared: AtomicShared<AdmissionRegistry>) {
+    app.set_extension<InstalledAdmissions>(InstalledAdmissions { shared: shared.clone() });
+    var has_freg = false;
+    if let fr = app.get_extension_mut<FilterRegistry>() {
+        fr.ensure_global<AdmissionFilter>(AdmissionFilter {});
+        has_freg = true;
+    }
+    if (!has_freg) {
+        var fr = FilterRegistry::new();
+        fr.add_global<AdmissionFilter>(AdmissionFilter {});
+        install_filter_registry(app, move fr);
+    }
+    register_admission_route_checks(app, move shared, true);
+}

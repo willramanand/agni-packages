@@ -2,6 +2,11 @@
 /// DI middleware wiring, and multi-listener graceful serving (`weft::host`).
 module host;
 
+import admission::AdmissionFilter;
+import admission::AdmissionPolicy;
+import admission::AdmissionRegistry;
+import admission::InstalledAdmissions;
+import admission::register_admission_route_checks;
 import advice::ErrorAdviceRegistry;
 import advice::ProblemConfig;
 import advice::ProblemDetails;
@@ -72,6 +77,13 @@ import ops::mount_health_endpoints;
 import ops::mount_metrics_endpoint;
 import proxy::TrustedProxyConfig;
 import proxy::install_trusted_proxies;
+import rate_limit::InstalledRateLimits;
+import rate_limit::RateLimitClock;
+import rate_limit::RateLimitFilter;
+import rate_limit::RateLimitPolicy;
+import rate_limit::RateLimitRegistry;
+import rate_limit::install_global_rate_limit_middleware;
+import rate_limit::register_rate_limit_route_checks;
 import quic;
 import router::App;
 import router::ConfigError;
@@ -475,6 +487,26 @@ pub mut fn ConfigRegistrar.enable_openapi(cfg: OpenApiConfig) {
     self.hb.enable_openapi(move cfg);
 }
 
+/// Registers a named opt-in rate-limit policy during `after_config`.
+pub mut fn ConfigRegistrar.add_rate_limit_policy(policy: RateLimitPolicy) {
+    self.hb.add_rate_limit_policy(move policy);
+}
+
+/// Selects a registered policy as pre-auth global rate-limit middleware during `after_config`.
+pub mut fn ConfigRegistrar.use_global_rate_limit(name: StringView) {
+    self.hb.use_global_rate_limit(name);
+}
+
+/// Registers a named opt-in concurrency admission policy during `after_config`.
+pub mut fn ConfigRegistrar.add_admission_policy(policy: AdmissionPolicy) {
+    self.hb.add_admission_policy(move policy);
+}
+
+/// Applies a registered admission policy globally (post-match inside `AdmissionFilter`).
+pub mut fn ConfigRegistrar.use_global_admission(name: StringView) {
+    self.hb.use_global_admission(name);
+}
+
 /// Offline metadata-only inspection snapshot returned by `HostBuilder.inspect_plan()`.
 /// Produced without reading secrets, binding config sections, executing `after_config`,
 /// building DI singletons, running `on_start`, or binding sockets.
@@ -550,6 +582,8 @@ pub struct HostBuilder {
     ops_logger: jlog::JsonLogger?;
     trusted_proxies: TrustedProxyConfig?;
     health_reg: HealthRegistry;
+    rate_limit_reg: RateLimitRegistry;
+    admission_reg: AdmissionRegistry;
     openapi_cfg: OpenApiConfig?;
     openapi_schema_hooks: ArrayList<OpenApiSchemaHookFn>;
     built: bool;
@@ -602,6 +636,8 @@ pub fn Host::builder(): HostBuilder {
         ops_logger: null,
         trusted_proxies: null,
         health_reg: HealthRegistry::new(),
+        rate_limit_reg: RateLimitRegistry::new(),
+        admission_reg: AdmissionRegistry::new(),
         openapi_cfg: null,
         openapi_schema_hooks: ArrayList<OpenApiSchemaHookFn>::new(),
         built: false,
@@ -1244,6 +1280,74 @@ pub mut fn HostBuilder.with_trusted_proxies(cfg: TrustedProxyConfig): &mut Self 
     return self;
 }
 
+/// Borrows the underlying opt-in `RateLimitRegistry`.
+pub mut fn HostBuilder.rate_limits(): &mut RateLimitRegistry {
+    return &mut self.rate_limit_reg;
+}
+
+/// Injects a monotonic clock (e.g. `RateLimitClock::manual(mc)`) for newly registered rate-limit policies.
+pub mut fn HostBuilder.set_rate_limit_clock(clock: RateLimitClock): &mut Self {
+    self.rate_limit_reg.set_clock(move clock);
+    return self;
+}
+
+/// Registers a named opt-in `RateLimitPolicy` (deferring validation errors to `build()`).
+pub mut fn HostBuilder.add_rate_limit_policy(policy: RateLimitPolicy): &mut Self {
+    match self.rate_limit_reg.add_policy(move policy) {
+        ok() => {},
+        err(e) => {
+            self.deferred_errors.push(move e);
+        },
+    }
+    return self;
+}
+
+/// Selects a registered rate-limit policy as pre-auth global middleware (zero permits held;
+/// rejects `.verified_principal` at `build()`).
+pub mut fn HostBuilder.use_global_rate_limit(name: StringView): &mut Self {
+    match self.rate_limit_reg.use_global(name) {
+        ok() => {},
+        err(e) => {
+            self.deferred_errors.push(move e);
+        },
+    }
+    return self;
+}
+
+/// Borrows the underlying opt-in `AdmissionRegistry`.
+pub mut fn HostBuilder.admissions(): &mut AdmissionRegistry {
+    return &mut self.admission_reg;
+}
+
+/// Injects a monotonic clock (e.g. `RateLimitClock::manual(mc)`) for newly registered admission policies.
+pub mut fn HostBuilder.set_admission_clock(clock: RateLimitClock): &mut Self {
+    self.admission_reg.set_clock(move clock);
+    return self;
+}
+
+/// Registers a named opt-in `AdmissionPolicy` (deferring validation errors to `build()`).
+pub mut fn HostBuilder.add_admission_policy(policy: AdmissionPolicy): &mut Self {
+    match self.admission_reg.add_policy(move policy) {
+        ok() => {},
+        err(e) => {
+            self.deferred_errors.push(move e);
+        },
+    }
+    return self;
+}
+
+/// Applies a registered concurrency admission policy globally (evaluated post-match inside
+/// `AdmissionFilter` so `.stream` routes are classified accurately).
+pub mut fn HostBuilder.use_global_admission(name: StringView): &mut Self {
+    match self.admission_reg.use_global(name) {
+        ok() => {},
+        err(e) => {
+            self.deferred_errors.push(move e);
+        },
+    }
+    return self;
+}
+
 /// Registers a typed D12 `HealthCheck` (readiness, liveness, or both).
 pub mut fn HostBuilder.add_health_check<C: HealthCheck + Share + Transfer>(chk: C): &mut Self {
     self.health_reg.add_check<C>(move chk);
@@ -1829,6 +1933,22 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
         shared_auth_opt = move sa;
     }
 
+    var shared_rl_opt: AtomicShared<RateLimitRegistry>? = null;
+    var rl_raw = memory::replace(&mut self.rate_limit_reg, RateLimitRegistry::new());
+    if (!rl_raw.is_empty()) {
+        let sr = AtomicShared::new(move rl_raw);
+        self.svcs.try_add_singleton_shared<RateLimitRegistry>(sr.clone());
+        shared_rl_opt = move sr;
+    }
+
+    var shared_adm_opt: AtomicShared<AdmissionRegistry>? = null;
+    var adm_raw = memory::replace(&mut self.admission_reg, AdmissionRegistry::new());
+    if (!adm_raw.is_empty()) {
+        let sa_adm = AtomicShared::new(move adm_raw);
+        self.svcs.try_add_singleton_shared<AdmissionRegistry>(sa_adm.clone());
+        shared_adm_opt = move sa_adm;
+    }
+
     var prom_store_opt: AtomicShared<PrometheusMetricStore>? = null;
     if let oc = &self.ops_cfg {
         self.svcs.try_add_singleton_instance<OpsConfig>(oc.clone());
@@ -1915,6 +2035,46 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
             AtomicShared::new(AuthRegistry::new())
         );
     }
+
+    // Wire W10 RateLimitRegistry & AdmissionRegistry before install_filter_registry / mounting.
+    var global_rl_shared: AtomicShared<RateLimitRegistry>? = null;
+    if let sr = move shared_rl_opt {
+        self.app_inner.set_extension<InstalledRateLimits>(
+            InstalledRateLimits { shared: sr.clone() }
+        );
+        self.filter_reg.ensure_global<RateLimitFilter>(RateLimitFilter {});
+        register_rate_limit_route_checks(&mut self.app_inner, sr.clone(), true);
+        if (sr.get().has_global_policy()) {
+            global_rl_shared = move sr;
+        }
+    } else if (self.app_inner.get_extension<InstalledRateLimits>() != null) {
+        self.filter_reg.ensure_global<RateLimitFilter>(RateLimitFilter {});
+    } else {
+        // Fail closed on any route carrying limit.rate without a RateLimitRegistry.
+        register_rate_limit_route_checks(
+            &mut self.app_inner,
+            AtomicShared::new(RateLimitRegistry::new()),
+            false
+        );
+    }
+
+    if let sa_adm = move shared_adm_opt {
+        self.app_inner.set_extension<InstalledAdmissions>(
+            InstalledAdmissions { shared: sa_adm.clone() }
+        );
+        self.filter_reg.ensure_global<AdmissionFilter>(AdmissionFilter {});
+        register_admission_route_checks(&mut self.app_inner, sa_adm.clone(), true);
+    } else if (self.app_inner.get_extension<InstalledAdmissions>() != null) {
+        self.filter_reg.ensure_global<AdmissionFilter>(AdmissionFilter {});
+    } else {
+        // Fail closed on any route carrying limit.admission/limit.class without an AdmissionRegistry.
+        register_admission_route_checks(
+            &mut self.app_inner,
+            AtomicShared::new(AdmissionRegistry::new()),
+            false
+        );
+    }
+
     try self.advice_reg.validate_advice();
     install_error_advice(
         &mut self.app_inner,
@@ -1933,6 +2093,23 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
     );
     if let csm = move csm_opt {
         install_cookie_session_refresh_middleware(&mut self.app_inner, move csm);
+    }
+
+    // Pre-auth global IP/global/route rate-limit middleware (zero permits held; prepended BEFORE
+    // ops and trusted_proxies so LIFO runtime order is: trusted_proxies -> ops -> global_rl ->
+    // cookie_session_refresh -> di_scope -> route -> Auth(-1000) -> RateLimit(-600) -> Admission(-500)).
+    if let rl_mw = move global_rl_shared {
+        var pcopy: String? = null;
+        if let pol_name = rl_mw.get().global_policy_name() {
+            pcopy = String::from(pol_name);
+        }
+        if let p = move pcopy {
+            try install_global_rate_limit_middleware(
+                &mut self.app_inner,
+                move rl_mw,
+                p.view()
+            );
+        }
     }
 
     // 5.6. Install D12 OpsMiddleware outermost (prepended after DI scope middleware) and attach

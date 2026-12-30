@@ -1,0 +1,209 @@
+module watch;
+
+import std::collection::ArrayList;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::memory::core as memory;
+import std::process;
+import std::string::String;
+import std::string::StringView;
+import std::thread;
+import std::time::Duration;
+
+fn content_hash(data: Slice<u8>): u64 {
+    var h: u64 = 5381;
+    var i: usize = 0;
+    while (i < data.len()) {
+        h = ((h * 131) + (data[i] as u64)) % 1000000007;
+        i += 1;
+    }
+    return h;
+}
+
+fn str_gt(a: StringView, b: StringView): bool {
+    let ab = a.bytes();
+    let bb = b.bytes();
+    let n = if (ab.len() < bb.len()) { ab.len() } else { bb.len() };
+    var i: usize = 0;
+    while (i < n) {
+        if (ab[i] != bb[i]) {
+            return ab[i] > bb[i];
+        }
+        i += 1;
+    }
+    return ab.len() > bb.len();
+}
+
+fn push_u64(out: &mut String, val: u64) {
+    var raw: u8[32] = [0; 32];
+    var buf = fmt::Buffer::over(&mut raw);
+    discard buf.try_write($"{val}");
+    out.push_str(String::from_utf8_lossy(buf.as_bytes()).view());
+}
+
+fn should_ignore_name(name: StringView): bool {
+    return name == ".agni" || name == ".git" || name == "target" ||
+        name == "build" || name == "node_modules" || name == "agni.lock" ||
+        name.ends_with(".weft-tmp") || name.ends_with(".exe");
+}
+
+fn scan_dir_fingerprint(dir: StringView, out_sig: &mut String) {
+    let entries = match fs::read_dir(dir) {
+        ok(e) => move e,
+        err(_) => { return; },
+    };
+    var names = ArrayList<String>::new();
+    var dirs = ArrayList<bool>::new();
+    var ei: usize = 0;
+    while (ei < entries.len()) {
+        let item = &entries[ei];
+        match item.name.to_str() {
+            ok(n) => {
+                if (!should_ignore_name(n)) {
+                    names.push(String::from(n));
+                    let is_d = match item.kind {
+                        .directory => true,
+                        _ => false,
+                    };
+                    dirs.push(is_d);
+                }
+            },
+            err(_) => {},
+        }
+        ei += 1;
+    }
+    // Deterministic sort keeping `dirs` paired with `names`.
+    var i: usize = 1;
+    while (i < names.len()) {
+        let key = String::from(names[i].view());
+        let kd = dirs[i];
+        var j: usize = i;
+        while (j > 0 && str_gt(names[j - 1].view(), key.view())) {
+            names[j] = String::from(names[j - 1].view());
+            dirs[j] = dirs[j - 1];
+            j -= 1;
+        }
+        names[j] = move key;
+        dirs[j] = kd;
+        i += 1;
+    }
+    var k: usize = 0;
+    while (k < names.len()) {
+        var child = String::from(dir);
+        child.push_byte(b'/');
+        child.push_str(names[k].view());
+        if (dirs[k]) {
+            scan_dir_fingerprint(child.view(), out_sig);
+        } else if (
+            child.view().ends_with(".agni") ||
+                child.view().ends_with(".toml")
+        ) {
+            out_sig.push_str(child.view());
+            out_sig.push_byte(b':');
+            match fs::read_to_string(child.view()) {
+                ok(txt) => {
+                    let b = txt.view().bytes();
+                    push_u64(out_sig, b.len() as u64);
+                    out_sig.push_byte(b'/');
+                    push_u64(out_sig, content_hash(b));
+                },
+                err(_) => {
+                    out_sig.push_str("err");
+                },
+            }
+            out_sig.push_byte(b';');
+        }
+        k += 1;
+    }
+}
+
+/// Computes a deterministic source/manifest fingerprint skipping `.agni`, `build`, `target`, `.git`.
+pub fn compute_fingerprint(dir: StringView): String {
+    var sig = String::new();
+    scan_dir_fingerprint(dir, &mut sig);
+    return sig;
+}
+
+struct ActiveChild {
+    pub proc: process::Child?;
+}
+
+fn stop_child(active: &mut ActiveChild) {
+    var taken = memory::replace(&mut active.proc, null);
+    if let ch = &mut taken {
+        discard ch.kill();
+        discard ch.wait();
+    }
+}
+
+fn spawn_child(exe_path: StringView): process::Child? {
+    let cmd = process::Command::new(exe_path);
+    match cmd.start() {
+        ok(c) => { return move c; },
+        err(_) => { return null; },
+    }
+}
+
+/// Runs a bounded development watch loop:
+/// - ignores `.agni`, `.git`, `build`, `target`, `agni.lock`, temp/exe outputs
+/// - coalesces rapid edits (200 ms debounce) using content-hash fingerprinting
+/// - rebuilds with `agni build` — keeping the last good child alive on compile failure
+/// - kills child cleanly on replacement, restart failure, or exit.
+pub fn run_watch(dir: StringView, agni_bin: StringView, run_exe: StringView, max_cycles: i32): i32 {
+    discard io::stderr().write_str("weft_cli watch: monitoring ");
+    discard io::stderr().write_str(dir);
+    discard io::stderr().write_str("\n");
+    var last_fp = compute_fingerprint(dir);
+    var active = ActiveChild {
+        proc: if (!run_exe.is_empty()) { spawn_child(run_exe) } else { null },
+    };
+    var cycles: i32 = 0;
+    while (max_cycles <= 0 || cycles < max_cycles) {
+        thread::sleep(Duration::from_millis(200));
+        let next_fp = compute_fingerprint(dir);
+        if (next_fp.view() == last_fp.view()) {
+            cycles += 1;
+            continue;
+        }
+        // Coalesce burst edits.
+        thread::sleep(Duration::from_millis(200));
+        last_fp = compute_fingerprint(dir);
+        discard io::stderr().write_str("weft_cli watch: change detected, rebuilding...\n");
+        let cmd = process::Command::new(agni_bin).arg("build").arg("--color=never").cwd(dir);
+        match cmd.start() {
+            ok(bc) => {
+                var build_child = move bc;
+                match build_child.wait() {
+                    ok(st) => {
+                        if (st.success()) {
+                            discard io::stderr().write_str("weft_cli watch: build succeeded\n");
+                            if (!run_exe.is_empty()) {
+                                stop_child(&mut active);
+                                active.proc = spawn_child(run_exe);
+                                if let _c = &active.proc {
+                                    discard _c;
+                                } else {
+                                    discard io::stderr().write_str("weft_cli watch: replacement failed to start\n");
+                                }
+                            }
+                        } else {
+                            discard io::stderr().write_str("weft_cli watch: build failed; keeping last good process\n");
+                        }
+                    },
+                    err(_) => {
+                        discard io::stderr().write_str("weft_cli watch: wait on agni build failed\n");
+                    },
+                }
+            },
+            err(_) => {
+                stop_child(&mut active);
+                discard io::stderr().write_str("weft_cli watch: failed to spawn agni compiler\n");
+                return 2;
+            },
+        }
+        cycles += 1;
+    }
+    stop_child(&mut active);
+    return 0;
+}

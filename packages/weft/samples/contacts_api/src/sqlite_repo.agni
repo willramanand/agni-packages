@@ -1,0 +1,334 @@
+module sqlite_repo;
+
+import domain::Contact;
+import domain::ContactError;
+import domain::ContactPage;
+import domain::CreateContact;
+import domain::UpdateContact;
+import sql_sqlite::SqliteConn;
+import std::collection::ArrayList;
+import std::fmt;
+import std::sql::error::SqlError;
+import std::sql::value::SqlParam;
+import std::string::String;
+import std::string::StringView;
+import std::sync::Mutex;
+import weft::di;
+
+/// Thread-safe SQLite-backed contact store matching `ContactRepo`'s exact contract.
+/// Schema migration runs explicitly via `migrate()` — never implicitly in `HostBuilder.build()`.
+pub struct SqliteContactRepo: di::InjectField {
+    conn: Mutex<SqliteConn>;
+}
+
+fn map_sql_err(e: SqlError): ContactError {
+    discard move e;
+    return ContactError::internal { secret_detail: String::from("sqlite failure") };
+}
+
+fn encode_tags_csv(tags: &ArrayList<String>): String {
+    var out = String::new();
+    var i: usize = 0;
+    while (i < tags.len()) {
+        if (i > 0) { out.push_byte(b'\n'); }
+        out.push_str(tags[i].view());
+        i += 1;
+    }
+    return out;
+}
+
+fn decode_tags_csv(raw: StringView): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    if (raw.is_empty()) { return out; }
+    let b = raw.bytes();
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= b.len()) {
+        if (i == b.len() || b[i] == b'\n') {
+            unsafe {
+                out.push(String::from(StringView::from_utf8_unchecked(b[start..i])));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn format_id_cursor(id: i64): String {
+    var raw: u8[32] = [0; 32];
+    var buf = fmt::Buffer::over(&mut raw);
+    discard buf.try_write($"{id}");
+    return String::from_utf8_lossy(buf.as_bytes());
+}
+
+fn parse_cursor(raw: StringView): i64 {
+    if (raw.is_empty()) { return 0; }
+    var acc: i64 = 0;
+    let b = raw.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch < b'0' || ch > b'9') { return 0; }
+        acc = (acc * 10) + ((ch - b'0') as i64);
+        i += 1;
+    }
+    return acc;
+}
+
+fn contact_has_all_tags(c: &Contact, filter_tags: &ArrayList<String>): bool {
+    var fi: usize = 0;
+    while (fi < filter_tags.len()) {
+        let want = filter_tags[fi].view();
+        if (want.is_empty()) {
+            fi += 1;
+            continue;
+        }
+        var found = false;
+        var ti: usize = 0;
+        while (ti < c.tags.len()) {
+            if (c.tags[ti].view() == want) {
+                found = true;
+                break;
+            }
+            ti += 1;
+        }
+        if (!found) { return false; }
+        fi += 1;
+    }
+    return true;
+}
+
+pub fn SqliteContactRepo::open_memory(): Self fails ContactError {
+    let conn = match SqliteConn::open_memory() {
+        ok(c) => move c,
+        err(e) => { return err(map_sql_err(move e)); },
+    };
+    return ok(SqliteContactRepo { conn: Mutex<SqliteConn>::new(move conn) });
+}
+
+pub fn SqliteContactRepo::open(path: StringView): Self fails ContactError {
+    let conn = match SqliteConn::open(path) {
+        ok(c) => move c,
+        err(e) => { return err(map_sql_err(move e)); },
+    };
+    return ok(SqliteContactRepo { conn: Mutex<SqliteConn>::new(move conn) });
+}
+
+/// Applies the idempotent contacts schema migration explicitly (never inside HostBuilder.build()).
+pub fn SqliteContactRepo.migrate() fails ContactError {
+    var g = self.conn.lock();
+    let ddl = "CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, email TEXT NOT NULL, email_lower TEXT NOT NULL, display_name TEXT NOT NULL, note TEXT, tags_csv TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, UNIQUE(account_id, email_lower));";
+    let empty: SqlParam[0] = [];
+    match g.exec(ddl, empty[..]) {
+        ok(_) => { return ok(); },
+        err(e) => { return err(map_sql_err(move e)); },
+    }
+}
+
+pub fn SqliteContactRepo.create(input: CreateContact): Contact fails ContactError {
+    var g = self.conn.lock();
+    let email_lower = input.email.view().to_ascii_lowercase();
+    let tags = if let ts = move input.tags { move ts } else { ArrayList<String>::new() };
+    let tags_csv = encode_tags_csv(&tags);
+    let note_param: SqlParam = if let n = &input.note {
+        SqlParam::of_text((*n).view())
+    } else {
+        SqlParam::null_param()
+    };
+    var params = ArrayList<SqlParam>::new();
+    params.push(SqlParam::of_i64(input.account_id));
+    params.push(SqlParam::of_text(input.email.view()));
+    params.push(SqlParam::of_text(email_lower.view()));
+    params.push(SqlParam::of_text(input.display_name.view()));
+    params.push(move note_param);
+    params.push(SqlParam::of_text(tags_csv.view()));
+    match g.exec(
+        "INSERT INTO contacts (account_id, email, email_lower, display_name, note, tags_csv, version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+        params.as_slice()
+    ) {
+        ok(_) => {},
+        err(e) => {
+            if (e.description().contains("UNIQUE") || e.code == 19) {
+                return err(ContactError::duplicate_email { email: move input.email });
+            }
+            return err(map_sql_err(move e));
+        },
+    }
+    let id = g.last_insert_rowid();
+    return ok(Contact {
+        id: id,
+        account_id: input.account_id,
+        email: move input.email,
+        display_name: move input.display_name,
+        note: move input.note,
+        tags: move tags,
+        version: 1,
+    });
+}
+
+struct ContactRow {
+    pub id: i64;
+    pub account_id: i64;
+    pub email: String;
+    pub display_name: String;
+    pub note: String?;
+    pub tags_csv: String;
+    pub version: i64;
+}
+
+fn row_to_contact(r: ContactRow): Contact {
+    return Contact {
+        id: r.id,
+        account_id: r.account_id,
+        email: move r.email,
+        display_name: move r.display_name,
+        note: move r.note,
+        tags: decode_tags_csv(r.tags_csv.view()),
+        version: r.version as u64,
+    };
+}
+
+pub fn SqliteContactRepo.get(id: i64): Contact? fails ContactError {
+    var g = self.conn.lock();
+    var params = ArrayList<SqlParam>::new();
+    params.push(SqlParam::of_i64(id));
+    match g.query_opt_as<ContactRow>(
+        "SELECT id, account_id, email, display_name, note, tags_csv, version FROM contacts WHERE id = ?1",
+        params.as_slice()
+    ) {
+        ok(opt) => {
+            if let r = move opt {
+                return ok(row_to_contact(move r));
+            }
+            return ok(null);
+        },
+        err(e) => { return err(map_sql_err(move e)); },
+    }
+}
+
+/// Atomic versioned CAS update: compares `expected_version` inside the single UPDATE statement.
+pub fn SqliteContactRepo.update(id: i64, input: UpdateContact): Contact fails ContactError {
+    var g = self.conn.lock();
+    let note_param: SqlParam = if let n = &input.note {
+        SqlParam::of_text((*n).view())
+    } else {
+        SqlParam::null_param()
+    };
+    var params = ArrayList<SqlParam>::new();
+    params.push(SqlParam::of_text(input.display_name.view()));
+    params.push(move note_param);
+    params.push(SqlParam::of_i64(id));
+    params.push(SqlParam::of_i64(input.expected_version as i64));
+    let changed = match g.exec(
+        "UPDATE contacts SET display_name = ?1, note = ?2, version = version + 1 WHERE id = ?3 AND version = ?4",
+        params.as_slice()
+    ) {
+        ok(n) => n,
+        err(e) => { return err(map_sql_err(move e)); },
+    };
+    if (changed == 0) {
+        var gp = ArrayList<SqlParam>::new();
+        gp.push(SqlParam::of_i64(id));
+        match g.query_opt_as<ContactRow>(
+            "SELECT id, account_id, email, display_name, note, tags_csv, version FROM contacts WHERE id = ?1",
+            gp.as_slice()
+        ) {
+            ok(opt) => {
+                if let r = move opt {
+                    return err(ContactError::conflict_version {
+                        id: id,
+                        expected: input.expected_version,
+                        actual: r.version as u64,
+                    });
+                }
+                return err(ContactError::not_found { id: id });
+            },
+            err(e) => { return err(map_sql_err(move e)); },
+        }
+    }
+    var rp = ArrayList<SqlParam>::new();
+    rp.push(SqlParam::of_i64(id));
+    match g.query_opt_as<ContactRow>(
+        "SELECT id, account_id, email, display_name, note, tags_csv, version FROM contacts WHERE id = ?1",
+        rp.as_slice()
+    ) {
+        ok(opt) => {
+            if let r = move opt {
+                return ok(row_to_contact(move r));
+            }
+            return err(ContactError::not_found { id: id });
+        },
+        err(e) => { return err(map_sql_err(move e)); },
+    }
+}
+
+pub fn SqliteContactRepo.list(
+    account_id: i64?,
+    limit: i32,
+    cursor: String?,
+    tags: ArrayList<String>?
+): ContactPage fails ContactError {
+    var g = self.conn.lock();
+    let after_id: i64 = if let c = &cursor { parse_cursor((*c).view()) } else { 0 };
+    var tag_mode = String::from("absent");
+    var tag_count: usize = 0;
+    if let ts = &tags {
+        tag_count = (*ts).len();
+        if (tag_count == 1 && (*ts)[0].is_empty()) {
+            tag_mode = String::from("empty");
+        } else {
+            tag_mode = String::from("values");
+        }
+    }
+    var params = ArrayList<SqlParam>::new();
+    params.push(SqlParam::of_i64(after_id));
+    var rows = match g.query_as<ContactRow>(
+        "SELECT id, account_id, email, display_name, note, tags_csv, version FROM contacts WHERE id > ?1 ORDER BY id ASC",
+        params.as_slice()
+    ) {
+        ok(rs) => move rs,
+        err(e) => { return err(map_sql_err(move e)); },
+    };
+    let lim = if (limit < 1) { 1 } else { limit as usize };
+    var items = ArrayList<Contact>::new();
+    var next_cursor: String? = null;
+    var ri: usize = 0;
+    while (ri < rows.len()) {
+        let r = &rows[ri];
+        let note_c: String? = if let n = &r.note { String::from((*n).view()) } else { null };
+        let c = Contact {
+            id: r.id,
+            account_id: r.account_id,
+            email: String::from(r.email.view()),
+            display_name: String::from(r.display_name.view()),
+            note: move note_c,
+            tags: decode_tags_csv(r.tags_csv.view()),
+            version: r.version as u64,
+        };
+        ri += 1;
+        if let aid = account_id {
+            if (c.account_id != aid) {
+                continue;
+            }
+        }
+        if let ts = &tags {
+            if (!contact_has_all_tags(&c, ts)) {
+                continue;
+            }
+        }
+        if (items.len() < lim) {
+            items.push(move c);
+        } else {
+            next_cursor = format_id_cursor(items[items.len() - 1].id);
+            break;
+        }
+    }
+    return ok(ContactPage {
+        items: move items,
+        limit: limit,
+        next_cursor: move next_cursor,
+        tag_mode: move tag_mode,
+        tag_count: tag_count,
+    });
+}

@@ -5,12 +5,16 @@
 /// - `HealthStatus`, `HealthKind`, `HealthCheck`, `HealthRegistry`, `mount_health_endpoints`, `mount_metrics_endpoint`.
 module ops;
 
+import async_frame::AsyncRequestFrame;
 import auth;
 import di::InjectField;
 import loom::HealthRegistry as LoomHealthRegistry;
 import loom::HealthStatus as LoomHealthStatus;
 import router::App;
+import router::AsyncMiddlewareFn;
+import router::AsyncNext;
 import router::ConfigError;
+import router::MiddlewareFn;
 import router::Next;
 import router::RequestContext;
 import router::RouteMeta;
@@ -30,6 +34,7 @@ import std::fmt;
 import std::hint;
 import std::http::message::Response;
 import std::http::message::ResponseBody;
+import std::http::server::Exchange;
 import std::http::types::Headers;
 import std::http::types::Method;
 import std::http::types::QueryParam;
@@ -41,6 +46,7 @@ import std::json::writer::Format;
 import std::json::writer::Writer;
 import std::log::json_logger as jlog;
 import std::math;
+import std::memory::core as memory;
 import std::ops::Eq;
 import std::ops::Ordering;
 import std::ops;
@@ -51,6 +57,8 @@ import std::string::float as sfloat;
 import std::sync::AtomicShared;
 import std::sync::Mutex;
 import std::sync::RwLock;
+import std::task::erased::BoxedOp;
+import std::task::erased::boxed;
 import std::test;
 import std::thread;
 import std::time::duration::Duration;
@@ -261,6 +269,36 @@ pub fn span_context(ctx: &RequestContext): &trace::SpanContext? {
     return ctx.get<trace::SpanContext>();
 }
 
+/// Bounded request lifecycle stage labels for `http.server.stage.duration`.
+/// Never substitute raw URLs, user IDs, or error text into stage metric tags.
+pub enum RequestStage: u8 impl Copy, Eq {
+    admission_wait = 0,
+    body_read,
+    service_time,
+    pool_wait,
+    sql_exec,
+    response_write,
+    drain,
+}
+
+/// Equality for `RequestStage`.
+pub fn RequestStage.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Returns the bounded metric label for this stage.
+pub fn RequestStage.as_str(): StringView {
+    return match *self {
+        .admission_wait => "admission_wait",
+        .body_read => "body_read",
+        .service_time => "service_time",
+        .pool_wait => "pool_wait",
+        .sql_exec => "sql_exec",
+        .response_write => "response_write",
+        .drain => "drain",
+    };
+}
+
 /// Built-in D12 server metrics and lock-free concurrency gauges.
 ///
 /// SAFETY: All metric handles wrap `AtomicShared<InstrumentInfo>` and counters use `Atomic<i64>`.
@@ -268,6 +306,8 @@ pub struct OpsMetrics {
     /// OTel semconv `http.server.request.duration` (unit `s`; tags `http.request.method`,
     /// `http.route`, `http.response.status_code`). Its `_count` is the request counter.
     pub request_duration: metric::Histogram;
+    /// Per-stage histogram `http.server.stage.duration` (unit `s`; bounded tags `stage`, `http.route`).
+    pub stage_duration: metric::Histogram;
     /// OTel semconv `http.server.active_requests`.
     pub active_requests_gauge: metric::Gauge;
     /// Instrument that exposes the number of live WebSockets.
@@ -286,6 +326,11 @@ pub fn OpsMetrics::new(service_version: StringView): Self {
             "http.server.request.duration",
             "s",
             "Duration of HTTP server requests"
+        ),
+        stage_duration: meter.histogram(
+            "http.server.stage.duration",
+            "s",
+            "Duration of HTTP server request stages"
         ),
         active_requests_gauge: meter.gauge(
             "http.server.active_requests",
@@ -306,11 +351,361 @@ pub fn OpsMetrics::new(service_version: StringView): Self {
 pub fn OpsMetrics.clone(): Self {
     return OpsMetrics {
         request_duration: self.request_duration.clone(),
+        stage_duration: self.stage_duration.clone(),
         active_requests_gauge: self.active_requests_gauge.clone(),
         ws_active_connections_gauge: self.ws_active_connections_gauge.clone(),
         active_requests: self.active_requests.clone(),
         ws_active_connections: self.ws_active_connections.clone(),
     };
+}
+
+/// Records elapsed duration in seconds for a bounded `RequestStage` and route template label.
+/// Never passes raw URLs, user identifiers, or error text as metric labels.
+pub fn OpsMetrics.record_stage(stage: RequestStage, route_label: StringView, elapsed_secs: f64) {
+    let safe_route = if (route_label.is_empty()) { "_unmatched" } else { route_label };
+    var tags: Tag[2] = [
+        Tag::str("stage", stage.as_str()),
+        Tag::str("http.route", safe_route),
+    ];
+    self.stage_duration.record(elapsed_secs, tags[..]);
+}
+
+/// Async-safe per-request observability state owned by the outer request frame.
+/// Decrements `active_requests` and ends its `Span` exactly once even when cancelled/dropped
+/// mid-`await`. Never forces body or query capture when request logging is disabled.
+pub struct OpsFrameState {
+    metrics: OpsMetrics;
+    metrics_enabled: bool;
+    trace_requests: bool;
+    span: trace::Span?;
+    /// Active W3C `SpanContext` propagated across `await` boundaries.
+    pub span_context: trace::SpanContext;
+    /// Correlated `X-Request-Id` / trace identifier.
+    pub trace_id: String;
+    /// Route `operation_id` metadata label (when known).
+    pub operation_id: String;
+    /// Request HTTP method label (`_OTHER` for unknown methods).
+    pub method_label: String;
+    /// Route template label (`_unmatched` when unmatched).
+    pub route_label: String;
+    started_at: Instant;
+    active_counted: bool;
+    finished: bool;
+}
+
+/// Initializes an `OpsFrameState` for a request without capturing request body or query strings.
+pub fn start_ops_frame_state(
+    ctx: &mut RequestContext,
+    cfg: &OpsConfig,
+    metrics: &OpsMetrics,
+    tracer: &trace::Tracer,
+    operation_id: StringView
+): OpsFrameState {
+    var parent_sc: trace::SpanContext? = null;
+    if (cfg.trace_requests && cfg.trust_incoming_traceparent) {
+        if let tp = ctx.req.headers.get("traceparent") {
+            match trace::SpanContext::parse_traceparent(tp) {
+                ok(parsed) => {
+                    parent_sc = parsed;
+                },
+                err(_) => {},
+            }
+        }
+    }
+    let req_method = ctx.req.method;
+    let method_raw = req_method.as_str();
+    let metric_method = if (method_raw == "OTHER") { "_OTHER" } else { method_raw };
+    let route_pre_owned = if (ctx.route_pattern.is_empty()) {
+        String::from("_unmatched")
+    } else {
+        ctx.route_pattern.clone()
+    };
+    let parent_ref: &trace::SpanContext? = if let p = &parent_sc { p } else { null };
+    var span = start_ops_span(tracer, cfg, method_raw, route_pre_owned.view(), parent_ref);
+    if (cfg.trace_requests && !operation_id.is_empty()) {
+        span.set_tag(Tag::str("weft.operation_id", operation_id));
+    }
+    var active_sc = *span.context();
+    if (cfg.trace_requests && !span.is_recording()) {
+        if (active_sc.is_valid()) {
+            active_sc = trace::SpanContext::new(
+                active_sc.trace_id,
+                trace::SpanId::random(),
+                active_sc.trace_flags & trace::TRACE_FLAG_SAMPLED,
+                false
+            );
+        } else {
+            active_sc = trace::SpanContext::new(
+                trace::TraceId::random(),
+                trace::SpanId::random(),
+                trace::TRACE_FLAG_SAMPLED,
+                false
+            );
+        }
+    }
+    if (active_sc.is_valid()) {
+        ctx.set(active_sc);
+    }
+
+    var have_incoming_id = false;
+    if (!cfg.request_id_header.is_empty()) {
+        if let incoming_id = ctx.req.headers.get(cfg.request_id_header.view()) {
+            if (is_valid_request_id(incoming_id)) {
+                ctx.trace_id = String::from(incoming_id);
+                have_incoming_id = true;
+            }
+        }
+    }
+    if (!have_incoming_id) {
+        var tid_hex: u8[32] = [0; 32];
+        let tid = if (active_sc.is_valid()) {
+            active_sc.trace_id
+        } else {
+            trace::TraceId::random()
+        };
+        discard hex::encode_to(tid.as_bytes(), (&mut tid_hex)[0..32]);
+        ctx.trace_id = String::from(sv_unchecked((&tid_hex)[0..32]));
+    }
+
+    let counted = cfg.metrics_enabled;
+    if (counted) {
+        metrics.active_requests.get().fetch_add_wrapping_explicit(1, .acq_rel);
+    }
+    return OpsFrameState {
+        metrics: metrics.clone(),
+        metrics_enabled: cfg.metrics_enabled,
+        trace_requests: cfg.trace_requests,
+        span: if (cfg.trace_requests) { move span } else { null },
+        span_context: active_sc,
+        trace_id: ctx.trace_id.clone(),
+        operation_id: String::from(operation_id),
+        method_label: String::from(metric_method),
+        route_label: move route_pre_owned,
+        started_at: Instant::now(),
+        active_counted: counted,
+        finished: false,
+    };
+}
+
+/// Completes metrics and span reporting exactly once (idempotent across normal exit and cancel drop).
+pub mut fn OpsFrameState.finish_if_active(status_code: u16, cancelled: bool) {
+    if (self.finished) {
+        return;
+    }
+    self.finished = true;
+    let elapsed_secs = self.started_at.elapsed().as_secs_f64();
+    if (self.active_counted) {
+        self.active_counted = false;
+        self.metrics.active_requests.get().fetch_sub_wrapping_explicit(1, .acq_rel);
+    }
+    if (self.metrics_enabled) {
+        var mtags: Tag[3] = [
+            Tag::str("http.request.method", self.method_label.view()),
+            Tag::str("http.route", self.route_label.view()),
+            Tag::i64("http.response.status_code", status_code),
+        ];
+        self.metrics.request_duration.record(elapsed_secs, mtags[..]);
+        self.metrics.record_stage(.service_time, self.route_label.view(), elapsed_secs);
+    }
+    if (self.trace_requests) {
+        if let sp = memory::replace(&mut self.span, null) {
+            var owned_sp = move sp;
+            owned_sp.set_tag(Tag::i64("http.response.status_code", status_code));
+            if (cancelled) {
+                owned_sp.set_tag(Tag::bool("weft.cancelled", true));
+                owned_sp.set_error("request cancelled");
+            } else if (status_code >= 500) {
+                owned_sp.set_error("server error");
+            } else {
+                owned_sp.set_ok();
+            }
+            (move owned_sp).end();
+        }
+    }
+}
+
+/// Initializes an `OpsFrameState` for a native async request frame without capturing request
+/// body or query strings.
+pub fn start_ops_frame_state_async(
+    ex: &Exchange,
+    frame: &mut AsyncRequestFrame,
+    cfg: &OpsConfig,
+    metrics: &OpsMetrics,
+    tracer: &trace::Tracer,
+    operation_id: StringView
+): OpsFrameState {
+    var parent_sc: trace::SpanContext? = null;
+    if (cfg.trace_requests && cfg.trust_incoming_traceparent) {
+        if let tp = (*ex).req.headers.get("traceparent") {
+            match trace::SpanContext::parse_traceparent(tp) {
+                ok(parsed) => {
+                    parent_sc = parsed;
+                },
+                err(_) => {},
+            }
+        }
+    }
+    let req_method = (*ex).req.method;
+    let method_raw = req_method.as_str();
+    let metric_method = if (method_raw == "OTHER") { "_OTHER" } else { method_raw };
+    let route_pre_owned = if (frame.route_pattern.is_empty()) {
+        String::from("_unmatched")
+    } else {
+        frame.route_pattern.clone()
+    };
+    let parent_ref: &trace::SpanContext? = if let p = &parent_sc { p } else { null };
+    var span = start_ops_span(tracer, cfg, method_raw, route_pre_owned.view(), parent_ref);
+    if (cfg.trace_requests && !operation_id.is_empty()) {
+        span.set_tag(Tag::str("weft.operation_id", operation_id));
+    }
+    var active_sc = *span.context();
+    if (cfg.trace_requests && !span.is_recording()) {
+        if (active_sc.is_valid()) {
+            active_sc = trace::SpanContext::new(
+                active_sc.trace_id,
+                trace::SpanId::random(),
+                active_sc.trace_flags & trace::TRACE_FLAG_SAMPLED,
+                false
+            );
+        } else {
+            active_sc = trace::SpanContext::new(
+                trace::TraceId::random(),
+                trace::SpanId::random(),
+                trace::TRACE_FLAG_SAMPLED,
+                false
+            );
+        }
+    }
+    if (active_sc.is_valid()) {
+        frame.set(active_sc);
+    }
+
+    var have_incoming_id = false;
+    if (!cfg.request_id_header.is_empty()) {
+        if let incoming_id = (*ex).req.headers.get(cfg.request_id_header.view()) {
+            if (is_valid_request_id(incoming_id)) {
+                frame.trace_id = String::from(incoming_id);
+                have_incoming_id = true;
+            }
+        }
+    }
+    if (!have_incoming_id) {
+        var tid_hex: u8[32] = [0; 32];
+        let tid = if (active_sc.is_valid()) {
+            active_sc.trace_id
+        } else {
+            trace::TraceId::random()
+        };
+        discard hex::encode_to(tid.as_bytes(), (&mut tid_hex)[0..32]);
+        frame.trace_id = String::from(sv_unchecked((&tid_hex)[0..32]));
+    }
+
+    let counted = cfg.metrics_enabled;
+    if (counted) {
+        metrics.active_requests.get().fetch_add_wrapping_explicit(1, .acq_rel);
+    }
+    return OpsFrameState {
+        metrics: metrics.clone(),
+        metrics_enabled: cfg.metrics_enabled,
+        trace_requests: cfg.trace_requests,
+        span: if (cfg.trace_requests) { move span } else { null },
+        span_context: active_sc,
+        trace_id: frame.trace_id.clone(),
+        operation_id: String::from(operation_id),
+        method_label: String::from(metric_method),
+        route_label: move route_pre_owned,
+        started_at: Instant::now(),
+        active_counted: counted,
+        finished: false,
+    };
+}
+
+async fn run_ops_async_middleware(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    next: &mut AsyncNext,
+    cfg: AtomicShared<OpsConfig>,
+    metrics: AtomicShared<OpsMetrics>,
+    tracer: trace::Tracer,
+    logger: jlog::JsonLogger?
+): Response {
+    let op_id_owned = String::from(frame.operation_id.view());
+    var ops_state = start_ops_frame_state_async(
+        ex,
+        frame,
+        cfg.get(),
+        metrics.get(),
+        &tracer,
+        op_id_owned.view()
+    );
+    var resp = await next.run(ex, frame);
+    let cfg_ref = cfg.get();
+    let status_code = resp.status.code;
+    if (!frame.route_pattern.is_empty()) {
+        ops_state.route_label = String::from(frame.route_pattern.view());
+    }
+    if (
+        !cfg_ref.request_id_header.is_empty() &&
+            is_valid_header_value(frame.trace_id.view())
+    ) {
+        discard resp.headers.set(cfg_ref.request_id_header.view(), frame.trace_id.view());
+    }
+    if (cfg_ref.emit_traceparent_header && ops_state.span_context.is_valid()) {
+        var tp_buf: u8[55] = [0; 55];
+        let tp_out = format_traceparent_buf(&ops_state.span_context, &mut tp_buf);
+        discard resp.headers.set("traceparent", tp_out);
+    }
+    let elapsed_secs = ops_state.started_at.elapsed().as_secs_f64();
+    ops_state.finish_if_active(status_code, frame.cancelled);
+    if (cfg_ref.log_requests) {
+        if let lg = &logger {
+            let route_label = ops_state.route_label.view();
+            let is_health = is_valid_route_path_match(route_label, cfg_ref.live_path.view()) ||
+                is_valid_route_path_match(route_label, cfg_ref.ready_path.view());
+            var lvl = jlog::Level::info;
+            if (status_code >= 500) {
+                lvl = .error;
+            } else if (status_code >= 400) {
+                lvl = .warn;
+            } else if (is_health) {
+                lvl = .debug;
+            }
+            var status_digits: u8[24] = [0; 24];
+            let status_start = u64_digits(status_code, &mut status_digits);
+            let status_sv = sv_unchecked((&status_digits)[status_start..24]);
+            var dur_buf: u8[48] = [0; 48];
+            let dur_sv = format_f64_compact_buf(elapsed_secs * 1000.0, &mut dur_buf);
+            var span_hex_buf: u8[16] = [0; 16];
+            let span_hex = if (ops_state.span_context.is_valid()) {
+                discard hex::encode_to(
+                    ops_state.span_context.span_id.as_bytes(),
+                    (&mut span_hex_buf)[0..16]
+                );
+                sv_unchecked((&span_hex_buf)[0..16])
+            } else {
+                "0000000000000000"
+            };
+            let ran_str = if (frame.handler_ran) { "true" } else { "false" };
+            var fields: jlog::Field[8] = [
+                jlog::Field::of("method", ops_state.method_label.view()),
+                jlog::Field::of("route", route_label),
+                jlog::Field::of("status", status_sv),
+                jlog::Field::of("duration_ms", dur_sv),
+                jlog::Field::of("trace_id", frame.trace_id.view()),
+                jlog::Field::of("span_id", span_hex),
+                jlog::Field::of("remote_addr", (*ex).req.remote_addr.view()),
+                jlog::Field::of("handler_ran", ran_str),
+            ];
+            lg.log(lvl, "http.request", fields[..]);
+        }
+    }
+    return resp;
+}
+
+/// Ensures `active_requests` is decremented and the request `Span` ends even if the async frame
+/// is cancelled or dropped before completing normally.
+drop fn OpsFrameState(self: &mut OpsFrameState) {
+    self.finish_if_active(0, true);
 }
 
 /// Counts one open WebSocket connection (published by `observe_gauges`).
@@ -688,22 +1083,44 @@ pub fn install_ops_with_logger(
         "weft.http.server",
         cfg_shared.get().service_version.view()
     );
-    app.prepend_middleware(
-        fn [move cfg_shared, move metrics_shared, move tracer, move logger](
-            ctx: &mut RequestContext,
-            next: &mut Next
-        ): Response {
-            let logger_ref: &jlog::JsonLogger? = if let lg = &logger { lg } else { null };
-            return run_ops_middleware(
-                ctx,
+    let cfg_shared_async = cfg_shared.clone();
+    let metrics_shared_async = metrics_shared.clone();
+    let tracer_async = tracer.clone();
+    let logger_async: jlog::JsonLogger? = if let lg = &logger { lg.clone() } else { null };
+    let sync_mw: MiddlewareFn = new fn [move cfg_shared, move metrics_shared, move tracer, move logger](
+        ctx: &mut RequestContext,
+        next: &mut Next
+    ): Response {
+        let logger_ref: &jlog::JsonLogger? = if let lg = &logger { lg } else { null };
+        return run_ops_middleware(
+            ctx,
+            next,
+            cfg_shared.get(),
+            metrics_shared.get(),
+            &tracer,
+            logger_ref
+        );
+    };
+    let async_mw: AsyncMiddlewareFn = new fn [move cfg_shared_async, move metrics_shared_async, move tracer_async, move logger_async](
+        ex: &mut Exchange,
+        frame: &mut AsyncRequestFrame,
+        next: &mut AsyncNext,
+        out: &mut BoxedOp<Response>
+    ) {
+        let lg_clone: jlog::JsonLogger? = if let lg = &logger_async { lg.clone() } else { null };
+        *out = boxed(
+            run_ops_async_middleware(
+                ex,
+                frame,
                 next,
-                cfg_shared.get(),
-                metrics_shared.get(),
-                &tracer,
-                logger_ref
-            );
-        }
-    );
+                cfg_shared_async.clone(),
+                metrics_shared_async.clone(),
+                tracer_async.clone(),
+                move lg_clone
+            )
+        );
+    };
+    app.prepend_dual_middleware(move sync_mw, move async_mw);
 }
 
 // ----------------------------------------------------------------------------

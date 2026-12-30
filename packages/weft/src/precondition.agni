@@ -1,0 +1,493 @@
+/// Strict RFC 9110 `EntityTag` and `If-Match` parsing & write precondition policy (`weft::precondition`).
+///
+/// Complements `http-conditional` (which provides weak `If-None-Match` read validation) with
+/// strong comparison, multi-tag lists, wildcard `*`, strict syntax validation (literal `\`
+/// `0x5C` per RFC 9110 §8.8.3 — no backslash escaping), auth-first enforcement, and distinct
+/// `400` / `428` / `412` / `404` / `409` outcomes.
+module precondition;
+
+import advice::ProblemDetails;
+import std::collection::ArrayList;
+import std::fmt;
+import std::http::message::Request;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+
+fn is_ows(b: u8): bool {
+    return b == 0x20 || b == 0x09;
+}
+
+fn trim_ows_slice(raw: Slice<u8>): Slice<u8> {
+    var start: usize = 0;
+    var end = raw.len();
+    while (start < end && is_ows(raw[start])) {
+        start += 1;
+    }
+    while (end > start && is_ows(raw[end - 1])) {
+        end -= 1;
+    }
+    return raw[start..end];
+}
+
+/// RFC 9110 §8.8.3 `etagc = %x21 / %x23-7E / obs-text` (`%x80-FF`).
+/// Backslash (`0x5C`) is an ordinary literal `etagc` byte; there is no escaping.
+fn is_etagc(b: u8): bool {
+    return b == 0x21 || (b >= 0x23 && b <= 0x7E) || b >= 0x80;
+}
+
+fn validate_opaque_bytes(bytes: Slice<u8>): bool {
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        if (!is_etagc(bytes[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn push_u64_dec_str(dst: &mut String, val: u64) {
+    var digits: u8[24] = [0; 24];
+    var count: usize = 0;
+    var n = val;
+    if (n == 0) {
+        dst.push_str("0");
+        return;
+    }
+    while (n > 0) {
+        digits[count] = 48 + ((n % 10) as u8);
+        n /= 10;
+        count += 1;
+    }
+    while (count > 0) {
+        count -= 1;
+        dst.push_str(String::from_utf8_lossy(digits[count..(count + 1)]).view());
+    }
+}
+
+/// Status classification for write precondition evaluation.
+pub enum PreconditionStatus: u8 impl Copy, ops::Eq {
+    /// Malformed `If-Match` syntax (HTTP 400).
+    malformed = 0,
+    /// Required `If-Match` header was omitted (HTTP 428).
+    missing,
+    /// Supplied `If-Match` did not strongly match current representation (HTTP 412).
+    failed,
+    /// Authorized caller targeted an absent resource (HTTP 404).
+    not_found,
+    /// Caller lacks permission to act on target before state check (HTTP 403).
+    forbidden,
+    /// Independent domain conflict distinct from version preconditions (HTTP 409).
+    conflict,
+}
+
+/// Equality check for `PreconditionStatus`.
+pub fn PreconditionStatus.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Error returned by strict `If-Match` parsing or precondition evaluation.
+pub struct PreconditionError: fmt::Describe {
+    /// Precondition status category.
+    pub kind: PreconditionStatus;
+    /// HTTP status code (`400`, `403`, `404`, `409`, `412`, or `428`).
+    pub status: u16;
+    /// Stable machine code (e.g. `"precondition.failed"`).
+    pub code: String;
+    /// Short RFC 9457 problem title.
+    pub title: String;
+    /// Human-readable detail.
+    pub detail: String;
+}
+
+/// Borrow detail when non-empty, otherwise title.
+pub fn PreconditionError.description(): StringView {
+    if (!self.detail.is_empty()) {
+        return self.detail.view();
+    }
+    return self.title.view();
+}
+
+/// Constructs a `PreconditionError` from `kind` and `detail`.
+pub fn PreconditionError::of(kind: PreconditionStatus, detail: StringView): Self {
+    return match kind {
+        .malformed => PreconditionError {
+            kind: .malformed,
+            status: 400,
+            code: String::from("precondition.malformed"),
+            title: String::from("Bad Request"),
+            detail: String::from(detail),
+        },
+        .missing => PreconditionError {
+            kind: .missing,
+            status: 428,
+            code: String::from("precondition.required"),
+            title: String::from("Precondition Required"),
+            detail: String::from(detail),
+        },
+        .failed => PreconditionError {
+            kind: .failed,
+            status: 412,
+            code: String::from("precondition.failed"),
+            title: String::from("Precondition Failed"),
+            detail: String::from(detail),
+        },
+        .not_found => PreconditionError {
+            kind: .not_found,
+            status: 404,
+            code: String::from("resource.not_found"),
+            title: String::from("Not Found"),
+            detail: String::from(detail),
+        },
+        .forbidden => PreconditionError {
+            kind: .forbidden,
+            status: 403,
+            code: String::from("auth.forbidden"),
+            title: String::from("Forbidden"),
+            detail: String::from(detail),
+        },
+        .conflict => PreconditionError {
+            kind: .conflict,
+            status: 409,
+            code: String::from("resource.conflict"),
+            title: String::from("Conflict"),
+            detail: String::from(detail),
+        },
+    };
+}
+
+/// Converts `self` to RFC 9457 `ProblemDetails`.
+pub fn PreconditionError.to_problem(): ProblemDetails {
+    return ProblemDetails::new(self.status, self.title.view())
+        .with_code(self.code.view())
+        .with_detail(self.detail.view());
+}
+
+/// Builds an independent HTTP 409 Conflict `ProblemDetails` (distinct from 428/412).
+pub fn business_conflict(code: StringView, detail: StringView): ProblemDetails {
+    return ProblemDetails::new(409, "Conflict")
+        .with_code(code)
+        .with_detail(detail);
+}
+
+/// RFC 9110 §8.8.3 entity-tag.
+pub struct EntityTag: ops::Eq {
+    /// True for weak validators (`W/"..."`), false for strong validators (`"..."`).
+    pub is_weak: bool;
+    /// Exact opaque-tag bytes inside quotes (without enclosing `"`).
+    pub opaque: String;
+}
+
+/// Exact structural equality (strength + opaque bytes).
+pub fn EntityTag.eq(other: &Self): bool {
+    return self.is_weak == other.is_weak && self.opaque == other.opaque;
+}
+
+/// Builds a strong `EntityTag` from validated `etagc` bytes (no surrounding quotes).
+/// @fails Rejects invalid `etagc` bytes with 400 `.malformed`.
+pub fn EntityTag::strong(opaque: StringView): Self fails PreconditionError {
+    if (!validate_opaque_bytes(opaque.bytes())) {
+        return err(
+            PreconditionError::of(.malformed, "opaque entity-tag contains invalid characters")
+        );
+    }
+    return ok(EntityTag { is_weak: false, opaque: String::from(opaque) });
+}
+
+/// Builds a weak `EntityTag` from validated `etagc` bytes (no surrounding quotes or `W/`).
+/// @fails Rejects invalid `etagc` bytes with 400 `.malformed`.
+pub fn EntityTag::weak(opaque: StringView): Self fails PreconditionError {
+    if (!validate_opaque_bytes(opaque.bytes())) {
+        return err(
+            PreconditionError::of(.malformed, "opaque entity-tag contains invalid characters")
+        );
+    }
+    return ok(EntityTag { is_weak: true, opaque: String::from(opaque) });
+}
+
+/// Builds a representation-aware strong ETag from `version` and an explicit representation
+/// `variant` discriminator (e.g. `"json"`, `"gzip-json"`), avoiding collisions when related
+/// resources or negotiated encodings alter transmitted bytes.
+/// @fails Rejects empty or invalid `variant` bytes.
+pub fn EntityTag::strong_for_version(
+    version: u64,
+    variant: StringView
+): Self fails PreconditionError {
+    if (variant.is_empty() || !validate_opaque_bytes(variant.bytes())) {
+        return err(
+            PreconditionError::of(
+                .malformed,
+                "strong version ETag requires a non-empty valid representation variant"
+            )
+        );
+    }
+    var opaque = String::with_capacity(variant.byte_len() + 24);
+    opaque.push_str("v");
+    push_u64_dec_str(&mut opaque, version);
+    opaque.push_str("-");
+    opaque.push_str(variant);
+    return ok(EntityTag { is_weak: false, opaque: move opaque });
+}
+
+/// Parses one RFC 9110 entity-tag (`"..."` or exact case-sensitive `W/"..."`).
+/// Backslash (`0x5C`) is literal and does NOT escape quotes.
+/// @fails Returns 400 `.malformed` for lowercase `w/`, unquoted tokens, invalid bytes, or trailing text.
+pub fn EntityTag::parse(raw: StringView): Self fails PreconditionError {
+    let bytes = trim_ows_slice(raw.bytes());
+    if (bytes.len() < 2) {
+        return err(PreconditionError::of(.malformed, "invalid entity-tag syntax"));
+    }
+    var weak = false;
+    var pos: usize = 0;
+    if (bytes.len() >= 2 && bytes[0] == b'W' && bytes[1] == b'/') {
+        weak = true;
+        pos = 2;
+    } else if (bytes.len() >= 2 && bytes[0] == b'w' && bytes[1] == b'/') {
+        return err(
+            PreconditionError::of(.malformed, "weak entity-tag prefix must be uppercase 'W/'")
+        );
+    }
+    if (pos >= bytes.len() || bytes[pos] != b'"') {
+        return err(PreconditionError::of(.malformed, "entity-tag must be enclosed in quotes"));
+    }
+    pos += 1;
+    let opaque_start = pos;
+    while (pos < bytes.len() && bytes[pos] != b'"') {
+        if (!is_etagc(bytes[pos])) {
+            return err(
+                PreconditionError::of(.malformed, "entity-tag contains disallowed byte")
+            );
+        }
+        pos += 1;
+    }
+    if (pos >= bytes.len() || bytes[pos] != b'"') {
+        return err(PreconditionError::of(.malformed, "unterminated entity-tag quote"));
+    }
+    let opaque_end = pos;
+    if (pos + 1 != bytes.len()) {
+        return err(
+            PreconditionError::of(.malformed, "unexpected trailing characters after entity-tag")
+        );
+    }
+    let opaque = String::from_utf8_lossy(bytes[opaque_start..opaque_end]);
+    return ok(EntityTag { is_weak: weak, opaque: move opaque });
+}
+
+/// RFC 9110 §8.8.3.2 strong comparison: both tags MUST be strong and opaque-tags identical.
+pub fn EntityTag.strong_eq(other: &EntityTag): bool {
+    return !self.is_weak && !other.is_weak && self.opaque == other.opaque;
+}
+
+/// RFC 9110 §8.8.3.2 weak comparison: opaque-tags identical regardless of weakness.
+pub fn EntityTag.weak_eq(other: &EntityTag): bool {
+    return self.opaque == other.opaque;
+}
+
+/// Formats `self` as a valid HTTP `ETag` header value (`"..."` or `W/"..."`).
+pub fn EntityTag.format(): String {
+    var out = String::with_capacity(self.opaque.len() + 4);
+    if (self.is_weak) {
+        out.push_str("W/");
+    }
+    out.push_str("\"");
+    out.push_str(self.opaque.view());
+    out.push_str("\"");
+    return out;
+}
+
+/// Parsed RFC 9110 `If-Match` precondition header.
+pub enum IfMatch {
+    /// No `If-Match` header was sent.
+    absent,
+    /// Sole wildcard `*`.
+    any,
+    /// Non-empty list of syntactically valid entity-tags.
+    tags { pub items: ArrayList<EntityTag> },
+}
+
+/// Policy controlling write precondition enforcement.
+pub struct PreconditionPolicy: Copy {
+    /// When true, missing `If-Match` returns 428 Precondition Required.
+    pub require_if_match: bool;
+    /// When true, `If-Match: *` on an absent resource returns 412 instead of 404.
+    pub missing_resource_as_412_for_wildcard: bool;
+}
+
+/// Required strong `If-Match` policy (missing -> 428, mismatch/weak -> 412, absent -> 404).
+pub fn PreconditionPolicy::required(): Self {
+    return PreconditionPolicy {
+        require_if_match: true,
+        missing_resource_as_412_for_wildcard: false,
+    };
+}
+
+/// Optional `If-Match` policy (absent succeeds; present is strictly parsed & strongly compared).
+pub fn PreconditionPolicy::optional(): Self {
+    return PreconditionPolicy {
+        require_if_match: false,
+        missing_resource_as_412_for_wildcard: false,
+    };
+}
+
+/// Strictly parses all `If-Match` header lines on `req` per RFC 9110 §13.1.1.
+/// Combines multiple `If-Match` headers in wire order, preserves commas inside quotes,
+/// treats `\` (`0x5C`) literally (no escaping), requires `*` to be the sole entry, and rejects
+/// empty values/segments, lowercase `w/`, unquoted tokens, and trailing garbage with 400.
+/// Syntactically valid weak tags (`W/"..."`) parse cleanly and fail strong comparison with 412.
+/// @fails Returns 400 `.malformed` on invalid syntax.
+pub fn parse_if_match(req: &Request): IfMatch fails PreconditionError {
+    var saw_header = false;
+    var wildcard_count: usize = 0;
+    var items = ArrayList<EntityTag>::new();
+
+    let hdrs = req.headers.as_slice();
+    var hi: usize = 0;
+    while (hi < hdrs.len()) {
+        if (hdrs[hi].name.view().eq_ignore_ascii_case("if-match")) {
+            saw_header = true;
+            let val = trim_ows_slice(hdrs[hi].value.view().bytes());
+            if (val.is_empty()) {
+                return err(
+                    PreconditionError::of(.malformed, "If-Match header must not be empty")
+                );
+            }
+            var start: usize = 0;
+            var in_quotes = false;
+            var i: usize = 0;
+            while (i <= val.len()) {
+                if (i == val.len() || (!in_quotes && val[i] == b',')) {
+                    let elem = trim_ows_slice(val[start..i]);
+                    if (elem.is_empty()) {
+                        return err(
+                            PreconditionError::of(
+                                .malformed,
+                                "If-Match header contains empty list element"
+                            )
+                        );
+                    }
+                    if (elem.len() == 1 && elem[0] == b'*') {
+                        wildcard_count += 1;
+                    } else {
+                        let elem_str = String::from_utf8_lossy(elem);
+                        let tag = try EntityTag::parse(elem_str.view());
+                        items.push(move tag);
+                    }
+                    start = i + 1;
+                } else if (val[i] == b'"') {
+                    // RFC 9110 etagc has NO backslash escaping: `\` (0x5C) is literal.
+                    in_quotes = !in_quotes;
+                }
+                i += 1;
+            }
+            if (in_quotes) {
+                return err(
+                    PreconditionError::of(.malformed, "unterminated quote in If-Match header")
+                );
+            }
+        }
+        hi += 1;
+    }
+
+    if (!saw_header) {
+        return ok(IfMatch::absent);
+    }
+    if (wildcard_count > 1) {
+        return err(
+            PreconditionError::of(
+                .malformed,
+                "If-Match wildcard '*' must appear at most once"
+            )
+        );
+    }
+    if (wildcard_count == 1) {
+        if (!items.is_empty()) {
+            return err(
+                PreconditionError::of(
+                    .malformed,
+                    "If-Match wildcard '*' cannot be combined with entity-tags"
+                )
+            );
+        }
+        return ok(IfMatch::any);
+    }
+    if (items.is_empty()) {
+        return err(
+            PreconditionError::of(.malformed, "If-Match header must contain at least one tag")
+        );
+    }
+    return ok(IfMatch::tags { items: move items });
+}
+
+/// Evaluates a parsed `IfMatch` precondition against an optional current resource `EntityTag`.
+/// Uses strict RFC 9110 strong comparison; weak tags NEVER satisfy `If-Match`.
+/// @fails Returns 428 (missing required), 404 (absent target), or 412 (weak/mismatch/wildcard-absent).
+pub fn evaluate_if_match(
+    header: &IfMatch,
+    current: (&EntityTag)?,
+    policy: PreconditionPolicy
+) fails PreconditionError {
+    match header {
+        .absent => {
+            if (policy.require_if_match) {
+                return err(
+                    PreconditionError::of(
+                        .missing,
+                        "If-Match precondition header is required for this update"
+                    )
+                );
+            }
+            return ok();
+        },
+        .any => {
+            if (current == null) {
+                if (policy.missing_resource_as_412_for_wildcard) {
+                    return err(
+                        PreconditionError::of(
+                            .failed,
+                            "If-Match '*' failed because no current representation exists"
+                        )
+                    );
+                }
+                return err(PreconditionError::of(.not_found, "resource not found"));
+            }
+            return ok();
+        },
+        .tags { items } => {
+            let cur = if let c = current {
+                c
+            } else {
+                return err(PreconditionError::of(.not_found, "resource not found"));
+            };
+            var i: usize = 0;
+            while (i < items.len()) {
+                if (items[i].strong_eq(cur)) {
+                    return ok();
+                }
+                i += 1;
+            }
+            return err(
+                PreconditionError::of(
+                    .failed,
+                    "If-Match precondition failed under strong comparison"
+                )
+            );
+        },
+    }
+}
+
+/// Enforces caller authorization BEFORE revealing target existence or precondition outcome.
+/// @fails Returns 403 immediately when `!is_authorized`, else delegates to `evaluate_if_match`.
+pub fn evaluate_if_match_authorized(
+    is_authorized: bool,
+    header: &IfMatch,
+    current: (&EntityTag)?,
+    policy: PreconditionPolicy
+) fails PreconditionError {
+    if (!is_authorized) {
+        return err(
+            PreconditionError::of(.forbidden, "caller is not authorized to modify resource")
+        );
+    }
+    return evaluate_if_match(header, current, policy);
+}

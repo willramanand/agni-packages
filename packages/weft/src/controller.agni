@@ -30,6 +30,8 @@ import controller_discover::register_controller_with_group;
 pub import controller_export::EndpointExportRegistry;
 pub import controller_export::EndpointExportView;
 pub import controller_export::endpoint_export_count;
+pub import controller_export::endpoint_export_json;
+pub import controller_export::endpoint_export_json_formatted;
 pub import controller_export::endpoint_export_views;
 import controller_export::record_export_view;
 import controller_export::summarize_outcome_plan;
@@ -83,6 +85,7 @@ import filter::FilterPhase;
 import filter::ParsedFilterSpec;
 import filter::make_filter_entry;
 import filter::make_scoped_filter_entry;
+import links;
 import openapi;
 import router::App;
 import router::ConfigError;
@@ -181,30 +184,70 @@ pub fn Json::describe_action_result(out: &mut ResponseShapes) {
 }
 
 /// `201 Created` JSON response wrapper setting the `Location` header.
+/// Supports static URIs (`Created::new`) and deferred reverse-route links (`Created::at`).
 pub struct Created<T: Encode>: IntoResponse, IntoActionResult {
-    /// Safe relative or absolute resource URI for the `Location` header.
+    /// Safe relative or absolute resource URI for the `Location` header (empty when deferred via `Created::at`).
     pub location: String;
+    /// Optional deferred reverse-route link target resolved against `LinkRegistry` on `into_action_result`.
+    target: links::LinkTarget?;
     /// Newly created representation serialized as JSON.
     pub value: T;
 }
 
-/// Creates a `201 Created` JSON response with `location`.
+/// Creates a `201 Created` JSON response with a static `location` URI.
 pub fn Created::new(location: StringView, value: T): Self {
-    return Created<T> { location: String::from(location), value: move value };
+    return Created<T> { location: String::from(location), target: null, value: move value };
+}
+
+/// Creates a `201 Created` JSON response whose `Location` header is resolved from `target`
+/// via the installed `links::LinkRegistry` and active `RequestContext`.
+pub fn Created::at(target: links::LinkTarget, value: T): Self {
+    return Created<T> { location: String::new(), target: move target, value: move value };
+}
+
+/// Creates a `201 Created` JSON response from a `links::CreatedLocation` descriptor.
+pub fn Created::from_location(loc: links::CreatedLocation, value: T): Self {
+    return match move loc {
+        .uri { value: uri } => Created<T> { location: move uri, target: null, value: move value },
+        .link { target: t } => Created<T> { location: String::new(), target: move t, value: move value },
+    };
 }
 
 /// Serializes `self.value` as a `201 Created` `application/json` response with `Location`.
-/// Encoding failures return a redacted 500 problem without leaking internal error details.
+/// Encoding failures or unresolved deferred link descriptors return a redacted 500 problem
+/// without leaking internal error details.
 pub move fn Created.into_response(): Response {
+    if (self.target != null) {
+        return HttpProblem::internal_redacted().to_response();
+    }
     return match Response::created_json<T>(self.location.view(), &self.value) {
         ok(resp) => resp,
         err(_) => HttpProblem::internal_redacted().to_response(),
     };
 }
 
-/// Serializes `self.value` into a `201 Created` action `Response`, routing encoding errors via `advice::respond_problem`.
+/// Serializes `self.value` into a `201 Created` action `Response`, resolving deferred `Created::at`
+/// targets against the active request's `LinkRegistry` and routing failures via `advice::respond_problem`.
 pub move fn Created.into_action_result(ctx: &mut RequestContext): Response {
-    return match Response::created_json<T>(self.location.view(), &self.value) {
+    var resolved = String::new();
+    var use_resolved = false;
+    if let t = &self.target {
+        if let reg = ctx.app_extension<links::LinkRegistry>() {
+            match reg.resolve_with_ctx(t, &*ctx) {
+                ok(loc) => {
+                    resolved = move loc;
+                    use_resolved = true;
+                },
+                err(_) => {
+                    return respond_problem(&*ctx, ProblemDetails::internal_redacted());
+                },
+            }
+        } else {
+            return respond_problem(&*ctx, ProblemDetails::internal_redacted());
+        }
+    }
+    let loc_view = if (use_resolved) { resolved.view() } else { self.location.view() };
+    return match Response::created_json<T>(loc_view, &self.value) {
         ok(resp) => resp,
         err(_) => respond_problem(&*ctx, ProblemDetails::internal_redacted()),
     };
@@ -226,6 +269,7 @@ pub fn Created::describe_action_result(out: &mut ResponseShapes) {
 /// across multiple controllers and nested sub-groups (`parent -> child -> endpoint`).
 pub struct ControllerGroup {
     group_prefix: String;
+    group_instance_key: String?;
     group_policies: ArrayList<AtomicShared<GroupPolicy>>;
     group_filters: ArrayList<FilterEntry>;
     group_named_filters: ArrayList<GroupNamedFilter>;
@@ -236,6 +280,7 @@ pub struct ControllerGroup {
 pub fn ControllerGroup::root(): Self {
     return ControllerGroup {
         group_prefix: String::new(),
+        group_instance_key: null,
         group_policies: ArrayList<AtomicShared<GroupPolicy>>::new(),
         group_filters: ArrayList<FilterEntry>::new(),
         group_named_filters: ArrayList<GroupNamedFilter>::new(),
@@ -247,6 +292,7 @@ pub fn ControllerGroup::root(): Self {
 pub fn ControllerGroup::new(prefix: StringView): Self {
     return ControllerGroup {
         group_prefix: join_group_paths("", prefix),
+        group_instance_key: null,
         group_policies: ArrayList<AtomicShared<GroupPolicy>>::new(),
         group_filters: ArrayList<FilterEntry>::new(),
         group_named_filters: ArrayList<GroupNamedFilter>::new(),
@@ -257,6 +303,19 @@ pub fn ControllerGroup::new(prefix: StringView): Self {
 /// Returns the normalized route prefix of `self`.
 pub fn ControllerGroup.prefix(): StringView {
     return self.group_prefix.view();
+}
+
+/// Sets the inherited `link.instance_key` used for reverse-routing double-mounted controllers.
+pub mut fn ControllerGroup.with_instance_key(key: StringView) {
+    self.group_instance_key = String::from(key);
+}
+
+/// Returns the inherited `link.instance_key` configured on `self`, if any.
+pub fn ControllerGroup.instance_key(): StringView? from self {
+    if let k = &self.group_instance_key {
+        return k.view();
+    }
+    return null;
 }
 
 /// Appends a Stage 1 `PreAuth` policy inherited by every endpoint registered through `self` or child groups.
@@ -276,7 +335,7 @@ pub mut fn ControllerGroup.with_policy<F: Fn(&mut RequestContext): Response? + S
 pub mut fn ControllerGroup.use_filter<F: ActionFilter + Share + Transfer>(filter: F) {
     let seq = self.group_filter_seq;
     self.group_filter_seq += 1;
-    self.group_filters.push(make_filter_entry<F>("", .group, seq, move filter));
+    self.group_filters.push(make_filter_entry<F>(reflect::type_name<F>(), .group, seq, move filter));
 }
 
 /// Attaches a singleton `ActionFilter` with an explicit `order` override inside `FilterScope.group`.
@@ -286,7 +345,7 @@ pub mut fn ControllerGroup.use_filter_at<F: ActionFilter + Share + Transfer>(
 ) {
     let seq = self.group_filter_seq;
     self.group_filter_seq += 1;
-    var entry = make_filter_entry<F>("", .group, seq, move filter);
+    var entry = make_filter_entry<F>(reflect::type_name<F>(), .group, seq, move filter);
     entry.order = order;
     self.group_filters.push(move entry);
 }
@@ -295,7 +354,7 @@ pub mut fn ControllerGroup.use_filter_at<F: ActionFilter + Share + Transfer>(
 pub mut fn ControllerGroup.use_scoped_filter<F: ActionFilter>(phase: FilterPhase, order: i32) {
     let seq = self.group_filter_seq;
     self.group_filter_seq += 1;
-    self.group_filters.push(make_scoped_filter_entry<F>("", .group, phase, order, seq));
+    self.group_filters.push(make_scoped_filter_entry<F>(reflect::type_name<F>(), .group, phase, order, seq));
 }
 
 /// Attaches a named filter registered on `HostBuilder` / `FilterRegistry` onto `self`.
@@ -348,8 +407,13 @@ pub fn ControllerGroup.group(sub_prefix: StringView): ControllerGroup {
         );
         ni += 1;
     }
+    var child_ik: String? = null;
+    if let k = &self.group_instance_key {
+        child_ik = String::from(k.view());
+    }
     return ControllerGroup {
         group_prefix: join_group_paths(self.group_prefix.view(), sub_prefix),
+        group_instance_key: move child_ik,
         group_policies: move child_policies,
         group_filters: move child_filters,
         group_named_filters: move child_named,
@@ -390,7 +454,7 @@ pub fn mount_no_arg<
     let oplan = summarize_outcome_plan(&shapes);
     let eplan = EndpointPlan { identity: move identity, binding: move bplan, policy: move policy_plan, outcome: move oplan };
     try mount_no_arg_adapter<C, R, F>(app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move handler);
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     openapi::record_controller_action_no_input<C>(
         app, oa_method, tmpl.pattern(), "", &oa_meta, null, null, null, null, null, null, null, move shapes
     );
@@ -426,7 +490,7 @@ pub fn mount_input_only<
     let oplan = summarize_outcome_plan(&shapes);
     let eplan = EndpointPlan { identity: move identity, binding: move bplan, policy: move policy_plan, outcome: move oplan };
     try mount_input_only_adapter<C, Input, R, F>(app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move summary.patterns, move handler);
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     var body_descs = ArrayList<RecordSchemaDesc>::new();
     Input::describe_body_schema(&mut body_descs);
     openapi::record_controller_action<C, Input>(
@@ -465,7 +529,7 @@ pub fn mount<
     let oplan = summarize_outcome_plan(&shapes);
     let eplan = EndpointPlan { identity: move identity, binding: move bplan, policy: move policy_plan, outcome: move oplan };
     try mount_input_adapter<C, Input, R, F>(app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move summary.patterns, move handler);
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     var body_descs = ArrayList<RecordSchemaDesc>::new();
     Input::describe_body_schema(&mut body_descs);
     openapi::record_controller_action<C, Input>(
@@ -507,7 +571,7 @@ pub fn mount_json<
     try mount_input_json_typed_adapter<C, Input, B, R, F>(
         app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move summary.patterns, move bd_pats, move handler
     );
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     openapi::record_controller_action_with_body<C, Input, B>(
         app, oa_method, tmpl.pattern(), "", &oa_meta, null, null, null, null, null, null, null, move shapes
     );
@@ -543,7 +607,7 @@ pub fn mount_json_body<
     let oplan = summarize_outcome_plan(&shapes);
     let eplan = EndpointPlan { identity: move identity, binding: move bplan, policy: move policy_plan, outcome: move oplan };
     try mount_body_typed_adapter<C, B, R, F>(app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move bd_pats, move handler);
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     openapi::record_controller_action_body_only<C, B>(
         app, oa_method, tmpl.pattern(), "", &oa_meta, null, null, null, null, null, null, null, move shapes
     );
@@ -577,7 +641,7 @@ pub fn mount_ctx<
     let oplan = summarize_outcome_plan(&shapes);
     let eplan = EndpointPlan { identity: move identity, binding: move bplan, policy: move policy_plan, outcome: move oplan };
     try mount_ctx_adapter<C, R, F>(app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move handler);
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     openapi::record_controller_action_no_input<C>(
         app, oa_method, tmpl.pattern(), "", &oa_meta, null, null, null, null, null, null, null, move shapes
     );
@@ -612,7 +676,7 @@ pub fn mount_ext<
     let oplan = summarize_outcome_plan(&shapes);
     let eplan = EndpointPlan { identity: move identity, binding: move bplan, policy: move policy_plan, outcome: move oplan };
     try mount_ext_adapter<C, A, R, F>(app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move handler);
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     openapi::record_controller_action_no_input<C>(
         app, oa_method, tmpl.pattern(), "", &oa_meta, null, null, null, null, null, null, null, move shapes
     );
@@ -648,7 +712,7 @@ pub fn mount_ext_ctx<
     let oplan = summarize_outcome_plan(&shapes);
     let eplan = EndpointPlan { identity: move identity, binding: move bplan, policy: move policy_plan, outcome: move oplan };
     try mount_ext_ctx_adapter<C, A, R, F>(app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move handler);
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     openapi::record_controller_action_no_input<C>(
         app, oa_method, tmpl.pattern(), "", &oa_meta, null, null, null, null, null, null, null, move shapes
     );
@@ -687,7 +751,7 @@ pub fn mount_ext_input<
     let oplan = summarize_outcome_plan(&shapes);
     let eplan = EndpointPlan { identity: move identity, binding: move bplan, policy: move policy_plan, outcome: move oplan };
     try mount_ext_input_adapter<C, A, Input, R, F>(app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move summary.patterns, move handler);
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     var body_descs = ArrayList<RecordSchemaDesc>::new();
     Input::describe_body_schema(&mut body_descs);
     openapi::record_controller_action<C, Input>(
@@ -727,7 +791,7 @@ pub fn mount_ext_body<
     let oplan = summarize_outcome_plan(&shapes);
     let eplan = EndpointPlan { identity: move identity, binding: move bplan, policy: move policy_plan, outcome: move oplan };
     try mount_ext_body_typed_adapter<C, A, B, R, F>(app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move bd_pats, move handler);
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     openapi::record_controller_action_body_only<C, B>(
         app, oa_method, tmpl.pattern(), "", &oa_meta, null, null, null, null, null, null, null, move shapes
     );
@@ -769,7 +833,7 @@ pub fn mount_ext_input_body<
     try mount_ext_input_body_typed_adapter<C, A, Input, B, R, F>(
         app, ctrl, tmpl.pattern(), move bundle, move ep_spec, move summary.patterns, move bd_pats, move handler
     );
-    record_export_view(app, EndpointExportView::from_plan(&eplan));
+    record_export_view(app, EndpointExportView::from_plan(&eplan), reflect::type_name<C>());
     openapi::record_controller_action_with_body<C, Input, B>(
         app, oa_method, tmpl.pattern(), "", &oa_meta, null, null, null, null, null, null, null, move shapes
     );
@@ -784,8 +848,13 @@ pub fn ControllerGroup.register_with<
     C: meta::Record + Share + Transfer,
     H: FnMut(StringView, EndpointSpec): Result<EndpointSpec, ConfigError>
 >(app: &mut App, ctrl: &AtomicShared<C>, enrich: H) fails ConfigError {
+    let ik: StringView? = if let k = &self.group_instance_key {
+        k.view()
+    } else {
+        null
+    };
     return register_controller_with_group<C, H>(
-        app, ctrl, self.group_prefix.view(), &self.group_policies, &self.group_filters, &self.group_named_filters, move enrich
+        app, ctrl, self.group_prefix.view(), ik, &self.group_policies, &self.group_filters, &self.group_named_filters, move enrich
     );
 }
 
@@ -811,7 +880,7 @@ pub fn register_with<
     let empty_filters = ArrayList<FilterEntry>::new();
     let empty_named = ArrayList<GroupNamedFilter>::new();
     return register_controller_with_group<C, H>(
-        app, ctrl, "", &empty_policies, &empty_filters, &empty_named, move enrich
+        app, ctrl, "", null, &empty_policies, &empty_filters, &empty_named, move enrich
     );
 }
 
@@ -833,8 +902,13 @@ pub fn ControllerGroup.register_scoped_with<
     C: meta::Record + Share + Transfer,
     H: FnMut(StringView, EndpointSpec): Result<EndpointSpec, ConfigError>
 >(app: &mut App, enrich: H) fails ConfigError {
+    let ik: StringView? = if let k = &self.group_instance_key {
+        k.view()
+    } else {
+        null
+    };
     return register_controller_scoped_with_group<C, H>(
-        app, self.group_prefix.view(), &self.group_policies, &self.group_filters, &self.group_named_filters, move enrich
+        app, self.group_prefix.view(), ik, &self.group_policies, &self.group_filters, &self.group_named_filters, move enrich
     );
 }
 
@@ -859,7 +933,7 @@ pub fn register_scoped_with<
     let empty_filters = ArrayList<FilterEntry>::new();
     let empty_named = ArrayList<GroupNamedFilter>::new();
     return register_controller_scoped_with_group<C, H>(
-        app, "", &empty_policies, &empty_filters, &empty_named, move enrich
+        app, "", null, &empty_policies, &empty_filters, &empty_named, move enrich
     );
 }
 

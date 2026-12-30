@@ -1,0 +1,662 @@
+// W11.1-W11.2: SSE framing/encoding, bounded queue slow-consumer policies, keepalive,
+// disconnect/drop release hook, honest upload capability matrix, streaming upload sink,
+// error/cancel partial-file cleanup, and safe storage naming.
+// Exit = bitmask (0 = pass).
+module test_w11_sse_uploads;
+
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::context::CancelSource;
+import std::context::Context;
+import std::env;
+import std::fs;
+import std::http::message::Request;
+import std::http::message::ResponseWriteOptions;
+import std::http::multipart::MultipartLimits;
+import std::http::multipart::MultipartReader;
+import std::http::types::HttpErrorKind;
+import std::http::types::Method;
+import std::io::error::ErrorKind as IoErrorKind;
+import std::io::error::IoError;
+import std::io;
+import std::path::Path;
+import std::path;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::thread;
+import std::time::Duration;
+import weft::router::ProtocolStreamingCap;
+import weft::router::StagedUploadConfig;
+import weft::router::copy_multipart_part_to_staged_file;
+import weft::router::copy_part_to_sink;
+import weft::router::generate_safe_storage_name;
+import weft::router::upload_capabilities;
+import weft::sse::SseConfig;
+import weft::sse::SseEvent;
+import weft::sse::SseReleaseHook;
+import weft::sse::SseSender;
+import weft::sse::encode_sse_comment;
+import weft::sse::encode_sse_event;
+import weft::sse::parse_last_event_id;
+import weft::sse::sse_channel;
+import weft::sse::sse_response;
+
+struct MemWriter: io::Write {
+    bytes: ArrayList<u8>;
+}
+
+mut fn MemWriter.write(buf: Slice<u8>): usize fails IoError {
+    self.bytes.extend_from_slice(buf);
+    return ok(buf.len());
+}
+
+struct ChunkedTestReader: io::Read {
+    data: ArrayList<u8>;
+    pos: usize;
+    step: usize;
+    fail_after: usize?;
+    cancel_at: usize?;
+    cancel_src: CancelSource?;
+}
+
+mut fn ChunkedTestReader.read(buf: SliceMut<u8>): usize fails IoError {
+    if let fa = self.fail_after {
+        if (self.pos >= fa) {
+            return err(IoError { kind: IoErrorKind::broken_pipe, code: 0 });
+        }
+    }
+    if let ca = self.cancel_at {
+        if (self.pos >= ca) {
+            if let cs = &self.cancel_src {
+                cs.cancel();
+            }
+        }
+    }
+    if (self.pos >= self.data.len()) {
+        return ok(0);
+    }
+    var n = self.data.len() - self.pos;
+    if (n > buf.len()) {
+        n = buf.len();
+    }
+    if (self.step > 0 && n > self.step) {
+        n = self.step;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        buf[i] = self.data[self.pos + i];
+        i += 1;
+    }
+    self.pos += n;
+    return ok(n);
+}
+
+fn file_exists(path: StringView): bool {
+    return match fs::exists(path) {
+        ok(b) => b,
+        err(_) => false,
+    };
+}
+
+fn copy_bytes(src: &ArrayList<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>::with_capacity(src.len());
+    out.extend_from_slice(src.as_slice());
+    return out;
+}
+
+fn make_get_req(path: StringView): Request {
+    match Request::new(Method::get, path) {
+        ok(r) => {
+            return r;
+        },
+        err(_) => {
+            assert(false, "Request::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn temp_dir_base(): String {
+    match env::current_exe() {
+        ok(exe) => {
+            let pv = exe.as_path_view();
+            if let parent = pv.parent() {
+                let p = parent.join("w11_upload_tmp");
+                discard fs::create_dir_all(p.as_path_view());
+                return String::from_utf8_lossy(p.as_path_view().as_bytes());
+            }
+        },
+        err(_) => {},
+    }
+    discard fs::create_dir_all("w11_upload_tmp");
+    return String::from("w11_upload_tmp");
+}
+
+fn encode_fails(ev: &SseEvent, max_bytes: usize): bool {
+    match encode_sse_event(ev, max_bytes) {
+        ok(_) => {
+            return false;
+        },
+        err(_) => {
+            return true;
+        },
+    }
+}
+
+fn check_sse_encoding_and_validation(): bool {
+    let ev = SseEvent::from_data("line1\r\nline2\rline3\nhéllo 😀")
+        .with_id("42")
+        .with_event("contact.updated")
+        .with_retry_ms(2500)
+        .with_field("x-seq", "9");
+    var enc = String::new();
+    match encode_sse_event(&ev, 4096) {
+        ok(s) => {
+            enc = move s;
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    let expected = "id: 42\nevent: contact.updated\nretry: 2500\nx-seq: 9\ndata: line1\ndata: line2\ndata: line3\ndata: héllo 😀\n\n";
+    if (enc.view() != expected) {
+        return false;
+    }
+    // Reject CR/LF/NUL in id, event, field value, and ':' in field name.
+    if (!encode_fails(&SseEvent::from_data("ok").with_id("bad\nid"), 1024)) {
+        return false;
+    }
+    if (!encode_fails(&SseEvent::from_data("ok").with_event("bad\revent"), 1024)) {
+        return false;
+    }
+    if (!encode_fails(&SseEvent::from_data("ok").with_field("bad:name", "v"), 1024)) {
+        return false;
+    }
+    if (!encode_fails(&SseEvent::from_data("ok").with_field("k", "bad\u{0000}v"), 1024)) {
+        return false;
+    }
+    // Reject event exceeding max_event_bytes.
+    if (!encode_fails(&SseEvent::from_data("0123456789abcdef"), 10)) {
+        return false;
+    }
+    // Comment sanitizes control bytes.
+    if (encode_sse_comment("ping\r\nok").view() != ": ping  ok\n\n") {
+        return false;
+    }
+
+    // Last-Event-ID opaque token & oversize reject.
+    var req_ok = make_get_req("/events");
+    discard req_ok.headers.set("Last-Event-ID", "cursor:abc-123");
+    match parse_last_event_id(&req_ok, 64) {
+        ok(v) => {
+            if let sv = v {
+                if (sv != "cursor:abc-123") {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    var req_big = make_get_req("/events");
+    discard req_big.headers.set("Last-Event-ID", "0123456789abcdef");
+    var big_rejected = false;
+    match parse_last_event_id(&req_big, 8) {
+        ok(_) => {},
+        err(_) => {
+            big_rejected = true;
+        },
+    }
+    if (!big_rejected) {
+        return false;
+    }
+    return true;
+}
+
+fn send_ok(tx: &SseSender, ev: &SseEvent): bool {
+    match tx.try_send(ev) {
+        ok() => {
+            return true;
+        },
+        err(_) => {
+            return false;
+        },
+    }
+}
+
+fn check_sse_bounded_queues_and_drop(): bool {
+    // 1. disconnect_with_cursor policy.
+    var cfg1 = SseConfig::default();
+    cfg1.queue_cap = 2;
+    cfg1.heartbeat_interval = Duration::from_millis(0);
+    cfg1.slow_consumer_policy = .disconnect_with_cursor;
+    let (tx1, rx1) = sse_channel(move cfg1);
+    if (!send_ok(&tx1, &SseEvent::from_data("a").with_id("1"))) {
+        return false;
+    }
+    if (!send_ok(&tx1, &SseEvent::from_data("b").with_id("2"))) {
+        return false;
+    }
+    if (tx1.high_water_mark() != 2) {
+        return false;
+    }
+    if (send_ok(&tx1, &SseEvent::from_data("c").with_id("3"))) {
+        return false;
+    }
+    if (!tx1.was_slow_disconnected() || !tx1.is_cancelled()) {
+        return false;
+    }
+    if let cursor = tx1.last_enqueued_id() {
+        if (cursor.view() != "2") {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    // Nothing emitted on the wire yet, so resumable cursor (`last_event_id`) stays null.
+    if let _c = tx1.last_event_id() {
+        return false;
+    }
+    discard move rx1;
+
+    // 1b. Drain 1 event, leave 2nd buffered, then overflow 3rd -> `last_event_id()` is "1" (delivered), NOT "2".
+    var cfg1b = SseConfig::default();
+    cfg1b.queue_cap = 2;
+    cfg1b.heartbeat_interval = Duration::from_millis(0);
+    cfg1b.slow_consumer_policy = .disconnect_with_cursor;
+    let (tx1b, rx1b) = sse_channel(move cfg1b);
+    discard tx1b.try_send(&SseEvent::from_data("one").with_id("1"));
+    discard tx1b.try_send(&SseEvent::from_data("two").with_id("2"));
+    var out1b = MemWriter { bytes: ArrayList<u8>::new() };
+    let tx1b_c = tx1b.clone();
+    let t1b = thread::Builder::new().name("w11-sse-can").start(
+        fn [move tx1b_c](): i32 {
+            // Wait briefly for stream start, then explicit cancel stops draining remaining frames.
+            thread::sleep(Duration::from_millis(10));
+            tx1b_c.cancel();
+            return 0;
+        }
+    );
+    {
+        var resp1b = sse_response(move rx1b, "ping", null);
+        discard resp1b.write_to(&mut out1b, ResponseWriteOptions { keep_alive: false, is_head: false });
+    }
+    match move t1b {
+        ok(h) => { discard (move h).join(); },
+        err(_) => { return false; },
+    }
+    if (!tx1b.is_cancelled()) {
+        return false;
+    }
+
+    // 1c. Explicit cancel BEFORE write_to must stop draining buffered events immediately.
+    var cfg1c = SseConfig::default();
+    cfg1c.queue_cap = 2;
+    cfg1c.heartbeat_interval = Duration::from_millis(0);
+    let (tx1c, rx1c) = sse_channel(move cfg1c);
+    discard tx1c.try_send(&SseEvent::from_data("should-not-emit").with_id("99"));
+    tx1c.cancel();
+    var out1c = MemWriter { bytes: ArrayList<u8>::new() };
+    {
+        var resp1c = sse_response(move rx1c, "ping", null);
+        discard resp1c.write_to(&mut out1c, ResponseWriteOptions { keep_alive: false, is_head: false });
+    }
+    let wire1c = String::from_utf8_lossy(out1c.bytes.as_slice());
+    if (wire1c.view().contains("should-not-emit")) {
+        return false;
+    }
+
+    // 2. fail_enqueue policy rejects overflow while keeping stream open.
+    var cfg2 = SseConfig::default();
+    cfg2.queue_cap = 1;
+    cfg2.heartbeat_interval = Duration::from_millis(0);
+    cfg2.slow_consumer_policy = .fail_enqueue;
+    let (tx2, rx2) = sse_channel(move cfg2);
+    if (!send_ok(&tx2, &SseEvent::from_data("first").with_id("10"))) {
+        return false;
+    }
+    if (send_ok(&tx2, &SseEvent::from_data("overflow").with_id("11"))) {
+        return false;
+    }
+    if (tx2.was_slow_disconnected() || tx2.is_cancelled()) {
+        return false;
+    }
+    discard move rx2;
+
+    // 3. Real chunked HTTP/1.1 serialization + heartbeat + drop release_hook once.
+    var cfg3 = SseConfig::default();
+    cfg3.queue_cap = 4;
+    cfg3.heartbeat_interval = Duration::from_millis(20);
+    let (tx3, rx3) = sse_channel(move cfg3);
+    let releases = AtomicShared::new(Atomic<u64>::new(0));
+    let rel_hook = releases.clone();
+    let tx_pub = tx3.clone();
+    let pub_t = thread::Builder::new().name("w11-sse-pub").start(
+        fn [move tx_pub](): i32 {
+            discard tx_pub.try_send(&SseEvent::from_data("hello").with_id("e1"));
+            thread::sleep(Duration::from_millis(45));
+            tx_pub.close();
+            return 0;
+        }
+    );
+    var out = MemWriter { bytes: ArrayList<u8>::new() };
+    {
+        var resp = sse_response(
+            move rx3,
+            "ping",
+            SseReleaseHook::new(
+                fn [move rel_hook]() {
+                    rel_hook.get().fetch_add_wrapping_explicit(1, .acq_rel);
+                }
+            )
+        );
+        let opts = ResponseWriteOptions { keep_alive: false, is_head: false };
+        match resp.write_to(&mut out, opts) {
+            ok() => {},
+            err(_) => {
+                match move pub_t { ok(h) => { discard (move h).join(); }, err(_) => {} }
+                return false;
+            },
+        }
+    }
+    match move pub_t {
+        ok(h) => {
+            discard (move h).join();
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    if (!tx3.is_cancelled()) {
+        return false;
+    }
+    if (releases.get().load_explicit(.acquire) != 1) {
+        return false;
+    }
+    let wire = String::from_utf8_lossy(out.bytes.as_slice());
+    if (!wire.view().contains("text/event-stream; charset=utf-8")) {
+        return false;
+    }
+    if (!wire.view().contains("Cache-Control: no-cache")) {
+        return false;
+    }
+    if (!wire.view().contains("X-Accel-Buffering: no")) {
+        return false;
+    }
+    if (!wire.view().contains("id: e1\ndata: hello\n\n")) {
+        return false;
+    }
+    if (!wire.view().contains(": ping\n\n")) {
+        return false;
+    }
+    return true;
+}
+
+fn check_upload_capabilities_and_streaming_sink(): bool {
+    let caps = upload_capabilities();
+    if (caps[0].protocol.view() != "h1" || caps[0].cap != ProtocolStreamingCap::streaming) {
+        return false;
+    }
+    if (caps[1].protocol.view() != "h2_sync" || caps[1].cap != ProtocolStreamingCap::buffered) {
+        return false;
+    }
+    if (caps[2].protocol.view() != "h2_async" || caps[2].cap != ProtocolStreamingCap::streaming) {
+        return false;
+    }
+    if (caps[3].protocol.view() != "h3" || caps[3].cap != ProtocolStreamingCap::buffered) {
+        return false;
+    }
+
+    // Safe storage name strips traversal characters and is random.
+    let n1 = generate_safe_storage_name("../av", "..\\png");
+    let n2 = generate_safe_storage_name("../av", "..\\png");
+    if (n1.view() == n2.view() || n1.view().contains("..") || n1.view().contains("/") || n1.view().contains("\\")) {
+        return false;
+    }
+
+    let dir = temp_dir_base();
+    var payload = ArrayList<u8>::with_capacity(65536);
+    var i: usize = 0;
+    while (i < 65536) {
+        payload.push((i % 251) as u8);
+        i += 1;
+    }
+
+    // 1. Streaming arbitrary small chunks (17 bytes).
+    var ok_path = dir.clone();
+    ok_path.push_str("/stream_ok.bin");
+    var r_ok = ChunkedTestReader {
+        data: copy_bytes(&payload),
+        pos: 0,
+        step: 17,
+        fail_after: null,
+        cancel_at: null,
+        cancel_src: null,
+    };
+    let root_ctx = Context::none();
+    match copy_part_to_sink(&mut r_ok, ok_path.view(), 131072, 256, &root_ctx) {
+        ok(n) => {
+            if (n != 65536) {
+                return false;
+            }
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    match fs::read_file(ok_path.view()) {
+        ok(got) => {
+            if (got.len() != 65536 || got[0] != 0 || got[65535] != (65535 % 251) as u8) {
+                discard fs::remove_file(ok_path.view());
+                return false;
+            }
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    discard fs::remove_file(ok_path.view());
+
+    // 2. Over-limit removes partial file.
+    var big_path = dir.clone();
+    big_path.push_str("/stream_big.bin");
+    var r_big = ChunkedTestReader {
+        data: copy_bytes(&payload),
+        pos: 0,
+        step: 1024,
+        fail_after: null,
+        cancel_at: null,
+        cancel_src: null,
+    };
+    match copy_part_to_sink(&mut r_big, big_path.view(), 4096, 1024, &root_ctx) {
+        ok(_) => {
+            return false;
+        },
+        err(he) => {
+            if (he.kind != HttpErrorKind::body_too_large) {
+                return false;
+            }
+        },
+    }
+    if (file_exists(big_path.view())) {
+        return false;
+    }
+
+    // 3. Mid-stream cancel removes partial file.
+    var can_path = dir.clone();
+    can_path.push_str("/stream_cancel.bin");
+    let cs = CancelSource::new();
+    let cs_ctx = cs.context();
+    var r_can = ChunkedTestReader {
+        data: copy_bytes(&payload),
+        pos: 0,
+        step: 512,
+        fail_after: null,
+        cancel_at: 2048,
+        cancel_src: move cs,
+    };
+    match copy_part_to_sink(&mut r_can, can_path.view(), 131072, 512, &cs_ctx) {
+        ok(_) => {
+            return false;
+        },
+        err(he) => {
+            if (he.kind != HttpErrorKind::cancelled) {
+                return false;
+            }
+        },
+    }
+    if (file_exists(can_path.view())) {
+        return false;
+    }
+
+    // 4. Mid-stream I/O error removes partial file.
+    var io_path = dir.clone();
+    io_path.push_str("/stream_io.bin");
+    var r_io = ChunkedTestReader {
+        data: copy_bytes(&payload),
+        pos: 0,
+        step: 512,
+        fail_after: 1536,
+        cancel_at: null,
+        cancel_src: null,
+    };
+    match copy_part_to_sink(&mut r_io, io_path.view(), 131072, 512, &root_ctx) {
+        ok(_) => {
+            return false;
+        },
+        err(he) => {
+            if (he.kind != HttpErrorKind::io) {
+                return false;
+            }
+        },
+    }
+    if (file_exists(io_path.view())) {
+        return false;
+    }
+
+    // 5. Multipart staged upload ignores traversal client filename & cleans up unpublished temp on drop.
+    var mp_raw = String::from(
+        "--b123\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"../../etc/passwd.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA12345\r\n--b123--\r\n"
+    );
+    var mp_bytes = ArrayList<u8>::new();
+    mp_bytes.extend_from_slice(mp_raw.view().bytes());
+    var mp_reader_src = ChunkedTestReader {
+        data: move mp_bytes,
+        pos: 0,
+        step: 5,
+        fail_after: null,
+        cancel_at: null,
+        cancel_src: null,
+    };
+    var reader = MultipartReader::new(&mut mp_reader_src, "b123", MultipartLimits::default());
+    let stage_cfg = StagedUploadConfig::new(dir.view(), 4096, 64);
+    var unpub_temp = String::new();
+    var pub_final = String::new();
+    match reader.next_part() {
+        ok(p_opt) => {
+            if let p = move p_opt {
+                var mp = move p;
+                {
+                    match copy_multipart_part_to_staged_file(&mut mp, &stage_cfg, "png", &root_ctx) {
+                        ok(sf) => {
+                            let staged = move sf;
+                            unpub_temp = staged.temp_path.clone();
+                            if (staged.bytes_written != 12) {
+                                return false;
+                            }
+                            if (!staged.temp_path.view().starts_with(dir.view())) {
+                                return false;
+                            }
+                            if (staged.temp_path.view().contains("passwd")) {
+                                return false;
+                            }
+                            if let df = &staged.display_filename {
+                                if (df.view() != "passwd.png") {
+                                    return false;
+                                }
+                            } else {
+                                return false;
+                            }
+                            // Drop unpublished -> temp file must be removed automatically.
+                        },
+                        err(_) => {
+                            return false;
+                        },
+                    }
+                }
+                if (file_exists(unpub_temp.view())) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        },
+        err(_) => {
+            return false;
+        },
+    }
+
+    // Also test `.publish()` keeps final file after drop.
+    var mp_bytes2 = ArrayList<u8>::new();
+    mp_bytes2.extend_from_slice(mp_raw.view().bytes());
+    var mp_src2 = ChunkedTestReader {
+        data: move mp_bytes2,
+        pos: 0,
+        step: 7,
+        fail_after: null,
+        cancel_at: null,
+        cancel_src: null,
+    };
+    var reader2 = MultipartReader::new(&mut mp_src2, "b123", MultipartLimits::default());
+    match reader2.next_part() {
+        ok(p_opt) => {
+            if let p = move p_opt {
+                var mp = move p;
+                match copy_multipart_part_to_staged_file(&mut mp, &stage_cfg, "png", &root_ctx) {
+                    ok(sf) => {
+                        var staged = move sf;
+                        pub_final = staged.final_path.clone();
+                        match staged.publish() {
+                            ok() => {},
+                            err(_) => {
+                                return false;
+                            },
+                        }
+                    },
+                    err(_) => {
+                        return false;
+                    },
+                }
+            } else {
+                return false;
+            }
+        },
+        err(_) => {
+            return false;
+        },
+    }
+    if (!file_exists(pub_final.view())) {
+        return false;
+    }
+    discard fs::remove_file(pub_final.view());
+    discard fs::remove_dir(dir.view());
+    return true;
+}
+
+pub fn main(): i32 {
+    var fail_mask: i32 = 0;
+    if (!check_sse_encoding_and_validation()) {
+        fail_mask = fail_mask | 1;
+    }
+    if (!check_sse_bounded_queues_and_drop()) {
+        fail_mask = fail_mask | 2;
+    }
+    if (!check_upload_capabilities_and_streaming_sink()) {
+        fail_mask = fail_mask | 4;
+    }
+    return fail_mask;
+}

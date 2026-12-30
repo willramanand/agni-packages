@@ -1,0 +1,1743 @@
+/// Three-state PATCH payloads (`weft::patch`): `PatchField<T>` (`missing` | `null_val` | `value`),
+/// enclosing-record JSON decoding with `FieldMask` rollback, `@NonClearable` 422 enforcement,
+/// RFC 7396 `application/merge-patch+json` vs `application/json` partial media checking,
+/// duplicate-key detection, supplied-field authorization helpers, and `PatchBody<P>`.
+module patch;
+
+import advice::ProblemDetails;
+import binding::BindFromRequest;
+import binding::BindingError;
+import binding::BindingErrorKind;
+import binding::BindingFieldError;
+import binding::BindingPlanSummary;
+import binding::BodyMode;
+import binding::CompiledFieldPattern;
+import binding::FieldWireSpec;
+import binding::Pattern;
+import binding::StructValidatorEntry;
+import binding::prepare_patterns_for;
+import describe::FieldSchemaDesc;
+import describe::RecordSchemaDesc;
+import negotiate::parse_media_type;
+import router::ConfigError;
+import router::RequestContext;
+import std::collection::ArrayList;
+import std::collection::array_list;
+import std::json::Options as JsonOptions;
+import std::json::document as json;
+import std::memory::core as memory;
+import std::meta;
+import std::ops;
+import std::reflect;
+import std::string::String;
+import std::string::StringView;
+import std::string;
+import validate::Email;
+import validate::FloatRange;
+import validate::Length;
+import validate::NonBlank;
+import validate::OneOf;
+import validate::Positive;
+import validate::Range;
+import validate::TrimmedLength;
+import validate::ValidationErrors;
+
+type PatchBytePtr = u8*;
+type PatchFieldPtr<T> = T*;
+
+/// Rejects explicit JSON `null` on a `PatchField<T>` field with HTTP 422 `"not_nullable"`.
+@meta::annotation("field")
+pub struct NonClearable: Copy {}
+
+/// Optional wire-name alias for a field inside a PATCH payload record.
+@meta::annotation("field")
+pub ref struct PatchName: Copy {
+    /// JSON object member key used instead of the Agni field name.
+    pub name: StringView;
+}
+
+/// Declared media semantics for a PATCH payload.
+pub enum PatchMedia: u8 impl Copy, ops::Eq {
+    /// Partial JSON object (`application/json` or `application/*+json`).
+    json_partial = 0,
+    /// RFC 7396 JSON Merge Patch (`application/merge-patch+json`):
+    /// null deletes member, object merges recursively, array replaces atomically.
+    merge_patch,
+}
+
+/// Equality check for `PatchMedia`.
+pub fn PatchMedia.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Decoding options for `decode_patch_bytes` / `PatchBody<P>`.
+pub struct PatchOptions: Copy {
+    /// Required media type and nested object merge semantics.
+    pub media: PatchMedia;
+    /// Reject duplicate object keys at any nesting depth (400 `"duplicate_key"`).
+    pub reject_duplicates: bool;
+    /// Reject object keys not declared on the PATCH record (400 `"unknown_field"`).
+    pub deny_unknown_fields: bool;
+    /// Maximum JSON nesting depth inspected by the duplicate-key scanner.
+    pub max_depth: usize;
+}
+
+/// Default `application/json` partial patch options (reject duplicates, allow unknown fields off).
+pub fn PatchOptions::json_partial(): Self {
+    return PatchOptions {
+        media: .json_partial,
+        reject_duplicates: true,
+        deny_unknown_fields: false,
+        max_depth: 32,
+    };
+}
+
+/// Default RFC 7396 `application/merge-patch+json` options.
+pub fn PatchOptions::merge_patch(): Self {
+    return PatchOptions {
+        media: .merge_patch,
+        reject_duplicates: true,
+        deny_unknown_fields: false,
+        max_depth: 32,
+    };
+}
+
+/// Explicit 3-state PATCH field distinguishing omitted keys, explicit `null`, and supplied values.
+/// Never alters ordinary `Option<T>` semantics.
+pub enum PatchField<T> {
+    /// Key was omitted from the JSON object (leave stored value unchanged).
+    missing,
+    /// Key was present with JSON `null` (clear stored value unless `@NonClearable`).
+    null_val,
+    /// Key was present with a non-null JSON value (including `false`, `0`, `""`, `[]`, `{}`).
+    value { pub item: T },
+}
+
+/// Constructs an omitted `PatchField<T>`.
+pub fn PatchField::absent(): Self {
+    return PatchField<T>::missing;
+}
+
+/// Constructs an explicit-null `PatchField<T>`.
+pub fn PatchField::cleared(): Self {
+    return PatchField<T>::null_val;
+}
+
+/// Constructs a supplied-value `PatchField<T>`.
+pub fn PatchField::of(item: T): Self {
+    return PatchField<T>::value { item: move item };
+}
+
+/// True when the key was omitted.
+pub fn PatchField.is_missing(): bool {
+    return match self {
+        .missing => true,
+        _ => false,
+    };
+}
+
+/// True when the key was explicitly set to JSON `null`.
+pub fn PatchField.is_null(): bool {
+    return match self {
+        .null_val => true,
+        _ => false,
+    };
+}
+
+/// True when the key was supplied with a non-null value.
+pub fn PatchField.is_value(): bool {
+    match self {
+        .value { item } => {
+            discard item;
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+/// True when the key arrived on the wire (either `.null_val` or `.value`).
+pub fn PatchField.is_present(): bool {
+    return !self.is_missing();
+}
+
+/// Borrows the supplied inner value, or `null` when missing or cleared.
+pub fn PatchField.as_ref(): (&T)? {
+    match self {
+        .value { item } => {
+            return item;
+        },
+        _ => {
+            return null;
+        },
+    }
+}
+
+/// Updates `dst` only when `self` carries `.value`.
+pub move fn PatchField.apply_to(dst: &mut T) {
+    match move self {
+        .value { item } => {
+            *dst = move item;
+        },
+        _ => {},
+    }
+}
+
+/// Applies `self` to an optional target: `.missing` leaves unchanged, `.null_val` clears to `null`,
+/// `.value` replaces with `item`.
+pub move fn PatchField.apply_optional(dst: &mut (T?)) {
+    match move self {
+        .missing => {},
+        .null_val => {
+            *dst = null;
+        },
+        .value { item } => {
+            *dst = move item;
+        },
+    }
+}
+
+/// OpenAPI-ready schema metadata for one field of a PATCH record.
+pub struct PatchFieldSchemaInfo {
+    /// Wire key name.
+    pub wire_name: String;
+    /// Always `false` for `PatchField<T>` fields.
+    pub required: bool;
+    /// True unless annotated with `@NonClearable`.
+    pub nullable: bool;
+}
+
+/// Returns OpenAPI presence/nullability metadata for every field of PATCH record `P`.
+pub fn describe_patch_schema<P: meta::Record>(): ArrayList<PatchFieldSchemaInfo> {
+    var out = ArrayList<PatchFieldSchemaInfo>::new();
+    const for <ref F>(f in meta::fields<P>()) {
+        let wire = if let pn = f.annotation<PatchName>() {
+            pn.name
+        } else {
+            f.name()
+        };
+        out.push(
+            PatchFieldSchemaInfo {
+                wire_name: String::from(wire),
+                required: false,
+                nullable: !f.has<NonClearable>(),
+            }
+        );
+    }
+    return out;
+}
+
+// --- Rollback Mask & Issues ---
+
+struct PatchMask {
+    low: u64;
+    high: u64;
+    overflow: ArrayList<u64>;
+}
+
+fn PatchMask::new(): Self {
+    return PatchMask { low: 0, high: 0, overflow: ArrayList<u64>::new() };
+}
+
+fn PatchMask.get(idx: usize): bool {
+    if (idx < 64) {
+        return ((self.low >> (idx as u64)) & 1) != 0;
+    }
+    if (idx < 128) {
+        return ((self.high >> ((idx - 64) as u64)) & 1) != 0;
+    }
+    let word = (idx - 128) / 64;
+    if (word >= self.overflow.len()) {
+        return false;
+    }
+    let bit = (idx - 128) % 64;
+    return ((self.overflow[word] >> (bit as u64)) & 1) != 0;
+}
+
+mut fn PatchMask.set(idx: usize) {
+    if (idx < 64) {
+        self.low = self.low | ((1 as u64) << (idx as u64));
+        return;
+    }
+    if (idx < 128) {
+        self.high = self.high | ((1 as u64) << ((idx - 64) as u64));
+        return;
+    }
+    let word = (idx - 128) / 64;
+    while (self.overflow.len() <= word) {
+        self.overflow.push(0);
+    }
+    let bit = (idx - 128) % 64;
+    self.overflow[word] = self.overflow[word] | ((1 as u64) << (bit as u64));
+}
+
+/// Accumulated field errors collected while decoding a PATCH payload.
+pub struct PatchIssues {
+    /// Ordered field-level parse and validation errors.
+    pub errors: ArrayList<BindingFieldError>;
+    /// True when at least one parse/structural error occurred.
+    pub has_parse: bool;
+    /// True when at least one validation error occurred.
+    pub has_validation: bool;
+}
+
+/// Creates an empty `PatchIssues`.
+pub fn PatchIssues::new(): Self {
+    return PatchIssues {
+        errors: ArrayList<BindingFieldError>::new(),
+        has_parse: false,
+        has_validation: false,
+    };
+}
+
+/// Records a parse or structural field error (400 category).
+pub mut fn PatchIssues.parse_err(field: StringView, code: StringView, msg: StringView) {
+    self.has_parse = true;
+    self.errors.push(
+        BindingFieldError {
+            field: String::from(field),
+            code: String::from(code),
+            message: String::from(msg),
+        }
+    );
+}
+
+/// Records a validation field error (422 category).
+pub mut fn PatchIssues.val_err(field: StringView, code: StringView, msg: StringView) {
+    self.has_validation = true;
+    self.errors.push(
+        BindingFieldError {
+            field: String::from(field),
+            code: String::from(code),
+            message: String::from(msg),
+        }
+    );
+}
+
+move fn PatchIssues.into_error(): BindingError {
+    if (self.has_validation && !self.has_parse) {
+        return BindingError::from_fields(move self.errors, .validation);
+    }
+    if (self.has_parse && !self.has_validation) {
+        return BindingError::from_fields(move self.errors, .parse_or_missing);
+    }
+    return BindingError::from_fields(move self.errors, .combined);
+}
+
+fn join_patch_path(prefix: StringView, name: StringView): String {
+    if (prefix.is_empty()) {
+        return String::from(name);
+    }
+    var out = String::with_capacity(prefix.byte_len() + name.byte_len() + 1);
+    out.push_str(prefix);
+    out.push_str(".");
+    out.push_str(name);
+    return out;
+}
+
+fn join_patch_index(prefix: StringView, idx: usize): String {
+    var out = String::with_capacity(prefix.byte_len() + 12);
+    out.push_str(prefix);
+    out.push_str("[");
+    var digits: u8[24] = [0; 24];
+    var count: usize = 0;
+    var n = idx;
+    if (n == 0) {
+        out.push_str("0");
+    } else {
+        while (n > 0) {
+            digits[count] = 48 + ((n % 10) as u8);
+            n /= 10;
+            count += 1;
+        }
+        while (count > 0) {
+            count -= 1;
+            out.push_str(String::from_utf8_lossy(digits[count..(count + 1)]).view());
+        }
+    }
+    out.push_str("]");
+    return out;
+}
+
+// --- Strict Raw-JSON Duplicate-Key Scanner ---
+
+fn skip_json_ws(bytes: Slice<u8>, pos: &mut usize) {
+    while (*pos < bytes.len()) {
+        let b = bytes[*pos];
+        if (b == b' ' || b == b'\t' || b == b'\r' || b == b'\n') {
+            *pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn scan_json_string(bytes: Slice<u8>, pos: &mut usize): String fails BindingError {
+    if (*pos >= bytes.len() || bytes[*pos] != b'"') {
+        return err(BindingError::malformed_body("expected JSON string"));
+    }
+    let quote_start = *pos;
+    *pos += 1;
+    let start = *pos;
+    var escaped = false;
+    var saw_backslash = false;
+    while (*pos < bytes.len()) {
+        let b = bytes[*pos];
+        if (escaped) {
+            escaped = false;
+            *pos += 1;
+        } else if (b == b'\\') {
+            escaped = true;
+            saw_backslash = true;
+            *pos += 1;
+        } else if (b == b'"') {
+            let end_inner = *pos;
+            let quote_end = *pos + 1;
+            *pos = quote_end;
+            if (saw_backslash) {
+                let jopts = JsonOptions::default();
+                let doc = match json::parse_bytes(bytes[quote_start..quote_end], &jopts) {
+                    ok(d) => move d,
+                    err(je) => {
+                        return err(BindingError::malformed_body(je.description()));
+                    },
+                };
+                if let unesc = doc.root().as_str() {
+                    return ok(String::from(unesc));
+                }
+                return err(BindingError::malformed_body("invalid escaped JSON string"));
+            }
+            return ok(String::from_utf8_lossy(bytes[start..end_inner]));
+        } else {
+            *pos += 1;
+        }
+    }
+    return err(BindingError::malformed_body("unterminated JSON string"));
+}
+
+fn scan_json_value_for_dups(
+    bytes: Slice<u8>,
+    pos: &mut usize,
+    depth: usize,
+    max_depth: usize
+) fails BindingError {
+    if (depth > max_depth) {
+        return err(BindingError::malformed_body("JSON nesting depth exceeded"));
+    }
+    skip_json_ws(bytes, pos);
+    if (*pos >= bytes.len()) {
+        return err(BindingError::malformed_body("unexpected end of JSON input"));
+    }
+    let b = bytes[*pos];
+    if (b == b'{') {
+        *pos += 1;
+        skip_json_ws(bytes, pos);
+        var seen_keys = ArrayList<String>::new();
+        if (*pos < bytes.len() && bytes[*pos] == b'}') {
+            *pos += 1;
+            return ok();
+        }
+        while (true) {
+            skip_json_ws(bytes, pos);
+            let key = try scan_json_string(bytes, pos);
+            var ki: usize = 0;
+            while (ki < seen_keys.len()) {
+                if (seen_keys[ki] == key) {
+                    return err(
+                        BindingError::bad_request(key.view(), "duplicate JSON object key")
+                    );
+                }
+                ki += 1;
+            }
+            seen_keys.push(move key);
+            skip_json_ws(bytes, pos);
+            if (*pos >= bytes.len() || bytes[*pos] != b':') {
+                return err(BindingError::malformed_body("expected ':' after object key"));
+            }
+            *pos += 1;
+            try scan_json_value_for_dups(bytes, pos, depth + 1, max_depth);
+            skip_json_ws(bytes, pos);
+            if (*pos >= bytes.len()) {
+                return err(BindingError::malformed_body("unterminated JSON object"));
+            }
+            if (bytes[*pos] == b',') {
+                *pos += 1;
+                continue;
+            }
+            if (bytes[*pos] == b'}') {
+                *pos += 1;
+                return ok();
+            }
+            return err(BindingError::malformed_body("expected ',' or '}' in JSON object"));
+        }
+    } else if (b == b'[') {
+        *pos += 1;
+        skip_json_ws(bytes, pos);
+        if (*pos < bytes.len() && bytes[*pos] == b']') {
+            *pos += 1;
+            return ok();
+        }
+        while (true) {
+            try scan_json_value_for_dups(bytes, pos, depth + 1, max_depth);
+            skip_json_ws(bytes, pos);
+            if (*pos >= bytes.len()) {
+                return err(BindingError::malformed_body("unterminated JSON array"));
+            }
+            if (bytes[*pos] == b',') {
+                *pos += 1;
+                continue;
+            }
+            if (bytes[*pos] == b']') {
+                *pos += 1;
+                return ok();
+            }
+            return err(BindingError::malformed_body("expected ',' or ']' in JSON array"));
+        }
+    } else if (b == b'"') {
+        discard try scan_json_string(bytes, pos);
+        return ok();
+    } else {
+        // Primitive token: number / true / false / null
+        while (*pos < bytes.len()) {
+            let c = bytes[*pos];
+            if (
+                c == b',' || c == b'}' || c == b']' || c == b' ' || c == b'\t' ||
+                    c == b'\r' || c == b'\n'
+            ) {
+                break;
+            }
+            *pos += 1;
+        }
+        return ok();
+    }
+}
+
+/// Checks raw JSON bytes for duplicate keys at any object nesting level.
+/// @fails Returns 400 on duplicate key, nesting limit, or malformed JSON.
+pub fn check_no_duplicate_json_keys(
+    bytes: Slice<u8>,
+    max_depth: usize
+) fails BindingError {
+    var pos: usize = 0;
+    try scan_json_value_for_dups(bytes, &mut pos, 0, max_depth);
+    return ok();
+}
+
+// --- Value & Field Adapters ---
+
+/// Value decoder for fields inside `PatchField<T>` and nested PATCH records.
+pub interface PatchValue {
+    /// True only for `PatchField<U>` wrappers.
+    fn Self::is_patch_field(): bool {
+        return false;
+    }
+
+    /// Constructs the omitted state for a `PatchField<U>` wrapper.
+    fn Self::patch_missing(): Self fails String {
+        return err(String::from("field is not a PatchField<T>"));
+    }
+
+    /// Constructs the explicit-null state for a `PatchField<U>` or `Option<U>` field.
+    fn Self::patch_null(): Self fails String {
+        return err(String::from("field does not accept null"));
+    }
+
+    /// Decodes a non-null JSON value at `path` (with `owner_field_index` scoping nested `@Pattern`s).
+    fn Self::decode_patch_value(
+        val: json::Value,
+        path: StringView,
+        owner_field_index: usize?,
+        opts: &PatchOptions,
+        patterns: Slice<CompiledFieldPattern>,
+        supplied: &mut ArrayList<String>,
+        issues: &mut PatchIssues
+    ): Self fails bool;
+
+    /// Collects compiled `@Pattern` rules for nested PATCH record fields scoped by `owner_field_index`.
+    fn Self::collect_patch_patterns(
+        _owner_field_index: usize,
+        _out: &mut ArrayList<CompiledFieldPattern>
+    ) fails ConfigError {
+        return ok();
+    }
+
+    /// Unwrapped `TypeId` reported to OpenAPI (`PatchField<T>` forwards to `T`).
+    fn Self::schema_type_id(): reflect::TypeId {
+        return reflect::type_id<Self>();
+    }
+
+    /// Unwrapped `type_name` reported to OpenAPI (`PatchField<T>` forwards to `T`).
+    fn Self::schema_type_name(): StringView {
+        return reflect::type_name<Self>();
+    }
+
+    /// Unwrapped `reflect_kind` reported to OpenAPI (`PatchField<T>` forwards to `T`).
+    fn Self::schema_kind_code(): u32 {
+        return reflect::reflect_kind<Self>();
+    }
+
+    /// Runs field-level validation annotations directly on a supplied `.value` item
+    /// (never calls `validate::validate_fields<P>` on a patch record `P`).
+    fn validate_patch_value(
+
+        _path: StringView,
+        _owner_field_index: usize?,
+        _field_index: usize,
+        _patterns: Slice<CompiledFieldPattern>,
+        _length: Length?,
+        _trimmed: TrimmedLength?,
+        _non_blank: bool,
+        _one_of: OneOf?,
+        _email: bool,
+        _range: Range?,
+        _float_range: FloatRange?,
+        _positive: bool,
+        _out: &mut ValidationErrors
+    ) {}
+}
+
+fn check_patch_patterns(
+    patterns: Slice<CompiledFieldPattern>,
+    owner_field_index: usize?,
+    field_index: usize,
+    sv: StringView,
+    path: StringView,
+    out: &mut ValidationErrors
+) {
+    var i: usize = 0;
+    while (i < patterns.len()) {
+        var owner_match = false;
+        if let want = owner_field_index {
+            if let got = patterns[i].owner_field_index {
+                owner_match = want == got;
+            }
+        } else if (patterns[i].owner_field_index == null) {
+            owner_match = true;
+        }
+        if (owner_match && patterns[i].field_index == field_index) {
+            if (!patterns[i].regex.is_match(sv)) {
+                out.push(path, patterns[i].message.view());
+            }
+        }
+        i += 1;
+    }
+}
+
+std::string::String impl PatchValue;
+/// Decode a JSON string value (preserving empty string `""`).
+pub fn std::string::String::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    _owner_field_index: usize?,
+    _opts: &PatchOptions,
+    _patterns: Slice<CompiledFieldPattern>,
+    _supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    if (val.kind() == .string) {
+        if let s = val.as_str() {
+            return ok(String::from(s));
+        }
+        return ok(String::new());
+    }
+    issues.parse_err(path, "invalid_type", "expected string");
+    return err(true);
+}
+/// Validate string rules directly on a supplied PATCH string value.
+pub fn std::string::String.validate_patch_value(
+
+    path: StringView,
+    owner_field_index: usize?,
+    field_index: usize,
+    patterns: Slice<CompiledFieldPattern>,
+    length: Length?,
+    trimmed: TrimmedLength?,
+    non_blank: bool,
+    one_of: OneOf?,
+    email: bool,
+    _range: Range?,
+    _float_range: FloatRange?,
+    _positive: bool,
+    out: &mut ValidationErrors
+) {
+    let sv = self.view();
+    check_patch_patterns(patterns, owner_field_index, field_index, sv, path, out);
+    if let rule = length {
+        rule.check(sv, path, out);
+    }
+    if let rule = trimmed {
+        rule.check(sv, path, out);
+    }
+    if (non_blank) {
+        NonBlank::check(sv, path, out);
+    }
+    if let rule = one_of {
+        rule.check(sv, path, out);
+    }
+    if (email) {
+        Email::check(sv, path, out);
+    }
+}
+
+bool impl PatchValue;
+/// Decode a JSON boolean value (preserving `false`).
+pub fn bool::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    _owner_field_index: usize?,
+    _opts: &PatchOptions,
+    _patterns: Slice<CompiledFieldPattern>,
+    _supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    if (val.kind() == .boolean) {
+        if let b = val.as_bool() {
+            return ok(b);
+        }
+    }
+    issues.parse_err(path, "invalid_type", "expected boolean");
+    return err(true);
+}
+
+i32 impl PatchValue;
+/// Decode a JSON 32-bit signed integer (preserving `0`).
+pub fn i32::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    _owner_field_index: usize?,
+    _opts: &PatchOptions,
+    _patterns: Slice<CompiledFieldPattern>,
+    _supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    if (val.kind() == .number) {
+        if let iv = val.as_i64() {
+            if (iv >= -2147483648 && iv <= 2147483647) {
+                return ok(iv as i32);
+            }
+        }
+    }
+    issues.parse_err(path, "invalid_type", "expected 32-bit integer");
+    return err(true);
+}
+/// Validate integer rules directly on a supplied `i32` PATCH value.
+pub fn i32.validate_patch_value(
+
+    path: StringView,
+    _owner_field_index: usize?,
+    _field_index: usize,
+    _patterns: Slice<CompiledFieldPattern>,
+    _length: Length?,
+    _trimmed: TrimmedLength?,
+    _non_blank: bool,
+    _one_of: OneOf?,
+    _email: bool,
+    range: Range?,
+    _float_range: FloatRange?,
+    positive: bool,
+    out: &mut ValidationErrors
+) {
+    let v = *self as i64;
+    if let r = range {
+        r.check_signed(v, path, out);
+    }
+    if (positive) {
+        Positive::check_signed(v, path, out);
+    }
+}
+
+i64 impl PatchValue;
+/// Decode a JSON 64-bit signed integer (preserving `0`).
+pub fn i64::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    _owner_field_index: usize?,
+    _opts: &PatchOptions,
+    _patterns: Slice<CompiledFieldPattern>,
+    _supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    if (val.kind() == .number) {
+        if let iv = val.as_i64() {
+            return ok(iv);
+        }
+    }
+    issues.parse_err(path, "invalid_type", "expected 64-bit integer");
+    return err(true);
+}
+/// Validate integer rules directly on a supplied `i64` PATCH value.
+pub fn i64.validate_patch_value(
+
+    path: StringView,
+    _owner_field_index: usize?,
+    _field_index: usize,
+    _patterns: Slice<CompiledFieldPattern>,
+    _length: Length?,
+    _trimmed: TrimmedLength?,
+    _non_blank: bool,
+    _one_of: OneOf?,
+    _email: bool,
+    range: Range?,
+    _float_range: FloatRange?,
+    positive: bool,
+    out: &mut ValidationErrors
+) {
+    if let r = range {
+        r.check_signed(*self, path, out);
+    }
+    if (positive) {
+        Positive::check_signed(*self, path, out);
+    }
+}
+
+u32 impl PatchValue;
+/// Decode a JSON 32-bit unsigned integer (preserving `0`).
+pub fn u32::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    _owner_field_index: usize?,
+    _opts: &PatchOptions,
+    _patterns: Slice<CompiledFieldPattern>,
+    _supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    if (val.kind() == .number) {
+        if let uv = val.as_u64() {
+            if (uv <= 4294967295) {
+                return ok(uv as u32);
+            }
+        }
+    }
+    issues.parse_err(path, "invalid_type", "expected unsigned 32-bit integer");
+    return err(true);
+}
+/// Validate integer rules directly on a supplied `u32` PATCH value.
+pub fn u32.validate_patch_value(
+
+    path: StringView,
+    _owner_field_index: usize?,
+    _field_index: usize,
+    _patterns: Slice<CompiledFieldPattern>,
+    _length: Length?,
+    _trimmed: TrimmedLength?,
+    _non_blank: bool,
+    _one_of: OneOf?,
+    _email: bool,
+    range: Range?,
+    _float_range: FloatRange?,
+    positive: bool,
+    out: &mut ValidationErrors
+) {
+    let v = *self as u64;
+    if let r = range {
+        r.check_unsigned(v, path, out);
+    }
+    if (positive) {
+        Positive::check_unsigned(v, path, out);
+    }
+}
+
+u64 impl PatchValue;
+/// Decode a JSON 64-bit unsigned integer (preserving `0`).
+pub fn u64::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    _owner_field_index: usize?,
+    _opts: &PatchOptions,
+    _patterns: Slice<CompiledFieldPattern>,
+    _supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    if (val.kind() == .number) {
+        if let uv = val.as_u64() {
+            return ok(uv);
+        }
+    }
+    issues.parse_err(path, "invalid_type", "expected unsigned 64-bit integer");
+    return err(true);
+}
+/// Validate integer rules directly on a supplied `u64` PATCH value.
+pub fn u64.validate_patch_value(
+
+    path: StringView,
+    _owner_field_index: usize?,
+    _field_index: usize,
+    _patterns: Slice<CompiledFieldPattern>,
+    _length: Length?,
+    _trimmed: TrimmedLength?,
+    _non_blank: bool,
+    _one_of: OneOf?,
+    _email: bool,
+    range: Range?,
+    _float_range: FloatRange?,
+    positive: bool,
+    out: &mut ValidationErrors
+) {
+    if let r = range {
+        r.check_unsigned(*self, path, out);
+    }
+    if (positive) {
+        Positive::check_unsigned(*self, path, out);
+    }
+}
+
+f64 impl PatchValue;
+/// Decode a JSON floating-point number (preserving `0.0`).
+pub fn f64::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    _owner_field_index: usize?,
+    _opts: &PatchOptions,
+    _patterns: Slice<CompiledFieldPattern>,
+    _supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    if (val.kind() == .number) {
+        if let fv = val.as_f64() {
+            return ok(fv);
+        }
+        if let iv = val.as_i64() {
+            return ok(iv as f64);
+        }
+    }
+    issues.parse_err(path, "invalid_type", "expected number");
+    return err(true);
+}
+/// Validate float rules directly on a supplied `f64` PATCH value.
+pub fn f64.validate_patch_value(
+
+    path: StringView,
+    _owner_field_index: usize?,
+    _field_index: usize,
+    _patterns: Slice<CompiledFieldPattern>,
+    _length: Length?,
+    _trimmed: TrimmedLength?,
+    _non_blank: bool,
+    _one_of: OneOf?,
+    _email: bool,
+    _range: Range?,
+    float_range: FloatRange?,
+    positive: bool,
+    out: &mut ValidationErrors
+) {
+    if let r = float_range {
+        r.check(*self, path, out);
+    }
+    if (positive) {
+        Positive::check_float(*self, path, out);
+    }
+}
+
+Option<T: PatchValue> impl PatchValue;
+/// Nullable `Option<T>` accepts JSON `null`.
+pub fn Option<T: PatchValue>::patch_null(): Self fails String {
+    return ok(null);
+}
+/// Forward nested pattern collection to `T`.
+pub fn Option<T: PatchValue>::collect_patch_patterns(
+    owner_field_index: usize,
+    out: &mut ArrayList<CompiledFieldPattern>
+) fails ConfigError {
+    return T::collect_patch_patterns(owner_field_index, out);
+}
+/// Decode non-null JSON value into `Option<T>`.
+pub fn Option<T: PatchValue>::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    owner_field_index: usize?,
+    opts: &PatchOptions,
+    patterns: Slice<CompiledFieldPattern>,
+    supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    let inner = try T::decode_patch_value(
+        val,
+        path,
+        owner_field_index,
+        opts,
+        patterns,
+        supplied,
+        issues
+    );
+    return ok(inner);
+}
+
+array_list::ArrayList<T: PatchValue> impl PatchValue;
+/// Forward nested pattern collection to `T`.
+pub fn array_list::ArrayList<T: PatchValue>::collect_patch_patterns(
+    owner_field_index: usize,
+    out: &mut ArrayList<CompiledFieldPattern>
+) fails ConfigError {
+    return T::collect_patch_patterns(owner_field_index, out);
+}
+/// Decode a JSON array atomically (RFC 7396 replaces arrays wholesale).
+pub fn array_list::ArrayList<T: PatchValue>::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    owner_field_index: usize?,
+    opts: &PatchOptions,
+    patterns: Slice<CompiledFieldPattern>,
+    supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    if (val.kind() != .array) {
+        issues.parse_err(path, "invalid_type", "expected array");
+        return err(true);
+    }
+    var out = ArrayList<T>::new();
+    var it = val.items();
+    var idx: usize = 0;
+    while (true) {
+        if let elem = it.next() {
+            let epath = join_patch_index(path, idx);
+            let item = try T::decode_patch_value(
+                elem,
+                epath.view(),
+                owner_field_index,
+                opts,
+                patterns,
+                supplied,
+                issues
+            );
+            out.push(move item);
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    return ok(out);
+}
+
+PatchField<T: PatchValue> impl PatchValue;
+/// Identifies `PatchField<T>` for omitted/null/value dispatch in `decode_patch_object`.
+pub fn PatchField<T: PatchValue>::is_patch_field(): bool {
+    return true;
+}
+/// Constructs `.missing`.
+pub fn PatchField<T: PatchValue>::patch_missing(): Self fails String {
+    return ok(PatchField<T>::missing);
+}
+/// Constructs `.null_val`.
+pub fn PatchField<T: PatchValue>::patch_null(): Self fails String {
+    return ok(PatchField<T>::null_val);
+}
+/// Forward nested pattern collection to wrapped `T`.
+pub fn PatchField<T: PatchValue>::collect_patch_patterns(
+    owner_field_index: usize,
+    out: &mut ArrayList<CompiledFieldPattern>
+) fails ConfigError {
+    return T::collect_patch_patterns(owner_field_index, out);
+}
+/// Unwrap inner `T::schema_type_id()` for OpenAPI.
+pub fn PatchField<T: PatchValue>::schema_type_id(): reflect::TypeId {
+    return T::schema_type_id();
+}
+/// Unwrap inner `T::schema_type_name()` for OpenAPI.
+pub fn PatchField<T: PatchValue>::schema_type_name(): StringView {
+    return T::schema_type_name();
+}
+/// Unwrap inner `T::schema_kind_code()` for OpenAPI.
+pub fn PatchField<T: PatchValue>::schema_kind_code(): u32 {
+    return T::schema_kind_code();
+}
+/// Decodes non-null JSON value into `PatchField::value { item }`.
+pub fn PatchField<T: PatchValue>::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    owner_field_index: usize?,
+    opts: &PatchOptions,
+    patterns: Slice<CompiledFieldPattern>,
+    supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): Self fails bool {
+    let item = try T::decode_patch_value(
+        val,
+        path,
+        owner_field_index,
+        opts,
+        patterns,
+        supplied,
+        issues
+    );
+    return ok(PatchField<T>::value { item: move item });
+}
+/// Validates inner item ONLY when `.value` is present (never `.missing` or `.null_val`).
+pub fn PatchField<T: PatchValue>.validate_patch_value(
+
+    path: StringView,
+    owner_field_index: usize?,
+    field_index: usize,
+    patterns: Slice<CompiledFieldPattern>,
+    length: Length?,
+    trimmed: TrimmedLength?,
+    non_blank: bool,
+    one_of: OneOf?,
+    email: bool,
+    range: Range?,
+    float_range: FloatRange?,
+    positive: bool,
+    out: &mut ValidationErrors
+) {
+    match self {
+        .value { item } => {
+            item.validate_patch_value(
+                path,
+                owner_field_index,
+                field_index,
+                patterns,
+                length,
+                trimmed,
+                non_blank,
+                one_of,
+                email,
+                range,
+                float_range,
+                positive,
+                out
+            );
+        },
+        _ => {},
+    }
+}
+
+/// Decoded PATCH payload paired with exact list of supplied wire paths (`.value` AND `.null_val`).
+pub struct PatchResult<P> {
+    /// Decoded enclosing PATCH record.
+    pub value: P;
+    /// Full wire paths that arrived in the JSON object (includes both `.value` and `.null_val`,
+    /// never `.missing`). Used for field-level authorization checks.
+    pub supplied_fields: ArrayList<String>;
+}
+
+/// Checks whether `wire_path` was present on the wire (either value or explicit null).
+pub fn PatchResult.was_supplied(wire_path: StringView): bool {
+    var i: usize = 0;
+    while (i < self.supplied_fields.len()) {
+        if (self.supplied_fields[i].view() == wire_path) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Rejects any supplied field (edit OR clear) for which `is_allowed(wire_path)` returns false.
+/// Omitted fields are never passed to `is_allowed` and remain permitted.
+/// @fails Returns HTTP 403 `ProblemDetails` naming the forbidden field path.
+pub fn PatchResult.authorize_supplied<F: Fn(StringView): bool>(
+    is_allowed: F
+) fails ProblemDetails {
+    var i: usize = 0;
+    while (i < self.supplied_fields.len()) {
+        let p = self.supplied_fields[i].view();
+        if (!is_allowed(p)) {
+            var msg = String::from("not authorized to modify field '");
+            msg.push_str(p);
+            msg.push_str("'");
+            return err(ProblemDetails::new(403, "Forbidden").with_detail(msg.view()));
+        }
+        i += 1;
+    }
+    return ok();
+}
+
+/// Decodes a JSON object `obj` into enclosing PATCH record `P` using `FieldMask` rollback.
+/// Never calls `validate::validate_fields<P>`.
+/// `@NonClearable` rejects explicit JSON `null` with 422 `"not_nullable"` leaving its slot unmarked.
+/// Records both `.value` and `.null_val` wire paths (never `.missing`) into `supplied`.
+pub fn decode_patch_object<P: meta::Record>(
+    obj: json::Value,
+    prefix: StringView,
+    owner_field_index: usize?,
+    opts: &PatchOptions,
+    patterns: Slice<CompiledFieldPattern>,
+    supplied: &mut ArrayList<String>,
+    issues: &mut PatchIssues
+): P fails bool {
+    if (obj.kind() != .object) {
+        issues.parse_err(
+            if (prefix.is_empty()) { "body" } else { prefix },
+            "invalid_type",
+            "expected JSON object"
+        );
+        return err(true);
+    }
+
+    if (opts.deny_unknown_fields) {
+        var it = obj.members();
+        while (true) {
+            if let m = it.next() {
+                var known = false;
+                const for <ref F>(f in meta::fields<P>()) {
+                    let wire = if let pn = f.annotation<PatchName>() {
+                        pn.name
+                    } else {
+                        f.name()
+                    };
+                    if (m.key == wire) {
+                        known = true;
+                    }
+                }
+                if (!known) {
+                    let upath = join_patch_path(prefix, m.key);
+                    issues.parse_err(upath.view(), "unknown_field", "unknown field");
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    var slot = memory::Uninit<P>::new();
+    var seen = PatchMask::new();
+    var val_errs = ValidationErrors::new();
+
+    const for <F: PatchValue>(f in meta::fields<P>()) {
+        let wire = if let pn = f.annotation<PatchName>() {
+            pn.name
+        } else {
+            f.name()
+        };
+        let path = join_patch_path(prefix, wire);
+        let member = obj.get(wire);
+        let mk = member.kind();
+        if (mk == .missing) {
+            if (F::is_patch_field()) {
+                var mv_opt: F? = null;
+                match F::patch_missing() {
+                    ok(v) => {
+                        mv_opt = move v;
+                    },
+                    err(_) => {},
+                }
+                if let mv = move mv_opt {
+                    /// SAFETY(raw-rw): f describes an F at its offset; mark follows write.
+                    unsafe {
+                        let base = memory::transmute<PatchBytePtr>(slot.as_mut_ptr());
+                        let fp = memory::transmute<PatchFieldPtr<F>>(base.add(f.offset()));
+                        fp.write(move mv);
+                    }
+                    seen.set(f.index());
+                }
+            } else if (f.has_default()) {
+                let dv = f.default();
+                /// SAFETY(raw-rw): f describes an F at its offset; mark follows write.
+                unsafe {
+                    let base = memory::transmute<PatchBytePtr>(slot.as_mut_ptr());
+                    let fp = memory::transmute<PatchFieldPtr<F>>(base.add(f.offset()));
+                    fp.write(move dv);
+                }
+                seen.set(f.index());
+            } else {
+                issues.parse_err(path.view(), "missing", "missing required field");
+            }
+        } else if (mk == .null_value) {
+            // Explicit null MUST appear in supplied_fields so field-level authz catches clears.
+            supplied.push(String::from(path.view()));
+            if (f.has<NonClearable>()) {
+                // Leave slot unmarked in PatchMask; rollback drops only previously marked slots.
+                issues.val_err(path.view(), "not_nullable", "field cannot be set to null");
+            } else {
+                match F::patch_null() {
+                    ok(nv) => {
+                        /// SAFETY(raw-rw): f describes an F at its offset; mark follows write.
+                        unsafe {
+                            let base = memory::transmute<PatchBytePtr>(slot.as_mut_ptr());
+                            let fp = memory::transmute<PatchFieldPtr<F>>(base.add(f.offset()));
+                            fp.write(move nv);
+                        }
+                        seen.set(f.index());
+                    },
+                    err(msg) => {
+                        issues.parse_err(path.view(), "invalid_type", msg.view());
+                    },
+                }
+            }
+        } else {
+            supplied.push(String::from(path.view()));
+            match F::decode_patch_value(
+                member,
+                path.view(),
+                f.index(),
+                opts,
+                patterns,
+                supplied,
+                issues
+            ) {
+                ok(dv) => {
+                    dv.validate_patch_value(
+                        path.view(),
+                        owner_field_index,
+                        f.index(),
+                        patterns,
+                        f.annotation<Length>(),
+                        f.annotation<TrimmedLength>(),
+                        f.has<NonBlank>(),
+                        f.annotation<OneOf>(),
+                        f.has<Email>(),
+                        f.annotation<Range>(),
+                        f.annotation<FloatRange>(),
+                        f.has<Positive>(),
+                        &mut val_errs
+                    );
+                    /// SAFETY(raw-rw): f describes an F at its offset; mark follows write.
+                    unsafe {
+                        let base = memory::transmute<PatchBytePtr>(slot.as_mut_ptr());
+                        let fp = memory::transmute<PatchFieldPtr<F>>(base.add(f.offset()));
+                        fp.write(move dv);
+                    }
+                    seen.set(f.index());
+                },
+                err(_) => {},
+            }
+        }
+    }
+
+    var vi: usize = 0;
+    while (vi < val_errs.items.len()) {
+        issues.val_err(
+            val_errs.items[vi].field.view(),
+            "validation",
+            val_errs.items[vi].message.view()
+        );
+        vi += 1;
+    }
+
+    var complete = true;
+    const for <ref F>(f in meta::fields<P>()) {
+        if (!seen.get(f.index())) {
+            complete = false;
+        }
+    }
+    if (!complete || !issues.errors.is_empty()) {
+        const for <F>(f in meta::fields<P>()) {
+            if (seen.get(f.index())) {
+                /// SAFETY(raw-rw): seen bit proves one initialized F; read once to drop.
+                unsafe {
+                    let base = memory::transmute<PatchBytePtr>(slot.as_mut_ptr());
+                    let fp = memory::transmute<PatchFieldPtr<F>>(base.add(f.offset()));
+                    let _drop = fp.read();
+                }
+            }
+        }
+        return err(true);
+    }
+
+    /// SAFETY(raw-rw): full metadata traversal proved every field initialized.
+    unsafe {
+        return ok(slot.assume_init());
+    }
+}
+
+/// Decodes raw UTF-8 JSON bytes into a `PatchResult<P>` honoring `opts` and compiled `patterns`.
+/// @fails Returns 400 (malformed / duplicate key / unknown field) or 422 (`@NonClearable` / validation).
+pub fn decode_patch_bytes<P: meta::Record>(
+    bytes: Slice<u8>,
+    opts: &PatchOptions,
+    patterns: Slice<CompiledFieldPattern>
+): PatchResult<P> fails BindingError {
+    if (opts.reject_duplicates) {
+        try check_no_duplicate_json_keys(bytes, opts.max_depth);
+    }
+    let jopts = JsonOptions::default();
+    let doc = match json::parse_bytes(bytes, &jopts) {
+        ok(d) => move d,
+        err(je) => {
+            return err(BindingError::malformed_body(je.description()));
+        },
+    };
+    var supplied = ArrayList<String>::new();
+    var issues = PatchIssues::new();
+    match decode_patch_object<P>(
+        doc.root(),
+        "",
+        null,
+        opts,
+        patterns,
+        &mut supplied,
+        &mut issues
+    ) {
+        ok(val) => {
+            return ok(PatchResult<P> { value: move val, supplied_fields: move supplied });
+        },
+        err(_) => {
+            if (issues.errors.is_empty()) {
+                return err(BindingError::malformed_body("failed to decode PATCH object"));
+            }
+            return err((move issues).into_error());
+        },
+    }
+}
+
+fn check_patch_content_type(
+    ctx: &RequestContext,
+    media: PatchMedia
+) fails BindingError {
+    let expected: StringView = match media {
+        .merge_patch => "application/merge-patch+json",
+        .json_partial => "application/json",
+    };
+    let raw_ct = if let ct = ctx.req.content_type() {
+        ct
+    } else {
+        return err(BindingError::unsupported_media(expected));
+    };
+    match parse_media_type(raw_ct) {
+        ok(mt) => {
+            let valid = match media {
+                .merge_patch => mt.essence.view() == "application/merge-patch+json",
+                .json_partial => mt.essence.view() == "application/json" ||
+                    (mt.type_part.view() == "application" &&
+                        mt.subtype_part.view().ends_with("+json")),
+            };
+            if (!valid) {
+                return err(BindingError::unsupported_media(expected));
+            }
+            return ok();
+        },
+        err(_) => {
+            return err(BindingError::unsupported_media(expected));
+        },
+    }
+}
+
+/// Pre-compiles `@Pattern` rules on PATCH record `P` and nested PATCH records once at mount time.
+pub fn prepare_patch_patterns<P: meta::Record>(): ArrayList<CompiledFieldPattern> fails ConfigError {
+    var out = try prepare_patterns_for<P>();
+    var nested_err: ConfigError? = null;
+    const for <F: PatchValue>(f in meta::fields<P>()) {
+        if (nested_err == null) {
+            match F::collect_patch_patterns(f.index(), &mut out) {
+                ok() => {},
+                err(ce) => {
+                    nested_err = move ce;
+                },
+            }
+        }
+    }
+    if let ce = move nested_err {
+        return err(ce);
+    }
+    return ok(out);
+}
+
+/// Collects compiled `@Pattern` rules for nested PATCH record `P`, scoping them under
+/// `owner_field_index` by moving each `Regex` (zero copy).
+pub fn collect_nested_patch_patterns<P: meta::Record>(
+    owner_field_index: usize,
+    out: &mut ArrayList<CompiledFieldPattern>
+) fails ConfigError {
+    var inner = try prepare_patch_patterns<P>();
+    while (true) {
+        if let pat = inner.pop() {
+            out.push(
+                CompiledFieldPattern {
+                    owner_field_index: owner_field_index,
+                    field_index: pat.field_index,
+                    field_name: move pat.field_name,
+                    wire_name: move pat.wire_name,
+                    regex: move pat.regex,
+                    message: move pat.message,
+                }
+            );
+        } else {
+            break;
+        }
+    }
+    return ok();
+}
+
+/// `BindFromRequest` wrapper carrying a decoded `PatchResult<P>` (single body consumer).
+pub struct PatchBody<P: meta::Record>: BindFromRequest {
+    /// Decoded PATCH record.
+    pub value: P;
+    /// Supplied wire paths (both `.value` and `.null_val`).
+    pub supplied_fields: ArrayList<String>;
+}
+
+/// Consumes `self`, returning `PatchResult<P>`.
+pub move fn PatchBody.into_result(): PatchResult<P> {
+    return PatchResult<P> {
+        value: move self.value,
+        supplied_fields: move self.supplied_fields,
+    };
+}
+
+/// PatchBody always consumes the HTTP request body.
+pub fn PatchBody::body_mode(): BodyMode {
+    return .json;
+}
+
+/// PatchBody always consumes the request body.
+pub fn PatchBody::consumes_body(): bool {
+    return true;
+}
+
+/// Compiles `@Pattern` matchers for `P` once at mount time.
+pub fn PatchBody::prepare_input_plan(
+    _route_param_names: Slice<String>,
+    _check_params: bool
+): ArrayList<CompiledFieldPattern> fails ConfigError {
+    return prepare_patch_patterns<P>();
+}
+
+/// Returns full `BindingPlanSummary` for `PatchBody<P>`.
+pub fn PatchBody::prepare_input_plan_summary(
+    _route_param_names: Slice<String>,
+    _check_params: bool
+): BindingPlanSummary fails ConfigError {
+    let pats = try prepare_patch_patterns<P>();
+    return ok(
+        BindingPlanSummary {
+            patterns: move pats,
+            fields: ArrayList<FieldWireSpec>::new(),
+            bound_route_params: ArrayList<String>::new(),
+            body_mode: .json,
+            requires_auth: false,
+            struct_validator: StructValidatorEntry::none(),
+        }
+    );
+}
+
+/// Emits pure-std `RecordSchemaDesc` for `P` where `PatchField<T>` fields are unwrapped to `T`,
+/// optional (not in `required`), and nullable unless `@NonClearable`.
+pub fn PatchBody::describe_body_schema(out: &mut ArrayList<RecordSchemaDesc>) {
+    var rec = RecordSchemaDesc::new(reflect::type_id<P>(), reflect::type_name<P>());
+    const for <F: PatchValue>(f in meta::fields<P>()) {
+        let wire = if let pn = f.annotation<PatchName>() {
+            pn.name
+        } else {
+            f.name()
+        };
+        var fd = FieldSchemaDesc::new(
+            wire,
+            F::schema_type_id(),
+            F::schema_type_name(),
+            F::schema_kind_code()
+        );
+        fd.is_nullable = !f.has<NonClearable>();
+        fd.explicit_required = false;
+        fd.has_native_default = true;
+        if let l = f.annotation<Length>() {
+            fd.min_length = l.min;
+            fd.max_length = l.max;
+        }
+        if let tl = f.annotation<TrimmedLength>() {
+            fd.trimmed_min_length = tl.min;
+            fd.trimmed_max_length = tl.max;
+        }
+        fd.non_blank = f.has<NonBlank>();
+        if let r = f.annotation<Range>() {
+            fd.minimum_i64 = r.min;
+            fd.maximum_i64 = r.max;
+        }
+        if let fr = f.annotation<FloatRange>() {
+            fd.minimum_f64 = fr.min;
+            fd.maximum_f64 = fr.max;
+        }
+        fd.positive = f.has<Positive>();
+        if let oo = f.annotation<OneOf>() {
+            fd.one_of_values = String::from(oo.values);
+        }
+        fd.is_email = f.has<Email>();
+        if let pat = f.annotation<Pattern>() {
+            fd.pattern = String::from(pat.regex);
+        }
+        rec.fields.push(move fd);
+    }
+    out.push(move rec);
+}
+
+/// Decodes `PatchBody<P>` enforcing declared `opts.media`, body limit, single read, and patterns.
+pub fn PatchBody::from_ctx_with(
+    ctx: &mut RequestContext,
+    opts: &PatchOptions,
+    patterns: Slice<CompiledFieldPattern>
+): Self fails BindingError {
+    if (ctx.body_was_read()) {
+        return err(BindingError::malformed_body("request body has already been consumed"));
+    }
+    try check_patch_content_type(&*ctx, opts.media);
+    let body_bytes = match ctx.read_body() {
+        ok(b) => b,
+        err(he) => {
+            return err(BindingError::from_http(move he));
+        },
+    };
+    let res = try decode_patch_bytes<P>(body_bytes, opts, patterns);
+    return ok(
+        PatchBody<P> {
+            value: move res.value,
+            supplied_fields: move res.supplied_fields,
+        }
+    );
+}
+
+/// Decodes `PatchBody<P>` with RFC 7396 `application/merge-patch+json` media enforcement.
+pub fn PatchBody::from_ctx_merge_patch(
+    ctx: &mut RequestContext,
+    patterns: Slice<CompiledFieldPattern>
+): Self fails BindingError {
+    let opts = PatchOptions::merge_patch();
+    return PatchBody<P>::from_ctx_with(ctx, &opts, patterns);
+}
+
+/// Default `BindFromRequest` hook (`application/json` partial patch).
+pub fn PatchBody::bind_request(
+    ctx: &mut RequestContext,
+    compiled_patterns: Slice<CompiledFieldPattern>
+): Self fails BindingError {
+    let opts = PatchOptions::json_partial();
+    return PatchBody<P>::from_ctx_with(ctx, &opts, compiled_patterns);
+}
+
+// --- RFC 7396 Generic JSON Merge Patch Engine ---
+
+/// Dynamic JSON value tree used to apply true RFC 7396 JSON Merge Patch semantics.
+pub enum MergeNode {
+    null_val,
+    bool_val { pub value: bool },
+    int_val { pub value: i64 },
+    float_val { pub value: f64 },
+    str_val { pub value: String },
+    array_val { pub items: ArrayList<MergeNode> },
+    object_val { pub entries: ArrayList<MergeEntry> },
+}
+
+/// One key/value entry inside `MergeNode::object_val`.
+pub struct MergeEntry {
+    /// Member key name.
+    pub key: String;
+    /// Member value.
+    pub value: MergeNode;
+}
+
+/// Converts a parsed `std::json::document::Value` into an owned `MergeNode`.
+pub fn merge_node_from_json(val: json::Value): MergeNode {
+    match val.kind() {
+        .null_value => {
+            return MergeNode::null_val;
+        },
+        .boolean => {
+            return MergeNode::bool_val { value: val.as_bool() ?? false };
+        },
+        .number => {
+            if let iv = val.as_i64() {
+                return MergeNode::int_val { value: iv };
+            }
+            return MergeNode::float_val { value: val.as_f64() ?? 0.0 };
+        },
+        .string => {
+            return MergeNode::str_val { value: String::from(val.as_str() ?? "") };
+        },
+        .array => {
+            var items = ArrayList<MergeNode>::new();
+            var it = val.items();
+            while (true) {
+                if let elem = it.next() {
+                    items.push(merge_node_from_json(elem));
+                } else {
+                    break;
+                }
+            }
+            return MergeNode::array_val { items: move items };
+        },
+        .object => {
+            var entries = ArrayList<MergeEntry>::new();
+            var it = val.members();
+            while (true) {
+                if let m = it.next() {
+                    entries.push(
+                        MergeEntry {
+                            key: String::from(m.key),
+                            value: merge_node_from_json(m.value),
+                        }
+                    );
+                } else {
+                    break;
+                }
+            }
+            return MergeNode::object_val { entries: move entries };
+        },
+        .missing => {
+            return MergeNode::null_val;
+        },
+    }
+}
+
+/// Looks up a member inside `MergeNode::object_val` by exact key.
+pub fn MergeNode.get(key: StringView): (&MergeNode)? {
+    match self {
+        .object_val { entries } => {
+            var i: usize = 0;
+            while (i < entries.len()) {
+                if (entries[i].key.view() == key) {
+                    return &entries[i].value;
+                }
+                i += 1;
+            }
+            return null;
+        },
+        _ => {
+            return null;
+        },
+    }
+}
+
+/// Applies RFC 7396 §2 JSON Merge Patch algorithm onto `target`:
+/// - If `patch` is not an object, replaces `target` completely.
+/// - If `patch` is an object, converts non-object `target` to `{}`; for each member `(k, v)`:
+///   - `v == null` deletes `k` from `target`.
+///   - otherwise recursively merges `v` into `target[k]`.
+/// - Arrays are always replaced atomically.
+pub fn apply_rfc7396_merge_patch(target: &mut MergeNode, patch: json::Value) {
+    if (patch.kind() != .object) {
+        *target = merge_node_from_json(patch);
+        return;
+    }
+    var target_is_obj = false;
+    match target {
+        .object_val { entries: _ } => {
+            target_is_obj = true;
+        },
+        _ => {},
+    }
+    if (!target_is_obj) {
+        *target = MergeNode::object_val { entries: ArrayList<MergeEntry>::new() };
+    }
+    match target {
+        .object_val { entries } => {
+            var it = patch.members();
+            while (true) {
+                if let m = it.next() {
+                    var found_idx: usize? = null;
+                    var i: usize = 0;
+                    while (i < entries.len()) {
+                        if (entries[i].key.view() == m.key) {
+                            found_idx = i;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if (m.value.kind() == .null_value) {
+                        if let idx = found_idx {
+                            discard entries.swap_remove(idx);
+                        }
+                    } else if let idx = found_idx {
+                        apply_rfc7396_merge_patch(&mut entries[idx].value, m.value);
+                    } else {
+                        var fresh = MergeNode::null_val;
+                        apply_rfc7396_merge_patch(&mut fresh, m.value);
+                        entries.push(
+                            MergeEntry { key: String::from(m.key), value: move fresh }
+                        );
+                    }
+                } else {
+                    break;
+                }
+            }
+        },
+        _ => {},
+    }
+}

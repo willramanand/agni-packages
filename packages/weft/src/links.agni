@@ -1,0 +1,947 @@
+/// Reverse routing, typed route handles, RFC 3986 segment/query encoding, round-trip verification,
+/// trusted `Location` origin policy, and `Created::at` link descriptors (`weft::links`).
+module links;
+
+import router::App;
+import router::ConfigError;
+import router::ConfigErrorKind;
+import router::RequestContext;
+import router::RouteTemplate;
+import std::collection::ArrayList;
+import std::fmt;
+import std::http::message::Request;
+import std::http::types::Method;
+import std::ops;
+import std::reflect;
+import std::string::String;
+import std::string::StringView;
+import std::string::ascii;
+import std::string::view;
+import std::string;
+
+/// Error categories produced during link registration or reverse-route resolution.
+pub enum LinkErrorKind: u8 impl Copy, ops::Eq, fmt::Describe {
+    unknown_handle = 0,
+    ambiguous_handle,
+    duplicate_handle,
+    missing_param,
+    extra_param,
+    invalid_segment,
+    round_trip_failed,
+    invalid_origin,
+    untrusted_authority,
+}
+
+/// Equality check for `LinkErrorKind`.
+pub fn LinkErrorKind.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Human-readable description for `LinkErrorKind`.
+pub fn LinkErrorKind.description(): StringView {
+    return match *self {
+        .unknown_handle => "unknown route handle",
+        .ambiguous_handle => "route handle matches multiple mounted instances",
+        .duplicate_handle => "duplicate route handle registered",
+        .missing_param => "missing required route capture parameter",
+        .extra_param => "unexpected route parameter not present in template",
+        .invalid_segment => "invalid or traversal-unsafe path segment",
+        .round_trip_failed => "encoded link failed router round-trip verification",
+        .invalid_origin => "invalid configured Location origin",
+        .untrusted_authority => "request authority is not in trusted allowlist",
+    };
+}
+
+/// Typed failure returned by `LinkRegistry.resolve` and `LocationPolicy` validation.
+pub struct LinkError: fmt::Describe {
+    pub kind: LinkErrorKind;
+    pub detail: String;
+}
+
+/// Constructs a `LinkError`.
+pub fn LinkError::of(kind: LinkErrorKind, detail: StringView): Self {
+    return LinkError { kind: kind, detail: String::from(detail) };
+}
+
+/// Human-readable description for `LinkError`.
+pub fn LinkError.description(): StringView {
+    if (!self.detail.is_empty()) {
+        return self.detail.view();
+    }
+    return self.kind.description();
+}
+
+// --- RFC 3986 Encoding & Path Safety ---
+
+fn is_rfc3986_unreserved(b: u8): bool {
+    return (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') ||
+        (b >= b'0' && b <= b'9') || b == b'-' || b == b'.' || b == b'_' || b == b'~';
+}
+
+fn hex_upper(n: u8): u8 {
+    return if (n < 10) { b'0' + n } else { b'A' + (n - 10) };
+}
+
+fn push_byte(out: &mut String, b: u8) {
+    var single: u8[1] = [b];
+    /// SAFETY(parts): `single` is a valid ASCII byte (`< 0x80`).
+    unsafe {
+        out.push_str(StringView::from_utf8_unchecked(&single[..]));
+    }
+}
+
+/// Percent-encodes `raw` using the RFC 3986 unreserved set (`A-Z a-z 0-9 - . _ ~`) and
+/// uppercase hex escapes (`%XX`) for every other byte (including `/`, `%`, space, UTF-8, etc.).
+pub fn encode_rfc3986_segment(raw: StringView): String {
+    let bytes = raw.bytes();
+    var out = String::with_capacity(bytes.len());
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let ch = bytes[i];
+        if (is_rfc3986_unreserved(ch)) {
+            push_byte(&mut out, ch);
+        } else {
+            var esc: u8[3] = [b'%', hex_upper(ch >> 4), hex_upper(ch & 0x0F)];
+            /// SAFETY(parts): `%XX` is pure ASCII.
+            unsafe {
+                out.push_str(StringView::from_utf8_unchecked(&esc[..]));
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+/// Percent-encodes a query key or value using RFC 3986 unreserved characters.
+pub fn encode_rfc3986_query(raw: StringView): String {
+    return encode_rfc3986_segment(raw);
+}
+
+/// Rejects empty, `"."`, and `".."` single path segments (prevents traversal & dot normalization).
+pub fn validate_path_segment(raw: StringView) fails LinkError {
+    if (raw.is_empty() || raw == "." || raw == "..") {
+        return err(
+            LinkError::of(
+                .invalid_segment,
+                "path segment must not be empty, '.', or '..'"
+            )
+        );
+    }
+    return ok();
+}
+
+fn encode_wildcard_value(raw: StringView): String fails LinkError {
+    if (raw.is_empty()) {
+        return err(
+            LinkError::of(.invalid_segment, "wildcard path value must not be empty")
+        );
+    }
+    var out = String::new();
+    var seg_idx: usize = 0;
+    for (seg in raw.split("/")) {
+        try validate_path_segment(seg);
+        if (seg_idx > 0) {
+            out.push_str("/");
+        }
+        let enc = encode_rfc3986_segment(seg);
+        out.push_str(enc.view());
+        seg_idx += 1;
+    }
+    if (seg_idx == 0) {
+        return err(
+            LinkError::of(.invalid_segment, "wildcard path value has no valid segments")
+        );
+    }
+    return ok(out);
+}
+
+// --- Explicit Parameter Encoding Interface ---
+
+/// Explicit opt-in URL encoding contract for reverse-routing parameter types.
+pub interface LinkParamEncode {
+    fn encode_link_param(): String;
+}
+
+i32 impl LinkParamEncode;
+pub fn i32.encode_link_param(): String {
+    var storage: u8[32] = [0; 32];
+    var buf = fmt::Buffer::over(&mut storage);
+    discard buf.try_write($"{*self}");
+    return String::from_utf8_lossy(buf.as_bytes());
+}
+
+i64 impl LinkParamEncode;
+pub fn i64.encode_link_param(): String {
+    var storage: u8[32] = [0; 32];
+    var buf = fmt::Buffer::over(&mut storage);
+    discard buf.try_write($"{*self}");
+    return String::from_utf8_lossy(buf.as_bytes());
+}
+
+u32 impl LinkParamEncode;
+pub fn u32.encode_link_param(): String {
+    var storage: u8[32] = [0; 32];
+    var buf = fmt::Buffer::over(&mut storage);
+    discard buf.try_write($"{*self}");
+    return String::from_utf8_lossy(buf.as_bytes());
+}
+
+u64 impl LinkParamEncode;
+pub fn u64.encode_link_param(): String {
+    var storage: u8[32] = [0; 32];
+    var buf = fmt::Buffer::over(&mut storage);
+    discard buf.try_write($"{*self}");
+    return String::from_utf8_lossy(buf.as_bytes());
+}
+
+usize impl LinkParamEncode;
+pub fn usize.encode_link_param(): String {
+    var storage: u8[32] = [0; 32];
+    var buf = fmt::Buffer::over(&mut storage);
+    discard buf.try_write($"{*self}");
+    return String::from_utf8_lossy(buf.as_bytes());
+}
+
+bool impl LinkParamEncode;
+pub fn bool.encode_link_param(): String {
+    return if (*self) { String::from("true") } else { String::from("false") };
+}
+
+std::string::String impl LinkParamEncode;
+pub fn std::string::String.encode_link_param(): String {
+    return String::from(self.view());
+}
+
+view::StringView impl LinkParamEncode;
+pub fn view::StringView.encode_link_param(): String {
+    return String::from(*self);
+}
+
+// --- Route Handle & Link Target ---
+
+/// Typed handle identifying one mounted controller action (optionally scoped by `instance_key`
+/// when the same controller is mounted under multiple groups, e.g. `/api/v1` and `/api/v2`).
+pub struct RouteHandle {
+    pub controller_name: String;
+    pub action_name: String;
+    pub instance_key: String?;
+}
+
+/// Constructs a `RouteHandle` from explicit controller and action names.
+pub fn RouteHandle::new(controller_name: StringView, action_name: StringView): Self {
+    return RouteHandle {
+        controller_name: String::from(controller_name),
+        action_name: String::from(action_name),
+        instance_key: null,
+    };
+}
+
+/// Constructs a typed `RouteHandle` for controller type `C` and action name `action_name`.
+pub fn RouteHandle::of<C>(action_name: StringView): Self {
+    return RouteHandle::new(reflect::type_name<C>(), action_name);
+}
+
+/// Scopes `self` to a specific mounted controller instance key (e.g. `"v2"`).
+pub move fn RouteHandle.in_instance(key: StringView): Self {
+    var next = move self;
+    next.instance_key = String::from(key);
+    return next;
+}
+
+/// Deep-copies `self`.
+pub fn RouteHandle.clone(): Self {
+    return RouteHandle {
+        controller_name: String::from(self.controller_name.view()),
+        action_name: String::from(self.action_name.view()),
+        instance_key: if let k = &self.instance_key {
+            String::from((*k).view())
+        } else {
+            null
+        },
+    };
+}
+
+/// Named path or query parameter value bound to a `LinkTarget`.
+pub struct LinkParam {
+    pub name: String;
+    pub value: String;
+}
+
+/// Deep-copies `self`.
+pub fn LinkParam.clone(): Self {
+    return LinkParam {
+        name: String::from(self.name.view()),
+        value: String::from(self.value.view()),
+    };
+}
+
+/// Deferred reverse-route link descriptor (route handle + typed path & query parameters).
+pub struct LinkTarget {
+    pub handle: RouteHandle;
+    pub path_params: ArrayList<LinkParam>;
+    pub query_params: ArrayList<LinkParam>;
+}
+
+/// Creates a `LinkTarget` with no parameters yet.
+pub fn LinkTarget::new(handle: RouteHandle): Self {
+    return LinkTarget {
+        handle: move handle,
+        path_params: ArrayList<LinkParam>::new(),
+        query_params: ArrayList<LinkParam>::new(),
+    };
+}
+
+/// Overrides the mounted instance key on `self`.
+pub move fn LinkTarget.with_instance(key: StringView): Self {
+    var next = move self;
+    next.handle.instance_key = String::from(key);
+    return next;
+}
+
+/// Adds a typed path capture parameter encoded via `LinkParamEncode`.
+pub move fn LinkTarget.path<T: LinkParamEncode>(name: StringView, val: &T): Self {
+    var next = move self;
+    next.path_params.push(
+        LinkParam { name: String::from(name), value: val.encode_link_param() }
+    );
+    return next;
+}
+
+/// Adds a raw string path capture parameter (still validated & RFC 3986 encoded).
+pub move fn LinkTarget.path_raw(name: StringView, val: StringView): Self {
+    var next = move self;
+    next.path_params.push(
+        LinkParam { name: String::from(name), value: String::from(val) }
+    );
+    return next;
+}
+
+/// Appends a typed query parameter preserving repeated value order.
+pub move fn LinkTarget.query<T: LinkParamEncode>(name: StringView, val: &T): Self {
+    var next = move self;
+    next.query_params.push(
+        LinkParam { name: String::from(name), value: val.encode_link_param() }
+    );
+    return next;
+}
+
+/// Appends a raw string query parameter preserving repeated value order.
+pub move fn LinkTarget.query_raw(name: StringView, val: StringView): Self {
+    var next = move self;
+    next.query_params.push(
+        LinkParam { name: String::from(name), value: String::from(val) }
+    );
+    return next;
+}
+
+/// Deep-copies `self`.
+pub fn LinkTarget.clone(): Self {
+    var pp = ArrayList<LinkParam>::with_capacity(self.path_params.len());
+    var i: usize = 0;
+    while (i < self.path_params.len()) {
+        pp.push(self.path_params[i].clone());
+        i += 1;
+    }
+    var qp = ArrayList<LinkParam>::with_capacity(self.query_params.len());
+    var j: usize = 0;
+    while (j < self.query_params.len()) {
+        qp.push(self.query_params[j].clone());
+        j += 1;
+    }
+    return LinkTarget {
+        handle: self.handle.clone(),
+        path_params: move pp,
+        query_params: move qp,
+    };
+}
+
+/// Location representation held by `Created<T>` until response conversion.
+pub enum CreatedLocation {
+    /// Explicit pre-built URI string (`Created::new`).
+    uri { pub value: String },
+    /// Deferred reverse-route descriptor resolved against `LinkRegistry` (`Created::at`).
+    link { pub target: LinkTarget },
+}
+
+// --- Origin / Authority Policy ---
+
+/// Controls whether generated `Location` headers are relative (default) or absolute.
+pub enum LocationPolicy {
+    /// Default: emit relative path (+ optional query), e.g. `"/api/v1/contacts/42"`.
+    relative,
+    /// Emit absolute URIs anchored at a validated static origin (e.g. `"https://api.example.com"`).
+    origin { pub base: String },
+    /// Emit absolute URIs only when the request `Host` matches an explicit allowlist.
+    trusted_authority { pub scheme: String, pub authorities: ArrayList<String> },
+}
+
+/// Default relative `LocationPolicy`.
+pub fn LocationPolicy::relative_default(): Self {
+    return LocationPolicy::relative;
+}
+
+fn validate_origin_base(raw: StringView): String fails LinkError {
+    var scheme_end: usize = 0;
+    if (raw.starts_with("https://")) {
+        scheme_end = 8;
+    } else if (raw.starts_with("http://")) {
+        scheme_end = 7;
+    } else {
+        return err(
+            LinkError::of(.invalid_origin, "origin must start with http:// or https://")
+        );
+    }
+    if (raw.byte_len() <= scheme_end) {
+        return err(LinkError::of(.invalid_origin, "origin is missing authority"));
+    }
+    let b = raw.bytes();
+    var i = scheme_end;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (
+            ch <= 32 || ch >= 127 || ch == b'@' || ch == b'?' || ch == b'#' ||
+                ch == b'\\' || ch == b'/'
+        ) {
+            return err(
+                LinkError::of(
+                    .invalid_origin,
+                    "origin must contain only scheme://host[:port] with no userinfo, path, query, fragment, or control chars"
+                )
+            );
+        }
+        i += 1;
+    }
+    return ok(String::from(raw));
+}
+
+/// Builds a validated static-origin `LocationPolicy`.
+pub fn LocationPolicy::with_origin(raw: StringView): Self fails LinkError {
+    let base = try validate_origin_base(raw);
+    return ok(LocationPolicy::origin { base: move base });
+}
+
+fn validate_authority_entry(raw: StringView) fails LinkError {
+    if (raw.is_empty()) {
+        return err(LinkError::of(.invalid_origin, "trusted authority must not be empty"));
+    }
+    let b = raw.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (
+            ch <= 32 || ch >= 127 || ch == b'@' || ch == b'/' || ch == b'?' ||
+                ch == b'#' || ch == b'\\'
+        ) {
+            return err(
+                LinkError::of(
+                    .invalid_origin,
+                    "trusted authority contains invalid, whitespace, control, or delimiter character"
+                )
+            );
+        }
+        i += 1;
+    }
+    return ok();
+}
+
+/// Builds a trusted-authority `LocationPolicy` (rejects any `Host` not in `allowlist`).
+pub fn LocationPolicy::with_trusted_authorities(
+    scheme: StringView,
+    allowlist: Slice<StringView>
+): Self fails LinkError {
+    if (scheme != "http" && scheme != "https") {
+        return err(LinkError::of(.invalid_origin, "scheme must be 'http' or 'https'"));
+    }
+    var list = ArrayList<String>::with_capacity(allowlist.len());
+    var i: usize = 0;
+    while (i < allowlist.len()) {
+        let a = allowlist[i];
+        try validate_authority_entry(a);
+        list.push(a.to_ascii_lowercase());
+        i += 1;
+    }
+    return ok(
+        LocationPolicy::trusted_authority {
+            scheme: String::from(scheme),
+            authorities: move list,
+        }
+    );
+}
+
+fn apply_location_policy(
+    rel: String,
+    policy: &LocationPolicy,
+    request_host: StringView?
+): String fails LinkError {
+    match policy {
+        .relative => {
+            return ok(move rel);
+        },
+        .origin { base } => {
+            var out = String::from(base.view());
+            out.push_str(rel.view());
+            return ok(out);
+        },
+        .trusted_authority { scheme, authorities } => {
+            if let host = request_host {
+                let host_low = host.to_ascii_lowercase();
+                var allowed = false;
+                var i: usize = 0;
+                while (i < authorities.len()) {
+                    if (authorities[i].view() == host_low.view()) {
+                        allowed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if (!allowed) {
+                    return err(
+                        LinkError::of(
+                            .untrusted_authority,
+                            "request Host header is not in LocationPolicy trusted allowlist"
+                        )
+                    );
+                }
+                var out = String::from(scheme.view());
+                out.push_str("://");
+                out.push_str(host);
+                out.push_str(rel.view());
+                return ok(out);
+            }
+            return err(
+                LinkError::of(
+                    .untrusted_authority,
+                    "missing Host header for trusted_authority LocationPolicy"
+                )
+            );
+        },
+    }
+}
+
+// --- Link Registry & Reverse Construction ---
+
+struct LinkEntry {
+    controller_name: String;
+    action_name: String;
+    instance_key: String;
+    method: Method;
+    pattern: String;
+}
+
+/// Registry mapping mounted controller actions (and optional instance keys) to their final
+/// mounted `RouteTemplate` patterns for safe reverse URL construction.
+///
+/// SAFETY: All fields are owned value types; populated during mount before serving.
+pub struct LinkRegistry {
+    entries: ArrayList<LinkEntry>;
+}
+
+/// Creates an empty `LinkRegistry`.
+pub fn LinkRegistry::new(): Self {
+    return LinkRegistry { entries: ArrayList<LinkEntry>::new() };
+}
+
+fn controller_names_match(registered: StringView, queried: StringView): bool {
+    if (registered == queried) {
+        return true;
+    }
+    if (
+        registered.ends_with(queried) &&
+            registered.byte_len() > queried.byte_len() + 2
+    ) {
+        let b = registered.bytes();
+        let sep = registered.byte_len() - queried.byte_len();
+        if (b[sep - 1] == b':' && b[sep - 2] == b':') {
+            return true;
+        }
+    }
+    if (
+        queried.ends_with(registered) &&
+            queried.byte_len() > registered.byte_len() + 2
+    ) {
+        let b = queried.bytes();
+        let sep = queried.byte_len() - registered.byte_len();
+        if (b[sep - 1] == b':' && b[sep - 2] == b':') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Registers a mounted route template on `self`, rejecting exact duplicate `(controller, action, instance_key)`.
+pub mut fn LinkRegistry.register_route(
+    controller_name: StringView,
+    action_name: StringView,
+    instance_key: StringView,
+    method: Method,
+    pattern: StringView
+) fails ConfigError {
+    // Validate template syntax up front.
+    discard try RouteTemplate::parse(pattern);
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        let e = &self.entries[i];
+        if (
+            controller_names_match(e.controller_name.view(), controller_name) &&
+                e.action_name.view() == action_name &&
+                e.instance_key.view() == instance_key
+        ) {
+            return err(
+                ConfigError::of(
+                    .ambiguous_route,
+                    pattern,
+                    "WEFT_LINK_DUPLICATE: route handle already registered for this controller, action, and instance_key"
+                )
+            );
+        }
+        i += 1;
+    }
+    self.entries.push(
+        LinkEntry {
+            controller_name: String::from(controller_name),
+            action_name: String::from(action_name),
+            instance_key: String::from(instance_key),
+            method: method,
+            pattern: String::from(pattern),
+        }
+    );
+    return ok();
+}
+
+/// Typed convenience wrapper around `register_route` using `reflect::type_name<C>()`.
+pub mut fn LinkRegistry.register_for<C>(
+    action_name: StringView,
+    instance_key: StringView,
+    method: Method,
+    pattern: StringView
+) fails ConfigError {
+    return self.register_route(
+        reflect::type_name<C>(),
+        action_name,
+        instance_key,
+        method,
+        pattern
+    );
+}
+
+fn find_link_param(params: Slice<LinkParam>, name: StringView): StringView? from params {
+    var i: usize = 0;
+    while (i < params.len()) {
+        if (params[i].name.view() == name) {
+            return params[i].value.view();
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn is_wildcard_param(pattern: StringView, name: StringView): bool {
+    for (seg in pattern.split("/")) {
+        if (seg.starts_with("{*") && seg.ends_with("}")) {
+            if (seg.slice(2, seg.byte_len() - 1) == name) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Mirrors `router::push_tail_segment` re-escaping (`%` -> `%25`, `\` -> `%5C`) per segment
+/// when comparing wildcard `{*rest}` round-trip captures.
+fn router_wildcard_expected(raw: StringView): String {
+    var out = String::with_capacity(raw.byte_len());
+    let b = raw.bytes();
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] == b'%' || b[i] == b'\\') {
+            if (i > start) {
+                out.push_str(raw.slice(start, i));
+            }
+            if (b[i] == b'%') {
+                out.push_str("%25");
+            } else {
+                out.push_str("%5C");
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if (start < b.len()) {
+        out.push_str(raw.slice(start, b.len()));
+    }
+    return out;
+}
+
+fn reverse_format_path(
+    tmpl: &RouteTemplate,
+    params: Slice<LinkParam>
+): String fails LinkError {
+    let pattern = tmpl.pattern();
+    let pnames = tmpl.param_names();
+
+    // Reject extra parameter names not present in template.
+    var ei: usize = 0;
+    while (ei < params.len()) {
+        if (!tmpl.has_param(params[ei].name.view())) {
+            var msg = String::from("extra route parameter '");
+            msg.push_str(params[ei].name.view());
+            msg.push_str("' not present in '");
+            msg.push_str(pattern);
+            msg.push_str("'");
+            return err(LinkError::of(.extra_param, msg.view()));
+        }
+        ei += 1;
+    }
+
+    // Verify all template captures are supplied.
+    var pi: usize = 0;
+    while (pi < pnames.len()) {
+        if (find_link_param(params, pnames[pi].view()) == null) {
+            var msg = String::from("missing required route parameter '");
+            msg.push_str(pnames[pi].view());
+            msg.push_str("' for '");
+            msg.push_str(pattern);
+            msg.push_str("'");
+            return err(LinkError::of(.missing_param, msg.view()));
+        }
+        pi += 1;
+    }
+
+    // Build path segment by segment with strict per-segment RFC 3986 encoding.
+    var seg_count: usize = 0;
+    var out = String::new();
+    for (seg in pattern.split("/")) {
+        if (seg.is_empty()) {
+            continue;
+        }
+        out.push_str("/");
+        if (seg.starts_with("{*") && seg.ends_with("}")) {
+            let pname = seg.slice(2, seg.byte_len() - 1);
+            if let raw_val = find_link_param(params, pname) {
+                let enc_wild = try encode_wildcard_value(raw_val);
+                out.push_str(enc_wild.view());
+            } else {
+                return err(LinkError::of(.missing_param, pname));
+            }
+        } else if (seg.starts_with("{") && seg.ends_with("}")) {
+            let pname = seg.slice(1, seg.byte_len() - 1);
+            if let raw_val = find_link_param(params, pname) {
+                try validate_path_segment(raw_val);
+                let enc = encode_rfc3986_segment(raw_val);
+                out.push_str(enc.view());
+            } else {
+                return err(LinkError::of(.missing_param, pname));
+            }
+        } else {
+            out.push_str(seg);
+        }
+        seg_count += 1;
+    }
+    if (seg_count == 0) {
+        out = String::from("/");
+    }
+
+    // Real router round-trip verification via `Request::new` (`Uri.path`) -> `tmpl.matches`.
+    match Request::new(.get, out.view()) {
+        ok(req) => {
+            if let matched = tmpl.matches(req.uri.path.view()) {
+                var mi: usize = 0;
+                while (mi < pnames.len()) {
+                    let pname = pnames[mi].view();
+                    let expected = find_link_param(params, pname);
+                    var found_val: StringView? = null;
+                    var ki: usize = 0;
+                    while (ki < matched.len()) {
+                        if (matched[ki].key.view() == pname) {
+                            found_val = matched[ki].value.view();
+                            break;
+                        }
+                        ki += 1;
+                    }
+                    if let ev = expected {
+                        if let fv = found_val {
+                            let cmp_ok = if (is_wildcard_param(pattern, pname)) {
+                                fv == router_wildcard_expected(ev).view()
+                            } else {
+                                fv == ev
+                            };
+                            if (!cmp_ok) {
+                                var msg = String::from("round-trip mismatch for param '");
+                                msg.push_str(pname);
+                                msg.push_str("'");
+                                return err(LinkError::of(.round_trip_failed, msg.view()));
+                            }
+                        } else {
+                            return err(
+                                LinkError::of(
+                                    .round_trip_failed,
+                                    "round-trip dropped captured parameter"
+                                )
+                            );
+                        }
+                    }
+                    mi += 1;
+                }
+            } else {
+                return err(
+                    LinkError::of(
+                        .round_trip_failed,
+                        "encoded link did not match its own RouteTemplate"
+                    )
+                );
+            }
+        },
+        err(_) => {
+            return err(
+                LinkError::of(
+                    .round_trip_failed,
+                    "encoded link is not a valid HTTP request target"
+                )
+            );
+        },
+    }
+    return ok(out);
+}
+
+/// Resolves `target` into a relative or policy-anchored URI.
+pub fn LinkRegistry.resolve(
+    target: &LinkTarget,
+    policy: &LocationPolicy,
+    request_host: StringView?
+): String fails LinkError {
+    var matched_indices = ArrayList<usize>::new();
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        let e = &self.entries[i];
+        if (
+            controller_names_match(
+                e.controller_name.view(),
+                target.handle.controller_name.view()
+            ) && e.action_name.view() == target.handle.action_name.view()
+        ) {
+            if let inst = &target.handle.instance_key {
+                if (e.instance_key.view() == (*inst).view()) {
+                    matched_indices.push(i);
+                }
+            } else {
+                matched_indices.push(i);
+            }
+        }
+        i += 1;
+    }
+    if (matched_indices.is_empty()) {
+        var msg = String::from("no mounted route for ");
+        msg.push_str(target.handle.controller_name.view());
+        msg.push_str(".");
+        msg.push_str(target.handle.action_name.view());
+        return err(LinkError::of(.unknown_handle, msg.view()));
+    }
+    if (matched_indices.len() > 1) {
+        var msg = String::from("ambiguous route handle for ");
+        msg.push_str(target.handle.controller_name.view());
+        msg.push_str(".");
+        msg.push_str(target.handle.action_name.view());
+        msg.push_str(" (pass .in_instance(\"...\") to disambiguate)");
+        return err(LinkError::of(.ambiguous_handle, msg.view()));
+    }
+    let entry = &self.entries[matched_indices[0]];
+    let tmpl = match RouteTemplate::parse(entry.pattern.view()) {
+        ok(t) => move t,
+        err(_) => {
+            return err(LinkError::of(.round_trip_failed, "stored route template invalid"));
+        },
+    };
+    var uri = try reverse_format_path(&tmpl, target.path_params.as_slice());
+    if (!target.query_params.is_empty()) {
+        uri.push_str("?");
+        var qi: usize = 0;
+        while (qi < target.query_params.len()) {
+            if (qi > 0) {
+                uri.push_str("&");
+            }
+            let ek = encode_rfc3986_query(target.query_params[qi].name.view());
+            let ev = encode_rfc3986_query(target.query_params[qi].value.view());
+            uri.push_str(ek.view());
+            uri.push_str("=");
+            uri.push_str(ev.view());
+            qi += 1;
+        }
+    }
+    return apply_location_policy(move uri, policy, request_host);
+}
+
+/// Resolves `target` using the active `RequestContext`, defaulting an unset `instance_key`
+/// from the current request route's `link.instance_key` tag.
+pub fn LinkRegistry.resolve_with_ctx(
+    target: &LinkTarget,
+    ctx: &RequestContext
+): String fails LinkError {
+    var effective = target.clone();
+    if (effective.handle.instance_key == null) {
+        if let active_inst = ctx.route_tag("link.instance_key") {
+            effective.handle.instance_key = String::from(active_inst);
+        }
+    }
+    let host_hdr = ctx.req.header("Host");
+    if let pol = ctx.app_extension<LocationPolicy>() {
+        return self.resolve(&effective, pol, host_hdr);
+    }
+    let rel = LocationPolicy::relative;
+    return self.resolve(&effective, &rel, host_hdr);
+}
+
+/// Installs `reg` as an `App` extension for reverse routing and `Created::at`.
+pub fn install_link_registry(app: &mut App, reg: LinkRegistry) {
+    app.set_extension<LinkRegistry>(move reg);
+}
+
+/// Validates and installs a `LocationPolicy` on `app`.
+pub fn install_location_policy(app: &mut App, policy: LocationPolicy) fails ConfigError {
+    match &policy {
+        .relative => {},
+        .origin { base } => {
+            match validate_origin_base(base.view()) {
+                ok(_) => {},
+                err(_) => {
+                    return err(
+                        ConfigError::of(
+                            .config_validation,
+                            "LocationPolicy",
+                            "invalid Location origin"
+                        )
+                    );
+                },
+            }
+        },
+        .trusted_authority { scheme, authorities } => {
+            if (scheme.view() != "http" && scheme.view() != "https") {
+                return err(
+                    ConfigError::of(
+                        .config_validation,
+                        "LocationPolicy",
+                        "trusted_authority scheme must be 'http' or 'https'"
+                    )
+                );
+            }
+            var i: usize = 0;
+            while (i < authorities.len()) {
+                match validate_authority_entry(authorities[i].view()) {
+                    ok() => {},
+                    err(le) => {
+                        return err(
+                            ConfigError::of(
+                                .config_validation,
+                                "LocationPolicy",
+                                le.description()
+                            )
+                        );
+                    },
+                }
+                i += 1;
+            }
+        },
+    }
+    app.set_extension<LocationPolicy>(move policy);
+    return ok();
+}

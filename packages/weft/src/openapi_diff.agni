@@ -1,0 +1,926 @@
+/// OpenAPI 3.1 contract compatibility classifier (`weft::openapi_diff`).
+///
+/// Classifies deltas between two OpenAPI 3.1 JSON documents as `compatible` (exit `0`),
+/// `breaking` (exit `1`), or `indeterminate` (exit `3`). Any JSON Schema keyword outside
+/// the documented subset is classified `indeterminate` — never silently reported compatible.
+module openapi_diff;
+
+import std::collection::ArrayList;
+import std::io::buffered::ByteWriter;
+import std::json::Error as JsonError;
+import std::json::document as jdoc;
+import std::json::writer::Format;
+import std::json::writer::Writer;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+
+/// Compatibility classification for a contract delta (raw values match CLI exit codes).
+pub enum DiffSeverity: u8 impl Copy, ops::Eq {
+    compatible = 0,
+    breaking = 1,
+    indeterminate = 3,
+}
+
+/// Equality check for `DiffSeverity`.
+pub fn DiffSeverity.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Human-readable label for `DiffSeverity`.
+pub fn DiffSeverity.label(): StringView {
+    return match *self {
+        .compatible => "compatible",
+        .breaking => "breaking",
+        .indeterminate => "indeterminate",
+    };
+}
+
+/// One detected contract delta with operation location and rationale.
+pub struct DiffChange {
+    pub operation_id: String;
+    pub method: String;
+    pub path: String;
+    pub location: String;
+    pub severity: DiffSeverity;
+    pub code: String;
+    pub reason: String;
+}
+
+/// Aggregated OpenAPI contract compatibility report.
+pub struct ContractDiffReport {
+    pub overall: DiffSeverity;
+    pub changes: ArrayList<DiffChange>;
+}
+
+/// Returns the CLI exit code corresponding to `self.overall` (`0`, `1`, or `3`).
+pub fn ContractDiffReport.exit_code(): i32 {
+    return self.overall.raw() as i32;
+}
+
+fn promote_severity(cur: DiffSeverity, next: DiffSeverity): DiffSeverity {
+    if (cur == .breaking || next == .breaking) {
+        return .breaking;
+    }
+    if (cur == .indeterminate || next == .indeterminate) {
+        return .indeterminate;
+    }
+    return .compatible;
+}
+
+mut fn ContractDiffReport.record(
+    op_id: StringView,
+    method: StringView,
+    path: StringView,
+    location: StringView,
+    severity: DiffSeverity,
+    code: StringView,
+    reason: StringView
+) {
+    self.overall = promote_severity(self.overall, severity);
+    self.changes.push(
+        DiffChange {
+            operation_id: String::from(op_id),
+            method: String::from(method),
+            path: String::from(path),
+            location: String::from(location),
+            severity: severity,
+            code: String::from(code),
+            reason: String::from(reason),
+        }
+    );
+}
+
+fn write_report_json(w: &mut Writer, rep: &ContractDiffReport) fails JsonError {
+    try w.begin_object();
+    try w.key_view("schema_version");
+    try w.int(1);
+    try w.key_view("overall");
+    try w.string_view(rep.overall.label());
+    try w.key_view("exit_code");
+    try w.int(rep.exit_code());
+    try w.key_view("changes");
+    try w.begin_array();
+    var i: usize = 0;
+    while (i < rep.changes.len()) {
+        let c = &rep.changes[i];
+        try w.begin_object();
+        try w.key_view("code");
+        try w.string_view(c.code.view());
+        try w.key_view("location");
+        try w.string_view(c.location.view());
+        try w.key_view("method");
+        try w.string_view(c.method.view());
+        try w.key_view("operation_id");
+        try w.string_view(c.operation_id.view());
+        try w.key_view("path");
+        try w.string_view(c.path.view());
+        try w.key_view("reason");
+        try w.string_view(c.reason.view());
+        try w.key_view("severity");
+        try w.string_view(c.severity.label());
+        try w.end_object();
+        i += 1;
+    }
+    try w.end_array();
+    try w.end_object();
+    return w.finish();
+}
+
+/// Serializes `self` as deterministic compact JSON.
+pub fn ContractDiffReport.to_json(): String {
+    var sink = ByteWriter::new();
+    var ok_w = false;
+    {
+        var w = Writer::new(&mut sink, Format::compact());
+        let res: Result<void, JsonError> = write_report_json(&mut w, self);
+        ok_w = match res {
+            ok() => true,
+            err(_) => false,
+        };
+    }
+    if (!ok_w) {
+        return String::from("{}");
+    }
+    match String::from_utf8((move sink).into_bytes()) {
+        ok(s) => {
+            return s;
+        },
+        err(_) => {
+            return String::from("{}");
+        },
+    }
+}
+
+// --- JSON Schema Subset Helpers ---
+
+fn is_allowed_schema_keyword(k: StringView): bool {
+    return k == "type" || k == "$ref" || k == "properties" || k == "required" ||
+        k == "additionalProperties" || k == "items" || k == "enum" ||
+        k == "minLength" || k == "maxLength" || k == "minimum" || k == "maximum" ||
+        k == "exclusiveMinimum" || k == "pattern" || k == "format" ||
+        k == "description" || k == "title" || k == "default" || k == "example" ||
+        k == "nullable";
+}
+
+/// Detects Weft's 2-branch nullable `$ref`: `{"oneOf": [{"$ref": "..."}, {"type": "null"}]}`
+/// (order-independent) and returns the `$ref` target when matched.
+fn match_nullable_ref_one_of(s: jdoc::Value): StringView? from s {
+    if (s.kind() != .object) {
+        return null;
+    }
+    let one_of = s.get("oneOf");
+    if (one_of.kind() != .array || one_of.len() != 2) {
+        return null;
+    }
+    var ref_target: StringView? = null;
+    var has_null = false;
+    var i: usize = 0;
+    while (i < 2) {
+        let br = one_of.at(i);
+        if (br.kind() != .object) {
+            return null;
+        }
+        var key_count: usize = 0;
+        for (_m in br.members()) {
+            key_count += 1;
+        }
+        if (key_count != 1) {
+            return null;
+        }
+        if let r = br.get("$ref").as_str() {
+            ref_target = r;
+        } else if let t = br.get("type").as_str() {
+            if (t == "null") {
+                has_null = true;
+            } else {
+                return null;
+            }
+        } else {
+            return null;
+        }
+        i += 1;
+    }
+    if (has_null) {
+        return ref_target;
+    }
+    return null;
+}
+
+fn check_unknown_keywords(
+    s: jdoc::Value,
+    op_id: StringView,
+    method: StringView,
+    path: StringView,
+    loc: StringView,
+    rep: &mut ContractDiffReport
+): bool {
+    if (s.kind() != .object) {
+        return false;
+    }
+    let is_null_ref = match_nullable_ref_one_of(s) != null;
+    var saw_unknown = false;
+    for (m in s.members()) {
+        if (m.key == "oneOf" && is_null_ref) {
+            continue;
+        }
+        if (!is_allowed_schema_keyword(m.key)) {
+            saw_unknown = true;
+            var msg = String::from("unsupported JSON Schema keyword '");
+            msg.push_str(m.key);
+            msg.push_str("' cannot be proven compatible");
+            rep.record(op_id, method, path, loc, .indeterminate, "schema.unknown_keyword", msg.view());
+        }
+    }
+    let ap = s.get("additionalProperties");
+    if (ap.kind() == .object) {
+        saw_unknown = true;
+        rep.record(
+            op_id,
+            method,
+            path,
+            loc,
+            .indeterminate,
+            "schema.complex_additional_properties",
+            "object-valued additionalProperties cannot be proven compatible"
+        );
+    }
+    return saw_unknown;
+}
+
+fn is_empty_object_schema(s: jdoc::Value): bool {
+    if (s.kind() != .object) {
+        return false;
+    }
+    var count: usize = 0;
+    for (m in s.members()) {
+        if (m.key != "description" && m.key != "title") {
+            count += 1;
+        }
+    }
+    return count == 0;
+}
+
+fn resolve_local_ref(doc: jdoc::Value, ref_str: StringView): jdoc::Value? from doc {
+    let prefix = "#/components/schemas/";
+    if (!ref_str.starts_with(prefix)) {
+        return null;
+    }
+    let name = ref_str.slice(prefix.byte_len(), ref_str.byte_len());
+    let target = doc.get("components").get("schemas").get(name);
+    if (target.kind() == .missing) {
+        return null;
+    }
+    return target;
+}
+
+fn contains_str(list: &ArrayList<String>, val: StringView): bool {
+    var i: usize = 0;
+    while (i < list.len()) {
+        if (list[i].view() == val) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn json_val_equals_simple(a: jdoc::Value, b: jdoc::Value): bool {
+    if (a.kind() != b.kind()) {
+        return false;
+    }
+    if (a.kind() == .string) {
+        if let sa = a.as_str() {
+            if let sb = b.as_str() {
+                return sa == sb;
+            }
+        }
+        return false;
+    }
+    if (a.kind() == .null_value) {
+        return true;
+    }
+    if (a.kind() == .boolean) {
+        if let ba = a.as_bool() {
+            if let bb = b.as_bool() {
+                return ba == bb;
+            }
+        }
+        return false;
+    }
+    if (a.kind() == .number) {
+        if let fa = a.as_f64() {
+            if let fb = b.as_f64() {
+                return fa == fb;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+fn opt_bool_is(v: bool?, target: bool): bool {
+    if let b = v {
+        return b == target;
+    }
+    return false;
+}
+
+fn opt_str_is(v: StringView?, target: StringView): bool {
+    if let s = v {
+        return s == target;
+    }
+    return false;
+}
+
+fn opt_str_eq(a: StringView?, b: StringView?): bool {
+    if let sa = a {
+        if let sb = b {
+            return sa == sb;
+        }
+        return false;
+    }
+    return b == null;
+}
+
+fn extract_types(s: jdoc::Value): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    let t = s.get("type");
+    if (t.kind() == .string) {
+        if let ts = t.as_str() {
+            out.push(String::from(ts));
+        }
+    } else if (t.kind() == .array) {
+        var i: usize = 0;
+        while (i < t.len()) {
+            if let ts = t.at(i).as_str() {
+                out.push(String::from(ts));
+            }
+            i += 1;
+        }
+    }
+    if (opt_bool_is(s.get("nullable").as_bool(), true) && !contains_str(&out, "null")) {
+        out.push(String::from("null"));
+    }
+    return out;
+}
+
+fn array_contains_str(arr: jdoc::Value, needle: StringView): bool {
+    if (arr.kind() != .array) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < arr.len()) {
+        if let s = arr.at(i).as_str() {
+            if (s == needle) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn array_contains_val(arr: jdoc::Value, needle: jdoc::Value): bool {
+    if (arr.kind() != .array) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < arr.len()) {
+        if (json_val_equals_simple(arr.at(i), needle)) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn compare_schemas(
+    prev_doc: jdoc::Value,
+    curr_doc: jdoc::Value,
+    prev_raw: jdoc::Value,
+    curr_raw: jdoc::Value,
+    is_input: bool,
+    op_id: StringView,
+    method: StringView,
+    path: StringView,
+    loc: StringView,
+    visited: &mut ArrayList<String>,
+    rep: &mut ContractDiffReport
+) {
+    if (prev_raw.kind() == .missing && curr_raw.kind() == .missing) {
+        return;
+    }
+    if (prev_raw.kind() == .missing || curr_raw.kind() == .missing) {
+        rep.record(op_id, method, path, loc, .indeterminate, "schema.presence_changed", "schema missing on one side");
+        return;
+    }
+
+    var prev = prev_raw;
+    var curr = curr_raw;
+    var prev_nullable_ref = false;
+    var curr_nullable_ref = false;
+
+    if let pr = match_nullable_ref_one_of(prev) {
+        prev_nullable_ref = true;
+        if let target = resolve_local_ref(prev_doc, pr) {
+            prev = target;
+        } else {
+            rep.record(op_id, method, path, loc, .indeterminate, "schema.unresolved_ref", "cannot resolve previous nullable $ref");
+            return;
+        }
+    }
+    if let cr = match_nullable_ref_one_of(curr) {
+        curr_nullable_ref = true;
+        if let target = resolve_local_ref(curr_doc, cr) {
+            curr = target;
+        } else {
+            rep.record(op_id, method, path, loc, .indeterminate, "schema.unresolved_ref", "cannot resolve current nullable $ref");
+            return;
+        }
+    }
+
+    let p_ref = prev.get("$ref").as_str();
+    let c_ref = curr.get("$ref").as_str();
+    var cycle_key = String::new();
+    if let pr = p_ref {
+        cycle_key.push_str(pr);
+    }
+    cycle_key.push_str("|");
+    if let cr = c_ref {
+        cycle_key.push_str(cr);
+    }
+    if (cycle_key.view() != "|") {
+        if (contains_str(visited, cycle_key.view())) {
+            return;
+        }
+        visited.push(String::from(cycle_key.view()));
+    }
+    if let pr = p_ref {
+        if let target = resolve_local_ref(prev_doc, pr) {
+            prev = target;
+        } else {
+            rep.record(op_id, method, path, loc, .indeterminate, "schema.unresolved_ref", "cannot resolve previous $ref");
+            return;
+        }
+    }
+    if let cr = c_ref {
+        if let target = resolve_local_ref(curr_doc, cr) {
+            curr = target;
+        } else {
+            rep.record(op_id, method, path, loc, .indeterminate, "schema.unresolved_ref", "cannot resolve current $ref");
+            return;
+        }
+    }
+
+    // Check unknown keywords BEFORE anything else (strict allowlist).
+    let prev_unk = check_unknown_keywords(prev, op_id, method, path, loc, rep);
+    let curr_unk = check_unknown_keywords(curr, op_id, method, path, loc, rep);
+    if (prev_unk || curr_unk) {
+        return;
+    }
+
+    // Empty `{}` <-> structured schema transition is always indeterminate.
+    let p_empty = is_empty_object_schema(prev);
+    let c_empty = is_empty_object_schema(curr);
+    if (p_empty != c_empty) {
+        rep.record(op_id, method, path, loc, .indeterminate, "schema.untyped_transition", "empty schema transitioned to or from structured schema");
+        return;
+    }
+    if (p_empty && c_empty) {
+        return;
+    }
+
+    // Compare nullability change on nullable `$ref` wrapper.
+    if (prev_nullable_ref != curr_nullable_ref) {
+        var sev: DiffSeverity = .compatible;
+        if (is_input) {
+            if (prev_nullable_ref && !curr_nullable_ref) {
+                sev = .breaking;
+            }
+        } else if (!prev_nullable_ref && curr_nullable_ref) {
+            sev = .breaking;
+        }
+        var reason: StringView = "nullability widened on input or narrowed on response";
+        if (sev == .breaking) {
+            reason = "nullability narrowed on input or widened on response";
+        }
+        rep.record(op_id, method, path, loc, sev, "schema.nullability", reason);
+    }
+
+    // Types comparison
+    let p_types = extract_types(prev);
+    let c_types = extract_types(curr);
+    var ti: usize = 0;
+    while (ti < p_types.len()) {
+        if (!contains_str(&c_types, p_types[ti].view())) {
+            let sev: DiffSeverity = if (is_input) { .breaking } else { .compatible };
+            rep.record(op_id, method, path, loc, sev, "schema.type_removed", "type removed from schema");
+        }
+        ti += 1;
+    }
+    ti = 0;
+    while (ti < c_types.len()) {
+        if (!contains_str(&p_types, c_types[ti].view())) {
+            let sev: DiffSeverity = if (is_input) { .compatible } else { .breaking };
+            rep.record(op_id, method, path, loc, sev, "schema.type_added", "type added to schema");
+        }
+        ti += 1;
+    }
+
+    // Format change
+    let pf = prev.get("format").as_str();
+    let cf = curr.get("format").as_str();
+    if (!opt_str_eq(pf, cf)) {
+        rep.record(op_id, method, path, loc, .indeterminate, "schema.format_changed", "schema format changed");
+    }
+
+    // Pattern rules: add=breaking (input) / compatible (resp), remove=compatible (input) / breaking (resp), change=indeterminate
+    let pp = prev.get("pattern").as_str();
+    let cp = curr.get("pattern").as_str();
+    if let p_pat = pp {
+        if let c_pat = cp {
+            if (p_pat != c_pat) {
+                rep.record(op_id, method, path, loc, .indeterminate, "schema.pattern_changed", "regex pattern changed; subsumption cannot be proven");
+            }
+        } else {
+            let sev: DiffSeverity = if (is_input) { .compatible } else { .breaking };
+            rep.record(op_id, method, path, loc, sev, "schema.pattern_removed", "regex pattern removed");
+        }
+    } else if (cp != null) {
+        let sev: DiffSeverity = if (is_input) { .breaking } else { .compatible };
+        rep.record(op_id, method, path, loc, sev, "schema.pattern_added", "regex pattern added");
+    }
+
+    // Bounds helper comparisons
+    compare_min_bound(prev.get("minLength"), curr.get("minLength"), is_input, op_id, method, path, loc, "minLength", rep);
+    compare_max_bound(prev.get("maxLength"), curr.get("maxLength"), is_input, op_id, method, path, loc, "maxLength", rep);
+    compare_min_bound(prev.get("minimum"), curr.get("minimum"), is_input, op_id, method, path, loc, "minimum", rep);
+    compare_min_bound(prev.get("exclusiveMinimum"), curr.get("exclusiveMinimum"), is_input, op_id, method, path, loc, "exclusiveMinimum", rep);
+    compare_max_bound(prev.get("maximum"), curr.get("maximum"), is_input, op_id, method, path, loc, "maximum", rep);
+
+    // additionalProperties bool (absent defaults to `true` in JSON Schema)
+    let p_ap = prev.get("additionalProperties");
+    let c_ap = curr.get("additionalProperties");
+    let p_ap_allows = p_ap.kind() == .missing || opt_bool_is(p_ap.as_bool(), true);
+    let c_ap_allows = c_ap.kind() == .missing || opt_bool_is(c_ap.as_bool(), true);
+    if (p_ap_allows && !c_ap_allows) {
+        let sev: DiffSeverity = if (is_input) { .breaking } else { .compatible };
+        rep.record(op_id, method, path, loc, sev, "schema.additional_properties", "additionalProperties narrowed to false");
+    } else if (!p_ap_allows && c_ap_allows) {
+        let sev: DiffSeverity = if (is_input) { .compatible } else { .breaking };
+        rep.record(op_id, method, path, loc, sev, "schema.additional_properties", "additionalProperties widened to true");
+    }
+
+    // Enum comparison: input add=compat/remove=breaking; response add=breaking/remove=compat
+    let pe = prev.get("enum");
+    let ce = curr.get("enum");
+    if (pe.kind() == .array || ce.kind() == .array) {
+        if (pe.kind() != .array || ce.kind() != .array) {
+            var sev: DiffSeverity = .compatible;
+            if (is_input) {
+                if (pe.kind() != .array) {
+                    sev = .breaking;
+                }
+            } else if (pe.kind() == .array) {
+                sev = .breaking;
+            }
+            rep.record(op_id, method, path, loc, sev, "schema.enum_changed", "enum constraint added or removed");
+        } else {
+            var ei: usize = 0;
+            while (ei < pe.len()) {
+                if (!array_contains_val(ce, pe.at(ei))) {
+                    let sev: DiffSeverity = if (is_input) { .breaking } else { .compatible };
+                    rep.record(op_id, method, path, loc, sev, "schema.enum_value_removed", "enum value removed");
+                }
+                ei += 1;
+            }
+            ei = 0;
+            while (ei < ce.len()) {
+                if (!array_contains_val(pe, ce.at(ei))) {
+                    let sev: DiffSeverity = if (is_input) { .compatible } else { .breaking };
+                    rep.record(op_id, method, path, loc, sev, "schema.enum_value_added", "enum value added");
+                }
+                ei += 1;
+            }
+        }
+    }
+
+    // Array items
+    let pi = prev.get("items");
+    let ci = curr.get("items");
+    if (pi.kind() != .missing || ci.kind() != .missing) {
+        var iloc = String::from(loc);
+        iloc.push_str("[]");
+        compare_schemas(prev_doc, curr_doc, pi, ci, is_input, op_id, method, path, iloc.view(), visited, rep);
+    }
+
+    // Object properties & required
+    let p_props = prev.get("properties");
+    let c_props = curr.get("properties");
+    let p_req = prev.get("required");
+    let c_req = curr.get("required");
+    if (p_props.kind() == .object) {
+        for (pm in p_props.members()) {
+            let cp_val = if (c_props.kind() == .object) { c_props.get(pm.key) } else { p_props.get("__missing__") };
+            var ploc = String::from(loc);
+            ploc.push_str(".");
+            ploc.push_str(pm.key);
+            if (cp_val.kind() == .missing) {
+                rep.record(op_id, method, path, ploc.view(), .breaking, "schema.property_removed", "object property removed");
+            } else {
+                let was_req = array_contains_str(p_req, pm.key);
+                let is_req = array_contains_str(c_req, pm.key);
+                if (is_input && !was_req && is_req) {
+                    rep.record(op_id, method, path, ploc.view(), .breaking, "schema.property_now_required", "request property changed from optional to required");
+                }
+                if (!is_input && was_req && !is_req) {
+                    rep.record(op_id, method, path, ploc.view(), .breaking, "schema.property_no_longer_required", "response property changed from required to optional");
+                }
+                compare_schemas(prev_doc, curr_doc, pm.value, cp_val, is_input, op_id, method, path, ploc.view(), visited, rep);
+            }
+        }
+    }
+    if (c_props.kind() == .object) {
+        for (cm in c_props.members()) {
+            let pp_val = if (p_props.kind() == .object) { p_props.get(cm.key) } else { c_props.get("__missing__") };
+            if (pp_val.kind() == .missing) {
+                var ploc = String::from(loc);
+                ploc.push_str(".");
+                ploc.push_str(cm.key);
+                if (is_input && array_contains_str(c_req, cm.key)) {
+                    rep.record(op_id, method, path, ploc.view(), .breaking, "schema.required_property_added", "new required request property added");
+                } else {
+                    rep.record(op_id, method, path, ploc.view(), .compatible, "schema.property_added", "new property added");
+                }
+            }
+        }
+    }
+}
+
+fn compare_min_bound(
+    pv: jdoc::Value,
+    cv: jdoc::Value,
+    is_input: bool,
+    op_id: StringView,
+    method: StringView,
+    path: StringView,
+    loc: StringView,
+    label: StringView,
+    rep: &mut ContractDiffReport
+) {
+    let pf = pv.as_f64();
+    let cf = cv.as_f64();
+    if let p = pf {
+        if let c = cf {
+            if (c > p) {
+                let sev: DiffSeverity = if (is_input) { .breaking } else { .compatible };
+                rep.record(op_id, method, path, loc, sev, label, "minimum bound raised");
+            } else if (c < p) {
+                let sev: DiffSeverity = if (is_input) { .compatible } else { .breaking };
+                rep.record(op_id, method, path, loc, sev, label, "minimum bound lowered");
+            }
+        } else {
+            let sev: DiffSeverity = if (is_input) { .compatible } else { .breaking };
+            rep.record(op_id, method, path, loc, sev, label, "minimum bound removed");
+        }
+    } else if (cf != null) {
+        let sev: DiffSeverity = if (is_input) { .breaking } else { .compatible };
+        rep.record(op_id, method, path, loc, sev, label, "minimum bound added");
+    }
+}
+
+fn compare_max_bound(
+    pv: jdoc::Value,
+    cv: jdoc::Value,
+    is_input: bool,
+    op_id: StringView,
+    method: StringView,
+    path: StringView,
+    loc: StringView,
+    label: StringView,
+    rep: &mut ContractDiffReport
+) {
+    let pf = pv.as_f64();
+    let cf = cv.as_f64();
+    if let p = pf {
+        if let c = cf {
+            if (c < p) {
+                let sev: DiffSeverity = if (is_input) { .breaking } else { .compatible };
+                rep.record(op_id, method, path, loc, sev, label, "maximum bound lowered");
+            } else if (c > p) {
+                let sev: DiffSeverity = if (is_input) { .compatible } else { .breaking };
+                rep.record(op_id, method, path, loc, sev, label, "maximum bound raised");
+            }
+        } else {
+            let sev: DiffSeverity = if (is_input) { .compatible } else { .breaking };
+            rep.record(op_id, method, path, loc, sev, label, "maximum bound removed");
+        }
+    } else if (cf != null) {
+        let sev: DiffSeverity = if (is_input) { .breaking } else { .compatible };
+        rep.record(op_id, method, path, loc, sev, label, "maximum bound added");
+    }
+}
+
+fn find_param(params: jdoc::Value, name: StringView, loc: StringView): jdoc::Value? from params {
+    if (params.kind() != .array) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i < params.len()) {
+        let p = params.at(i);
+        if (opt_str_is(p.get("name").as_str(), name) && opt_str_is(p.get("in").as_str(), loc)) {
+            return p;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn compare_operation(
+    prev_doc: jdoc::Value,
+    curr_doc: jdoc::Value,
+    path: StringView,
+    method: StringView,
+    prev_op: jdoc::Value,
+    curr_op: jdoc::Value,
+    rep: &mut ContractDiffReport
+) {
+    let op_id = if let oid = curr_op.get("operationId").as_str() {
+        oid
+    } else if let poid = prev_op.get("operationId").as_str() {
+        poid
+    } else {
+        ""
+    };
+
+    // Parameters
+    let pp = prev_op.get("parameters");
+    let cp = curr_op.get("parameters");
+    if (pp.kind() == .array) {
+        var i: usize = 0;
+        while (i < pp.len()) {
+            let p = pp.at(i);
+            if let pname = p.get("name").as_str() {
+                if let pin = p.get("in").as_str() {
+                    var ploc = String::from("param.");
+                    ploc.push_str(pin);
+                    ploc.push_str(".");
+                    ploc.push_str(pname);
+                    if let c_match = find_param(cp, pname, pin) {
+                        let p_req = opt_bool_is(p.get("required").as_bool(), true);
+                        let c_req = opt_bool_is(c_match.get("required").as_bool(), true);
+                        if (!p_req && c_req) {
+                            rep.record(op_id, method, path, ploc.view(), .breaking, "param.now_required", "parameter changed from optional to required");
+                        }
+                        var vis = ArrayList<String>::new();
+                        compare_schemas(prev_doc, curr_doc, p.get("schema"), c_match.get("schema"), true, op_id, method, path, ploc.view(), &mut vis, rep);
+                    } else {
+                        rep.record(op_id, method, path, ploc.view(), .breaking, "param.removed", "input parameter removed");
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    if (cp.kind() == .array) {
+        var i: usize = 0;
+        while (i < cp.len()) {
+            let p = cp.at(i);
+            if let pname = p.get("name").as_str() {
+                if let pin = p.get("in").as_str() {
+                    if (find_param(pp, pname, pin) == null) {
+                        var ploc = String::from("param.");
+                        ploc.push_str(pin);
+                        ploc.push_str(".");
+                        ploc.push_str(pname);
+                        let c_req = opt_bool_is(p.get("required").as_bool(), true);
+                        if (c_req) {
+                            rep.record(op_id, method, path, ploc.view(), .breaking, "param.required_added", "new required input parameter added");
+                        } else {
+                            rep.record(op_id, method, path, ploc.view(), .compatible, "param.optional_added", "new optional input parameter added");
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // Request body
+    let prb = prev_op.get("requestBody");
+    let crb = curr_op.get("requestBody");
+    if (prb.kind() == .object && crb.kind() == .object) {
+        if (!opt_bool_is(prb.get("required").as_bool(), true) && opt_bool_is(crb.get("required").as_bool(), true)) {
+            rep.record(op_id, method, path, "requestBody", .breaking, "body.now_required", "requestBody changed from optional to required");
+        }
+        let pc = prb.get("content");
+        let cc = crb.get("content");
+        if (pc.kind() == .object) {
+            for (pm in pc.members()) {
+                var mloc = String::from("requestBody.");
+                mloc.push_str(pm.key);
+                let cm_val = if (cc.kind() == .object) { cc.get(pm.key) } else { pc.get("__missing__") };
+                if (cm_val.kind() == .missing) {
+                    rep.record(op_id, method, path, mloc.view(), .breaking, "body.media_removed", "accepted request media type removed");
+                } else {
+                    var vis = ArrayList<String>::new();
+                    compare_schemas(prev_doc, curr_doc, pm.value.get("schema"), cm_val.get("schema"), true, op_id, method, path, mloc.view(), &mut vis, rep);
+                }
+            }
+        }
+        if (cc.kind() == .object) {
+            for (cm in cc.members()) {
+                let pm_val = if (pc.kind() == .object) { pc.get(cm.key) } else { cc.get("__missing__") };
+                if (pm_val.kind() == .missing) {
+                    var mloc = String::from("requestBody.");
+                    mloc.push_str(cm.key);
+                    rep.record(op_id, method, path, mloc.view(), .compatible, "body.media_added", "accepted request media type added");
+                }
+            }
+        }
+    } else if (prb.kind() == .object && crb.kind() != .object) {
+        rep.record(op_id, method, path, "requestBody", .breaking, "body.removed", "accepted requestBody removed");
+    } else if (prb.kind() != .object && crb.kind() == .object && opt_bool_is(crb.get("required").as_bool(), true)) {
+        rep.record(op_id, method, path, "requestBody", .breaking, "body.required_added", "required requestBody added");
+    }
+
+    // Responses
+    let presp = prev_op.get("responses");
+    let cresp = curr_op.get("responses");
+    if (presp.kind() == .object) {
+        for (rm in presp.members()) {
+            var rloc = String::from("response.");
+            rloc.push_str(rm.key);
+            let cr_val = if (cresp.kind() == .object) { cresp.get(rm.key) } else { presp.get("__missing__") };
+            if (cr_val.kind() == .missing) {
+                rep.record(op_id, method, path, rloc.view(), .breaking, "response.status_removed", "documented response status removed");
+            } else {
+                let pc = rm.value.get("content");
+                let cc = cr_val.get("content");
+                if (pc.kind() == .object) {
+                    for (pm in pc.members()) {
+                        var mloc = String::from(rloc.view());
+                        mloc.push_str(".");
+                        mloc.push_str(pm.key);
+                        let cm_val = if (cc.kind() == .object) { cc.get(pm.key) } else { pc.get("__missing__") };
+                        if (cm_val.kind() == .missing) {
+                            rep.record(op_id, method, path, mloc.view(), .breaking, "response.media_removed", "response media type removed");
+                        } else {
+                            var vis = ArrayList<String>::new();
+                            compare_schemas(prev_doc, curr_doc, pm.value.get("schema"), cm_val.get("schema"), false, op_id, method, path, mloc.view(), &mut vis, rep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Diffs two OpenAPI 3.1 JSON documents and classifies every change as `compatible`,
+/// `breaking`, or `indeterminate`.
+pub fn diff_openapi_json(
+    prev_json: StringView,
+    curr_json: StringView
+): ContractDiffReport fails JsonError {
+    let prev_doc = try jdoc::parse(prev_json);
+    let curr_doc = try jdoc::parse(curr_json);
+    let pr = prev_doc.root();
+    let cr = curr_doc.root();
+    var rep = ContractDiffReport {
+        overall: .compatible,
+        changes: ArrayList<DiffChange>::new(),
+    };
+
+    let p_paths = pr.get("paths");
+    let c_paths = cr.get("paths");
+    if (p_paths.kind() == .object) {
+        for (pm in p_paths.members()) {
+            let c_item = if (c_paths.kind() == .object) { c_paths.get(pm.key) } else { p_paths.get("__missing__") };
+            if (pm.value.kind() == .object) {
+                for (mm in pm.value.members()) {
+                    if (c_item.kind() != .object || c_item.get(mm.key).kind() == .missing) {
+                        let oid = if let o = mm.value.get("operationId").as_str() { o } else { "" };
+                        rep.record(oid, mm.key, pm.key, "endpoint", .breaking, "endpoint.removed", "endpoint removed");
+                    } else {
+                        compare_operation(pr, cr, pm.key, mm.key, mm.value, c_item.get(mm.key), &mut rep);
+                    }
+                }
+            }
+        }
+    }
+    if (c_paths.kind() == .object) {
+        for (cm in c_paths.members()) {
+            let p_item = if (p_paths.kind() == .object) { p_paths.get(cm.key) } else { c_paths.get("__missing__") };
+            if (cm.value.kind() == .object) {
+                for (mm in cm.value.members()) {
+                    if (p_item.kind() != .object || p_item.get(mm.key).kind() == .missing) {
+                        let oid = if let o = mm.value.get("operationId").as_str() { o } else { "" };
+                        rep.record(oid, mm.key, cm.key, "endpoint", .compatible, "endpoint.added", "new endpoint added");
+                    }
+                }
+            }
+        }
+    }
+    return ok(rep);
+}
