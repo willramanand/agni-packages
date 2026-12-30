@@ -5,6 +5,10 @@ module render::win32_host;
 import std::math;
 
 @target::os("windows")
+import core::app::WindowId;
+@target::os("windows")
+import core::clock::monotonic_us;
+@target::os("windows")
 import framework::vm::UiList;
 @target::os("windows")
 import framework::vm::UiListPatch;
@@ -79,6 +83,10 @@ import render::scene_text_paint::measure_text_with_backend_dpi;
 @target::os("windows")
 import render::scene_text_paint::prepare_scene_with_text_service;
 @target::os("windows")
+import render::telemetry::FrameStats;
+@target::os("windows")
+import render::telemetry::NodeMetadata;
+@target::os("windows")
 import rhift::AdapterKind;
 @target::os("windows")
 import rhift::AlphaMode;
@@ -99,6 +107,8 @@ import rhift::Instance;
 @target::os("windows")
 import rhift::InstanceDesc;
 @target::os("windows")
+import rhift::InvalidKind;
+@target::os("windows")
 import rhift::LoadOp;
 @target::os("windows")
 import rhift::NativeWindow;
@@ -118,6 +128,8 @@ import rhift::UploadRing;
 import rhift::Vulkan;
 @target::os("windows")
 import std::collection::ArrayList;
+@target::os("windows")
+import std::memory;
 @target::os("windows")
 import std::string::String;
 @target::os("windows")
@@ -288,6 +300,24 @@ pub(pkg) fn map_win32_mouse_button(raw: u8): u8 {
     };
 }
 
+@target::os("windows")
+struct Win32SecondarySlot<B: Backend> {
+    id: WindowId;
+    gen: u32;
+    open: bool;
+    window: Win32Window?;
+    uia: UiaAdapter?;
+    scene: SceneHost;
+    surface: SwapchainSurface<B>?;
+    dpi_scale: f32;
+    phys_width: u32;
+    phys_height: u32;
+    swapchain_resize_pending: bool;
+    shown: bool;
+    shape_hits_acc: u64;
+    shape_misses_acc: u64;
+}
+
 /// Owns the Windows event source, accessibility bridge, scene and rendering resources.
 @target::os("windows")
 pub struct Win32DesktopHost<B: Backend> {
@@ -309,6 +339,9 @@ pub struct Win32DesktopHost<B: Backend> {
     /// Physical client height in pixels reported by Win32.
     pub phys_height: u32;
     swapchain_resize_pending: bool;
+    shape_hits_acc: u64;
+    shape_misses_acc: u64;
+    secondary_windows: ArrayList<Win32SecondarySlot<B>>;
 }
 
 /// Window visibility and surface creation are independent. A hidden window
@@ -445,6 +478,9 @@ pub fn Win32DesktopHost::open(
                             phys_width: width,
                             phys_height: height,
                             swapchain_resize_pending: false,
+                            shape_hits_acc: 0,
+                            shape_misses_acc: 0,
+                            secondary_windows: ArrayList<Win32SecondarySlot<B>>::new(),
                         }
                     );
                 }
@@ -514,65 +550,129 @@ pub mut fn Win32DesktopHost.release_pointer_capture() {
     self.window.release_capture();
 }
 
-/// Polls the window and routes pending platform events through the scene.
 @target::os("windows")
-pub mut fn Win32DesktopHost.pump_events() {
+fn elapsed_ms_since(start_us: u64): f32 {
+    let end_us = monotonic_us();
+    if (end_us <= start_us) {
+        return 0.0;
+    }
+    // intentional microsecond-to-millisecond f32 conversion for frame telemetry
+    return (((end_us - start_us) as f64) / 1000.0) as f32;
+}
+
+@target::os("windows")
+fn make_idle_frame_result<B: Backend>(renderer: &RhiftRenderer<B>, occluded: bool): RenderFrameResult {
+    return RenderFrameResult {
+        presented: false,
+        skipped_idle: true,
+        occluded: occluded,
+        out_of_date_resizes: 0,
+        quad_batches: 0,
+        path_batches: 0,
+        layer_passes: 0,
+        backdrop_passes: 0,
+        draw_calls: 0,
+        submission: Submission {
+            queue: renderer.dev.graphics.id(),
+            serial: Serial::from_repr(0)
+        },
+    };
+}
+
+@target::os("windows")
+fn record_scene_telemetry(
+    scene: &mut SceneHost,
+    text_sync: &Win32TextSync,
+    res: &RenderFrameResult,
+    cpu_prepare_ms: f32,
+    gpu_pass_ms: f32,
+    shape_hits_total: u64,
+    shape_misses_total: u64,
+) {
+    let len_sz = text_sync.dw.shape_cache_len();
+    let cap_sz = text_sync.dw.shape_cache_capacity();
+    // bounded to u32 range above
+    let shape_entries = if (len_sz <= 0xFFFF_FFFF) { len_sz as u32 } else { 0xFFFF_FFFF };
+    // bounded to u32 range above
+    let shape_cap = if (cap_sz <= 0xFFFF_FFFF) { cap_sz as u32 } else { 0xFFFF_FFFF };
+    scene.record_frame_telemetry(
+        res,
+        cpu_prepare_ms,
+        gpu_pass_ms,
+        shape_hits_total,
+        shape_misses_total,
+        shape_entries,
+        shape_cap,
+    );
+}
+
+@target::os("windows")
+fn pump_win32_window_events<B: Backend>(
+    window: &mut Win32Window,
+    scene: &mut SceneHost,
+    surface: &mut (SwapchainSurface<B>?),
+    renderer: &mut RhiftRenderer<B>,
+    dpi_scale: &mut f32,
+    phys_width: &mut u32,
+    phys_height: &mut u32,
+    swapchain_resize_pending: &mut bool,
+) {
     var evs = ArrayList<Win32Event>::new();
-    self.window.poll_events(&mut evs);
-    var dpr = self.dpi_scale;
+    window.poll_events(&mut evs);
+    var dpr = *dpi_scale;
     if (dpr < 0.5) {
         dpr = 1.0;
     }
     for (i in 0..evs.len()) {
         match &evs[i] {
             .resized { width, height } => {
-                self.phys_width = *width;
-                self.phys_height = *height;
+                *phys_width = *width;
+                *phys_height = *height;
                 if (*width > 0 && *height > 0) {
-                    self.scene.resize_physical(*width, *height);
-                    if let sc = &mut self.surface {
-                        match sc.resize(&mut self.renderer, *width, *height) {
+                    scene.resize_physical(*width, *height);
+                    if let sc = surface {
+                        match sc.resize(renderer, *width, *height) {
                             ok() => {
-                                self.swapchain_resize_pending = false;
-                                self.scene.force_full_present = true;
-                                self.scene.needs_paint = true;
+                                *swapchain_resize_pending = false;
+                                scene.force_full_present = true;
+                                scene.needs_paint = true;
                             },
                             // Mark resize pending so tick_present retries before drawing to a stale extent.
                             err(_) => {
-                                self.swapchain_resize_pending = true;
-                                self.scene.needs_paint = true;
+                                *swapchain_resize_pending = true;
+                                scene.needs_paint = true;
                             },
                         }
                     }
                 }
             },
             .close_requested => {
-                self.scene.close_requested = true;
+                scene.close_requested = true;
             },
             .dpi_changed { dpi } => {
                 dpr = ((*dpi) as f32) / 96.0;
                 if (dpr < 0.5) {
                     dpr = 1.0;
                 }
-                self.scene.dpi_scale = dpr;
-                self.dpi_scale = dpr;
-                self.scene.atlas.reset_pages();
-                if (self.phys_width > 0 && self.phys_height > 0) {
-                    self.scene.resize_physical(self.phys_width, self.phys_height);
+                scene.dpi_scale = dpr;
+                *dpi_scale = dpr;
+                scene.atlas.reset_pages();
+                if (*phys_width > 0 && *phys_height > 0) {
+                    scene.resize_physical(*phys_width, *phys_height);
                 }
-                self.scene.needs_layout = true;
-                self.scene.needs_paint = true;
-                self.scene.force_full_present = true;
+                scene.needs_layout = true;
+                scene.needs_paint = true;
+                scene.force_full_present = true;
             },
             .pointer_move { x, y } => {
-                self.scene.dispatch_pointer_move(
+                scene.dispatch_pointer_move(
                     ((*x) as f32) / dpr,
                     ((*y) as f32) / dpr
                 );
             },
             .pointer_down { x, y, button } => {
                 let mapped_btn = map_win32_mouse_button(*button);
-                self.scene.dispatch_pointer_down(
+                scene.dispatch_pointer_down(
                     ((*x) as f32) / dpr,
                     ((*y) as f32) / dpr,
                     mapped_btn
@@ -580,53 +680,53 @@ pub mut fn Win32DesktopHost.pump_events() {
             },
             .pointer_up { x, y, button } => {
                 let mapped_btn = map_win32_mouse_button(*button);
-                self.scene.dispatch_pointer_up(
+                scene.dispatch_pointer_up(
                     ((*x) as f32) / dpr,
                     ((*y) as f32) / dpr,
                     mapped_btn
                 );
             },
             .capture_lost => {
-                self.scene.dispatch_capture_lost();
+                scene.dispatch_capture_lost();
             },
             .mouse_wheel { delta_y } => {
-                self.scene.dispatch_scroll(*delta_y);
+                scene.dispatch_scroll(*delta_y);
             },
             .key_down { vk } => {
-                let mods = self.scene.held_mods;
-                self.scene.dispatch_key_down(*vk, mods);
-                if (self.scene.take_paste_pending()) {
-                    if let cb_txt = self.window.clipboard_get_text() {
-                        self.scene.paste_text(cb_txt.view());
+                let mods = scene.held_mods;
+                scene.dispatch_key_down(*vk, mods);
+                if (scene.take_paste_pending()) {
+                    if let cb_txt = window.clipboard_get_text() {
+                        scene.paste_text(cb_txt.view());
                     }
                 }
-                if let copy_txt = self.scene.take_clipboard_write() {
-                    self.window.clipboard_set_text(copy_txt.view());
+                if let copy_txt = scene.take_clipboard_write() {
+                    window.clipboard_set_text(copy_txt.view());
                 }
             },
             .key_up { vk } => {
-                self.scene.dispatch_key_up(*vk);
+                scene.dispatch_key_up(*vk);
             },
             .focus_lost => {
-                self.scene.held_mods = 0;
+                scene.held_mods = 0;
             },
             .char_input { text } => {
-                self.scene.dispatch_text_str(text.view());
+                scene.dispatch_text_str(text.view());
             },
             .ime_start => {
-                self.scene.dispatch_ime_start();
+                scene.dispatch_ime_start();
             },
             .ime_preedit { text, cursor } => {
-                self.scene.dispatch_ime_preedit(text.view(), *cursor);
+                scene.dispatch_ime_preedit(text.view(), *cursor);
             },
             .ime_commit { text } => {
-                self.scene.dispatch_ime_commit(text.view());
+                scene.dispatch_ime_commit(text.view());
             },
             .ime_end => {
-                self.scene.dispatch_ime_end();
+                scene.dispatch_ime_end();
             },
             .files_dropped { x, y, paths } => {
-                self.scene.dispatch_os_files_dropped(
+                scene.dispatch_os_files_dropped(
                     ((*x) as f32) / dpr,
                     ((*y) as f32) / dpr,
                     paths
@@ -635,19 +735,186 @@ pub mut fn Win32DesktopHost.pump_events() {
             _ => {},
         }
     }
-    if (self.scene.has_pointer_capture()) {
-        self.window.set_capture();
+    if (scene.has_pointer_capture()) {
+        window.set_capture();
     } else {
-        self.window.release_capture();
+        window.release_capture();
     }
-    self.window.set_cursor_kind(self.scene.current_cursor());
-    if let ime_r = self.scene.ime_caret_screen_rect() {
-        self.window.set_ime_caret_rect(
+    window.set_cursor_kind(scene.current_cursor());
+    if let ime_r = scene.ime_caret_screen_rect() {
+        window.set_ime_caret_rect(
             (ime_r[0] * dpr).saturating_to_i32(),
             (ime_r[1] * dpr).saturating_to_i32(),
             (ime_r[3] * dpr).saturating_to_i32()
         );
     }
+}
+
+@target::os("windows")
+fn tick_present_window<B: Backend>(
+    window: &mut Win32Window,
+    uia: &mut UiaAdapter,
+    scene: &mut SceneHost,
+    surface: &mut (SwapchainSurface<B>?),
+    renderer: &mut RhiftRenderer<B>,
+    text_sync: &mut Win32TextSync,
+    dpi_scale: &mut f32,
+    phys_width: &mut u32,
+    phys_height: &mut u32,
+    swapchain_resize_pending: &mut bool,
+    shape_hits_acc: &mut u64,
+    shape_misses_acc: &mut u64,
+    clear_rgba: f32[4],
+): RenderFrameResult fails GpuError {
+    pump_win32_window_events<B>(
+        window,
+        scene,
+        surface,
+        renderer,
+        dpi_scale,
+        phys_width,
+        phys_height,
+        swapchain_resize_pending,
+    );
+    window.set_cursor_kind(scene.current_cursor());
+    if (*phys_width == 0 || *phys_height == 0) {
+        scene.frames_skipped_idle += 1;
+        let idle_res = make_idle_frame_result<B>(renderer, true);
+        record_scene_telemetry(
+            scene,
+            text_sync,
+            &idle_res,
+            0.0,
+            0.0,
+            *shape_hits_acc,
+            *shape_misses_acc,
+        );
+        return ok(idle_res);
+    }
+    if (*phys_width > 0 && *phys_height > 0) {
+        if let sc = surface {
+            let ext = sc.swap.extent();
+            if (
+                *swapchain_resize_pending || ext.width != *phys_width ||
+                    ext.height != *phys_height
+            ) {
+                match sc.resize(renderer, *phys_width, *phys_height) {
+                    ok() => {
+                        *swapchain_resize_pending = false;
+                        scene.force_full_present = true;
+                        scene.needs_paint = true;
+                    },
+                    err(e) => {
+                        *swapchain_resize_pending = true;
+                        scene.needs_paint = true;
+                        return err(e);
+                    },
+                }
+            }
+        }
+    }
+    let active = scene.needs_layout || scene.needs_paint;
+    var cpu_ms: f32 = 0.0;
+    if (active) {
+        let hits_before = text_sync.dw.shape_cache_hits();
+        let misses_before = text_sync.dw.shape_cache_misses();
+        let prep_t0 = monotonic_us();
+        text_sync.dpi_scale = *dpi_scale;
+        try prepare_scene_with_text_service<
+            Win32TextSync,
+            B
+        >(scene, renderer, text_sync);
+        scene.paint.scale_in_place(*dpi_scale);
+        cpu_ms = elapsed_ms_since(prep_t0);
+        let hits_after = text_sync.dw.shape_cache_hits();
+        let misses_after = text_sync.dw.shape_cache_misses();
+        *shape_hits_acc += if (hits_after >= hits_before) {
+            hits_after - hits_before
+        } else {
+            hits_after
+        };
+        *shape_misses_acc += if (misses_after >= misses_before) {
+            misses_after - misses_before
+        } else {
+            misses_after
+        };
+        if (scene.take_a11y_bridge_dirty()) {
+            uia.publish(&scene.a11y.committed);
+        }
+    }
+    window.set_cursor_kind(scene.current_cursor());
+    if let sc = surface {
+        if (!active) {
+            let empty = PaintList::new();
+            let gpu_t0 = monotonic_us();
+            let res = try sc.render_and_present(
+                renderer,
+                &empty,
+                clear_rgba,
+                false
+            );
+            let gpu_ms = elapsed_ms_since(gpu_t0);
+            scene.frames_skipped_idle += 1;
+            record_scene_telemetry(
+                scene,
+                text_sync,
+                &res,
+                0.0,
+                gpu_ms,
+                *shape_hits_acc,
+                *shape_misses_acc,
+            );
+            return ok(res);
+        }
+        let gpu_t0 = monotonic_us();
+        let res = try sc.render_and_present(
+            renderer,
+            &scene.paint,
+            clear_rgba,
+            scene.force_full_present
+        );
+        let gpu_ms = elapsed_ms_since(gpu_t0);
+        scene.force_full_present = false;
+        scene.needs_paint = false;
+        scene.frames_rendered += 1;
+        record_scene_telemetry(
+            scene,
+            text_sync,
+            &res,
+            cpu_ms,
+            gpu_ms,
+            *shape_hits_acc,
+            *shape_misses_acc,
+        );
+        return ok(res);
+    }
+    scene.frames_skipped_idle += 1;
+    let idle_res = make_idle_frame_result<B>(renderer, false);
+    record_scene_telemetry(
+        scene,
+        text_sync,
+        &idle_res,
+        cpu_ms,
+        0.0,
+        *shape_hits_acc,
+        *shape_misses_acc,
+    );
+    return ok(idle_res);
+}
+
+/// Polls the window and routes pending platform events through the scene.
+@target::os("windows")
+pub mut fn Win32DesktopHost.pump_events() {
+    pump_win32_window_events<B>(
+        &mut self.window,
+        &mut self.scene,
+        &mut self.surface,
+        &mut self.renderer,
+        &mut self.dpi_scale,
+        &mut self.phys_width,
+        &mut self.phys_height,
+        &mut self.swapchain_resize_pending,
+    );
 }
 
 /// Pumps events and renders RGBA pixels when the scene needs work. An idle frame returns false.
@@ -671,29 +938,66 @@ pub mut fn Win32DesktopHost.tick_offscreen_rgba(
     self.window.set_cursor_kind(self.scene.current_cursor());
     if (!self.scene.needs_layout && !self.scene.needs_paint) {
         self.scene.frames_skipped_idle += 1;
+        let idle_res = make_idle_frame_result<B>(&self.renderer, false);
+        record_scene_telemetry(
+            &mut self.scene,
+            &self.text_sync,
+            &idle_res,
+            0.0,
+            0.0,
+            self.shape_hits_acc,
+            self.shape_misses_acc,
+        );
         return ok(false);
     }
+    let hits_before = self.text_sync.dw.shape_cache_hits();
+    let misses_before = self.text_sync.dw.shape_cache_misses();
+    let prep_t0 = monotonic_us();
     self.text_sync.dpi_scale = self.dpi_scale;
     try prepare_scene_with_text_service<
         Win32TextSync,
         B
     >(&mut self.scene, &mut self.renderer, &mut self.text_sync);
     self.scene.paint.scale_in_place(self.dpi_scale);
+    let cpu_ms = elapsed_ms_since(prep_t0);
+    let hits_after = self.text_sync.dw.shape_cache_hits();
+    let misses_after = self.text_sync.dw.shape_cache_misses();
+    self.shape_hits_acc += if (hits_after >= hits_before) {
+        hits_after - hits_before
+    } else {
+        hits_after
+    };
+    self.shape_misses_acc += if (misses_after >= misses_before) {
+        misses_after - misses_before
+    } else {
+        misses_after
+    };
     if (self.scene.take_a11y_bridge_dirty()) {
         self.uia.publish(&self.scene.a11y.committed);
     }
     let out_w = if (self.phys_width > 0) { self.phys_width } else { self.scene.width };
     let out_h = if (self.phys_height > 0) { self.phys_height } else { self.scene.height };
-    try self.renderer.render_offscreen_rgba(
+    let gpu_t0 = monotonic_us();
+    let res = try self.renderer.render_offscreen_rgba(
         out_w,
         out_h,
         &self.scene.paint,
         clear_rgba,
         out_rgba,
     );
+    let gpu_ms = elapsed_ms_since(gpu_t0);
     self.window.set_cursor_kind(self.scene.current_cursor());
     self.scene.needs_paint = false;
     self.scene.frames_rendered += 1;
+    record_scene_telemetry(
+        &mut self.scene,
+        &self.text_sync,
+        &res,
+        cpu_ms,
+        gpu_ms,
+        self.shape_hits_acc,
+        self.shape_misses_acc,
+    );
     return ok(true);
 }
 
@@ -711,104 +1015,511 @@ pub mut fn Win32DesktopHost.tick_present(
 
     clear_rgba: f32[4],
 ): RenderFrameResult fails GpuError {
-    self.pump_events();
-    self.window.set_cursor_kind(self.scene.current_cursor());
-    if (self.phys_width == 0 || self.phys_height == 0) {
-        self.scene.frames_skipped_idle += 1;
-        return ok(
-            RenderFrameResult {
-                presented: false,
-                skipped_idle: true,
-                occluded: true,
-                out_of_date_resizes: 0,
-                quad_batches: 0,
-                path_batches: 0,
-                layer_passes: 0,
-                backdrop_passes: 0,
-                draw_calls: 0,
-                submission: Submission {
-                    queue: self.renderer.dev.graphics.id(),
-                    serial: Serial::from_repr(0)
-                },
-            }
-        );
+    return tick_present_window<B>(
+        &mut self.window,
+        &mut self.uia,
+        &mut self.scene,
+        &mut self.surface,
+        &mut self.renderer,
+        &mut self.text_sync,
+        &mut self.dpi_scale,
+        &mut self.phys_width,
+        &mut self.phys_height,
+        &mut self.swapchain_resize_pending,
+        &mut self.shape_hits_acc,
+        &mut self.shape_misses_acc,
+        clear_rgba,
+    );
+}
+
+@target::os("windows")
+fn Win32DesktopHost.find_secondary_index(id: WindowId): usize? {
+    if (!id.is_valid()) {
+        return null;
     }
-    if (self.phys_width > 0 && self.phys_height > 0) {
-        if let sc = &mut self.surface {
-            let ext = sc.swap.extent();
-            if (
-                self.swapchain_resize_pending || ext.width != self.phys_width ||
-                    ext.height != self.phys_height
-            ) {
-                match sc.resize(&mut self.renderer, self.phys_width, self.phys_height) {
-                    ok() => {
-                        self.swapchain_resize_pending = false;
-                        self.scene.force_full_present = true;
-                        self.scene.needs_paint = true;
-                    },
-                    err(e) => {
-                        self.swapchain_resize_pending = true;
-                        self.scene.needs_paint = true;
-                        return err(e);
-                    },
+    let idx = id.index() as usize;
+    if (
+        idx >= self.secondary_windows.len() ||
+            !self.secondary_windows[idx].open ||
+            self.secondary_windows[idx].gen != id.generation()
+    ) {
+        return null;
+    }
+    return idx;
+}
+
+@target::os("windows")
+mut fn Win32DesktopHost.open_secondary_window_impl(
+    title: StringView,
+    pos: i32[2]?,
+    extent: Extent2D,
+    options: Win32HostOptions,
+): WindowId fails DesktopHostError {
+    let width = extent.width;
+    let height = extent.height;
+    var win_opt: Win32Window? = null;
+    match Win32Window::create(
+        title,
+        width,
+        height,
+        false,
+        ChromeConfig::none()
+    ) {
+        ok(w) => {
+            win_opt = move w;
+        },
+        err(_) => {
+            return err(.window_failed);
+        },
+    };
+    if let win0 = move win_opt {
+        var win = move win0;
+        var uia_opt: UiaAdapter? = null;
+        match UiaAdapter::install(&mut win) {
+            ok(u) => {
+                uia_opt = move u;
+            },
+            // Keep the adapter absent for the UI Automation initialization check.
+            err(_) => {},
+        };
+        if let u0 = move uia_opt {
+            var uia = move u0;
+            var surf: SwapchainSurface<B>? = null;
+            if (options.with_swapchain) {
+                let waitable = self.renderer.inner.cfg.waitable_swapchain;
+                /// SAFETY(handle): The host retains the HWND and graphics device through
+                /// swapchain teardown.
+                unsafe {
+                    surf = match SwapchainSurface<B>::create(
+                        &mut self.renderer,
+                        NativeWindow::win32 {
+                            hwnd: win.native_hwnd(),
+                            hinstance: win.native_hinstance()
+                        },
+                        width,
+                        height,
+                        AlphaMode::opaque,
+                        waitable,
+                    ) {
+                        ok(s) => move s,
+                        err(_) => null,
+                    };
                 }
             }
-        }
-    }
-    let active = self.scene.needs_layout || self.scene.needs_paint;
-    if (active) {
-        self.text_sync.dpi_scale = self.dpi_scale;
-        try prepare_scene_with_text_service<
-            Win32TextSync,
-            B
-        >(&mut self.scene, &mut self.renderer, &mut self.text_sync);
-        self.scene.paint.scale_in_place(self.dpi_scale);
-        if (self.scene.take_a11y_bridge_dirty()) {
-            self.uia.publish(&self.scene.a11y.committed);
-        }
-    }
-    self.window.set_cursor_kind(self.scene.current_cursor());
-    if let sc = &mut self.surface {
-        if (!active) {
-            let empty = PaintList::new();
-            let res = try sc.render_and_present(
-                &mut self.renderer,
-                &empty,
-                clear_rgba,
-                false
+            if (options.with_swapchain && surf == null) {
+                uia.uninstall(&mut win);
+                return err(.swapchain_failed);
+            }
+            if let p = pos {
+                win.set_position(p[0], p[1]);
+            }
+            var shown = false;
+            if (options.visible) {
+                win.show();
+                shown = true;
+            }
+            var init_dpr = (win.dpi() as f32) / 96.0;
+            if (init_dpr < 0.5) {
+                init_dpr = 1.0;
+            }
+            let init_lw = logical_dim_for_dpi(width, init_dpr);
+            let init_lh = logical_dim_for_dpi(height, init_dpr);
+            var init_scene = SceneHost::new(init_lw, init_lh, 4096);
+            init_scene.dpi_scale = init_dpr;
+
+            for (var i: usize = 0; i < self.secondary_windows.len(); i += 1) {
+                if (!self.secondary_windows[i].open && self.secondary_windows[i].gen < 0xFFFF_FFFF) {
+                    let next_g = self.secondary_windows[i].gen + 1;
+                    let wid = WindowId::from_parts(
+                        i.checked_to_u32().expect("existing secondary window ID"),
+                        next_g
+                    );
+                    let slot = &mut self.secondary_windows[i];
+                    if let old_sc = memory::replace(&mut slot.surface, move surf) {
+                        (move old_sc).close(&mut self.renderer);
+                    }
+                    slot.id = wid;
+                    slot.gen = next_g;
+                    slot.open = true;
+                    slot.window = move win;
+                    slot.uia = move uia;
+                    slot.scene = move init_scene;
+                    slot.dpi_scale = init_dpr;
+                    slot.phys_width = width;
+                    slot.phys_height = height;
+                    slot.swapchain_resize_pending = false;
+                    slot.shown = shown;
+                    slot.shape_hits_acc = 0;
+                    slot.shape_misses_acc = 0;
+                    return ok(wid);
+                }
+            }
+            let idx = self.secondary_windows.len().checked_to_u32().expect(
+                "secondary window ID space exhausted"
             );
-            self.scene.frames_skipped_idle += 1;
-            return ok(res);
+            let wid = WindowId::from_parts(idx, 1);
+            self.secondary_windows.push(
+                Win32SecondarySlot<B> {
+                    id: wid,
+                    gen: 1,
+                    open: true,
+                    window: move win,
+                    uia: move uia,
+                    scene: move init_scene,
+                    surface: move surf,
+                    dpi_scale: init_dpr,
+                    phys_width: width,
+                    phys_height: height,
+                    swapchain_resize_pending: false,
+                    shown: shown,
+                    shape_hits_acc: 0,
+                    shape_misses_acc: 0,
+                }
+            );
+            return ok(wid);
         }
-        let res = try sc.render_and_present(
-            &mut self.renderer,
-            &self.scene.paint,
-            clear_rgba,
-            self.scene.force_full_present
-        );
-        self.scene.force_full_present = false;
-        self.scene.needs_paint = false;
-        self.scene.frames_rendered += 1;
-        return ok(res);
+        return err(.a11y_failed);
     }
-    self.scene.frames_skipped_idle += 1;
-    return ok(
-        RenderFrameResult {
-            presented: false,
-            skipped_idle: true,
-            occluded: false,
-            out_of_date_resizes: 0,
-            quad_batches: 0,
-            path_batches: 0,
-            layer_passes: 0,
-            backdrop_passes: 0,
-            draw_calls: 0,
-            submission: Submission {
-                queue: self.renderer.dev.graphics.id(),
-                serial: Serial::from_repr(0)
-            },
+    return err(.window_failed);
+}
+
+/// Opens a secondary top-level Win32 window sharing this host's renderer and text service.
+/// @fails window_failed The native window could not be created.
+/// @fails a11y_failed Windows UI Automation could not be attached to the window.
+/// @fails swapchain_failed The requested presentation swapchain could not be created.
+/// @fails gpu_failed,text_failed Secondary windows reuse the host's existing renderer and text
+/// service.
+@target::os("windows")
+pub mut fn Win32DesktopHost.open_secondary_window(
+    title: StringView,
+    extent: Extent2D,
+    options: Win32HostOptions,
+): WindowId fails DesktopHostError {
+    return self.open_secondary_window_impl(title, null, extent, options);
+}
+
+/// Opens a secondary top-level Win32 window positioned at `(x, y)` before showing if visible.
+/// @fails window_failed The native window could not be created.
+/// @fails a11y_failed Windows UI Automation could not be attached to the window.
+/// @fails swapchain_failed The requested presentation swapchain could not be created.
+/// @fails gpu_failed,text_failed Secondary windows reuse the host's existing renderer and text
+/// service.
+@target::os("windows")
+pub mut fn Win32DesktopHost.open_secondary_window_at(
+    title: StringView,
+    x: i32,
+    y: i32,
+    extent: Extent2D,
+    options: Win32HostOptions,
+): WindowId fails DesktopHostError {
+    let pos: i32[2] = [x, y];
+    return self.open_secondary_window_impl(title, pos, extent, options);
+}
+
+/// Closes a secondary window, releasing its swapchain, UIA bridge, and native HWND.
+@target::os("windows")
+pub mut fn Win32DesktopHost.close_secondary_window(id: WindowId): bool {
+    let idx = if let i = self.find_secondary_index(id) {
+        i
+    } else {
+        return false;
+    };
+    let slot = &mut self.secondary_windows[idx];
+    if let sc = memory::replace(&mut slot.surface, null) {
+        (move sc).close(&mut self.renderer);
+    }
+    if let uia0 = memory::replace(&mut slot.uia, null) {
+        var uia = move uia0;
+        if let w = &mut slot.window {
+            uia.uninstall(w);
         }
-    );
+    }
+    slot.window = null;
+    slot.open = false;
+    slot.shown = false;
+    slot.swapchain_resize_pending = false;
+    slot.phys_width = 0;
+    slot.phys_height = 0;
+    return true;
+}
+
+/// Reports whether `id` identifies an open secondary window.
+@target::os("windows")
+pub fn Win32DesktopHost.has_secondary_window(id: WindowId): bool {
+    return self.find_secondary_index(id) != null;
+}
+
+/// Returns the number of currently open secondary windows.
+@target::os("windows")
+pub fn Win32DesktopHost.secondary_window_count(): usize {
+    var count: usize = 0;
+    for (i in 0..self.secondary_windows.len()) {
+        if (self.secondary_windows[i].open) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Returns the IDs of all currently open secondary windows.
+@target::os("windows")
+pub fn Win32DesktopHost.secondary_window_ids(): ArrayList<WindowId> {
+    var out = ArrayList<WindowId>::new();
+    for (i in 0..self.secondary_windows.len()) {
+        if (self.secondary_windows[i].open) {
+            out.push(self.secondary_windows[i].id);
+        }
+    }
+    return out;
+}
+
+/// Borrows the retained scene belonging to secondary window `id`.
+@target::os("windows")
+pub fn Win32DesktopHost.secondary_scene(id: WindowId): (&SceneHost)? {
+    if let idx = self.find_secondary_index(id) {
+        return &self.secondary_windows[idx].scene;
+    }
+    return null;
+}
+
+/// Mutably borrows the retained scene belonging to secondary window `id`.
+@target::os("windows")
+pub mut fn Win32DesktopHost.secondary_scene_mut(id: WindowId): (&mut SceneHost)? {
+    if let idx = self.find_secondary_index(id) {
+        return &mut self.secondary_windows[idx].scene;
+    }
+    return null;
+}
+
+/// Borrows the native Win32 window belonging to secondary window `id`.
+@target::os("windows")
+pub fn Win32DesktopHost.secondary_window(id: WindowId): (&Win32Window)? {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &self.secondary_windows[idx].window {
+            return w;
+        }
+    }
+    return null;
+}
+
+/// Mutably borrows the native Win32 window belonging to secondary window `id`.
+@target::os("windows")
+pub mut fn Win32DesktopHost.secondary_window_mut(id: WindowId): (&mut Win32Window)? {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &mut self.secondary_windows[idx].window {
+            return w;
+        }
+    }
+    return null;
+}
+
+/// Returns the raw HWND pointer for secondary window `id`, or `null` if closed/invalid.
+@target::os("windows")
+pub fn Win32DesktopHost.secondary_hwnd_raw(id: WindowId): void*? {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &self.secondary_windows[idx].window {
+            return w.hwnd_raw();
+        }
+    }
+    return null;
+}
+
+/// Returns the DPI scale factor for secondary window `id`, or `null` if closed/invalid.
+@target::os("windows")
+pub fn Win32DesktopHost.secondary_dpi_scale(id: WindowId): f32? {
+    if let idx = self.find_secondary_index(id) {
+        return self.secondary_windows[idx].dpi_scale;
+    }
+    return null;
+}
+
+/// Updates the native window title for secondary window `id`.
+@target::os("windows")
+pub mut fn Win32DesktopHost.set_secondary_title(id: WindowId, title: StringView): bool {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &self.secondary_windows[idx].window {
+            return w.set_title(title);
+        }
+    }
+    return false;
+}
+
+/// Moves secondary window `id` to screen coordinates `(x, y)`.
+@target::os("windows")
+pub mut fn Win32DesktopHost.set_secondary_position(id: WindowId, x: i32, y: i32): bool {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &self.secondary_windows[idx].window {
+            return w.set_position(x, y);
+        }
+    }
+    return false;
+}
+
+/// Returns the outer screen rectangle `[left, top, right, bottom]` of secondary window `id`.
+@target::os("windows")
+pub fn Win32DesktopHost.secondary_screen_rect(id: WindowId): i32[4]? {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &self.secondary_windows[idx].window {
+            return w.screen_rect();
+        }
+    }
+    return null;
+}
+
+/// Shows secondary window `id` if it is open.
+@target::os("windows")
+pub mut fn Win32DesktopHost.show_secondary_window(id: WindowId): bool {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &self.secondary_windows[idx].window {
+            w.show();
+            self.secondary_windows[idx].shown = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Pumps pending Win32 events for secondary window `id`. Returns false if closed or invalid.
+@target::os("windows")
+pub mut fn Win32DesktopHost.pump_secondary_events(id: WindowId): bool {
+    let idx = if let i = self.find_secondary_index(id) {
+        i
+    } else {
+        return false;
+    };
+    let slot = &mut self.secondary_windows[idx];
+    if let win = &mut slot.window {
+        pump_win32_window_events<B>(
+            win,
+            &mut slot.scene,
+            &mut slot.surface,
+            &mut self.renderer,
+            &mut slot.dpi_scale,
+            &mut slot.phys_width,
+            &mut slot.phys_height,
+            &mut slot.swapchain_resize_pending,
+        );
+        return true;
+    }
+    return false;
+}
+
+/// Pumps pending Win32 events for the primary window and all open secondary windows.
+@target::os("windows")
+pub mut fn Win32DesktopHost.pump_all_events() {
+    self.pump_events();
+    for (var i: usize = 0; i < self.secondary_windows.len(); i += 1) {
+        let slot = &mut self.secondary_windows[i];
+        if (slot.open) {
+            if let win = &mut slot.window {
+                pump_win32_window_events<B>(
+                    win,
+                    &mut slot.scene,
+                    &mut slot.surface,
+                    &mut self.renderer,
+                    &mut slot.dpi_scale,
+                    &mut slot.phys_width,
+                    &mut slot.phys_height,
+                    &mut slot.swapchain_resize_pending,
+                );
+            }
+        }
+    }
+}
+
+/// Pumps events and presents secondary window `id`, sharing this host's renderer and text cache.
+/// @fails invalid The window ID is closed/invalid, or frame/paint state is invalid.
+/// @fails surface_lost Recreate the secondary window before drawing again.
+/// @fails unsupported Check swapchain support and the requested presentation configuration.
+/// @fails alloc,out_of_memory Host or graphics memory was unavailable during window rendering.
+/// @fails device_lost,native,timeout Preserve the backend error when window rendering fails or a
+/// required wait expires.
+/// @fails library_unavailable,no_suitable_adapter,validation_unavailable,validation_messages These diagnostics
+/// belong to the active backend. The surface uses the renderer's existing device.
+@target::os("windows")
+pub mut fn Win32DesktopHost.tick_present_secondary(
+    id: WindowId,
+    clear_rgba: f32[4],
+): RenderFrameResult fails GpuError {
+    let idx = if let i = self.find_secondary_index(id) {
+        i
+    } else {
+        return err(GpuError::invalid { what: InvalidKind::invalid_state });
+    };
+    let slot = &mut self.secondary_windows[idx];
+    if let win = &mut slot.window {
+        if let uia = &mut slot.uia {
+            return tick_present_window<B>(
+                win,
+                uia,
+                &mut slot.scene,
+                &mut slot.surface,
+                &mut self.renderer,
+                &mut self.text_sync,
+                &mut slot.dpi_scale,
+                &mut slot.phys_width,
+                &mut slot.phys_height,
+                &mut slot.swapchain_resize_pending,
+                &mut slot.shape_hits_acc,
+                &mut slot.shape_misses_acc,
+                clear_rgba,
+            );
+        }
+    }
+    return err(GpuError::invalid { what: InvalidKind::invalid_state });
+}
+
+/// Returns the most recent GPU/cache frame telemetry snapshot for the primary scene.
+@target::os("windows")
+pub fn Win32DesktopHost.frame_stats(): FrameStats => self.scene.frame_stats();
+
+/// Returns the most recent GPU/cache frame telemetry snapshot for secondary window `id`.
+@target::os("windows")
+pub fn Win32DesktopHost.secondary_frame_stats(id: WindowId): FrameStats? {
+    if let idx = self.find_secondary_index(id) {
+        return self.secondary_windows[idx].scene.frame_stats();
+    }
+    return null;
+}
+
+/// Returns the root node ID of the primary scene tree.
+@target::os("windows")
+pub fn Win32DesktopHost.root_node(): NodeId => self.scene.root_node();
+
+/// Returns read-only metadata for node `id` in the primary scene, or `null` if dead.
+@target::os("windows")
+pub fn Win32DesktopHost.node_metadata(id: NodeId): NodeMetadata? {
+    return self.scene.node_metadata(id);
+}
+
+/// Returns direct child node IDs of `id` in the primary scene.
+@target::os("windows")
+pub fn Win32DesktopHost.node_children(id: NodeId): ArrayList<NodeId> {
+    return self.scene.node_children(id);
+}
+
+/// Returns a pre-order metadata snapshot of the primary scene tree.
+@target::os("windows")
+pub fn Win32DesktopHost.snapshot_scene_tree(): ArrayList<NodeMetadata> {
+    return self.scene.snapshot_scene_tree();
+}
+
+/// Compiles and hot-reloads a UIX template string on the primary scene.
+@target::os("windows")
+pub mut fn Win32DesktopHost.reload_uix_template(src: StringView): HotReloadReport {
+    return self.scene.reload_uix_template(src);
+}
+
+/// Compiles and hot-reloads a UIX template string on the primary scene, returning diagnostics.
+@target::os("windows")
+pub mut fn Win32DesktopHost.reload_uix_template_checked(src: StringView): UiCompileResult {
+    return self.scene.reload_uix_template_checked(src);
+}
+
+/// Reads a UIX template file from disk and hot-reloads it on the primary scene.
+@target::os("windows")
+pub mut fn Win32DesktopHost.reload_uix_template_file(path: StringView): HotReloadReport {
+    return self.scene.reload_uix_template_file(path);
 }
 
 /// Blocks up to `timeout_ms` waiting for OS window input/messages while idle.
@@ -817,10 +1528,26 @@ pub fn Win32DesktopHost.wait_idle(timeout_ms: u32) {
     self.window.wait_events_timeout(timeout_ms);
 }
 
-/// Consumes the desktop host, closing the presentation surface before the renderer.
+/// Consumes the desktop host, closing all secondary and primary surfaces before the renderer.
 @target::os("windows")
 pub move fn Win32DesktopHost.close() {
     var renderer = move self.renderer;
+    var secondaries = move self.secondary_windows;
+    while let s0 = secondaries.pop() {
+        var slot = move s0;
+        if let sc = move slot.surface {
+            (move sc).close(&mut renderer);
+        }
+        if let uia0 = move slot.uia {
+            var uia = move uia0;
+            if let w = &mut slot.window {
+                uia.uninstall(w);
+            }
+        }
+        slot.window = null;
+        slot.open = false;
+    }
+    (move secondaries).destroy_empty();
     if let sc = move self.surface {
         (move sc).close(&mut renderer);
     }
@@ -1394,6 +2121,54 @@ pub fn Win32EmbeddedHost.is_text_input_focused(): bool {
     return self.inner.is_text_input_focused();
 }
 
+/// Returns the most recent GPU/cache frame telemetry snapshot for the embedded scene.
+@target::os("windows")
+pub fn Win32EmbeddedHost.frame_stats(): FrameStats {
+    return self.inner.frame_stats();
+}
+
+/// Returns the root node ID of the embedded scene tree.
+@target::os("windows")
+pub fn Win32EmbeddedHost.root_node(): NodeId {
+    return self.inner.root_node();
+}
+
+/// Returns read-only metadata for node `id` in the embedded scene, or `null` if dead.
+@target::os("windows")
+pub fn Win32EmbeddedHost.node_metadata(id: NodeId): NodeMetadata? {
+    return self.inner.node_metadata(id);
+}
+
+/// Returns direct child node IDs of `id` in the embedded scene.
+@target::os("windows")
+pub fn Win32EmbeddedHost.node_children(id: NodeId): ArrayList<NodeId> {
+    return self.inner.node_children(id);
+}
+
+/// Returns a pre-order metadata snapshot of the embedded scene tree.
+@target::os("windows")
+pub fn Win32EmbeddedHost.snapshot_scene_tree(): ArrayList<NodeMetadata> {
+    return self.inner.snapshot_scene_tree();
+}
+
+/// Compiles and hot-reloads a UIX template string on the embedded scene.
+@target::os("windows")
+pub mut fn Win32EmbeddedHost.reload_uix_template(src: StringView): HotReloadReport {
+    return self.inner.reload_uix_template(src);
+}
+
+/// Compiles and hot-reloads a UIX template string on the embedded scene, returning diagnostics.
+@target::os("windows")
+pub mut fn Win32EmbeddedHost.reload_uix_template_checked(src: StringView): UiCompileResult {
+    return self.inner.reload_uix_template_checked(src);
+}
+
+/// Reads a UIX template file from disk and hot-reloads it on the embedded scene.
+@target::os("windows")
+pub mut fn Win32EmbeddedHost.reload_uix_template_file(path: StringView): HotReloadReport {
+    return self.inner.reload_uix_template_file(path);
+}
+
 /// Consumes the host and closes its renderer. Release any outstanding use of its resources first.
 @target::os("windows")
 pub move fn Win32EmbeddedHost.close() {
@@ -1657,6 +2432,269 @@ test "win32_host_buttons_cursor_measure_capture_and_hidpi_resize" {
             } else {
                 assert(false, "expected swapchain surface");
             }
+            (move host).close();
+        }
+    }
+}
+
+@target::os("windows")
+test "win32_host_multi_hwnd_telemetry_and_hot_reload" {
+    var d3d_idesc = InstanceDesc { .. };
+    d3d_idesc.debug = DebugLevel::validation;
+    d3d_idesc.allow_software = true;
+    var d3d_inst_opt: Instance<D3d12>? = null;
+    match Instance<D3d12>::create(d3d_idesc) {
+        ok(i) => {
+            d3d_inst_opt = move i;
+        },
+        err(_) => {
+            assert(false, "D3D12 inst for multi-HWND test");
+        },
+    };
+    if let d3d_inst = move d3d_inst_opt {
+        var warp_idx: usize = 0;
+        let ads = d3d_inst.adapters();
+        for (i in 0..ads.len()) {
+            if (ads[i].kind == AdapterKind::software) {
+                warp_idx = i;
+                break;
+            }
+        }
+        var host_opt: Win32DesktopHost<D3d12>? = null;
+        match Win32DesktopHost<D3d12>::open(
+            &d3d_inst,
+            warp_idx,
+            "Veyl Multi-HWND Primary",
+            Extent2D { width: 320, height: 200 },
+            Win32HostOptions { visible: false, with_swapchain: true },
+            RendererConfig::defaults()
+        ) {
+            ok(h) => {
+                host_opt = move h;
+            },
+            err(_) => {
+                assert(false, "Win32DesktopHost.open failed");
+            },
+        };
+        if let h0 = move host_opt {
+            var host = move h0;
+            assert(host.secondary_window_count() == 0, "starts with zero secondary windows");
+
+            var wid1 = WindowId::invalid();
+            var wid2 = WindowId::invalid();
+            match host.open_secondary_window_at(
+                "Veyl Secondary 1",
+                120,
+                140,
+                Extent2D { width: 280, height: 180 },
+                Win32HostOptions { visible: false, with_swapchain: true },
+            ) {
+                ok(w) => {
+                    wid1 = w;
+                },
+                err(_) => {
+                    assert(false, "open_secondary_window_at #1 failed");
+                },
+            };
+            match host.open_secondary_window_at(
+                "Veyl Secondary 2",
+                460,
+                180,
+                Extent2D { width: 260, height: 160 },
+                Win32HostOptions { visible: false, with_swapchain: true },
+            ) {
+                ok(w) => {
+                    wid2 = w;
+                },
+                err(_) => {
+                    assert(false, "open_secondary_window_at #2 failed");
+                },
+            };
+            assert(
+                wid1.is_valid() && wid2.is_valid() && !wid1.eq(wid2),
+                "secondary WindowIds are valid and distinct"
+            );
+            assert(host.secondary_window_count() == 2, "two secondary windows open");
+            assert(host.secondary_window_ids().len() == 2, "secondary_window_ids returns 2");
+            assert(
+                host.has_secondary_window(wid1) && host.has_secondary_window(wid2),
+                "has_secondary_window true for both"
+            );
+            if let h1 = host.secondary_hwnd_raw(wid1) {
+                if let h2 = host.secondary_hwnd_raw(wid2) {
+                    assert(h1 != h2, "secondary HWNDs are distinct");
+                } else {
+                    assert(false, "expected secondary #2 HWND");
+                }
+            } else {
+                assert(false, "expected secondary #1 HWND");
+            }
+            if let r1 = host.secondary_screen_rect(wid1) {
+                assert(r1[2] > r1[0] && r1[3] > r1[1], "secondary #1 screen rect valid");
+            } else {
+                assert(false, "expected secondary #1 screen rect");
+            }
+            if let r2 = host.secondary_screen_rect(wid2) {
+                assert(r2[2] > r2[0] && r2[3] > r2[1], "secondary #2 screen rect valid");
+            } else {
+                assert(false, "expected secondary #2 screen rect");
+            }
+            assert(host.set_secondary_title(wid1, "Veyl Secondary 1 Renamed"), "set title ok");
+            assert(host.set_secondary_position(wid2, 480, 200), "set position ok");
+            if let d = host.secondary_dpi_scale(wid1) {
+                assert(d >= 0.5, "secondary dpi scale valid");
+            } else {
+                assert(false, "expected secondary dpi scale");
+            }
+
+            // Mount UIX on primary & both secondary windows
+            assert(host.scene.compile_and_mount_uix(host_demo_uix()), "mount primary UIX");
+            if let s1 = host.secondary_scene_mut(wid1) {
+                assert(s1.compile_and_mount_uix(host_demo_uix()), "mount secondary #1 UIX");
+            } else {
+                assert(false, "missing secondary #1 scene");
+            }
+            if let s2 = host.secondary_scene_mut(wid2) {
+                assert(s2.compile_and_mount_uix(host_demo_uix()), "mount secondary #2 UIX");
+            } else {
+                assert(false, "missing secondary #2 scene");
+            }
+
+            let clear: f32[4] = [0.05, 0.06, 0.08, 1.0];
+            var p0_ok = false;
+            match host.tick_present(clear) {
+                ok(r) => {
+                    p0_ok = r.presented || r.occluded;
+                },
+                // The assertion checks `p0_ok`. Leave its failure value intact.
+                err(_) => {},
+            };
+            assert(p0_ok, "primary tick_present ok");
+
+            var p1_ok = false;
+            match host.tick_present_secondary(wid1, clear) {
+                ok(r) => {
+                    p1_ok = r.presented || r.occluded;
+                },
+                // The assertion checks `p1_ok`. Leave its failure value intact.
+                err(_) => {},
+            };
+            assert(p1_ok, "secondary #1 tick_present_secondary ok");
+
+            var p2_ok = false;
+            match host.tick_present_secondary(wid2, clear) {
+                ok(r) => {
+                    p2_ok = r.presented || r.occluded;
+                },
+                // The assertion checks `p2_ok`. Leave its failure value intact.
+                err(_) => {},
+            };
+            assert(p2_ok, "secondary #2 tick_present_secondary ok");
+
+            host.pump_all_events();
+
+            let fs0 = host.frame_stats();
+            assert(
+                fs0.draw_calls > 0 && fs0.frames_rendered >= 1 &&
+                    fs0.shape_cache_capacity >= 4096,
+                "primary frame_stats populated with shape cache capacity >= 4096"
+            );
+            if let fs1 = host.secondary_frame_stats(wid1) {
+                assert(
+                    fs1.draw_calls > 0 && fs1.frames_rendered >= 1 &&
+                        fs1.shape_cache_capacity >= 4096,
+                    "secondary #1 frame_stats populated"
+                );
+            } else {
+                assert(false, "expected secondary #1 frame_stats");
+            }
+
+            // Scene-tree inspection forwarding
+            let tree = host.snapshot_scene_tree();
+            assert(tree.len() > 0, "snapshot_scene_tree returns nodes");
+            let root = host.root_node();
+            assert(host.node_metadata(root) != null, "root node_metadata present");
+            assert(host.node_children(root).len() > 0, "root has child nodes");
+
+            // Hot-reload forwarding
+            let rep = host.reload_uix_template(host_demo_uix());
+            assert(rep.ok, "reload_uix_template succeeded");
+
+            // Confirm shared DirectWrite deltas do not leak to an idle secondary window
+            var p0_reload_ok = false;
+            match host.tick_present(clear) {
+                ok(r) => {
+                    p0_reload_ok = r.presented || r.occluded;
+                },
+                // The assertion checks `p0_reload_ok`. Leave its failure value intact.
+                err(_) => {},
+            };
+            assert(p0_reload_ok, "primary tick_present after reload ok");
+            var p1_idle_ok = false;
+            match host.tick_present_secondary(wid1, clear) {
+                ok(r) => {
+                    p1_idle_ok = r.skipped_idle;
+                },
+                // The assertion checks `p1_idle_ok`. Leave its failure value intact.
+                err(_) => {},
+            };
+            assert(p1_idle_ok, "idle secondary #1 skips active prepare");
+            if let fs1_idle = host.secondary_frame_stats(wid1) {
+                assert(
+                    fs1_idle.shape_cache_hits == 0 && fs1_idle.shape_cache_misses == 0,
+                    "idle secondary #1 receives zero leaked DW cache deltas"
+                );
+            } else {
+                assert(false, "expected secondary #1 idle frame_stats");
+            }
+
+            // Close secondary #1 and confirm stale ID fails cleanly
+            assert(host.close_secondary_window(wid1), "close secondary #1 succeeded");
+            assert(!host.has_secondary_window(wid1), "secondary #1 no longer open");
+            assert(host.secondary_window_count() == 1, "one secondary window remains");
+            assert(!host.close_secondary_window(wid1), "closing stale ID returns false");
+            assert(!host.pump_secondary_events(wid1), "pumping stale ID returns false");
+            assert(
+                host.secondary_frame_stats(wid1) == null,
+                "stale secondary_frame_stats returns null"
+            );
+            var stale_err = false;
+            match host.tick_present_secondary(wid1, clear) {
+                ok(_) => {},
+                // Any error confirms the stale ID was rejected; the assertion checks `stale_err`.
+                err(_) => {
+                    stale_err = true;
+                },
+            };
+            assert(stale_err, "tick_present_secondary fails cleanly on stale ID");
+
+            // Slot reuse increments generation
+            var wid3 = WindowId::invalid();
+            match host.open_secondary_window(
+                "Veyl Secondary 3",
+                Extent2D { width: 220, height: 140 },
+                Win32HostOptions { visible: false, with_swapchain: true },
+            ) {
+                ok(w) => {
+                    wid3 = w;
+                },
+                err(_) => {
+                    assert(false, "open_secondary_window #3 failed");
+                },
+            };
+            assert(
+                wid3.index() == wid1.index() && wid3.generation() > wid1.generation(),
+                "closed slot reused with incremented generation"
+            );
+            assert(
+                !host.has_secondary_window(wid1) && host.has_secondary_window(wid3),
+                "old generation stays invalid while new generation is live"
+            );
+            assert(
+                host.renderer.debug_message_count() == 0,
+                "multi-HWND test produced zero GPU debug messages"
+            );
+
             (move host).close();
         }
     }
