@@ -1,0 +1,702 @@
+/// Deterministic JSONL input recorder and replayer for `seam` applications.
+module recorder;
+
+import decimal::append_u64_dec;
+import error::SeamError;
+import host::SeamInputEvent;
+import std::collection::array_list::ArrayList;
+import std::fs;
+import std::json::error::Options as JsonOptions;
+import std::json::typed::Decode;
+import std::json::typed::Encode;
+import std::json::typed::decode_with;
+import std::json::typed::encode_with;
+import std::json::writer::Format;
+import std::path::PathView;
+import std::serial;
+import std::string::String;
+import std::string::StringView;
+
+/// Single recorded input, focus, DPI, or window lifecycle event serialized as one JSONL line.
+@serial::DenyUnknown
+pub struct RecordedEvent: Encode, Decode {
+    /// Monotonic event timestamp in milliseconds.
+    pub timestamp_ms: u64;
+    /// Target window handle (`WindowId.repr()`; `0` represents the primary window).
+    pub window_id: u64;
+    /// Event kind string (`"pointer_move"`, `"pointer_down"`, `"pointer_up"`, `"scroll"`,
+    /// `"key_down"`, `"key_up"`, `"text_input"`, `"resize"`, `"focus_gained"`, `"focus_lost"`,
+    /// `"dpi_changed"`, or `"close_requested"`).
+    pub kind: String;
+    /// Pointer X coordinate in logical pixels (`0.0` when unused).
+    pub x: f32;
+    /// Pointer Y coordinate in logical pixels (`0.0` when unused).
+    pub y: f32;
+    /// Horizontal scroll delta (`0` when unused).
+    pub dx: i32;
+    /// Vertical scroll delta (`0` when unused).
+    pub dy: i32;
+    /// Pointer button index (`0` when unused).
+    pub button: u8;
+    /// Platform/virtual key code (`0` when unused).
+    pub key: u32;
+    /// Modifier bitflags (`0` when unused).
+    pub mods: u8;
+    /// Window width in physical pixels (`0` when unused).
+    pub width: u32;
+    /// Window height in physical pixels (`0` when unused).
+    pub height: u32;
+    /// Window DPI scale factor (`0.0` when unused).
+    pub dpi_scale: f32;
+    /// Text payload for `"text_input"` events (empty otherwise).
+    pub text: String;
+}
+
+fn empty_event(timestamp_ms: u64, window_id: u64, kind: StringView): RecordedEvent {
+    return RecordedEvent {
+        timestamp_ms: timestamp_ms,
+        window_id: window_id,
+        kind: String::from(kind),
+        x: 0.0,
+        y: 0.0,
+        dx: 0,
+        dy: 0,
+        button: 0,
+        key: 0,
+        mods: 0,
+        width: 0,
+        height: 0,
+        dpi_scale: 0.0,
+        text: String::new(),
+    };
+}
+
+fn sanitize_f32(v: f32): f32 {
+    if (v.is_finite()) {
+        return v;
+    }
+    return 0.0;
+}
+
+/// Returns an owned deep copy of this `RecordedEvent`.
+pub fn RecordedEvent.clone(): RecordedEvent {
+    return RecordedEvent {
+        timestamp_ms: self.timestamp_ms,
+        window_id: self.window_id,
+        kind: String::from(self.kind.view()),
+        x: self.x,
+        y: self.y,
+        dx: self.dx,
+        dy: self.dy,
+        button: self.button,
+        key: self.key,
+        mods: self.mods,
+        width: self.width,
+        height: self.height,
+        dpi_scale: self.dpi_scale,
+        text: String::from(self.text.view()),
+    };
+}
+
+/// Converts input and resize event kinds back into a `SeamInputEvent` for deterministic replay.
+/// Returns `null` for non-input kinds (`"focus_gained"`, `"focus_lost"`, `"dpi_changed"`,
+/// `"close_requested"`) or unrecognized event kinds.
+pub fn RecordedEvent.to_seam_input(): SeamInputEvent? {
+    let k = self.kind.view();
+    if (k == "pointer_move") {
+        return SeamInputEvent::pointer_move { x: self.x, y: self.y };
+    }
+    if (k == "pointer_down") {
+        return SeamInputEvent::pointer_down {
+            x: self.x,
+            y: self.y,
+            button: self.button,
+            now_ms: self.timestamp_ms,
+        };
+    }
+    if (k == "pointer_up") {
+        return SeamInputEvent::pointer_up {
+            x: self.x,
+            y: self.y,
+            button: self.button,
+        };
+    }
+    if (k == "scroll") {
+        return SeamInputEvent::scroll {
+            x: self.x,
+            y: self.y,
+            dx: self.dx,
+            dy: self.dy,
+        };
+    }
+    if (k == "key_down") {
+        return SeamInputEvent::key_down { key: self.key, mods: self.mods };
+    }
+    if (k == "key_up") {
+        return SeamInputEvent::key_up { key: self.key };
+    }
+    if (k == "text_input") {
+        return SeamInputEvent::text_input { text: String::from(self.text.view()) };
+    }
+    if (k == "resize") {
+        return SeamInputEvent::resize {
+            width: self.width,
+            height: self.height,
+            dpi_scale: self.dpi_scale,
+        };
+    }
+    return null;
+}
+
+/// Records `seam` input and window events into an ordered buffer exportable as deterministic JSONL.
+pub struct SeamRecorder {
+    enabled: bool;
+    events_buf: ArrayList<RecordedEvent>;
+}
+
+/// Creates a new `SeamRecorder`. Recording starts disabled until `set_enabled(true)` is called.
+pub fn SeamRecorder::new(): SeamRecorder {
+    return SeamRecorder {
+        enabled: false,
+        events_buf: ArrayList<RecordedEvent>::new(),
+    };
+}
+
+/// Enables or disables event recording.
+pub mut fn SeamRecorder.set_enabled(enabled: bool) {
+    self.enabled = enabled;
+}
+
+/// Returns whether this recorder is currently capturing events.
+pub fn SeamRecorder.is_enabled(): bool {
+    return self.enabled;
+}
+
+/// Appends a `RecordedEvent` when recording is enabled.
+pub mut fn SeamRecorder.record(ev: RecordedEvent) {
+    if (!self.enabled) {
+        return;
+    }
+    self.events_buf.push(move ev);
+}
+
+/// Converts and appends a `SeamInputEvent` with the given timestamp and window ID when enabled.
+pub mut fn SeamRecorder.record_input(timestamp_ms: u64, window_id: u64, ev: &SeamInputEvent) {
+    if (!self.enabled) {
+        return;
+    }
+    var rec = empty_event(timestamp_ms, window_id, "");
+    match ev {
+        .pointer_move { x, y } => {
+            rec.kind = String::from("pointer_move");
+            rec.x = sanitize_f32(*x);
+            rec.y = sanitize_f32(*y);
+        },
+        .pointer_down { x, y, button, now_ms: _ } => {
+            rec.kind = String::from("pointer_down");
+            rec.x = sanitize_f32(*x);
+            rec.y = sanitize_f32(*y);
+            rec.button = *button;
+        },
+        .pointer_up { x, y, button } => {
+            rec.kind = String::from("pointer_up");
+            rec.x = sanitize_f32(*x);
+            rec.y = sanitize_f32(*y);
+            rec.button = *button;
+        },
+        .scroll { x, y, dx, dy } => {
+            rec.kind = String::from("scroll");
+            rec.x = sanitize_f32(*x);
+            rec.y = sanitize_f32(*y);
+            rec.dx = *dx;
+            rec.dy = *dy;
+        },
+        .key_down { key, mods } => {
+            rec.kind = String::from("key_down");
+            rec.key = *key;
+            rec.mods = *mods;
+        },
+        .key_up { key } => {
+            rec.kind = String::from("key_up");
+            rec.key = *key;
+        },
+        .text_input { text } => {
+            rec.kind = String::from("text_input");
+            rec.text = String::from((*text).view());
+        },
+        .resize { width, height, dpi_scale } => {
+            rec.kind = String::from("resize");
+            rec.width = *width;
+            rec.height = *height;
+            rec.dpi_scale = sanitize_f32(*dpi_scale);
+        },
+    };
+    self.events_buf.push(move rec);
+}
+
+/// Appends a `"focus_gained"` or `"focus_lost"` event when recording is enabled.
+pub mut fn SeamRecorder.record_focus(timestamp_ms: u64, window_id: u64, gained: bool) {
+    if (!self.enabled) {
+        return;
+    }
+    let kind = if (gained) { "focus_gained" } else { "focus_lost" };
+    self.events_buf.push(empty_event(timestamp_ms, window_id, kind));
+}
+
+/// Returns the number of recorded events.
+pub fn SeamRecorder.len(): usize {
+    return self.events_buf.len();
+}
+
+/// Returns `true` when no events have been recorded.
+pub fn SeamRecorder.is_empty(): bool {
+    return self.events_buf.is_empty();
+}
+
+/// Returns a borrowed slice of all recorded events in capture order.
+pub fn SeamRecorder.events(): Slice<RecordedEvent> {
+    return self.events_buf.as_slice();
+}
+
+/// Clears all recorded events without altering the enabled state.
+pub mut fn SeamRecorder.clear() {
+    self.events_buf.clear();
+}
+
+fn append_json_escaped(out: &mut String, text: StringView) {
+    let bytes = text.bytes();
+    let hex: u8[16] = [
+        b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
+        b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
+    ];
+    for (i in 0..bytes.len()) {
+        let c = bytes[i];
+        if (c == b'"') {
+            out.push_str("\\\"");
+        } else if (c == b'\\') {
+            out.push_str("\\\\");
+        } else if (c == b'\n') {
+            out.push_str("\\n");
+        } else if (c == b'\r') {
+            out.push_str("\\r");
+        } else if (c == b'\t') {
+            out.push_str("\\t");
+        } else if (c == 0x08) {
+            out.push_str("\\b");
+        } else if (c == 0x0C) {
+            out.push_str("\\f");
+        } else if (c < 0x20) {
+            out.push_str("\\u00");
+            out.push_byte(hex[(c >> 4) as usize]);
+            out.push_byte(hex[(c & 0x0F) as usize]);
+        } else {
+            out.push_byte(c);
+        }
+    }
+}
+
+fn append_i32_dec(out: &mut String, val: i32) {
+    if (val < 0) {
+        out.push('-');
+    }
+    append_u64_dec(out, val.unsigned_abs());
+}
+
+fn encode_event_fallback(ev: &RecordedEvent): String {
+    var out = String::from("{\"timestamp_ms\":");
+    append_u64_dec(&mut out, ev.timestamp_ms);
+    out.push_str(",\"window_id\":");
+    append_u64_dec(&mut out, ev.window_id);
+    out.push_str(",\"kind\":\"");
+    append_json_escaped(&mut out, ev.kind.view());
+    out.push_str("\",\"x\":0,\"y\":0,\"dx\":");
+    append_i32_dec(&mut out, ev.dx);
+    out.push_str(",\"dy\":");
+    append_i32_dec(&mut out, ev.dy);
+    out.push_str(",\"button\":");
+    append_u64_dec(&mut out, ev.button);
+    out.push_str(",\"key\":");
+    append_u64_dec(&mut out, ev.key);
+    out.push_str(",\"mods\":");
+    append_u64_dec(&mut out, ev.mods);
+    out.push_str(",\"width\":");
+    append_u64_dec(&mut out, ev.width);
+    out.push_str(",\"height\":");
+    append_u64_dec(&mut out, ev.height);
+    out.push_str(",\"dpi_scale\":0,\"text\":\"");
+    append_json_escaped(&mut out, ev.text.view());
+    out.push_str("\"}");
+    return out;
+}
+
+/// Serializes all recorded events as deterministic JSONL (one compact JSON object per line).
+/// Non-finite floating-point fields (`NaN`, `Inf`) are normalized to `0.0`.
+pub fn SeamRecorder.to_jsonl(): String {
+    var out = String::new();
+    let count = self.events_buf.len();
+    for (i in 0..count) {
+        let ev = &self.events_buf[i];
+        let clean = RecordedEvent {
+            timestamp_ms: ev.timestamp_ms,
+            window_id: ev.window_id,
+            kind: String::from(ev.kind.view()),
+            x: sanitize_f32(ev.x),
+            y: sanitize_f32(ev.y),
+            dx: ev.dx,
+            dy: ev.dy,
+            button: ev.button,
+            key: ev.key,
+            mods: ev.mods,
+            width: ev.width,
+            height: ev.height,
+            dpi_scale: sanitize_f32(ev.dpi_scale),
+            text: String::from(ev.text.view()),
+        };
+        match encode_with<RecordedEvent>(&clean, Format::compact()) {
+            ok(line) => {
+                out.push_str(line.view());
+            },
+            err(_) => {
+                // Non-finite floats are already sanitized to 0.0; emit the compact fallback line.
+                let fallback = encode_event_fallback(&clean);
+                out.push_str(fallback.view());
+            },
+        }
+        out.push('\n');
+    }
+    return out;
+}
+
+/// Writes the deterministic JSONL trace atomically to `path`, creating parent directories as needed.
+/// @fails Returns `invalid_config` if `path` is empty, or `storage_io` if directory creation or writing fails.
+pub fn SeamRecorder.save_jsonl(path: StringView) fails SeamError {
+    if (path.is_empty()) {
+        return err(SeamError::invalid_config("recorder output path must not be empty"));
+    }
+    let payload = self.to_jsonl();
+    let pv = PathView::new(path);
+    if let parent = pv.parent() {
+        if (!parent.is_empty()) {
+            match fs::create_dir_all(parent) {
+                ok() => {},
+                err(e) => {
+                    return err(SeamError::storage_io(e.description()));
+                },
+            }
+        }
+    }
+    match fs::write_atomic(path, payload.as_bytes()) {
+        ok() => {
+            return ok();
+        },
+        err(e) => {
+            return err(SeamError::storage_io(e.description()));
+        },
+    }
+}
+
+/// Deterministic cursor-based replayer for JSONL traces produced by `SeamRecorder`.
+pub struct SeamReplayer {
+    events: ArrayList<RecordedEvent>;
+    cursor: usize;
+}
+
+fn format_parse_error(line_no: usize, detail: StringView): SeamError {
+    var msg = String::from("invalid JSONL event at line ");
+    append_u64_dec(&mut msg, line_no as u64);
+    msg.push_str(": ");
+    msg.push_str(detail);
+    return SeamError::invalid_config(msg.view());
+}
+
+/// Parses a JSONL trace string into a `SeamReplayer`, skipping blank and whitespace-only lines.
+/// @fails Returns `invalid_config` if any non-blank line contains malformed JSON or violates the `RecordedEvent` schema.
+pub fn SeamReplayer::from_jsonl(src: StringView): SeamReplayer fails SeamError {
+    var events = ArrayList<RecordedEvent>::new();
+    let bytes = src.bytes();
+    var start: usize = 0;
+    var line_no: usize = 1;
+    let opts = JsonOptions::default();
+
+    while (start <= bytes.len()) {
+        var end = start;
+        while (end < bytes.len() && bytes[end] != b'\n') {
+            end += 1;
+        }
+        let raw_line = src.slice(start, end);
+        let trimmed = raw_line.trim();
+        if (!trimmed.is_empty()) {
+            match decode_with<RecordedEvent>(trimmed, &opts) {
+                ok(ev) => {
+                    events.push(move ev);
+                },
+                err(e) => {
+                    return err(format_parse_error(line_no, e.description()));
+                },
+            }
+        }
+        if (end >= bytes.len()) {
+            break;
+        }
+        start = end + 1;
+        line_no += 1;
+    }
+
+    return ok(SeamReplayer {
+        events: move events,
+        cursor: 0,
+    });
+}
+
+/// Loads and parses a JSONL trace file from `path`.
+/// @fails Returns `invalid_config` if `path` is empty or the trace is malformed, or `storage_io` if reading fails.
+pub fn SeamReplayer::load_jsonl(path: StringView): SeamReplayer fails SeamError {
+    if (path.is_empty()) {
+        return err(SeamError::invalid_config("replayer input path must not be empty"));
+    }
+    let content = match fs::read_to_string(PathView::new(path)) {
+        ok(s) => move s,
+        err(e) => {
+            return err(SeamError::storage_io(e.description()));
+        },
+    };
+    return SeamReplayer::from_jsonl(content.view());
+}
+
+/// Returns the total number of events loaded in this replayer.
+pub fn SeamReplayer.len(): usize {
+    return self.events.len();
+}
+
+/// Returns the number of unconsumed events remaining from the current cursor.
+pub fn SeamReplayer.remaining(): usize {
+    if (self.cursor >= self.events.len()) {
+        return 0;
+    }
+    return self.events.len() - self.cursor;
+}
+
+/// Returns `true` when all loaded events have been consumed.
+pub fn SeamReplayer.is_finished(): bool {
+    return self.cursor >= self.events.len();
+}
+
+/// Returns and consumes the next event in trace order, or `null` when finished.
+pub mut fn SeamReplayer.next_event(): RecordedEvent? {
+    if (self.cursor >= self.events.len()) {
+        return null;
+    }
+    let ev = self.events[self.cursor].clone();
+    self.cursor += 1;
+    return ev;
+}
+
+/// Consumes and returns all consecutive events with `timestamp_ms <= now_ms` in trace order.
+pub mut fn SeamReplayer.step_until(now_ms: u64): ArrayList<RecordedEvent> {
+    var batch = ArrayList<RecordedEvent>::new();
+    while (self.cursor < self.events.len() && self.events[self.cursor].timestamp_ms <= now_ms) {
+        batch.push(self.events[self.cursor].clone());
+        self.cursor += 1;
+    }
+    return batch;
+}
+
+/// Rewinds the replay cursor back to the first recorded event.
+pub mut fn SeamReplayer.reset() {
+    self.cursor = 0;
+}
+
+@build::test
+test "SeamRecorder ignores events while disabled and records all kinds when enabled" {
+    var rec = SeamRecorder::new();
+    assert(!rec.is_enabled());
+    assert(rec.is_empty());
+
+    let move_ev = SeamInputEvent::pointer_move { x: 12.5, y: 34.0 };
+    rec.record_input(10, 0, &move_ev);
+    rec.record_focus(11, 0, true);
+    assert(rec.is_empty());
+
+    rec.set_enabled(true);
+    assert(rec.is_enabled());
+
+    rec.record_input(100, 0, &move_ev);
+    let down_ev = SeamInputEvent::pointer_down { x: 12.5, y: 34.0, button: 1, now_ms: 105 };
+    rec.record_input(105, 0, &down_ev);
+    let up_ev = SeamInputEvent::pointer_up { x: 12.5, y: 34.0, button: 1 };
+    rec.record_input(120, 0, &up_ev);
+    let scroll_ev = SeamInputEvent::scroll { x: 12.5, y: 34.0, dx: -2, dy: 5 };
+    rec.record_input(130, 7, &scroll_ev);
+    let kdown = SeamInputEvent::key_down { key: 65, mods: 3 };
+    rec.record_input(140, 7, &kdown);
+    let kup = SeamInputEvent::key_up { key: 65 };
+    rec.record_input(150, 7, &kup);
+    var ctrl_str = String::from("a\"b\\c\nd\re\tf");
+    ctrl_str.push_byte(0x01);
+    let txt = SeamInputEvent::text_input { text: ctrl_str.clone() };
+    rec.record_input(160, 7, &txt);
+    let rsz = SeamInputEvent::resize { width: 1280, height: 720, dpi_scale: 1.5 };
+    rec.record_input(170, 0, &rsz);
+    rec.record_focus(180, 0, true);
+    rec.record_focus(190, 0, false);
+
+    assert(rec.len() == 10);
+    assert(rec.events()[0].kind.view() == "pointer_move");
+    assert(rec.events()[1].kind.view() == "pointer_down");
+    assert(rec.events()[2].kind.view() == "pointer_up");
+    assert(rec.events()[3].kind.view() == "scroll");
+    assert(rec.events()[3].window_id == 7);
+    assert(rec.events()[3].dx == -2);
+    assert(rec.events()[3].dy == 5);
+    assert(rec.events()[4].kind.view() == "key_down");
+    assert(rec.events()[5].kind.view() == "key_up");
+    assert(rec.events()[6].kind.view() == "text_input");
+    assert(rec.events()[7].kind.view() == "resize");
+    assert(rec.events()[8].kind.view() == "focus_gained");
+    assert(rec.events()[9].kind.view() == "focus_lost");
+
+    let jsonl = rec.to_jsonl();
+    let jsonl2 = rec.to_jsonl();
+    assert(jsonl.view() == jsonl2.view());
+
+    var replayer = match SeamReplayer::from_jsonl(jsonl.view()) {
+        ok(r) => move r,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(replayer.len() == 10);
+    assert(replayer.remaining() == 10);
+    assert(!replayer.is_finished());
+
+    let step1 = replayer.step_until(125);
+    assert(step1.len() == 3);
+    assert(replayer.remaining() == 7);
+
+    let next_ev = replayer.next_event();
+    assert(next_ev.is_some());
+    if let e = move next_ev {
+        assert(e.kind.view() == "scroll");
+        assert(e.window_id == 7);
+    }
+
+    let step2 = replayer.step_until(1000);
+    assert(step2.len() == 6);
+    assert(replayer.is_finished());
+    assert(replayer.remaining() == 0);
+    assert(replayer.next_event().is_none());
+
+    // Verify escaped text round-trip.
+    assert(step2[2].text.view() == ctrl_str.view());
+
+    // Verify to_seam_input mapping for input and non-input events.
+    assert(step2[2].to_seam_input().is_some());
+    assert(step2[4].to_seam_input().is_none()); // focus_gained
+    assert(step2[5].to_seam_input().is_none()); // focus_lost
+
+    // Verify reset replays identically.
+    replayer.reset();
+    assert(replayer.remaining() == 10);
+    if let first = replayer.next_event() {
+        assert(first.kind.view() == "pointer_move");
+        assert(first.x == 12.5);
+        assert(first.y == 34.0);
+        assert(first.to_seam_input().is_some());
+    } else {
+        assert(false);
+    }
+
+    rec.clear();
+    assert(rec.is_empty());
+    assert(rec.is_enabled());
+}
+
+@build::test
+test "SeamReplayer skips blank lines, handles CRLF, and rejects malformed JSONL" {
+    let valid = "\n  \r\n{\"timestamp_ms\":10,\"window_id\":0,\"kind\":\"dpi_changed\",\"x\":0,\"y\":0,\"dx\":0,\"dy\":0,\"button\":0,\"key\":0,\"mods\":0,\"width\":0,\"height\":0,\"dpi_scale\":2.0,\"text\":\"\"}\r\n\n{\"timestamp_ms\":20,\"window_id\":1,\"kind\":\"close_requested\",\"x\":0,\"y\":0,\"dx\":0,\"dy\":0,\"button\":0,\"key\":0,\"mods\":0,\"width\":0,\"height\":0,\"dpi_scale\":0,\"text\":\"\"}\n   \n";
+    var r = match SeamReplayer::from_jsonl(valid) {
+        ok(v) => move v,
+        err(_) => {
+            assert(false);
+            return;
+        },
+    };
+    assert(r.len() == 2);
+    if let e0 = r.next_event() {
+        assert(e0.kind.view() == "dpi_changed");
+        assert(e0.dpi_scale == 2.0);
+        assert(e0.to_seam_input().is_none());
+    } else {
+        assert(false);
+    }
+    if let e1 = r.next_event() {
+        assert(e1.kind.view() == "close_requested");
+        assert(e1.window_id == 1);
+        assert(e1.to_seam_input().is_none());
+    } else {
+        assert(false);
+    }
+
+    match SeamReplayer::from_jsonl("{not json}\n") {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == .invalid_config);
+        },
+    }
+
+    match SeamReplayer::from_jsonl("{\"timestamp_ms\":1,\"unknown\":true}\n") {
+        ok(_) => {
+            assert(false);
+        },
+        err(e) => {
+            assert(e.kind == .invalid_config);
+        },
+    }
+}
+
+@build::test
+test "SeamRecorder saves and SeamReplayer loads JSONL file round-trip" {
+    var rec = SeamRecorder::new();
+    rec.set_enabled(true);
+    let ev = SeamInputEvent::key_down { key: 13, mods: 1 };
+    rec.record_input(42, 0, &ev);
+    let txt = SeamInputEvent::text_input { text: String::from("hello\n\"world\"") };
+    rec.record_input(50, 2, &txt);
+
+    let tmp_path = "target/tmp_seam_recorder_test.jsonl";
+    match rec.save_jsonl(tmp_path) {
+        ok() => {},
+        err(_) => {
+            assert(false);
+            return;
+        },
+    }
+
+    var loaded = match SeamReplayer::load_jsonl(tmp_path) {
+        ok(v) => move v,
+        err(_) => {
+            discard fs::remove_file(PathView::new(tmp_path));
+            assert(false);
+            return;
+        },
+    };
+    discard fs::remove_file(PathView::new(tmp_path));
+
+    assert(loaded.len() == 2);
+    if let e0 = loaded.next_event() {
+        assert(e0.timestamp_ms == 42);
+        assert(e0.key == 13);
+        assert(e0.mods == 1);
+    } else {
+        assert(false);
+    }
+    if let e1 = loaded.next_event() {
+        assert(e1.window_id == 2);
+        assert(e1.text.view() == "hello\n\"world\"");
+    } else {
+        assert(false);
+    }
+}
