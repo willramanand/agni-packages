@@ -60,8 +60,10 @@ import render::backend::PaintList;
 import render::canvas::CanvasDrawList;
 import render::canvas::CanvasEvent;
 import render::canvas::CanvasEventKind;
+import render::canvas::CanvasRegionRecord;
 import render::canvas::CanvasRegistry;
 import render::canvas::CanvasSurface;
+import render::canvas::CanvasTextRunRecord;
 import render::canvas::CanvasTransform;
 import render::canvas::CursorShape;
 import render::image::AnimatedImage;
@@ -79,9 +81,11 @@ import render::path::PathMeshTable;
 import render::rhift_resources::RenderFrameResult;
 import render::telemetry::FrameStats;
 import render::telemetry::NodeMetadata;
+import render::telemetry::SceneNodeInfo;
 import render::telemetry::build_node_metadata;
 import render::telemetry::collect_scene_tree;
 import render::telemetry::compute_node_abs_xy;
+import render::telemetry::inspect_scene_tree;
 import render::telemetry::sum_canvas_paint_cache;
 import rhift::GpuError;
 import std::collection::ArrayList;
@@ -109,6 +113,8 @@ import tree::node_store::OVERFLOW_AUTO;
 import tree::node_store::OVERFLOW_CLIP;
 import tree::node_store::OVERFLOW_HIDDEN;
 import tree::node_store::OVERFLOW_SCROLL;
+import uix::compiler::SiteClassMeta;
+import uix::compiler::ToggleClassMeta;
 import uix::compiler::compile_uix;
 @build::test
 import uix::compiler::{UixSource, compile_uix_project};
@@ -257,6 +263,14 @@ pub struct SceneHost {
     pub frames_skipped_idle: u64;
     /// Most recent per-frame GPU, cache, and timing telemetry snapshot.
     pub last_frame_stats: FrameStats;
+    /// Elapsed CPU layout duration from the most recent prepared frame in milliseconds.
+    pub(pkg) last_cpu_layout_ms: f32 = 0.0;
+    /// Elapsed CPU paint encoding duration from the most recent prepared frame in milliseconds.
+    pub(pkg) last_cpu_encode_ms: f32 = 0.0;
+    /// Count of dirty canvas surfaces observed immediately before the most recent paint pass.
+    pub(pkg) last_dirty_canvases: u32 = 0;
+    frame_seq: u64 = 0;
+    prev_shape_evictions: u64 = 0;
     prev_shape_hits: u64 = 0;
     prev_shape_misses: u64 = 0;
     prev_paint_hits: u64 = 0;
@@ -398,6 +412,11 @@ pub fn SceneHost::new(width: u32, height: u32, max_nodes: u32): SceneHost {
         frames_rendered: 0,
         frames_skipped_idle: 0,
         last_frame_stats: FrameStats::zero(),
+        last_cpu_layout_ms: 0.0,
+        last_cpu_encode_ms: 0.0,
+        last_dirty_canvases: 0,
+        frame_seq: 0,
+        prev_shape_evictions: 0,
         prev_shape_hits: 0,
         prev_shape_misses: 0,
         prev_paint_hits: 0,
@@ -985,6 +1004,7 @@ pub mut fn SceneHost.compile_and_mount_uix_checked(src: StringView): UiCompileRe
         };
         if let inst = move inst_opt {
             self.mount_component(move inst);
+            self.apply_compile_class_metadata(&co.site_classes, &co.toggle_classes);
             self.last_compile_result = UiCompileResult::from_diag_bag(true, &co.diags, "");
             return self.last_compile_result.clone();
         }
@@ -1064,6 +1084,7 @@ pub mut fn SceneHost.hot_reload_uix(src: StringView): HotReloadReport {
             ok(report) => {
                 preserved = report.preserved;
                 reset_c = report.initialized;
+                self.apply_compile_class_metadata(&co.site_classes, &co.toggle_classes);
             },
             err(d) => {
                 var failed = UiCompileResult::from_diag_bag(
@@ -1266,6 +1287,7 @@ pub mut fn SceneHost.reload_uix_template(src: StringView): HotReloadReport {
                 reset_c = report.initialized;
                 self.root = self.comp.root_node;
                 self.reset_after_mount();
+                self.apply_compile_class_metadata(&co.site_classes, &co.toggle_classes);
             },
             err(d) => {
                 if let sidx = flushed_slot {
@@ -1431,19 +1453,74 @@ pub mut fn SceneHost.reload_uix_template_file(path: StringView): HotReloadReport
     }
 }
 
+mut fn SceneHost.apply_compile_class_metadata(
+    site_classes: &ArrayList<SiteClassMeta>,
+    toggle_classes: &ArrayList<ToggleClassMeta>,
+) {
+    if (!self.has_comp) {
+        return;
+    }
+    var sc = ArrayList<(u32, String)>::with_capacity(site_classes.len());
+    for (i in 0..site_classes.len()) {
+        sc.push((site_classes[i].abs_site, String::from(site_classes[i].classes.view())));
+    }
+    var tc = ArrayList<(u32, u32, String)>::with_capacity(toggle_classes.len());
+    for (i in 0..toggle_classes.len()) {
+        tc.push((
+            toggle_classes[i].bind_idx,
+            toggle_classes[i].abs_site,
+            String::from(toggle_classes[i].class_name.view()),
+        ));
+    }
+    self.comp.set_class_metadata(move sc, move tc, &mut self.store);
+}
+
+fn clamp_u64_to_u32(v: u64): u32 {
+    if (v <= 0xFFFF_FFFF) {
+        // bounded to u32 range above
+        return v as u32;
+    }
+    return 0xFFFF_FFFF;
+}
+
+fn push_u32_dec(out: &mut String, v: u32) {
+    if (v == 0) {
+        out.push('0');
+        return;
+    }
+    var digits: u8[10] = [0; 10];
+    var n: usize = 0;
+    var x = v;
+    while (x > 0) {
+        // remainder 0..9 fits in u8
+        digits[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        if let ch = char::from_u32(digits[n] as u32) {
+            out.push(ch);
+        }
+    }
+}
+
 /// Returns the most recent per-frame GPU, cache, and timing telemetry snapshot.
 pub fn SceneHost.frame_stats(): FrameStats => self.last_frame_stats;
 
-/// Updates per-frame GPU, shape-cache, and canvas paint-cache telemetry.
-pub(pkg) mut fn SceneHost.record_frame_telemetry(
+/// Updates per-frame GPU, shape-cache, shape-eviction, layout/encode timing, and canvas paint-cache telemetry.
+pub(pkg) mut fn SceneHost.record_frame_telemetry_ex(
     res: &RenderFrameResult,
     cpu_prepare_ms: f32,
     gpu_pass_ms: f32,
     shape_hits_total: u64,
     shape_misses_total: u64,
+    shape_evictions_total: u64,
     shape_entries: u32,
     shape_capacity: u32,
 ) {
+    self.frame_seq += 1;
+
     let shape_hits = if (shape_hits_total >= self.prev_shape_hits) {
         shape_hits_total - self.prev_shape_hits
     } else {
@@ -1454,8 +1531,14 @@ pub(pkg) mut fn SceneHost.record_frame_telemetry(
     } else {
         shape_misses_total
     };
+    let evict_delta = if (shape_evictions_total >= self.prev_shape_evictions) {
+        shape_evictions_total - self.prev_shape_evictions
+    } else {
+        shape_evictions_total
+    };
     self.prev_shape_hits = shape_hits_total;
     self.prev_shape_misses = shape_misses_total;
+    self.prev_shape_evictions = shape_evictions_total;
 
     let (paint_hits_total, paint_misses_total) = sum_canvas_paint_cache(&self.canvases);
     let paint_hits = if (paint_hits_total >= self.prev_paint_hits) {
@@ -1481,6 +1564,11 @@ pub(pkg) mut fn SceneHost.record_frame_telemetry(
 
     let safe_cpu_ms = if (cpu_prepare_ms > 0.0) { cpu_prepare_ms } else { 0.0 };
     let safe_gpu_ms = if (gpu_pass_ms > 0.0) { gpu_pass_ms } else { 0.0 };
+    if (res.skipped_idle && safe_cpu_ms == 0.0) {
+        self.last_cpu_layout_ms = 0.0;
+        self.last_cpu_encode_ms = 0.0;
+        self.last_dirty_canvases = 0;
+    }
     let total_ms = safe_cpu_ms + safe_gpu_ms;
     let qlen = self.paint.quads.len();
     // bounded to u32 range above
@@ -1506,8 +1594,43 @@ pub(pkg) mut fn SceneHost.record_frame_telemetry(
         frame_total_ms: total_ms,
         frames_rendered: self.frames_rendered,
         frames_skipped_idle: self.frames_skipped_idle,
+        frame_index: self.frame_seq,
+        cpu_layout_ms: self.last_cpu_layout_ms,
+        cpu_encode_ms: self.last_cpu_encode_ms,
+        gpu_present_ms: safe_gpu_ms,
+        dirty_canvases: self.last_dirty_canvases,
+        paint_cache_hits: clamp_u64_to_u32(paint_hits),
+        paint_cache_misses: clamp_u64_to_u32(paint_misses),
+        shape_cache_evictions: clamp_u64_to_u32(evict_delta),
+        total_shape_cache_evictions: shape_evictions_total,
     };
+    // Consume per-prepare timings/counts so a re-render without prepare never re-reports stale values.
+    self.last_cpu_layout_ms = 0.0;
+    self.last_cpu_encode_ms = 0.0;
+    self.last_dirty_canvases = 0;
     self.inspector.record_frame(total_ms, qlen);
+}
+
+/// Updates per-frame GPU, shape-cache, and canvas paint-cache telemetry.
+pub(pkg) mut fn SceneHost.record_frame_telemetry(
+    res: &RenderFrameResult,
+    cpu_prepare_ms: f32,
+    gpu_pass_ms: f32,
+    shape_hits_total: u64,
+    shape_misses_total: u64,
+    shape_entries: u32,
+    shape_capacity: u32,
+) {
+    self.record_frame_telemetry_ex(
+        res,
+        cpu_prepare_ms,
+        gpu_pass_ms,
+        shape_hits_total,
+        shape_misses_total,
+        0,
+        shape_entries,
+        shape_capacity,
+    );
 }
 
 /// Returns the live root node identifier for the scene tree.
@@ -1554,6 +1677,76 @@ pub fn SceneHost.node_children(id: NodeId): ArrayList<NodeId> {
 pub fn SceneHost.snapshot_scene_tree(): ArrayList<NodeMetadata> {
     return collect_scene_tree(&self.store, &self.comp, self.has_comp, self.root);
 }
+
+/// Collects up to `max_nodes` compact scene-tree inspection entries in pre-order from `self.root`.
+pub fn SceneHost.inspect_tree(max_nodes: usize): ArrayList<SceneNodeInfo> {
+    return inspect_scene_tree(
+        &self.store,
+        &self.comp,
+        self.has_comp,
+        self.root,
+        self.focus.focused,
+        &self.canvases,
+        max_nodes,
+    );
+}
+
+/// Highlights a single node's layout box without the HUD card, or clears highlighting when `node_id` is `null` or invalid.
+pub mut fn SceneHost.set_inspector_highlight(node_id: NodeId?) {
+    self.inspector.set_highlight(node_id);
+    self.needs_paint = true;
+    self.force_full_present = true;
+}
+
+/// Enables or disables semantic region and text-run inspection snapshots on canvas surfaces.
+pub mut fn SceneHost.set_inspection_enabled(enabled: bool) {
+    self.canvases.set_inspection_enabled(enabled);
+    if (enabled) {
+        self.needs_paint = true;
+    }
+}
+
+/// Reports whether semantic canvas inspection recording is currently enabled.
+pub fn SceneHost.is_inspection_enabled(): bool => self.canvases.inspection_enabled;
+
+/// Borrows the captured semantic canvas region records from the most recent prepared frame.
+pub fn SceneHost.inspected_canvas_regions(): Slice<CanvasRegionRecord> => self.canvases.inspected_regions.as_slice();
+
+/// Borrows the captured canvas text-run records from the most recent prepared frame.
+pub fn SceneHost.inspected_text_runs(): Slice<CanvasTextRunRecord> => self.canvases.inspected_text_runs.as_slice();
+
+/// Returns identifiers (`#<id>` or `canvas#<slot>`) for all currently dirty canvas surfaces.
+pub fn SceneHost.dirty_canvas_ids(): ArrayList<String> {
+    var out = ArrayList<String>::new();
+    for (i in 0..self.canvases.surfaces.len()) {
+        let surf = &self.canvases.surfaces[i];
+        if (!surf.dirty) {
+            continue;
+        }
+        var label = String::new();
+        if (self.store.is_alive(surf.node)) {
+            if let pe = self.store.paint_ext_at(surf.node.index()) {
+                if (!pe.element_id.is_empty()) {
+                    label.push('#');
+                    label.push_str(pe.element_id.view());
+                }
+            }
+        }
+        if (label.is_empty() && !surf.element_id.is_empty()) {
+            label.push('#');
+            label.push_str(surf.element_id.view());
+        }
+        if (label.is_empty()) {
+            label.push_str("canvas#");
+            push_u32_dec(&mut label, surf.node.index());
+        }
+        out.push(move label);
+    }
+    return out;
+}
+
+/// Reports whether layout, paint, dirty canvas surfaces, and active motion transitions are all idle.
+pub fn SceneHost.is_settled(): bool => !self.needs_layout && !self.needs_paint && self.canvases.dirty_count() == 0 && !self.motion.has_active(&self.store, self.root, self.now_ms);
 
 fn SceneHost.find_state_slot(name: StringView): u16? {
     if (!self.has_comp || self.comp.comp_idx >= self.comp.bundle.comps.len()) {
