@@ -76,11 +76,20 @@ import render::image::decode_image_auto;
 import render::inspector::DevToolsInspector;
 import render::motion::MotionEngine;
 import render::path::PathMeshTable;
+import render::rhift_resources::RenderFrameResult;
+import render::telemetry::FrameStats;
+import render::telemetry::NodeMetadata;
+import render::telemetry::build_node_metadata;
+import render::telemetry::collect_scene_tree;
+import render::telemetry::compute_node_abs_xy;
+import render::telemetry::sum_canvas_paint_cache;
 import rhift::GpuError;
 import std::collection::ArrayList;
 import std::collection::Map;
+import std::fs;
 import std::memory;
 import std::ops;
+import std::path::PathView;
 import std::string::String;
 import std::string::StringView;
 import std::string::utf8;
@@ -246,6 +255,12 @@ pub struct SceneHost {
     pub frames_rendered: u64;
     /// Ticks skipped because no layout or paint work was pending.
     pub frames_skipped_idle: u64;
+    /// Most recent per-frame GPU, cache, and timing telemetry snapshot.
+    pub last_frame_stats: FrameStats;
+    prev_shape_hits: u64 = 0;
+    prev_shape_misses: u64 = 0;
+    prev_paint_hits: u64 = 0;
+    prev_paint_misses: u64 = 0;
     /// Mounted component state, active when `has_comp` is true.
     pub comp: ComponentInstance;
     /// Whether component state currently participates in dispatch.
@@ -382,6 +397,11 @@ pub fn SceneHost::new(width: u32, height: u32, max_nodes: u32): SceneHost {
         cursor_override: null,
         frames_rendered: 0,
         frames_skipped_idle: 0,
+        last_frame_stats: FrameStats::zero(),
+        prev_shape_hits: 0,
+        prev_shape_misses: 0,
+        prev_paint_hits: 0,
+        prev_paint_misses: 0,
         comp: ComponentInstance::empty(),
         has_comp: false,
         timestamp_ms: 1,
@@ -1107,6 +1127,427 @@ pub mut fn SceneHost.hot_reload_uix(src: StringView): HotReloadReport {
 pub mut fn SceneHost.hot_reload_uix_checked(src: StringView): UiCompileResult {
     self.hot_reload_uix(src);
     return self.last_compile_result.clone();
+}
+
+struct SavedScrollOffset {
+    element_id: String;
+    scroll_x: f32;
+    scroll_y: f32;
+}
+
+struct SavedCanvasState {
+    element_id: String;
+    draw_list: CanvasDrawList;
+    transform: CanvasTransform;
+    capture_tab: bool;
+    cursor: CursorShape?;
+}
+
+fn collect_scroll_offsets_rec(
+    store: &NodeStore,
+    slot: u32,
+    depth: u32,
+    out: &mut ArrayList<SavedScrollOffset>,
+) {
+    if (depth >= 128) {
+        return;
+    }
+    let b = store.box_at(slot);
+    if (b.scroll_x != 0.0 || b.scroll_y != 0.0) {
+        if let pe = store.paint_ext_at(slot) {
+            if (!pe.element_id.is_empty()) {
+                out.push(
+                    SavedScrollOffset {
+                        element_id: String::from(pe.element_id.view()),
+                        scroll_x: b.scroll_x,
+                        scroll_y: b.scroll_y,
+                    }
+                );
+            }
+        }
+    }
+    var ch = store.link_at(slot).first_child;
+    while (ch != NONE_SLOT) {
+        collect_scroll_offsets_rec(store, ch, depth + 1, out);
+        ch = store.link_at(ch).next_sibling;
+    }
+}
+
+/// Reloads UIX template source while preserving compatible `@state` slots, live focused text
+/// input edits, scroll offsets, `<canvas>` retained surfaces, and focus matched by element `id`.
+/// Added slots are initialized and removed/retyped slots reset cleanly.
+/// Broken UIX leaves the live component tree, state, focus, scroll offsets, and canvases untouched.
+pub mut fn SceneHost.reload_uix_template(src: StringView): HotReloadReport {
+    let co = compile_uix(src);
+    if (!co.ok || co.diags.has_errors) {
+        self.last_compile_result = make_compile_failure_result(
+            &co.diags,
+            "UIX compile failed during template reload"
+        );
+        return HotReloadReport {
+            ok: false,
+            preserved_states: 0,
+            reset_states: 0,
+            restored_focus: false,
+            error: String::from(self.last_compile_result.error.view()),
+        };
+    }
+
+    // Flush unsaved live text-input edits into the owning state slot so reload preserves them.
+    var flushed_slot: usize? = null;
+    var prev_slot_val: Value? = null;
+    if (self.has_comp && self.focused_is_text_input()) {
+        if (self.uses_comp_edit() && self.comp.has_two_way) {
+            let sidx = self.comp.two_way_slot as usize;
+            if (sidx < self.comp.slot_values.len()) {
+                prev_slot_val = self.comp.slot_values[sidx].clone();
+                flushed_slot = sidx;
+                self.comp.slot_values[sidx] = .str_val {
+                    v: String::from(self.comp.edit_ctrl.value()),
+                };
+            }
+        } else if let sec_slot = self.focused_secondary_edit_slot() {
+            if (self.edit_bound_node.eq(self.focus.focused)) {
+                let sidx = sec_slot as usize;
+                if (sidx < self.comp.slot_values.len()) {
+                    prev_slot_val = self.comp.slot_values[sidx].clone();
+                    flushed_slot = sidx;
+                    self.comp.slot_values[sidx] = .str_val {
+                        v: String::from(self.edit.value()),
+                    };
+                }
+            }
+        }
+    }
+
+    var saved_focus_id = String::new();
+    let was_focus_visible = self.focus_visible;
+    if (
+        self.focus.focused.is_valid() && self.store.is_alive(self.focus.focused)
+    ) {
+        if let pe = self.store.paint_ext_at(self.focus.focused.index()) {
+            saved_focus_id = String::from(pe.element_id.view());
+        }
+    }
+
+    var saved_scrolls = ArrayList<SavedScrollOffset>::new();
+    if (self.store.is_alive(self.root)) {
+        collect_scroll_offsets_rec(&self.store, self.root.index(), 0, &mut saved_scrolls);
+    }
+
+    var canvas_ids = ArrayList<(usize, String)>::new();
+    for (ci in 0..self.canvases.surfaces.len()) {
+        let cnid = self.canvases.surfaces[ci].node;
+        if (self.store.is_alive(cnid)) {
+            if let pe = self.store.paint_ext_at(cnid.index()) {
+                if (!pe.element_id.is_empty()) {
+                    canvas_ids.push((ci, String::from(pe.element_id.view())));
+                }
+            }
+        }
+    }
+
+    var preserved: u32 = 0;
+    var reset_c: u32 = 0;
+    if (self.has_comp) {
+        match self.comp.reload_with_policy(
+            co.uib.as_slice(),
+            .reset_incompatible,
+            &mut self.store,
+            &mut self.a11y,
+        ) {
+            ok(report) => {
+                preserved = report.preserved;
+                reset_c = report.initialized;
+                self.root = self.comp.root_node;
+                self.reset_after_mount();
+            },
+            err(d) => {
+                if let sidx = flushed_slot {
+                    if let old_val = move prev_slot_val {
+                        if (sidx < self.comp.slot_values.len()) {
+                            self.comp.slot_values[sidx] = move old_val;
+                        }
+                    }
+                }
+                var failed = UiCompileResult::from_diag_bag(
+                    false,
+                    &co.diags,
+                    d.message.view(),
+                );
+                push_synthetic_compile_error(&mut failed, "UI5002", d.message.view());
+                self.last_compile_result = move failed;
+                return HotReloadReport {
+                    ok: false,
+                    preserved_states: 0,
+                    reset_states: 0,
+                    restored_focus: false,
+                    error: String::from(d.message.view()),
+                };
+            },
+        }
+    } else {
+        if (!self.compile_and_mount_uix(src)) {
+            return HotReloadReport {
+                ok: false,
+                preserved_states: 0,
+                reset_states: 0,
+                restored_focus: false,
+                error: String::from(self.last_compile_result.error.view()),
+            };
+        }
+        let comp = self.comp.bundle.comps[self.comp.comp_idx];
+        for (i in 0..comp.slot_count) {
+            if (self.comp.bundle.slots[(comp.slot_first + i) as usize].kind == SLOT_STATE) {
+                reset_c += 1;
+            }
+        }
+    }
+
+    // Restore scroll offsets by matching element_id in the reloaded tree.
+    if (self.store.is_alive(self.root)) {
+        for (si in 0..saved_scrolls.len()) {
+            let so = &saved_scrolls[si];
+            let snid = find_node_by_element_id_rec(
+                &self.store,
+                self.root.index(),
+                so.element_id.view(),
+            );
+            if (snid.is_valid() && self.store.is_alive(snid)) {
+                let sb = self.store.box_mut_at(snid.index());
+                sb.scroll_x = so.scroll_x;
+                sb.scroll_y = so.scroll_y;
+                discard self.store.mark_dirty(snid, DIRTY_OWN_PAINT);
+            }
+        }
+    }
+
+    // Move retained canvas surfaces over to their matched element_id nodes in the reloaded tree.
+    var saved_canvases = ArrayList<SavedCanvasState>::new();
+    for (ci in 0..canvas_ids.len()) {
+        let old_idx = canvas_ids[ci].0;
+        let el_id = String::from(canvas_ids[ci].1.view());
+        let old_surf = &mut self.canvases.surfaces[old_idx];
+        saved_canvases.push(
+            SavedCanvasState {
+                element_id: move el_id,
+                draw_list: memory::replace(&mut old_surf.draw_list, CanvasDrawList::new()),
+                transform: old_surf.transform,
+                capture_tab: old_surf.capture_tab,
+                cursor: old_surf.cursor,
+            }
+        );
+    }
+    self.canvases.clear();
+    if (self.store.is_alive(self.root)) {
+        while (!saved_canvases.is_empty()) {
+            if let sc = saved_canvases.pop() {
+                let new_nid = find_node_by_element_id_rec(
+                    &self.store,
+                    self.root.index(),
+                    sc.element_id.view(),
+                );
+                if (new_nid.is_valid() && self.is_canvas_node(new_nid)) {
+                    let idx = self.canvases.ensure_surface(new_nid);
+                    let surf = &mut self.canvases.surfaces[idx];
+                    surf.draw_list = move sc.draw_list;
+                    surf.transform = sc.transform;
+                    surf.capture_tab = sc.capture_tab;
+                    surf.cursor = sc.cursor;
+                    surf.dirty = true;
+                    surf.revision += 1;
+                    surf.paint_cache.valid = false;
+                }
+            }
+        }
+    }
+
+    // Restore focus by element_id and preserve focus-visible state.
+    var restored_focus = false;
+    if (!saved_focus_id.is_empty() && self.store.is_alive(self.root)) {
+        let fnid = find_node_by_element_id_rec(
+            &self.store,
+            self.root.index(),
+            saved_focus_id.view(),
+        );
+        if (fnid.is_valid() && self.focus.focus(&self.store, fnid, false)) {
+            self.focus_visible = was_focus_visible;
+            self.sync_interactive_states();
+            restored_focus = true;
+        }
+    }
+
+    self.last_compile_result = UiCompileResult::from_diag_bag(true, &co.diags, "");
+    self.needs_layout = true;
+    self.needs_paint = true;
+    self.force_full_present = true;
+    return HotReloadReport {
+        ok: true,
+        preserved_states: preserved,
+        reset_states: reset_c,
+        restored_focus: restored_focus,
+        error: String::new(),
+    };
+}
+
+/// Reloads UIX template source and returns an independent copy of the latest compile result.
+pub mut fn SceneHost.reload_uix_template_checked(src: StringView): UiCompileResult {
+    self.reload_uix_template(src);
+    return self.last_compile_result.clone();
+}
+
+/// Reads a UTF-8 UIX template file from disk and reloads it via `reload_uix_template`.
+/// On I/O or decode failure the live scene, state, focus, scroll offsets, and canvases stay intact.
+pub mut fn SceneHost.reload_uix_template_file(path: StringView): HotReloadReport {
+    match fs::read_to_string(PathView::new(path)) {
+        ok(src) => {
+            return self.reload_uix_template(src.view());
+        },
+        err(e) => {
+            var msg = String::from("failed to read UIX template file '");
+            msg.push_str(path);
+            msg.push_str("': ");
+            msg.push_str(e.description());
+            var failed = UiCompileResult {
+                ok: false,
+                diagnostics: ArrayList<UiCompileDiag>::new(),
+                error: String::from(msg.view()),
+            };
+            push_synthetic_compile_error(&mut failed, "UI5000", msg.view());
+            self.last_compile_result = move failed;
+            return HotReloadReport {
+                ok: false,
+                preserved_states: 0,
+                reset_states: 0,
+                restored_focus: false,
+                error: move msg,
+            };
+        },
+    }
+}
+
+/// Returns the most recent per-frame GPU, cache, and timing telemetry snapshot.
+pub fn SceneHost.frame_stats(): FrameStats => self.last_frame_stats;
+
+/// Updates per-frame GPU, shape-cache, and canvas paint-cache telemetry.
+pub(pkg) mut fn SceneHost.record_frame_telemetry(
+    res: &RenderFrameResult,
+    cpu_prepare_ms: f32,
+    gpu_pass_ms: f32,
+    shape_hits_total: u64,
+    shape_misses_total: u64,
+    shape_entries: u32,
+    shape_capacity: u32,
+) {
+    let shape_hits = if (shape_hits_total >= self.prev_shape_hits) {
+        shape_hits_total - self.prev_shape_hits
+    } else {
+        shape_hits_total
+    };
+    let shape_misses = if (shape_misses_total >= self.prev_shape_misses) {
+        shape_misses_total - self.prev_shape_misses
+    } else {
+        shape_misses_total
+    };
+    self.prev_shape_hits = shape_hits_total;
+    self.prev_shape_misses = shape_misses_total;
+
+    let (paint_hits_total, paint_misses_total) = sum_canvas_paint_cache(&self.canvases);
+    let paint_hits = if (paint_hits_total >= self.prev_paint_hits) {
+        paint_hits_total - self.prev_paint_hits
+    } else {
+        paint_hits_total
+    };
+    let paint_misses = if (paint_misses_total >= self.prev_paint_misses) {
+        paint_misses_total - self.prev_paint_misses
+    } else {
+        paint_misses_total
+    };
+    self.prev_paint_hits = paint_hits_total;
+    self.prev_paint_misses = paint_misses_total;
+
+    let hit_rate = if (shape_hits > 0 || shape_misses > 0) {
+        FrameStats::compute_hit_rate(shape_hits, shape_misses)
+    } else if (shape_hits_total > 0 || shape_misses_total > 0) {
+        FrameStats::compute_hit_rate(shape_hits_total, shape_misses_total)
+    } else {
+        0.0
+    };
+
+    let safe_cpu_ms = if (cpu_prepare_ms > 0.0) { cpu_prepare_ms } else { 0.0 };
+    let safe_gpu_ms = if (gpu_pass_ms > 0.0) { gpu_pass_ms } else { 0.0 };
+    let total_ms = safe_cpu_ms + safe_gpu_ms;
+    let qlen = self.paint.quads.len();
+    // bounded to u32 range above
+    let quad_count = if (qlen <= 0xFFFF_FFFF) { qlen as u32 } else { 0xFFFF_FFFF };
+
+    self.last_frame_stats = FrameStats {
+        draw_calls: res.draw_calls,
+        quad_count: quad_count,
+        quad_batches: res.quad_batches,
+        path_batches: res.path_batches,
+        layer_passes: res.layer_passes,
+        backdrop_passes: res.backdrop_passes,
+        shape_cache_hits: shape_hits,
+        shape_cache_misses: shape_misses,
+        shape_cache_hit_rate: hit_rate,
+        shape_cache_entries: shape_entries,
+        shape_cache_capacity: shape_capacity,
+        paint_cache_hit_count: paint_hits,
+        paint_cache_miss_count: paint_misses,
+        total_paint_cache_hits: paint_hits_total,
+        gpu_pass_ms: safe_gpu_ms,
+        cpu_prepare_ms: safe_cpu_ms,
+        frame_total_ms: total_ms,
+        frames_rendered: self.frames_rendered,
+        frames_skipped_idle: self.frames_skipped_idle,
+    };
+    self.inspector.record_frame(total_ms, qlen);
+}
+
+/// Returns the live root node identifier for the scene tree.
+pub fn SceneHost.root_node(): NodeId => self.root;
+
+/// Returns a read-only metadata snapshot for `id`, or `null` when the node is not alive.
+pub fn SceneHost.node_metadata(id: NodeId): NodeMetadata? {
+    if (!self.store.is_alive(id)) {
+        return null;
+    }
+    let abs_xy = compute_node_abs_xy(&self.store, id);
+    var depth: u32 = 0;
+    var cur_parent = self.store.link_at(id.index()).parent;
+    while (cur_parent != NONE_SLOT && depth < 128) {
+        cur_parent = self.store.link_at(cur_parent).parent;
+        depth += 1;
+    }
+    return build_node_metadata(
+        &self.store,
+        &self.comp,
+        self.has_comp,
+        id,
+        depth,
+        abs_xy[0],
+        abs_xy[1],
+    );
+}
+
+/// Returns the ordered direct child node handles of `id`, or an empty list when not alive.
+pub fn SceneHost.node_children(id: NodeId): ArrayList<NodeId> {
+    var out = ArrayList<NodeId>::new();
+    if (!self.store.is_alive(id)) {
+        return out;
+    }
+    var ch = self.store.link_at(id.index()).first_child;
+    while (ch != NONE_SLOT) {
+        out.push(self.store.node_id_at(ch));
+        ch = self.store.link_at(ch).next_sibling;
+    }
+    return out;
+}
+
+/// Returns a pre-order read-only snapshot of all live nodes in the scene tree.
+pub fn SceneHost.snapshot_scene_tree(): ArrayList<NodeMetadata> {
+    return collect_scene_tree(&self.store, &self.comp, self.has_comp, self.root);
 }
 
 fn SceneHost.find_state_slot(name: StringView): u16? {
