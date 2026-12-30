@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14.0
+
+- chore(ci): format new veyl/seam files and update audit/policy limits ([0bf5621f3](https://github.com/willramanand/agni-packages/commit/0bf5621f31fe81229f22915ec65cb8bc89a9ab5d))
+- fix(seam): address secondary window frame reporting and DPI scaling review findings ([c49701978](https://github.com/willramanand/agni-packages/commit/c4970197869a17fbc4aff22cac7bec9070c45128))
+- feat(seam): add multi-window SeamApp, GPU FrameStats, scene tree API, and reload\_uix\_template ([fa149a21d](https://github.com/willramanand/agni-packages/commit/fa149a21dc4bdb2b846a88c0a856a117738885a4))
+- fix(veyl/win32): isolate per-window DW shape cache counters and retire u32::MAX slots ([c84cc7d6b](https://github.com/willramanand/agni-packages/commit/c84cc7d6becb43a35ce0a9f027e787ef8dbd0e2b))
+- feat(veyl/linux): add multi-window parity, FrameStats telemetry, and reload\_uix\_template ([24136ce17](https://github.com/willramanand/agni-packages/commit/24136ce17591b89c3e016827e3eef08c71651a34))
+- feat(veyl/win32): add multi-HWND secondary windows, FrameStats telemetry, and reload\_uix\_template ([17f6ddd58](https://github.com/willramanand/agni-packages/commit/17f6ddd58380dd77aae1ead156182f1fe6293c70))
+- fix(veyl/embedded\_host): reset last\_cpu\_prepare\_ms on idle prepare and after render ([409c2fabd](https://github.com/willramanand/agni-packages/commit/409c2fabddd7ce77299dbd57e265dd81c3fa263d))
+- feat(veyl): add FrameStats telemetry, read-only scene tree API, and reload\_uix\_template ([706e30cc0](https://github.com/willramanand/agni-packages/commit/706e30cc0af229db226c189bb574eea51d18499b))
+- fix(veyl): harden elem\_for\_node bounds and saturate paint\_cache\_totals ([7ef037af6](https://github.com/willramanand/agni-packages/commit/7ef037af6585c9f8e04453fba43971cf86be0ae6))
+- feat(veyl): add Win32Window positioning, canvas cache stats, and elem\_tag\_name ([b3c03f60f](https://github.com/willramanand/agni-packages/commit/b3c03f60f6fab7e87d36660501f9b93e046161a8))
+
 ## 0.13.0
 
 - chore(ci): update first-party audit limits for veyl/seam perf updates ([25fe54d98](https://github.com/willramanand/agni-packages/commit/25fe54d98fb33c9aca9301975f580659ba875418))

@@ -12,7 +12,7 @@ Or add to `agni.toml`:
 
 ```toml
 [dependencies]
-sql-wire = "0.13.0"
+sql-wire = "0.14.0"
 ```
 
 Import as `sql_wire` in Agni source files.

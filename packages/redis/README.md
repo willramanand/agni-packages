@@ -12,7 +12,7 @@ Or add to `agni.toml`:
 
 ```toml
 [dependencies]
-redis = "0.13.0"
+redis = "0.14.0"
 ```
 
 ## Quickstart

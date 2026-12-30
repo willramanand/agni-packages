@@ -10,7 +10,7 @@ agni add rhift
 
 ```toml
 [dependencies]
-rhift = "0.13.0"
+rhift = "0.14.0"
 ```
 
 For local checkout development when sibling directories share a parent:
