@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.12.0
+
+- fix(veyl/examples): handle text/IME CanvasEventKind variants in node\_graph sample ([400028e46](https://github.com/willramanand/agni-packages/commit/400028e46df4f0c7a527debb4606344a744ce393))
+- fix(veyl): gate test-only imports in desktop\_host\_test with &#64;build::test ([27352998f](https://github.com/willramanand/agni-packages/commit/27352998f8b0e14405d571da3c6312642931c893))
+- chore(ci): update first-party audit limits for veyl fixes ([8ee8b938c](https://github.com/willramanand/agni-packages/commit/8ee8b938c344b6f42a39f890447d634dd1260eff))
+- refactor(veyl): prefer MouseButton enum over redundant button constants ([8ed34bcfe](https://github.com/willramanand/agni-packages/commit/8ed34bcfeb55a4dafd6ba84f0b186129dbf2d96f))
+- style(veyl): format modified files with first-party profile ([ae15748ec](https://github.com/willramanand/agni-packages/commit/ae15748ecdba4d6a96909846dca4e7e67395967e))
+- feat(veyl/linux): wire button mapping, cursor, text measure, capture, resize retry, and exports ([541bd54f9](https://github.com/willramanand/agni-packages/commit/541bd54f9ddad6f2432ff8ef5e7ab91e5c40433a))
+- fix(veyl): win32 host buttons, cursor, text measure, capture, and HiDPI resize ([87979d9e9](https://github.com/willramanand/agni-packages/commit/87979d9e95d1c8c8a3b5059f0fa0802ac4c37e29))
+- feat(veyl/host): add cursor API, canvas Tab capture, text/IME routing, pointer capture, and DPI resize ([2fb736e9a](https://github.com/willramanand/agni-packages/commit/2fb736e9a41830c84445fe76c1ca755e8ad72649))
+- fix(veyl): preserve canvas IME caret rect and set BackendTextSync line\_height ([ef289ffc4](https://github.com/willramanand/agni-packages/commit/ef289ffc488c107119ac8c1e64417bee15ce04ae))
+- fix(veyl): reset full node style on class toggle reapply ([ef1b7f221](https://github.com/willramanand/agni-packages/commit/ef1b7f221695c4a0b073d3b09067f7e4e7b3c4e0))
+- feat(veyl/canvas): add MouseButton, CursorShape, capture\_tab, text/IME events, and multiline wrapped text ([990ff805d](https://github.com/willramanand/agni-packages/commit/990ff805da111ac5e60c8861f4f98b1b53afa54d))
+- feat(veyl/win32): add middle mouse button, capture tracking, and WM\_CHAR surrogate combining ([cba1c03b2](https://github.com/willramanand/agni-packages/commit/cba1c03b21f814ad1709b4938e14ed4b205e1cfc))
+
 ## 0.11.0
 
 - chore(rhift,ci): document bounded cast for W0925 and update first-party audit limits ([1aadf71d4](https://github.com/willramanand/agni-packages/commit/1aadf71d427367b566c8a0455ee3bb55735b06dc))
