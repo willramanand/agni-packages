@@ -29,15 +29,27 @@ import platform::win32::uia::UiaAdapter;
 @target::os("windows")
 import platform::win32::window::ChromeConfig;
 @target::os("windows")
+import platform::win32::window::WM_DPICHANGED;
+@target::os("windows")
 import platform::win32::window::Win32Event;
 @target::os("windows")
 import platform::win32::window::Win32Window;
 @target::os("windows")
+import platform::win32::window::Win32WindowCreateOptions;
+@target::os("windows")
+import platform::win32::window::win32_cursor_screen_pos;
+@target::os("windows")
 import render::backend::PaintList;
+@target::os("windows")
+import render::canvas::CanvasRegionRecord;
+@target::os("windows")
+import render::canvas::CanvasShapeStyle;
 @target::os("windows")
 import render::canvas::CanvasTextMetrics;
 @target::os("windows")
 import render::canvas::CanvasTextOptions;
+@target::os("windows")
+import render::canvas::CanvasTextRunRecord;
 @target::os("windows")
 import render::canvas::CursorShape;
 @target::os("windows")
@@ -86,6 +98,8 @@ import render::scene_text_paint::prepare_scene_with_text_service;
 import render::telemetry::FrameStats;
 @target::os("windows")
 import render::telemetry::NodeMetadata;
+@target::os("windows")
+import render::telemetry::SceneNodeInfo;
 @target::os("windows")
 import rhift::AdapterKind;
 @target::os("windows")
@@ -301,6 +315,9 @@ pub(pkg) fn map_win32_mouse_button(raw: u8): u8 {
 }
 
 @target::os("windows")
+type DroppedFilesList = ArrayList<(f32, f32, ArrayList<String>)>;
+
+@target::os("windows")
 struct Win32SecondarySlot<B: Backend> {
     id: WindowId;
     gen: u32;
@@ -316,6 +333,10 @@ struct Win32SecondarySlot<B: Backend> {
     shown: bool;
     shape_hits_acc: u64;
     shape_misses_acc: u64;
+    shape_evictions_acc: u64;
+    dpi_changed_pending: bool;
+    pending_dpi_scale: f32;
+    pending_dropped_files: ArrayList<(f32, f32, ArrayList<String>)>;
 }
 
 /// Owns the Windows event source, accessibility bridge, scene and rendering resources.
@@ -341,6 +362,10 @@ pub struct Win32DesktopHost<B: Backend> {
     swapchain_resize_pending: bool;
     shape_hits_acc: u64;
     shape_misses_acc: u64;
+    shape_evictions_acc: u64;
+    dpi_changed_pending: bool;
+    pending_dpi_scale: f32;
+    pending_dropped_files: ArrayList<(f32, f32, ArrayList<String>)>;
     secondary_windows: ArrayList<Win32SecondarySlot<B>>;
 }
 
@@ -480,6 +505,10 @@ pub fn Win32DesktopHost::open(
                             swapchain_resize_pending: false,
                             shape_hits_acc: 0,
                             shape_misses_acc: 0,
+                            shape_evictions_acc: 0,
+                            dpi_changed_pending: false,
+                            pending_dpi_scale: init_dpr,
+                            pending_dropped_files: DroppedFilesList::new(),
                             secondary_windows: ArrayList<Win32SecondarySlot<B>>::new(),
                         }
                     );
@@ -496,6 +525,27 @@ pub fn Win32DesktopHost::open(
         return err(.a11y_failed);
     }
     return err(.window_failed);
+}
+
+/// Brings the primary native window to the foreground and assigns keyboard focus to it.
+@target::os("windows")
+pub fn Win32DesktopHost.focus_primary(): bool => self.window.focus();
+
+/// Returns the current global pointer location in screen coordinates, or `[0, 0]` on failure.
+@target::os("windows")
+pub fn Win32DesktopHost.cursor_screen_pos(): i32[2] => win32_cursor_screen_pos();
+
+/// Replaces custom non-client chrome hit-test configuration on the primary window.
+@target::os("windows")
+pub mut fn Win32DesktopHost.set_chrome_config(chrome: ChromeConfig) {
+    self.window.set_chrome_config(chrome);
+}
+
+/// Replaces interactive exclusion rectangles (`[x, y, w, h]` in window-local physical pixels)
+/// on the primary window that must return `HTCLIENT` inside the custom titlebar band.
+@target::os("windows")
+pub mut fn Win32DesktopHost.set_chrome_exclusions(rects: Slice<i32[4]>) {
+    self.window.set_chrome_exclusions(rects);
 }
 
 /// Sets the host cursor override and immediately updates the native Win32 cursor.
@@ -591,6 +641,7 @@ fn record_scene_telemetry(
     gpu_pass_ms: f32,
     shape_hits_total: u64,
     shape_misses_total: u64,
+    shape_evictions_total: u64,
 ) {
     let len_sz = text_sync.dw.shape_cache_len();
     let cap_sz = text_sync.dw.shape_cache_capacity();
@@ -598,15 +649,61 @@ fn record_scene_telemetry(
     let shape_entries = if (len_sz <= 0xFFFF_FFFF) { len_sz as u32 } else { 0xFFFF_FFFF };
     // bounded to u32 range above
     let shape_cap = if (cap_sz <= 0xFFFF_FFFF) { cap_sz as u32 } else { 0xFFFF_FFFF };
-    scene.record_frame_telemetry(
+    scene.record_frame_telemetry_ex(
         res,
         cpu_prepare_ms,
         gpu_pass_ms,
         shape_hits_total,
         shape_misses_total,
+        shape_evictions_total,
         shape_entries,
         shape_cap,
     );
+}
+
+@target::os("windows")
+fn prepare_window_scene<B: Backend>(
+    uia: &mut UiaAdapter,
+    scene: &mut SceneHost,
+    renderer: &mut RhiftRenderer<B>,
+    text_sync: &mut Win32TextSync,
+    dpi_scale: f32,
+    shape_hits_acc: &mut u64,
+    shape_misses_acc: &mut u64,
+    shape_evictions_acc: &mut u64,
+): f32 fails GpuError {
+    let hits_before = text_sync.dw.shape_cache_hits();
+    let misses_before = text_sync.dw.shape_cache_misses();
+    let evict_before = text_sync.dw.shape_cache_evictions();
+    let prep_t0 = monotonic_us();
+    text_sync.dpi_scale = dpi_scale;
+    try prepare_scene_with_text_service<Win32TextSync, B>(scene, renderer, text_sync);
+    if (scene.width > 0 && scene.height > 0 && scene.store.is_alive(scene.root)) {
+        scene.paint.scale_in_place(dpi_scale);
+    }
+    let cpu_ms = elapsed_ms_since(prep_t0);
+    let hits_after = text_sync.dw.shape_cache_hits();
+    let misses_after = text_sync.dw.shape_cache_misses();
+    let evict_after = text_sync.dw.shape_cache_evictions();
+    *shape_hits_acc += if (hits_after >= hits_before) {
+        hits_after - hits_before
+    } else {
+        hits_after
+    };
+    *shape_misses_acc += if (misses_after >= misses_before) {
+        misses_after - misses_before
+    } else {
+        misses_after
+    };
+    *shape_evictions_acc += if (evict_after >= evict_before) {
+        evict_after - evict_before
+    } else {
+        evict_after
+    };
+    if (scene.take_a11y_bridge_dirty()) {
+        uia.publish(&scene.a11y.committed);
+    }
+    return ok(cpu_ms);
 }
 
 @target::os("windows")
@@ -615,10 +712,14 @@ fn pump_win32_window_events<B: Backend>(
     scene: &mut SceneHost,
     surface: &mut (SwapchainSurface<B>?),
     renderer: &mut RhiftRenderer<B>,
+    dw: &mut DirectWriteBackend,
     dpi_scale: &mut f32,
     phys_width: &mut u32,
     phys_height: &mut u32,
     swapchain_resize_pending: &mut bool,
+    dpi_changed_pending: &mut bool,
+    pending_dpi_scale: &mut f32,
+    pending_dropped_files: &mut ArrayList<(f32, f32, ArrayList<String>)>,
 ) {
     var evs = ArrayList<Win32Event>::new();
     window.poll_events(&mut evs);
@@ -659,13 +760,17 @@ fn pump_win32_window_events<B: Backend>(
                 }
                 scene.dpi_scale = dpr;
                 *dpi_scale = dpr;
+                dw.clear_shape_cache();
                 scene.atlas.reset_pages();
+                scene.canvases.invalidate_all_paint_caches();
                 if (*phys_width > 0 && *phys_height > 0) {
                     scene.resize_physical(*phys_width, *phys_height);
                 }
                 scene.needs_layout = true;
                 scene.needs_paint = true;
                 scene.force_full_present = true;
+                *dpi_changed_pending = true;
+                *pending_dpi_scale = dpr;
             },
             .pointer_move { x, y } => {
                 scene.dispatch_pointer_move(((*x) as f32) / dpr, ((*y) as f32) / dpr);
@@ -726,11 +831,14 @@ fn pump_win32_window_events<B: Backend>(
                 scene.dispatch_ime_end();
             },
             .files_dropped { x, y, paths } => {
-                scene.dispatch_os_files_dropped(
-                    ((*x) as f32) / dpr,
-                    ((*y) as f32) / dpr,
-                    paths
-                );
+                let lx = ((*x) as f32) / dpr;
+                let ly = ((*y) as f32) / dpr;
+                var cloned_paths = ArrayList<String>::new();
+                for (j in 0..paths.len()) {
+                    cloned_paths.push(String::from((*paths)[j].view()));
+                }
+                pending_dropped_files.push((lx, ly, move cloned_paths));
+                scene.dispatch_os_files_dropped(lx, ly, paths);
             },
             _ => {},
         }
@@ -764,6 +872,10 @@ fn tick_present_window<B: Backend>(
     swapchain_resize_pending: &mut bool,
     shape_hits_acc: &mut u64,
     shape_misses_acc: &mut u64,
+    shape_evictions_acc: &mut u64,
+    dpi_changed_pending: &mut bool,
+    pending_dpi_scale: &mut f32,
+    pending_dropped_files: &mut ArrayList<(f32, f32, ArrayList<String>)>,
     clear_rgba: f32[4],
 ): RenderFrameResult fails GpuError {
     pump_win32_window_events<B>(
@@ -771,10 +883,14 @@ fn tick_present_window<B: Backend>(
         scene,
         surface,
         renderer,
+        &mut text_sync.dw,
         dpi_scale,
         phys_width,
         phys_height,
         swapchain_resize_pending,
+        dpi_changed_pending,
+        pending_dpi_scale,
+        pending_dropped_files,
     );
     window.set_cursor_kind(scene.current_cursor());
     if (*phys_width == 0 || *phys_height == 0) {
@@ -788,6 +904,7 @@ fn tick_present_window<B: Backend>(
             0.0,
             *shape_hits_acc,
             *shape_misses_acc,
+            *shape_evictions_acc,
         );
         return ok(idle_res);
     }
@@ -815,28 +932,16 @@ fn tick_present_window<B: Backend>(
     let active = scene.needs_layout || scene.needs_paint;
     var cpu_ms: f32 = 0.0;
     if (active) {
-        let hits_before = text_sync.dw.shape_cache_hits();
-        let misses_before = text_sync.dw.shape_cache_misses();
-        let prep_t0 = monotonic_us();
-        text_sync.dpi_scale = *dpi_scale;
-        try prepare_scene_with_text_service<Win32TextSync, B>(scene, renderer, text_sync);
-        scene.paint.scale_in_place(*dpi_scale);
-        cpu_ms = elapsed_ms_since(prep_t0);
-        let hits_after = text_sync.dw.shape_cache_hits();
-        let misses_after = text_sync.dw.shape_cache_misses();
-        *shape_hits_acc += if (hits_after >= hits_before) {
-            hits_after - hits_before
-        } else {
-            hits_after
-        };
-        *shape_misses_acc += if (misses_after >= misses_before) {
-            misses_after - misses_before
-        } else {
-            misses_after
-        };
-        if (scene.take_a11y_bridge_dirty()) {
-            uia.publish(&scene.a11y.committed);
-        }
+        cpu_ms = try prepare_window_scene<B>(
+            uia,
+            scene,
+            renderer,
+            text_sync,
+            *dpi_scale,
+            shape_hits_acc,
+            shape_misses_acc,
+            shape_evictions_acc,
+        );
     }
     window.set_cursor_kind(scene.current_cursor());
     if let sc = surface {
@@ -854,6 +959,7 @@ fn tick_present_window<B: Backend>(
                 gpu_ms,
                 *shape_hits_acc,
                 *shape_misses_acc,
+                *shape_evictions_acc,
             );
             return ok(res);
         }
@@ -876,6 +982,7 @@ fn tick_present_window<B: Backend>(
             gpu_ms,
             *shape_hits_acc,
             *shape_misses_acc,
+            *shape_evictions_acc,
         );
         return ok(res);
     }
@@ -889,6 +996,7 @@ fn tick_present_window<B: Backend>(
         0.0,
         *shape_hits_acc,
         *shape_misses_acc,
+        *shape_evictions_acc,
     );
     return ok(idle_res);
 }
@@ -901,11 +1009,31 @@ pub mut fn Win32DesktopHost.pump_events() {
         &mut self.scene,
         &mut self.surface,
         &mut self.renderer,
+        &mut self.text_sync.dw,
         &mut self.dpi_scale,
         &mut self.phys_width,
         &mut self.phys_height,
         &mut self.swapchain_resize_pending,
+        &mut self.dpi_changed_pending,
+        &mut self.pending_dpi_scale,
+        &mut self.pending_dropped_files,
     );
+}
+
+/// Returns and clears the latest DPI scale factor delivered to the primary window via `WM_DPICHANGED`.
+@target::os("windows")
+pub mut fn Win32DesktopHost.take_dpi_changed(): f32? {
+    if (!self.dpi_changed_pending) {
+        return null;
+    }
+    self.dpi_changed_pending = false;
+    return self.pending_dpi_scale;
+}
+
+/// Drains OS file-drop payloads `(logical_x, logical_y, paths)` queued for the primary window.
+@target::os("windows")
+pub mut fn Win32DesktopHost.take_dropped_files(): ArrayList<(f32, f32, ArrayList<String>)> {
+    return memory::replace(&mut self.pending_dropped_files, DroppedFilesList::new());
 }
 
 /// Pumps events and renders RGBA pixels when the scene needs work. An idle frame returns false.
@@ -938,34 +1066,20 @@ pub mut fn Win32DesktopHost.tick_offscreen_rgba(
             0.0,
             self.shape_hits_acc,
             self.shape_misses_acc,
+            self.shape_evictions_acc,
         );
         return ok(false);
     }
-    let hits_before = self.text_sync.dw.shape_cache_hits();
-    let misses_before = self.text_sync.dw.shape_cache_misses();
-    let prep_t0 = monotonic_us();
-    self.text_sync.dpi_scale = self.dpi_scale;
-    try prepare_scene_with_text_service<
-        Win32TextSync,
-        B
-    >(&mut self.scene, &mut self.renderer, &mut self.text_sync);
-    self.scene.paint.scale_in_place(self.dpi_scale);
-    let cpu_ms = elapsed_ms_since(prep_t0);
-    let hits_after = self.text_sync.dw.shape_cache_hits();
-    let misses_after = self.text_sync.dw.shape_cache_misses();
-    self.shape_hits_acc += if (hits_after >= hits_before) {
-        hits_after - hits_before
-    } else {
-        hits_after
-    };
-    self.shape_misses_acc += if (misses_after >= misses_before) {
-        misses_after - misses_before
-    } else {
-        misses_after
-    };
-    if (self.scene.take_a11y_bridge_dirty()) {
-        self.uia.publish(&self.scene.a11y.committed);
-    }
+    let cpu_ms = try prepare_window_scene<B>(
+        &mut self.uia,
+        &mut self.scene,
+        &mut self.renderer,
+        &mut self.text_sync,
+        self.dpi_scale,
+        &mut self.shape_hits_acc,
+        &mut self.shape_misses_acc,
+        &mut self.shape_evictions_acc,
+    );
     let out_w = if (self.phys_width > 0) { self.phys_width } else { self.scene.width };
     let out_h = if (self.phys_height > 0) { self.phys_height } else { self.scene.height };
     let gpu_t0 = monotonic_us();
@@ -988,8 +1102,68 @@ pub mut fn Win32DesktopHost.tick_offscreen_rgba(
         gpu_ms,
         self.shape_hits_acc,
         self.shape_misses_acc,
+        self.shape_evictions_acc,
     );
     return ok(true);
+}
+
+/// Prepares the primary scene if dirty and always renders its current paint list into `out_rgba`,
+/// returning `(width, height)` in physical pixels.
+/// @fails invalid Offscreen rendering needs nonzero dimensions and valid paint payload ranges.
+/// @fails alloc,out_of_memory Host or device allocation failed during offscreen drawing or pixel
+/// readback.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from offscreen drawing or pixel readback.
+/// @fails unsupported Check the device capabilities required for offscreen drawing or pixel
+/// readback.
+/// @fails timeout Frame reuse or the wait for readback did not complete in time.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+@target::os("windows")
+pub mut fn Win32DesktopHost.capture_primary_offscreen_rgba(
+    clear_rgba: f32[4],
+    out_rgba: &mut ArrayList<u8>,
+): (u32, u32) fails GpuError {
+    let out_w = if (self.phys_width > 0) { self.phys_width } else { self.scene.width };
+    let out_h = if (self.phys_height > 0) { self.phys_height } else { self.scene.height };
+    if (out_w == 0 || out_h == 0) {
+        return err(GpuError::invalid { what: InvalidKind::invalid_state });
+    }
+    var cpu_ms: f32 = 0.0;
+    if (self.scene.needs_layout || self.scene.needs_paint) {
+        cpu_ms = try prepare_window_scene<B>(
+            &mut self.uia,
+            &mut self.scene,
+            &mut self.renderer,
+            &mut self.text_sync,
+            self.dpi_scale,
+            &mut self.shape_hits_acc,
+            &mut self.shape_misses_acc,
+            &mut self.shape_evictions_acc,
+        );
+    }
+    let gpu_t0 = monotonic_us();
+    let res = try self.renderer.render_offscreen_rgba(
+        out_w,
+        out_h,
+        &self.scene.paint,
+        clear_rgba,
+        out_rgba,
+    );
+    let gpu_ms = elapsed_ms_since(gpu_t0);
+    self.scene.needs_paint = false;
+    self.scene.frames_rendered += 1;
+    record_scene_telemetry(
+        &mut self.scene,
+        &self.text_sync,
+        &res,
+        cpu_ms,
+        gpu_ms,
+        self.shape_hits_acc,
+        self.shape_misses_acc,
+        self.shape_evictions_acc,
+    );
+    return ok((out_w, out_h));
 }
 
 /// Pumps events and attempts presentation, reporting the frame outcome or a GPU error.
@@ -1019,6 +1193,10 @@ pub mut fn Win32DesktopHost.tick_present(
         &mut self.swapchain_resize_pending,
         &mut self.shape_hits_acc,
         &mut self.shape_misses_acc,
+        &mut self.shape_evictions_acc,
+        &mut self.dpi_changed_pending,
+        &mut self.pending_dpi_scale,
+        &mut self.pending_dropped_files,
         clear_rgba,
     );
 }
@@ -1038,17 +1216,24 @@ fn Win32DesktopHost.find_secondary_index(id: WindowId): usize? {
     return idx;
 }
 
+/// Opens a secondary Win32 window with explicit creation options (owner HWND, frameless chrome,
+/// tool-window extended style, and optional initial screen position).
+/// @fails window_failed The native window could not be created.
+/// @fails a11y_failed Windows UI Automation could not be attached to the window.
+/// @fails swapchain_failed The requested presentation swapchain could not be created.
+/// @fails gpu_failed,text_failed Secondary windows reuse the host's existing renderer and text
+/// service.
 @target::os("windows")
-mut fn Win32DesktopHost.open_secondary_window_impl(
+pub mut fn Win32DesktopHost.open_secondary_window_opts(
     title: StringView,
-    pos: i32[2]?,
     extent: Extent2D,
     options: Win32HostOptions,
+    create_opts: Win32WindowCreateOptions,
 ): WindowId fails DesktopHostError {
     let width = extent.width;
     let height = extent.height;
     var win_opt: Win32Window? = null;
-    match Win32Window::create(title, width, height, false, ChromeConfig::none()) {
+    match Win32Window::create_with_options(title, width, height, false, create_opts) {
         ok(w) => {
             win_opt = move w;
         },
@@ -1094,9 +1279,6 @@ mut fn Win32DesktopHost.open_secondary_window_impl(
                 uia.uninstall(&mut win);
                 return err(.swapchain_failed);
             }
-            if let p = pos {
-                win.set_position(p[0], p[1]);
-            }
             var shown = false;
             if (options.visible) {
                 win.show();
@@ -1137,6 +1319,10 @@ mut fn Win32DesktopHost.open_secondary_window_impl(
                     slot.shown = shown;
                     slot.shape_hits_acc = 0;
                     slot.shape_misses_acc = 0;
+                    slot.shape_evictions_acc = 0;
+                    slot.dpi_changed_pending = false;
+                    slot.pending_dpi_scale = init_dpr;
+                    slot.pending_dropped_files.clear();
                     return ok(wid);
                 }
             }
@@ -1160,6 +1346,10 @@ mut fn Win32DesktopHost.open_secondary_window_impl(
                     shown: shown,
                     shape_hits_acc: 0,
                     shape_misses_acc: 0,
+                    shape_evictions_acc: 0,
+                    dpi_changed_pending: false,
+                    pending_dpi_scale: init_dpr,
+                    pending_dropped_files: DroppedFilesList::new(),
                 }
             );
             return ok(wid);
@@ -1181,7 +1371,12 @@ pub mut fn Win32DesktopHost.open_secondary_window(
     extent: Extent2D,
     options: Win32HostOptions,
 ): WindowId fails DesktopHostError {
-    return self.open_secondary_window_impl(title, null, extent, options);
+    return self.open_secondary_window_opts(
+        title,
+        extent,
+        options,
+        Win32WindowCreateOptions::defaults(),
+    );
 }
 
 /// Opens a secondary top-level Win32 window positioned at `(x, y)` before showing if visible.
@@ -1198,8 +1393,10 @@ pub mut fn Win32DesktopHost.open_secondary_window_at(
     extent: Extent2D,
     options: Win32HostOptions,
 ): WindowId fails DesktopHostError {
-    let pos: i32[2] = [x, y];
-    return self.open_secondary_window_impl(title, pos, extent, options);
+    var create_opts = Win32WindowCreateOptions::defaults();
+    create_opts.x = x;
+    create_opts.y = y;
+    return self.open_secondary_window_opts(title, extent, options, create_opts);
 }
 
 /// Closes a secondary window, releasing its swapchain, UIA bridge, and native HWND.
@@ -1226,6 +1423,8 @@ pub mut fn Win32DesktopHost.close_secondary_window(id: WindowId): bool {
     slot.swapchain_resize_pending = false;
     slot.phys_width = 0;
     slot.phys_height = 0;
+    slot.dpi_changed_pending = false;
+    slot.pending_dropped_files.clear();
     return true;
 }
 
@@ -1365,6 +1564,75 @@ pub mut fn Win32DesktopHost.show_secondary_window(id: WindowId): bool {
     return false;
 }
 
+/// Brings secondary window `id` to the foreground and assigns keyboard focus to it.
+@target::os("windows")
+pub fn Win32DesktopHost.focus_secondary_window(id: WindowId): bool {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &self.secondary_windows[idx].window {
+            return w.focus();
+        }
+    }
+    return false;
+}
+
+/// Replaces custom non-client chrome hit-test configuration on secondary window `id`.
+@target::os("windows")
+pub mut fn Win32DesktopHost.set_secondary_chrome_config(
+    id: WindowId,
+    chrome: ChromeConfig,
+): bool {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &mut self.secondary_windows[idx].window {
+            w.set_chrome_config(chrome);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Replaces interactive exclusion rectangles (`[x, y, w, h]` in window-local physical pixels)
+/// on secondary window `id` that must return `HTCLIENT` inside the custom titlebar band.
+@target::os("windows")
+pub mut fn Win32DesktopHost.set_secondary_chrome_exclusions(
+    id: WindowId,
+    rects: Slice<i32[4]>,
+): bool {
+    if let idx = self.find_secondary_index(id) {
+        if let w = &mut self.secondary_windows[idx].window {
+            w.set_chrome_exclusions(rects);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Returns and clears the latest DPI scale factor delivered to secondary window `id`.
+@target::os("windows")
+pub mut fn Win32DesktopHost.take_secondary_dpi_changed(id: WindowId): f32? {
+    if let idx = self.find_secondary_index(id) {
+        let slot = &mut self.secondary_windows[idx];
+        if (slot.dpi_changed_pending) {
+            slot.dpi_changed_pending = false;
+            return slot.pending_dpi_scale;
+        }
+    }
+    return null;
+}
+
+/// Drains OS file-drop payloads `(logical_x, logical_y, paths)` queued for secondary window `id`.
+@target::os("windows")
+pub mut fn Win32DesktopHost.take_secondary_dropped_files(
+    id: WindowId,
+): ArrayList<(f32, f32, ArrayList<String>)> {
+    if let idx = self.find_secondary_index(id) {
+        return memory::replace(
+            &mut self.secondary_windows[idx].pending_dropped_files,
+            DroppedFilesList::new(),
+        );
+    }
+    return DroppedFilesList::new();
+}
+
 /// Pumps pending Win32 events for secondary window `id`. Returns false if closed or invalid.
 @target::os("windows")
 pub mut fn Win32DesktopHost.pump_secondary_events(id: WindowId): bool {
@@ -1380,10 +1648,14 @@ pub mut fn Win32DesktopHost.pump_secondary_events(id: WindowId): bool {
             &mut slot.scene,
             &mut slot.surface,
             &mut self.renderer,
+            &mut self.text_sync.dw,
             &mut slot.dpi_scale,
             &mut slot.phys_width,
             &mut slot.phys_height,
             &mut slot.swapchain_resize_pending,
+            &mut slot.dpi_changed_pending,
+            &mut slot.pending_dpi_scale,
+            &mut slot.pending_dropped_files,
         );
         return true;
     }
@@ -1403,14 +1675,89 @@ pub mut fn Win32DesktopHost.pump_all_events() {
                     &mut slot.scene,
                     &mut slot.surface,
                     &mut self.renderer,
+                    &mut self.text_sync.dw,
                     &mut slot.dpi_scale,
                     &mut slot.phys_width,
                     &mut slot.phys_height,
                     &mut slot.swapchain_resize_pending,
+                    &mut slot.dpi_changed_pending,
+                    &mut slot.pending_dpi_scale,
+                    &mut slot.pending_dropped_files,
                 );
             }
         }
     }
+}
+
+/// Prepares secondary window `id` if dirty and renders its current paint list into `out_rgba`,
+/// returning `(width, height)` in physical pixels.
+/// @fails invalid The window ID is closed/invalid, or offscreen dimensions/payloads are invalid.
+/// @fails alloc,out_of_memory Host or device allocation failed during offscreen drawing or pixel
+/// readback.
+/// @fails device_lost,native,validation_messages,validation_unavailable Preserve the backend
+/// diagnostics from offscreen drawing or pixel readback.
+/// @fails unsupported Check the device capabilities required for offscreen drawing or pixel
+/// readback.
+/// @fails timeout Frame reuse or the wait for readback did not complete in time.
+/// @fails surface_lost,no_suitable_adapter,library_unavailable This operation uses an open device
+/// without acquiring a surface.
+@target::os("windows")
+pub mut fn Win32DesktopHost.render_secondary_offscreen_rgba(
+    id: WindowId,
+    clear_rgba: f32[4],
+    out_rgba: &mut ArrayList<u8>,
+): (u32, u32) fails GpuError {
+    let idx = if let i = self.find_secondary_index(
+        id
+    ) {
+        i
+    } else {
+        return err(GpuError::invalid { what: InvalidKind::invalid_state });
+    };
+    let slot = &mut self.secondary_windows[idx];
+    if let uia = &mut slot.uia {
+        let out_w = if (slot.phys_width > 0) { slot.phys_width } else { slot.scene.width };
+        let out_h = if (slot.phys_height > 0) { slot.phys_height } else { slot.scene.height };
+        if (out_w == 0 || out_h == 0) {
+            return err(GpuError::invalid { what: InvalidKind::invalid_state });
+        }
+        var cpu_ms: f32 = 0.0;
+        if (slot.scene.needs_layout || slot.scene.needs_paint) {
+            cpu_ms = try prepare_window_scene<B>(
+                uia,
+                &mut slot.scene,
+                &mut self.renderer,
+                &mut self.text_sync,
+                slot.dpi_scale,
+                &mut slot.shape_hits_acc,
+                &mut slot.shape_misses_acc,
+                &mut slot.shape_evictions_acc,
+            );
+        }
+        let gpu_t0 = monotonic_us();
+        let res = try self.renderer.render_offscreen_rgba(
+            out_w,
+            out_h,
+            &slot.scene.paint,
+            clear_rgba,
+            out_rgba,
+        );
+        let gpu_ms = elapsed_ms_since(gpu_t0);
+        slot.scene.needs_paint = false;
+        slot.scene.frames_rendered += 1;
+        record_scene_telemetry(
+            &mut slot.scene,
+            &self.text_sync,
+            &res,
+            cpu_ms,
+            gpu_ms,
+            slot.shape_hits_acc,
+            slot.shape_misses_acc,
+            slot.shape_evictions_acc,
+        );
+        return ok((out_w, out_h));
+    }
+    return err(GpuError::invalid { what: InvalidKind::invalid_state });
 }
 
 /// Pumps events and presents secondary window `id`, sharing this host's renderer and text cache.
@@ -1450,6 +1797,10 @@ pub mut fn Win32DesktopHost.tick_present_secondary(
                 &mut slot.swapchain_resize_pending,
                 &mut slot.shape_hits_acc,
                 &mut slot.shape_misses_acc,
+                &mut slot.shape_evictions_acc,
+                &mut slot.dpi_changed_pending,
+                &mut slot.pending_dpi_scale,
+                &mut slot.pending_dropped_files,
                 clear_rgba,
             );
         }
@@ -1491,6 +1842,44 @@ pub fn Win32DesktopHost.node_children(id: NodeId): ArrayList<NodeId> {
 pub fn Win32DesktopHost.snapshot_scene_tree(): ArrayList<NodeMetadata> {
     return self.scene.snapshot_scene_tree();
 }
+
+/// Collects up to `max_nodes` compact scene-tree inspection entries in pre-order from the root.
+@target::os("windows")
+pub fn Win32DesktopHost.inspect_tree(max_nodes: usize): ArrayList<SceneNodeInfo> {
+    return self.scene.inspect_tree(max_nodes);
+}
+
+/// Highlights a single node's layout box without the HUD card, or clears highlighting when `node_id` is `null` or invalid.
+@target::os("windows")
+pub mut fn Win32DesktopHost.set_inspector_highlight(node_id: NodeId?) {
+    self.scene.set_inspector_highlight(node_id);
+}
+
+/// Enables or disables semantic region and text-run inspection snapshots on canvas surfaces.
+@target::os("windows")
+pub mut fn Win32DesktopHost.set_inspection_enabled(enabled: bool) {
+    self.scene.set_inspection_enabled(enabled);
+}
+
+/// Reports whether semantic canvas inspection recording is currently enabled.
+@target::os("windows")
+pub fn Win32DesktopHost.is_inspection_enabled(): bool => self.scene.is_inspection_enabled();
+
+/// Borrows the captured semantic canvas region records from the most recent prepared frame.
+@target::os("windows")
+pub fn Win32DesktopHost.inspected_canvas_regions(): Slice<CanvasRegionRecord> => self.scene.inspected_canvas_regions();
+
+/// Borrows the captured canvas text-run records from the most recent prepared frame.
+@target::os("windows")
+pub fn Win32DesktopHost.inspected_text_runs(): Slice<CanvasTextRunRecord> => self.scene.inspected_text_runs();
+
+/// Returns identifiers (`#<id>` or `canvas#<slot>`) for all currently dirty canvas surfaces.
+@target::os("windows")
+pub fn Win32DesktopHost.dirty_canvas_ids(): ArrayList<String> => self.scene.dirty_canvas_ids();
+
+/// Reports whether layout, paint, dirty canvas surfaces, and active motion transitions are all idle.
+@target::os("windows")
+pub fn Win32DesktopHost.is_settled(): bool => self.scene.is_settled();
 
 /// Compiles and hot-reloads a UIX template string on the primary scene.
 @target::os("windows")
@@ -2139,6 +2528,54 @@ pub fn Win32EmbeddedHost.snapshot_scene_tree(): ArrayList<NodeMetadata> {
     return self.inner.snapshot_scene_tree();
 }
 
+/// Collects up to `max_nodes` compact scene-tree inspection entries in pre-order from the root.
+@target::os("windows")
+pub fn Win32EmbeddedHost.inspect_tree(max_nodes: usize): ArrayList<SceneNodeInfo> {
+    return self.inner.inspect_tree(max_nodes);
+}
+
+/// Highlights a single node's layout box without the HUD card, or clears highlighting when `node_id` is `null` or invalid.
+@target::os("windows")
+pub mut fn Win32EmbeddedHost.set_inspector_highlight(node_id: NodeId?) {
+    self.inner.set_inspector_highlight(node_id);
+}
+
+/// Enables or disables semantic region and text-run inspection snapshots on canvas surfaces.
+@target::os("windows")
+pub mut fn Win32EmbeddedHost.set_inspection_enabled(enabled: bool) {
+    self.inner.set_inspection_enabled(enabled);
+}
+
+/// Reports whether semantic canvas inspection recording is currently enabled.
+@target::os("windows")
+pub fn Win32EmbeddedHost.is_inspection_enabled(): bool {
+    return self.inner.is_inspection_enabled();
+}
+
+/// Borrows the captured semantic canvas region records from the most recent prepared frame.
+@target::os("windows")
+pub fn Win32EmbeddedHost.inspected_canvas_regions(): Slice<CanvasRegionRecord> {
+    return self.inner.inspected_canvas_regions();
+}
+
+/// Borrows the captured canvas text-run records from the most recent prepared frame.
+@target::os("windows")
+pub fn Win32EmbeddedHost.inspected_text_runs(): Slice<CanvasTextRunRecord> {
+    return self.inner.inspected_text_runs();
+}
+
+/// Returns identifiers (`#<id>` or `canvas#<slot>`) for all currently dirty canvas surfaces.
+@target::os("windows")
+pub fn Win32EmbeddedHost.dirty_canvas_ids(): ArrayList<String> {
+    return self.inner.dirty_canvas_ids();
+}
+
+/// Reports whether layout, paint, dirty canvas surfaces, and active motion transitions are all idle.
+@target::os("windows")
+pub fn Win32EmbeddedHost.is_settled(): bool {
+    return self.inner.is_settled();
+}
+
 /// Compiles and hot-reloads a UIX template string on the embedded scene.
 @target::os("windows")
 pub mut fn Win32EmbeddedHost.reload_uix_template(src: StringView): HotReloadReport {
@@ -2702,6 +3139,223 @@ test "win32_host_multi_hwnd_telemetry_and_hot_reload" {
                 "multi-HWND test produced zero GPU debug messages"
             );
 
+            (move host).close();
+        }
+    }
+}
+
+@target::os("windows")
+test "win32_host_enterprise_tool_chrome_dpiv2_capture_and_inspection" {
+    var d3d_idesc = InstanceDesc { .. };
+    d3d_idesc.debug = DebugLevel::validation;
+    d3d_idesc.allow_software = true;
+    var d3d_inst_opt: Instance<D3d12>? = null;
+    match Instance<D3d12>::create(d3d_idesc) {
+        ok(i) => {
+            d3d_inst_opt = move i;
+        },
+        err(_) => {
+            assert(false, "D3D12 inst for enterprise win32_host test");
+        },
+    };
+    if let d3d_inst = move d3d_inst_opt {
+        var warp_idx: usize = 0;
+        let ads = d3d_inst.adapters();
+        for (i in 0..ads.len()) {
+            if (ads[i].kind == AdapterKind::software) {
+                warp_idx = i;
+                break;
+            }
+        }
+        var host_opt: Win32DesktopHost<D3d12>? = null;
+        match Win32DesktopHost<D3d12>::open(
+            &d3d_inst,
+            warp_idx,
+            "Veyl Enterprise Primary",
+            Extent2D { width: 320, height: 200 },
+            Win32HostOptions { visible: false, with_swapchain: true },
+            RendererConfig::defaults()
+        ) {
+            ok(h) => {
+                host_opt = move h;
+            },
+            err(_) => {
+                assert(false, "Win32DesktopHost.open failed");
+            },
+        };
+        if let h0 = move host_opt {
+            var host = move h0;
+            let owner_hwnd = host.window.hwnd_raw();
+            var tool_opts = Win32WindowCreateOptions::defaults();
+            tool_opts.tool_window = true;
+            tool_opts.frameless = true;
+            tool_opts.owner_hwnd = owner_hwnd;
+            tool_opts.x = 120;
+            tool_opts.y = 100;
+
+            var tool_id = WindowId::invalid();
+            match host.open_secondary_window_opts(
+                "Veyl Floating Tool",
+                Extent2D { width: 200, height: 140 },
+                Win32HostOptions { visible: false, with_swapchain: true },
+                tool_opts,
+            ) {
+                ok(w) => {
+                    tool_id = w;
+                },
+                err(_) => {
+                    assert(false, "open_secondary_window_opts tool window failed");
+                },
+            };
+            assert(tool_id.is_valid() && host.has_secondary_window(tool_id), "tool window open");
+
+            // Custom chrome & exclusions on primary and secondary
+            var chrome = ChromeConfig::none();
+            chrome.enabled = true;
+            chrome.titlebar_height = 36;
+            chrome.resize_border = 6;
+            var excl = ArrayList<i32[4]>::new();
+            excl.push([8, 4, 28, 28]);
+            excl.push([44, 4, 28, 28]);
+            host.set_chrome_config(chrome);
+            host.set_chrome_exclusions(excl.as_slice());
+            assert(host.set_secondary_chrome_config(tool_id, chrome), "secondary chrome config ok");
+            assert(
+                host.set_secondary_chrome_exclusions(tool_id, excl.as_slice()),
+                "secondary chrome exclusions ok"
+            );
+
+            // Focus & cursor queries
+            host.focus_primary();
+            host.focus_secondary_window(tool_id);
+            let _pos = host.cursor_screen_pos();
+
+            // Mount UIX + canvas on primary and secondary
+            assert(host.scene.compile_and_mount_uix(host_demo_uix()), "mount primary UIX");
+            let p_root = host.root_node();
+            let p_children = host.node_children(p_root);
+            assert(p_children.len() > 0, "primary root has child for canvas");
+            let p_canvas = p_children[0];
+            host.scene.register_canvas(p_canvas);
+            if let dl = host.scene.canvas_draw_list_mut(p_canvas) {
+                let bounds: f32[4] = [4.0, 4.0, 64.0, 32.0];
+                dl.rect(bounds, CanvasShapeStyle { fill_rgba: 0x3366CCFF, stroke_rgba: 0, stroke_w: 0.0 });
+            } else {
+                assert(false, "primary canvas draw list missing");
+            }
+
+            if let s = host.secondary_scene_mut(tool_id) {
+                assert(s.compile_and_mount_uix(host_demo_uix()), "mount secondary UIX");
+                let s_children = s.node_children(s.root_node());
+                assert(s_children.len() > 0, "secondary root has child for canvas");
+                let s_canvas = s_children[0];
+                s.register_canvas(s_canvas);
+                if let dl2 = s.canvas_draw_list_mut(s_canvas) {
+                    let bounds2: f32[4] = [2.0, 2.0, 48.0, 24.0];
+                    dl2.rect(bounds2, CanvasShapeStyle { fill_rgba: 0xCC6633FF, stroke_rgba: 0, stroke_w: 0.0 });
+                } else {
+                    assert(false, "secondary canvas draw list missing");
+                }
+            } else {
+                assert(false, "secondary scene missing");
+            }
+
+            // Inspection forwarding checks
+            host.set_inspection_enabled(true);
+            assert(host.is_inspection_enabled(), "inspection enabled");
+            host.set_inspector_highlight(p_canvas);
+            let inspected = host.inspect_tree(64);
+            assert(inspected.len() > 0, "inspect_tree returned nodes");
+            assert(host.scene.consume_canvas_dirty(p_canvas), "consume primary canvas dirty flag");
+            assert(!host.is_settled(), "primary scene unsettled before first capture");
+
+            // Render both windows
+            let clear: f32[4] = [0.05, 0.06, 0.08, 1.0];
+            var p_rgba = ArrayList<u8>::new();
+            var p_dims: (u32, u32) = (0, 0);
+            match host.capture_primary_offscreen_rgba(clear, &mut p_rgba) {
+                ok(d) => {
+                    p_dims = d;
+                },
+                err(_) => {
+                    assert(false, "capture_primary_offscreen_rgba failed");
+                },
+            };
+            assert(
+                p_dims.0 == 320 && p_dims.1 == 200 && p_rgba.len() == (320 * 200 * 4) as usize,
+                "primary offscreen RGBA dimensions and bytes match"
+            );
+
+            // Second capture on settled frame still returns full RGBA buffer and triggers paint cache hit
+            host.set_inspector_highlight(null);
+            var p_rgba2 = ArrayList<u8>::new();
+            match host.capture_primary_offscreen_rgba(clear, &mut p_rgba2) {
+                ok(d) => {
+                    assert(d.0 == 320 && d.1 == 200, "second primary capture dims ok");
+                },
+                err(_) => {
+                    assert(false, "second capture_primary_offscreen_rgba failed");
+                },
+            };
+            assert(
+                p_rgba2.len() == (320 * 200 * 4) as usize,
+                "second primary offscreen RGBA buffer non-empty"
+            );
+
+            let fs = host.frame_stats();
+            assert(
+                fs.frame_index >= 1 && fs.frames_rendered >= 2 && fs.shape_cache_capacity >= 4096,
+                "frame_stats telemetry populated"
+            );
+            assert(host.is_settled(), "primary scene settled after capture");
+
+            var s_rgba = ArrayList<u8>::new();
+            var s_dims: (u32, u32) = (0, 0);
+            match host.render_secondary_offscreen_rgba(tool_id, clear, &mut s_rgba) {
+                ok(d) => {
+                    s_dims = d;
+                },
+                err(_) => {
+                    assert(false, "render_secondary_offscreen_rgba failed");
+                },
+            };
+            assert(
+                s_dims.0 == 200 && s_dims.1 == 140 && s_rgba.len() == (200 * 140 * 4) as usize,
+                "secondary offscreen RGBA dimensions and bytes match"
+            );
+
+            // Synthetic WM_DPICHANGED (144 DPI = 1.5x) invalidates shape cache & canvas paint caches
+            let dpi_wparam: usize = (144 << 16) | 144;
+            host.window.send_message(WM_DPICHANGED, dpi_wparam, 0);
+            host.pump_events();
+            if let next_dpr = host.take_dpi_changed() {
+                assert(
+                    next_dpr > 1.49 && next_dpr < 1.51,
+                    "take_dpi_changed returns 1.5 for 144 DPI"
+                );
+            } else {
+                assert(false, "expected pending DPI change after WM_DPICHANGED");
+            }
+            assert(host.take_dpi_changed() == null, "take_dpi_changed clears pending flag");
+            assert(host.dpi_scale > 1.49 && host.dpi_scale < 1.51, "host dpi_scale updated");
+            assert(host.text_sync.dw.shape_cache_len() == 0, "DW shape cache cleared on DPI change");
+            assert(
+                host.scene.needs_layout && host.scene.needs_paint && host.scene.force_full_present,
+                "scene flagged for full relayout and repaint after DPI change"
+            );
+            assert(
+                host.dirty_canvas_ids().len() > 0,
+                "canvas paint caches invalidated on DPI change"
+            );
+            assert(
+                host.take_dropped_files().len() == 0 && host.take_secondary_dropped_files(tool_id).len() == 0,
+                "drop queues start empty"
+            );
+
+            assert(
+                host.renderer.debug_message_count() == 0,
+                "enterprise win32_host test produced zero GPU debug messages"
+            );
             (move host).close();
         }
     }
