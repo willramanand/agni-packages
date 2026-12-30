@@ -1,0 +1,1879 @@
+/// Native UI automation, semantic tree merging, visual defect assertions, PNG capture/diff,
+/// and optional JSONL IPC dispatcher for `seam` applications.
+module driver;
+
+import app::SeamApp;
+import decimal::append_u64_dec;
+import error::SeamError;
+import error::SeamErrorKind;
+import host::SeamHost;
+import host::SeamInputEvent;
+import std::collection::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import veyl::CanvasRegionRecord;
+import veyl::CanvasTextRunRecord;
+import veyl::FrameStats;
+import veyl::NodeId;
+import veyl::NodeMetadata;
+import veyl::PngDiffReport;
+import veyl::SceneNodeInfo;
+import veyl::WindowId;
+import veyl::diff_png_bytes;
+import veyl::encode_png;
+
+/// Unified semantic tree node merging UIX `SceneNodeInfo`/`NodeMetadata` nodes and canvas regions.
+pub struct DriverNode {
+    /// UIX `id` attribute or canvas region `id` (fallback `"node#<slot>"`).
+    pub id: String;
+    /// Canvas region `role` or UIX element tag name.
+    pub role: String;
+    /// Canvas region `label` or UIX `text_preview`.
+    pub label: String;
+    /// Scene-space bounding box `[x, y, w, h]` in logical DIPs.
+    pub bounds: f32[4];
+    /// Scene-space clip rectangle `[x, y, w, h]` in logical DIPs.
+    pub clip_rect: f32[4];
+    /// Whether this node or region is visible.
+    pub visible: bool;
+    /// Whether this node currently holds keyboard focus.
+    pub focused: bool;
+    /// Whether this node or region accepts interaction.
+    pub interactive: bool;
+    /// Whether this node or owning canvas currently has pending dirty state.
+    pub dirty: bool;
+    /// `true` for canvas regions registered via `begin_region`, `false` for UIX nodes.
+    pub is_canvas_region: bool;
+    /// Resolved identifier of the enclosing parent node or region (empty for root).
+    pub parent_id: String;
+    /// Zero-based hierarchy depth from the scene root.
+    pub depth: u32;
+}
+
+/// Returns a deep owned copy of this `DriverNode`.
+pub fn DriverNode.clone(): DriverNode {
+    return DriverNode {
+        id: String::from(self.id.view()),
+        role: String::from(self.role.view()),
+        label: String::from(self.label.view()),
+        bounds: self.bounds,
+        clip_rect: self.clip_rect,
+        visible: self.visible,
+        focused: self.focused,
+        interactive: self.interactive,
+        dirty: self.dirty,
+        is_canvas_region: self.is_canvas_region,
+        parent_id: String::from(self.parent_id.view()),
+        depth: self.depth,
+    };
+}
+
+/// Visual QA violation reported when two visible text runs overlap inside a canvas.
+pub struct TextOverlapViolation {
+    /// Owning `<canvas id="...">` identifier.
+    pub canvas_id: String;
+    /// Text content of the first overlapping run.
+    pub text_a: String;
+    /// Clipped scene-space bounds `[x, y, w, h]` of the first run.
+    pub bounds_a: f32[4];
+    /// Text content of the second overlapping run.
+    pub text_b: String;
+    /// Clipped scene-space bounds `[x, y, w, h]` of the second run.
+    pub bounds_b: f32[4];
+    /// Intersection area in square logical DIPs.
+    pub overlap_area: f32;
+}
+
+/// Visual QA violation reported when an un-ellipsized text run overflows its clip or region bounds.
+pub struct TextClippingViolation {
+    /// Owning `<canvas id="...">` identifier.
+    pub canvas_id: String;
+    /// Innermost semantic region identifier (empty if outside any region).
+    pub region_id: String;
+    /// Text content of the overflowing run.
+    pub text: String;
+    /// Scene-space bounds `[x, y, w, h]` of the text run.
+    pub text_bounds: f32[4];
+    /// Effective clip or parent region bounds `[x, y, w, h]` exceeded by the run.
+    pub clip_bounds: f32[4];
+}
+
+// ============================================================================
+// Geometry, String & JSON Formatting Helpers
+// ============================================================================
+
+fn is_primary_window(window_id: WindowId?): bool {
+    if let wid = window_id {
+        return wid.eq(SeamHost::primary_window_id());
+    }
+    return true;
+}
+
+fn normalize_window_id(window_id: WindowId?): WindowId? {
+    if (is_primary_window(window_id)) {
+        return null;
+    }
+    return window_id;
+}
+
+fn is_whitespace_only(s: StringView): bool {
+    let b = s.bytes();
+    for (i in 0..b.len()) {
+        let ch = b[i];
+        if (ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r') {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn f32_max(a: f32, b: f32): f32 {
+    if (a >= b) {
+        return a;
+    }
+    return b;
+}
+
+fn f32_min(a: f32, b: f32): f32 {
+    if (a <= b) {
+        return a;
+    }
+    return b;
+}
+
+fn intersect_rect(a: f32[4], b: f32[4]): f32[4] {
+    let x0 = f32_max(a[0], b[0]);
+    let y0 = f32_max(a[1], b[1]);
+    let x1 = f32_min(a[0] + a[2], b[0] + b[2]);
+    let y1 = f32_min(a[1] + a[3], b[1] + b[3]);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if (w <= 0.0 || h <= 0.0) {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    return [x0, y0, w, h];
+}
+
+fn has_positive_area(r: f32[4]): bool {
+    return r[2] > 0.0 && r[3] > 0.0;
+}
+
+fn fallback_node_id(node_id: NodeId): String {
+    var s = String::from("node#");
+    append_u64_dec(&mut s, node_id.index());
+    return s;
+}
+
+fn is_interactive_tag(tag: StringView): bool {
+    return tag == "button" || tag == "text-input" || tag == "textarea" ||
+        tag == "slider" || tag == "list-item";
+}
+
+fn contains_str(list: &ArrayList<String>, target: StringView): bool {
+    for (i in 0..list.len()) {
+        if (list[i].view() == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn append_json_escaped(out: &mut String, text: StringView) {
+    let bytes = text.bytes();
+    let hex: u8[16] = [
+        b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
+        b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
+    ];
+    for (i in 0..bytes.len()) {
+        let c = bytes[i];
+        if (c == b'"') {
+            out.push_str("\\\"");
+        } else if (c == b'\\') {
+            out.push_str("\\\\");
+        } else if (c == b'\n') {
+            out.push_str("\\n");
+        } else if (c == b'\r') {
+            out.push_str("\\r");
+        } else if (c == b'\t') {
+            out.push_str("\\t");
+        } else if (c == 0x08) {
+            out.push_str("\\b");
+        } else if (c == 0x0C) {
+            out.push_str("\\f");
+        } else if (c < 0x20) {
+            out.push_str("\\u00");
+            out.push_byte(hex[(c >> 4) as usize]);
+            out.push_byte(hex[(c & 0x0F) as usize]);
+        } else {
+            out.push_byte(c);
+        }
+    }
+}
+
+fn append_f32_json(out: &mut String, v: f32) {
+    if (!v.is_finite()) {
+        out.push('0');
+        return;
+    }
+    var val = v as f64;
+    if (val < 0.0) {
+        out.push('-');
+        val = -val;
+    }
+    // Bounded non-negative value rounded to 3 decimal digits.
+    let max_scaled = 1_000_000_000_000.0;
+    let clamped = if (val * 1000.0 + 0.5 > max_scaled) { max_scaled } else { val * 1000.0 + 0.5 };
+    // Clamped non-negative value fits in u64.
+    let scaled = clamped as u64;
+    let whole = scaled / 1000;
+    let frac = scaled % 1000;
+    append_u64_dec(out, whole);
+    out.push('.');
+    // Each decimal digit (0..9) fits in u8.
+    out.push_byte(b'0' + ((frac / 100) as u8));
+    out.push_byte(b'0' + (((frac / 10) % 10) as u8));
+    out.push_byte(b'0' + ((frac % 10) as u8));
+}
+
+fn append_rect_json(out: &mut String, r: f32[4]) {
+    out.push('[');
+    append_f32_json(out, r[0]);
+    out.push(',');
+    append_f32_json(out, r[1]);
+    out.push(',');
+    append_f32_json(out, r[2]);
+    out.push(',');
+    append_f32_json(out, r[3]);
+    out.push(']');
+}
+
+fn append_driver_node_json(out: &mut String, n: &DriverNode) {
+    out.push_str("{\"id\":\"");
+    append_json_escaped(out, n.id.view());
+    out.push_str("\",\"role\":\"");
+    append_json_escaped(out, n.role.view());
+    out.push_str("\",\"label\":\"");
+    append_json_escaped(out, n.label.view());
+    out.push_str("\",\"bounds\":");
+    append_rect_json(out, n.bounds);
+    out.push_str(",\"clip_rect\":");
+    append_rect_json(out, n.clip_rect);
+    out.push_str(",\"visible\":");
+    out.push_str(if (n.visible) { "true" } else { "false" });
+    out.push_str(",\"focused\":");
+    out.push_str(if (n.focused) { "true" } else { "false" });
+    out.push_str(",\"interactive\":");
+    out.push_str(if (n.interactive) { "true" } else { "false" });
+    out.push_str(",\"dirty\":");
+    out.push_str(if (n.dirty) { "true" } else { "false" });
+    out.push_str(",\"is_canvas_region\":");
+    out.push_str(if (n.is_canvas_region) { "true" } else { "false" });
+    out.push_str(",\"parent_id\":\"");
+    append_json_escaped(out, n.parent_id.view());
+    out.push_str("\",\"depth\":");
+    append_u64_dec(out, n.depth);
+    out.push('}');
+}
+
+fn append_scene_node_json(out: &mut String, n: &SceneNodeInfo) {
+    out.push_str("{\"node_id\":");
+    append_u64_dec(out, n.node_id.repr());
+    out.push_str(",\"parent_id\":");
+    append_u64_dec(out, n.parent_id.repr());
+    out.push_str(",\"depth\":");
+    append_u64_dec(out, n.depth);
+    out.push_str(",\"tag\":\"");
+    append_json_escaped(out, n.tag.view());
+    out.push_str("\",\"id_attr\":\"");
+    append_json_escaped(out, n.id_attr.view());
+    out.push_str("\",\"class_list\":\"");
+    append_json_escaped(out, n.class_list.view());
+    out.push_str("\",\"layout_rect\":");
+    append_rect_json(out, n.layout_rect);
+    out.push_str(",\"visible\":");
+    out.push_str(if (n.visible) { "true" } else { "false" });
+    out.push_str(",\"focused\":");
+    out.push_str(if (n.focused) { "true" } else { "false" });
+    out.push_str(",\"dirty_mask\":");
+    append_u64_dec(out, n.dirty_mask);
+    out.push_str(",\"is_canvas\":");
+    out.push_str(if (n.is_canvas) { "true" } else { "false" });
+    out.push('}');
+}
+
+fn append_frame_stats_json(out: &mut String, fs: &FrameStats) {
+    out.push_str("{\"frame_index\":");
+    append_u64_dec(out, fs.frame_index);
+    out.push_str(",\"frames_rendered\":");
+    append_u64_dec(out, fs.frames_rendered);
+    out.push_str(",\"frames_skipped_idle\":");
+    append_u64_dec(out, fs.frames_skipped_idle);
+    out.push_str(",\"draw_calls\":");
+    append_u64_dec(out, fs.draw_calls);
+    out.push_str(",\"quad_count\":");
+    append_u64_dec(out, fs.quad_count);
+    out.push_str(",\"dirty_canvases\":");
+    append_u64_dec(out, fs.dirty_canvases);
+    out.push_str(",\"paint_cache_hits\":");
+    append_u64_dec(out, fs.paint_cache_hits);
+    out.push_str(",\"paint_cache_misses\":");
+    append_u64_dec(out, fs.paint_cache_misses);
+    out.push_str(",\"paint_cache_hit_count\":");
+    append_u64_dec(out, fs.paint_cache_hit_count);
+    out.push_str(",\"paint_cache_miss_count\":");
+    append_u64_dec(out, fs.paint_cache_miss_count);
+    out.push_str(",\"total_paint_cache_hits\":");
+    append_u64_dec(out, fs.total_paint_cache_hits);
+    out.push_str(",\"shape_cache_hits\":");
+    append_u64_dec(out, fs.shape_cache_hits);
+    out.push_str(",\"shape_cache_misses\":");
+    append_u64_dec(out, fs.shape_cache_misses);
+    out.push_str(",\"shape_cache_evictions\":");
+    append_u64_dec(out, fs.shape_cache_evictions);
+    out.push_str(",\"frame_total_ms\":");
+    append_f32_json(out, fs.frame_total_ms);
+    out.push_str(",\"cpu_prepare_ms\":");
+    append_f32_json(out, fs.cpu_prepare_ms);
+    out.push_str(",\"gpu_pass_ms\":");
+    append_f32_json(out, fs.gpu_pass_ms);
+    out.push('}');
+}
+
+fn ipc_err_json(msg: StringView): String {
+    var out = String::from("{\"ok\":false,\"error\":\"");
+    append_json_escaped(&mut out, msg);
+    out.push_str("\"}");
+    return out;
+}
+
+fn format_overlap_error(violations: &ArrayList<TextOverlapViolation>): String {
+    var out = String::from("text overlap detected (");
+    append_u64_dec(&mut out, violations.len() as u64);
+    out.push_str(" violation(s)); first in canvas \"");
+    let v = &violations[0];
+    out.push_str(v.canvas_id.view());
+    out.push_str("\": \"");
+    out.push_str(v.text_a.view());
+    out.push_str("\" overlaps \"");
+    out.push_str(v.text_b.view());
+    out.push_str("\" (area=");
+    append_f32_json(&mut out, v.overlap_area);
+    out.push_str(")");
+    return out;
+}
+
+fn format_clipping_error(violations: &ArrayList<TextClippingViolation>): String {
+    var out = String::from("text clipping detected (");
+    append_u64_dec(&mut out, violations.len() as u64);
+    out.push_str(" violation(s)); first in canvas \"");
+    let v = &violations[0];
+    out.push_str(v.canvas_id.view());
+    if (!v.region_id.is_empty()) {
+        out.push_str("\" region \"");
+        out.push_str(v.region_id.view());
+    }
+    out.push_str("\": \"");
+    out.push_str(v.text.view());
+    out.push_str("\" exceeds bounds ");
+    append_rect_json(&mut out, v.clip_bounds);
+    out.push_str(" with text bounds ");
+    append_rect_json(&mut out, v.text_bounds);
+    return out;
+}
+
+// ============================================================================
+// Lightweight Strict JSON Field Reader for IPC Command Objects
+// ============================================================================
+
+fn skip_ws(b: Slice<u8>, start: usize): usize {
+    var i = start;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+fn hex_digit_val(ch: u8): u32? {
+    if (ch >= b'0' && ch <= b'9') {
+        return (ch - b'0') as u32;
+    }
+    if (ch >= b'a' && ch <= b'f') {
+        return (10 + (ch - b'a')) as u32;
+    }
+    if (ch >= b'A' && ch <= b'F') {
+        return (10 + (ch - b'A')) as u32;
+    }
+    return null;
+}
+
+fn append_utf8_cp(out: &mut String, cp: u32) {
+    // Bounded by UTF-8 codepoint range checks; each encoded byte fits in u8.
+    if (cp <= 0x7F) {
+        out.push_byte(cp as u8);
+    } else if (cp <= 0x7FF) {
+        // Masked 6-bit and prefix UTF-8 bytes fit in u8.
+        out.push_byte((0xC0 | (cp >> 6)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else if (cp <= 0xFFFF) {
+        // Masked 6-bit and prefix UTF-8 bytes fit in u8.
+        out.push_byte((0xE0 | (cp >> 12)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else if (cp <= 0x10FFFF) {
+        // Masked 6-bit and prefix UTF-8 bytes fit in u8.
+        out.push_byte((0xF0 | (cp >> 18)) as u8);
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+fn parse_json_string(b: Slice<u8>, start: usize): (String, usize)? {
+    if (start >= b.len() || b[start] != b'"') {
+        return null;
+    }
+    var out = String::new();
+    var i = start + 1;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == b'"') {
+            return (move out, i + 1);
+        }
+        if (ch == b'\\') {
+            i += 1;
+            if (i >= b.len()) {
+                return null;
+            }
+            let esc = b[i];
+            if (esc == b'"' || esc == b'\\' || esc == b'/') {
+                out.push_byte(esc);
+            } else if (esc == b'n') {
+                out.push('\n');
+            } else if (esc == b'r') {
+                out.push('\r');
+            } else if (esc == b't') {
+                out.push('\t');
+            } else if (esc == b'b') {
+                out.push_byte(0x08);
+            } else if (esc == b'f') {
+                out.push_byte(0x0C);
+            } else if (esc == b'u') {
+                if (i + 4 >= b.len()) {
+                    return null;
+                }
+                let d0 = if let v = hex_digit_val(b[i + 1]) { v } else { return null; };
+                let d1 = if let v = hex_digit_val(b[i + 2]) { v } else { return null; };
+                let d2 = if let v = hex_digit_val(b[i + 3]) { v } else { return null; };
+                let d3 = if let v = hex_digit_val(b[i + 4]) { v } else { return null; };
+                let cp = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3;
+                append_utf8_cp(&mut out, cp);
+                i += 4;
+            } else {
+                return null;
+            }
+            i += 1;
+        } else {
+            out.push_byte(ch);
+            i += 1;
+        }
+    }
+    return null;
+}
+
+fn skip_json_value(b: Slice<u8>, start: usize): usize? {
+    let i = skip_ws(b, start);
+    if (i >= b.len()) {
+        return null;
+    }
+    let ch = b[i];
+    if (ch == b'"') {
+        if let parsed = parse_json_string(b, i) {
+            return parsed.1;
+        }
+        return null;
+    }
+    if (ch == b'{' || ch == b'[') {
+        var depth: usize = 0;
+        var pos = i;
+        while (pos < b.len()) {
+            let c = b[pos];
+            if (c == b'"') {
+                if let parsed = parse_json_string(b, pos) {
+                    pos = parsed.1;
+                    continue;
+                }
+                return null;
+            }
+            if (c == b'{' || c == b'[') {
+                depth += 1;
+            } else if (c == b'}' || c == b']') {
+                if (depth == 0) {
+                    return null;
+                }
+                depth -= 1;
+                if (depth == 0) {
+                    return pos + 1;
+                }
+            }
+            pos += 1;
+        }
+        return null;
+    }
+    var pos = i;
+    while (pos < b.len()) {
+        let c = b[pos];
+        if (c == b',' || c == b'}' || c == b']' || c == b' ' || c == b'\t' || c == b'\n' || c == b'\r') {
+            break;
+        }
+        pos += 1;
+    }
+    if (pos == i) {
+        return null;
+    }
+    return pos;
+}
+
+fn parse_f64_token(tok: StringView): f64? {
+    let b = tok.trim().bytes();
+    if (b.is_empty()) {
+        return null;
+    }
+    var i: usize = 0;
+    var neg = false;
+    if (b[i] == b'-') {
+        neg = true;
+        i += 1;
+    } else if (b[i] == b'+') {
+        i += 1;
+    }
+    if (i >= b.len()) {
+        return null;
+    }
+    var saw_digit = false;
+    var val: f64 = 0.0;
+    while (i < b.len() && b[i] >= b'0' && b[i] <= b'9') {
+        saw_digit = true;
+        val = val * 10.0 + ((b[i] - b'0') as f64);
+        i += 1;
+    }
+    if (i < b.len() && b[i] == b'.') {
+        i += 1;
+        var frac_scale: f64 = 0.1;
+        while (i < b.len() && b[i] >= b'0' && b[i] <= b'9') {
+            saw_digit = true;
+            val = val + ((b[i] - b'0') as f64) * frac_scale;
+            frac_scale = frac_scale * 0.1;
+            i += 1;
+        }
+    }
+    if (!saw_digit || i != b.len()) {
+        return null;
+    }
+    if (neg) {
+        return -val;
+    }
+    return val;
+}
+
+fn parse_rect_array(raw: StringView): f32[4]? {
+    let b = raw.trim().bytes();
+    if (b.len() < 2 || b[0] != b'[' || b[b.len() - 1] != b']') {
+        return null;
+    }
+    var out: f32[4] = [0.0; 4];
+    var pos: usize = 1;
+    let end = b.len() - 1;
+    for (idx in 0..4) {
+        pos = skip_ws(b, pos);
+        var tok_end = pos;
+        while (tok_end < end && b[tok_end] != b',') {
+            tok_end += 1;
+        }
+        let num_sv = raw.slice(pos, tok_end);
+        let parsed = if let v = parse_f64_token(num_sv) { v } else { return null; };
+        // Logical coordinate narrowed to f32 for UI rect.
+        out[idx] = parsed as f32;
+        pos = tok_end;
+        if (idx < 3) {
+            if (pos >= end || b[pos] != b',') {
+                return null;
+            }
+            pos += 1;
+        }
+    }
+    return out;
+}
+
+struct IpcRequest {
+    op: String;
+    target: String;
+    canvas_id: String;
+    has_canvas_id: bool;
+    path: String;
+    text: String;
+    x: f32;
+    y: f32;
+    x1: f32;
+    y1: f32;
+    x2: f32;
+    y2: f32;
+    dx: i32;
+    dy: i32;
+    steps: u32;
+    vk: u32;
+    mods: u8;
+    timeout_ms: u32;
+    max_nodes: usize;
+    region: f32[4]?;
+    window_id: WindowId?;
+}
+
+fn parse_ipc_request(line: StringView): IpcRequest fails SeamError {
+    var req = IpcRequest {
+        op: String::new(),
+        target: String::new(),
+        canvas_id: String::new(),
+        has_canvas_id: false,
+        path: String::new(),
+        text: String::new(),
+        x: 0.0,
+        y: 0.0,
+        x1: 0.0,
+        y1: 0.0,
+        x2: 0.0,
+        y2: 0.0,
+        dx: 0,
+        dy: 0,
+        steps: 4,
+        vk: 0,
+        mods: 0,
+        timeout_ms: 1000,
+        max_nodes: 256,
+        region: null,
+        window_id: null,
+    };
+    let trimmed = line.trim();
+    let b = trimmed.bytes();
+    if (b.len() < 2 || b[0] != b'{') {
+        return err(SeamError::invalid_config("IPC command must be a JSON object"));
+    }
+    var i = skip_ws(b, 1);
+    if (i < b.len() && b[i] == b'}') {
+        return err(SeamError::invalid_config("IPC command missing \"op\" field"));
+    }
+    while (i < b.len()) {
+        i = skip_ws(b, i);
+        var key = String::new();
+        var key_end: usize = 0;
+        if let p = parse_json_string(b, i) {
+            key = move p.0;
+            key_end = p.1;
+        } else {
+            return err(SeamError::invalid_config("invalid JSON key in IPC command"));
+        }
+        i = skip_ws(b, key_end);
+        if (i >= b.len() || b[i] != b':') {
+            return err(SeamError::invalid_config("expected ':' after key in IPC command"));
+        }
+        i = skip_ws(b, i + 1);
+        let val_end = if let e = skip_json_value(b, i) {
+            e
+        } else {
+            return err(SeamError::invalid_config("invalid JSON value in IPC command"));
+        };
+        let k = key.view();
+        let val_raw = trimmed.slice(i, val_end);
+        if (k == "op" || k == "cmd") {
+            if let s = parse_json_string(b, i) {
+                req.op = move s.0;
+            } else {
+                return err(SeamError::invalid_config("IPC \"op\" must be a string"));
+            }
+        } else if (k == "target") {
+            if let s = parse_json_string(b, i) {
+                req.target = move s.0;
+            }
+        } else if (k == "canvas_id") {
+            if (val_raw.trim() == "null") {
+                req.has_canvas_id = false;
+            } else if let s = parse_json_string(b, i) {
+                req.canvas_id = move s.0;
+                req.has_canvas_id = true;
+            }
+        } else if (k == "path") {
+            if let s = parse_json_string(b, i) {
+                req.path = move s.0;
+            }
+        } else if (k == "text") {
+            if let s = parse_json_string(b, i) {
+                req.text = move s.0;
+            }
+        // IPC numeric coordinates and integer bounds narrowed intentionally to target field types.
+        } else if (k == "x") {
+            // Coordinate narrowed to f32.
+            if let v = parse_f64_token(val_raw) { req.x = v as f32; }
+        } else if (k == "y") {
+            // Coordinate narrowed to f32.
+            if let v = parse_f64_token(val_raw) { req.y = v as f32; }
+        } else if (k == "x1") {
+            // Coordinate narrowed to f32.
+            if let v = parse_f64_token(val_raw) { req.x1 = v as f32; }
+        } else if (k == "y1") {
+            // Coordinate narrowed to f32.
+            if let v = parse_f64_token(val_raw) { req.y1 = v as f32; }
+        } else if (k == "x2") {
+            // Coordinate narrowed to f32.
+            if let v = parse_f64_token(val_raw) { req.x2 = v as f32; }
+        } else if (k == "y2") {
+            // Coordinate narrowed to f32.
+            if let v = parse_f64_token(val_raw) { req.y2 = v as f32; }
+        } else if (k == "dx") {
+            // Scroll delta truncated to i32.
+            if let v = parse_f64_token(val_raw) { req.dx = v as i32; }
+        } else if (k == "dy") {
+            // Scroll delta truncated to i32.
+            if let v = parse_f64_token(val_raw) { req.dy = v as i32; }
+        } else if (k == "steps") {
+            if let v = parse_f64_token(val_raw) {
+                // Non-negative step count truncated to u32.
+                if (v >= 0.0) { req.steps = v as u32; }
+            }
+        } else if (k == "vk" || k == "key") {
+            if let v = parse_f64_token(val_raw) {
+                // Non-negative virtual key code truncated to u32.
+                if (v >= 0.0) { req.vk = v as u32; }
+            }
+        } else if (k == "mods") {
+            if let v = parse_f64_token(val_raw) {
+                // Modifier mask checked within 0..=255 range.
+                if (v >= 0.0 && v <= 255.0) { req.mods = v as u8; }
+            }
+        } else if (k == "timeout_ms") {
+            if let v = parse_f64_token(val_raw) {
+                // Non-negative timeout truncated to u32.
+                if (v >= 0.0) { req.timeout_ms = v as u32; }
+            }
+        } else if (k == "max_nodes") {
+            if let v = parse_f64_token(val_raw) {
+                // Positive node cap truncated to usize.
+                if (v > 0.0) { req.max_nodes = v as usize; }
+            }
+        } else if (k == "region") {
+            if (val_raw.trim() != "null") {
+                req.region = parse_rect_array(val_raw);
+            }
+        } else if (k == "window_id") {
+            if (val_raw.trim() == "null") {
+                req.window_id = null;
+            } else if let v = parse_f64_token(val_raw) {
+                if (v >= 0.0) {
+                    // Non-negative window handle truncated to u64.
+                    let raw = v as u64;
+                    if (raw == 0) {
+                        req.window_id = null;
+                    } else {
+                        req.window_id = WindowId::from_repr(raw);
+                    }
+                }
+            }
+        }
+        i = skip_ws(b, val_end);
+        if (i >= b.len()) {
+            return err(SeamError::invalid_config("unterminated JSON object in IPC command"));
+        }
+        if (b[i] == b'}') {
+            break;
+        }
+        if (b[i] == b',') {
+            i += 1;
+            continue;
+        }
+        return err(SeamError::invalid_config("expected ',' or '}' in IPC command"));
+    }
+    if (req.op.is_empty()) {
+        return err(SeamError::invalid_config("IPC command missing \"op\" field"));
+    }
+    return ok(req);
+}
+
+/// Extracts `--driver-pipe <path>` or `--driver-pipe=<path>` from CLI arguments.
+pub fn parse_driver_pipe_arg(args: Slice<String>): String? {
+    let prefix = "--driver-pipe=";
+    var i: usize = 0;
+    while (i < args.len()) {
+        let a = args[i].view();
+        if (a == "--driver-pipe") {
+            if (i + 1 < args.len()) {
+                let next = args[i + 1].view();
+                if (!next.is_empty()) {
+                    return String::from(next);
+                }
+            }
+            return null;
+        }
+        if (a.bytes().len() > prefix.bytes().len() && a.slice(0, prefix.bytes().len()) == prefix) {
+            let val = a.slice(prefix.bytes().len(), a.bytes().len());
+            if (!val.is_empty()) {
+                return String::from(val);
+            }
+            return null;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+// ============================================================================
+// SeamTestDriver
+// ============================================================================
+
+/// Deterministic UI automation, semantic tree, visual QA, PNG diff, and JSONL IPC driver.
+pub struct SeamTestDriver {
+    now_ms: u64;
+    step_ms: u64;
+    active_window: WindowId?;
+    last_click_x: f32;
+    last_click_y: f32;
+    last_click_ms: u64;
+    has_last_click: bool;
+}
+
+/// Creates a new `SeamTestDriver` starting at `t = 0 ms` with a `16 ms` frame step.
+pub fn SeamTestDriver::new(): SeamTestDriver {
+    return SeamTestDriver {
+        now_ms: 0,
+        step_ms: 16,
+        active_window: null,
+        last_click_x: 0.0,
+        last_click_y: 0.0,
+        last_click_ms: 0,
+        has_last_click: false,
+    };
+}
+
+fn enable_inspection_on_window(app: &mut SeamApp, window_id: WindowId?) {
+    if (app.is_inspection_enabled(window_id)) {
+        return;
+    }
+    // `set_inspection_enabled(true)` calls `invalidate_all_paint_caches()`, which sets every
+    // canvas surface's app-owned `dirty` flag to `true`. Preserve prior clean flags so
+    // `is_settled()` does not livelock after enabling inspection.
+    var prev_clean = ArrayList<NodeId>::new();
+    if (is_primary_window(window_id)) {
+        let sc = app.host.scene();
+        for (i in 0..sc.canvases.surfaces.len()) {
+            if (!sc.canvases.surfaces[i].dirty) {
+                prev_clean.push(sc.canvases.surfaces[i].node);
+            }
+        }
+        app.set_inspection_enabled(null, true);
+        let sc_mut = app.host.scene_mut();
+        for (i in 0..prev_clean.len()) {
+            sc_mut.consume_canvas_dirty(prev_clean[i]);
+        }
+        return;
+    }
+    if let wid = window_id {
+        if let sc = app.window_scene(wid) {
+            for (i in 0..sc.canvases.surfaces.len()) {
+                if (!sc.canvases.surfaces[i].dirty) {
+                    prev_clean.push(sc.canvases.surfaces[i].node);
+                }
+            }
+        }
+        app.set_inspection_enabled(wid, true);
+        if let sc_mut = app.window_scene_mut(wid) {
+            for (i in 0..prev_clean.len()) {
+                sc_mut.consume_canvas_dirty(prev_clean[i]);
+            }
+        }
+    }
+}
+
+fn enable_inspection_all(app: &mut SeamApp) {
+    enable_inspection_on_window(app, null);
+    let sec_ids = app.secondary_window_ids();
+    for (i in 0..sec_ids.len()) {
+        enable_inspection_on_window(app, sec_ids[i]);
+    }
+}
+
+fn all_windows_settled(app: &SeamApp): bool {
+    if (!app.is_settled(null)) {
+        return false;
+    }
+    let sec_ids = app.secondary_window_ids();
+    for (i in 0..sec_ids.len()) {
+        if (!app.is_settled(sec_ids[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn dpi_scale_for(app: &SeamApp, window_id: WindowId?): f32 {
+    if (is_primary_window(window_id)) {
+        let s = app.host.scene().dpi_scale;
+        return if (s > 0.0) { s } else { 1.0 };
+    }
+    if let wid = window_id {
+        if let sc = app.window_scene(wid) {
+            let s = sc.dpi_scale;
+            return if (s > 0.0) { s } else { 1.0 };
+        }
+    }
+    return 1.0;
+}
+
+fn find_meta_index(metas: &ArrayList<NodeMetadata>, id: NodeId): usize? {
+    for (i in 0..metas.len()) {
+        if (metas[i].id.eq(id)) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn find_ui_index(infos: &ArrayList<SceneNodeInfo>, id: NodeId): usize? {
+    for (i in 0..infos.len()) {
+        if (infos[i].node_id.eq(id)) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn find_region_parent_depth(
+    regions: &ArrayList<CanvasRegionRecord>,
+    canvas_id: StringView,
+    parent_region_id: StringView,
+    base_depth: u32,
+): u32 {
+    if (parent_region_id.is_empty()) {
+        return base_depth + 1;
+    }
+    var cur = String::from(parent_region_id);
+    var hops: u32 = 1;
+    while (!cur.is_empty() && hops < 32) {
+        var found = false;
+        for (i in 0..regions.len()) {
+            let r = &regions[i];
+            if (r.canvas_id.view() == canvas_id && r.id.view() == cur.view()) {
+                if (r.parent_region_id.is_empty()) {
+                    return base_depth + hops + 1;
+                }
+                cur = String::from(r.parent_region_id.view());
+                hops += 1;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            break;
+        }
+    }
+    return base_depth + hops + 1;
+}
+
+/// Attaches the driver to `app`, enabling inspection on primary and all open secondary windows
+/// and stepping an initial frame if any window is not yet settled.
+pub mut fn SeamTestDriver.attach(app: &mut SeamApp) {
+    enable_inspection_all(app);
+    if (!all_windows_settled(app)) {
+        discard app.step_frame(self.now_ms);
+        self.now_ms += self.step_ms;
+    }
+}
+
+/// Targets subsequent input injection, assertions, and PNG captures at `window_id` (`null` = primary).
+pub mut fn SeamTestDriver.set_window(window_id: WindowId?) {
+    self.active_window = normalize_window_id(window_id);
+}
+
+/// Returns the active target window (`null` = primary window).
+pub fn SeamTestDriver.active_window_id(): WindowId? => self.active_window;
+
+/// Returns the unified semantic hierarchy merging UIX nodes and canvas regions for `window_id`.
+pub fn SeamTestDriver.tree(app: &SeamApp, window_id: WindowId?): ArrayList<DriverNode> {
+    let norm = normalize_window_id(window_id);
+    let infos = app.inspect_tree(norm, 4096);
+    let metas = if (norm == null) {
+        app.snapshot_scene_tree()
+    } else if let wid = norm {
+        app.window_snapshot_scene_tree(wid)
+    } else {
+        ArrayList<NodeMetadata>::new()
+    };
+    let regions = app.inspected_canvas_regions(norm);
+    let dirty_ids = app.dirty_canvas_ids(norm);
+
+    var resolved_ids = ArrayList<String>::new();
+    for (i in 0..infos.len()) {
+        let info = &infos[i];
+        if (!info.id_attr.is_empty()) {
+            resolved_ids.push(String::from(info.id_attr.view()));
+        } else if let mi = find_meta_index(&metas, info.node_id) {
+            if (!metas[mi].element_id.is_empty()) {
+                resolved_ids.push(String::from(metas[mi].element_id.view()));
+            } else {
+                resolved_ids.push(fallback_node_id(info.node_id));
+            }
+        } else {
+            resolved_ids.push(fallback_node_id(info.node_id));
+        }
+    }
+
+    var attached_region = ArrayList<bool>::new();
+    for (_i in 0..regions.len()) {
+        attached_region.push(false);
+    }
+
+    var out = ArrayList<DriverNode>::new();
+    for (i in 0..infos.len()) {
+        let info = &infos[i];
+        let node_id_str = String::from(resolved_ids[i].view());
+        let role_str = if (!info.tag.is_empty()) {
+            String::from(info.tag.view())
+        } else {
+            String::from("node")
+        };
+        var label_str = String::new();
+        var interactive = is_interactive_tag(info.tag.view());
+        if let mi = find_meta_index(&metas, info.node_id) {
+            let meta = &metas[mi];
+            label_str = String::from(meta.text_preview.view());
+            interactive = (meta.focusable || interactive) && !meta.disabled;
+        }
+        var parent_str = String::new();
+        if (info.parent_id.is_valid()) {
+            if let pi = find_ui_index(&infos, info.parent_id) {
+                parent_str = String::from(resolved_ids[pi].view());
+            } else {
+                parent_str = fallback_node_id(info.parent_id);
+            }
+        }
+        let is_dirty = info.dirty_mask != 0 ||
+            (info.is_canvas && !info.id_attr.is_empty() && contains_str(&dirty_ids, info.id_attr.view()));
+        out.push(
+            DriverNode {
+                id: String::from(node_id_str.view()),
+                role: move role_str,
+                label: move label_str,
+                bounds: info.layout_rect,
+                clip_rect: info.layout_rect,
+                visible: info.visible,
+                focused: info.focused,
+                interactive: interactive,
+                dirty: is_dirty,
+                is_canvas_region: false,
+                parent_id: move parent_str,
+                depth: info.depth,
+            }
+        );
+
+        // Attach canvas regions directly under their owning `<canvas>` node.
+        if (info.is_canvas) {
+            for (ri in 0..regions.len()) {
+                if (attached_region[ri]) {
+                    continue;
+                }
+                let reg = &regions[ri];
+                let matches_node = reg.canvas_node.is_valid() && reg.canvas_node.eq(info.node_id);
+                let matches_id = !info.id_attr.is_empty() && reg.canvas_id.view() == info.id_attr.view();
+                if (matches_node || matches_id) {
+                    attached_region[ri] = true;
+                    var reg_id = String::new();
+                    if (!reg.id.is_empty()) {
+                        reg_id = String::from(reg.id.view());
+                    } else {
+                        reg_id = String::from("region#");
+                        append_u64_dec(&mut reg_id, ri as u64);
+                    }
+                    let reg_parent = if (!reg.parent_region_id.is_empty()) {
+                        String::from(reg.parent_region_id.view())
+                    } else {
+                        String::from(node_id_str.view())
+                    };
+                    let reg_depth = find_region_parent_depth(
+                        &regions,
+                        reg.canvas_id.view(),
+                        reg.parent_region_id.view(),
+                        info.depth,
+                    );
+                    let reg_dirty = contains_str(&dirty_ids, reg.canvas_id.view());
+                    out.push(
+                        DriverNode {
+                            id: move reg_id,
+                            role: String::from(reg.role.view()),
+                            label: String::from(reg.label.view()),
+                            bounds: reg.bounds,
+                            clip_rect: reg.clip_rect,
+                            visible: reg.visible,
+                            focused: false,
+                            interactive: reg.interactive,
+                            dirty: reg_dirty,
+                            is_canvas_region: true,
+                            parent_id: move reg_parent,
+                            depth: reg_depth,
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    // Emit any remaining regions whose owning canvas node was absent from the UIX snapshot.
+    for (ri in 0..regions.len()) {
+        if (attached_region[ri]) {
+            continue;
+        }
+        let reg = &regions[ri];
+        var reg_id = String::new();
+        if (!reg.id.is_empty()) {
+            reg_id = String::from(reg.id.view());
+        } else {
+            reg_id = String::from("region#");
+            append_u64_dec(&mut reg_id, ri as u64);
+        }
+        let reg_parent = if (!reg.parent_region_id.is_empty()) {
+            String::from(reg.parent_region_id.view())
+        } else if (!reg.canvas_id.is_empty()) {
+            String::from(reg.canvas_id.view())
+        } else {
+            String::new()
+        };
+        let reg_dirty = contains_str(&dirty_ids, reg.canvas_id.view());
+        out.push(
+            DriverNode {
+                id: move reg_id,
+                role: String::from(reg.role.view()),
+                label: String::from(reg.label.view()),
+                bounds: reg.bounds,
+                clip_rect: reg.clip_rect,
+                visible: reg.visible,
+                focused: false,
+                interactive: reg.interactive,
+                dirty: reg_dirty,
+                is_canvas_region: true,
+                parent_id: move reg_parent,
+                depth: find_region_parent_depth(
+                    &regions,
+                    reg.canvas_id.view(),
+                    reg.parent_region_id.view(),
+                    0,
+                ),
+            }
+        );
+    }
+
+    return out;
+}
+
+fn node_priority(n: &DriverNode): u8 {
+    var score: u8 = 0;
+    if (n.visible) { score += 4; }
+    if (n.interactive) { score += 2; }
+    if (n.is_canvas_region) { score += 1; }
+    return score;
+}
+
+/// Resolves `target` by exact `id` first, then exact `label`, preferring visible interactive
+/// nodes and canvas regions.
+pub fn SeamTestDriver.find_target(
+    app: &SeamApp,
+    window_id: WindowId?,
+    target: StringView,
+): DriverNode? {
+    if (target.is_empty()) {
+        return null;
+    }
+    let nodes = self.tree(app, window_id);
+
+    var best_id: usize? = null;
+    var best_id_score: u8 = 0;
+    for (i in 0..nodes.len()) {
+        if (nodes[i].id.view() == target) {
+            let s = node_priority(&nodes[i]);
+            if (best_id == null || s > best_id_score) {
+                best_id = i;
+                best_id_score = s;
+            }
+        }
+    }
+    if let idx = best_id {
+        return nodes[idx].clone();
+    }
+
+    var best_lbl: usize? = null;
+    var best_lbl_score: u8 = 0;
+    for (i in 0..nodes.len()) {
+        if (!nodes[i].label.is_empty() && nodes[i].label.view() == target) {
+            let s = node_priority(&nodes[i]);
+            if (best_lbl == null || s > best_lbl_score) {
+                best_lbl = i;
+                best_lbl_score = s;
+            }
+        }
+    }
+    if let idx = best_lbl {
+        return nodes[idx].clone();
+    }
+
+    return null;
+}
+
+mut fn SeamTestDriver.dispatch_active(app: &mut SeamApp, ev: &SeamInputEvent) {
+    if let wid = self.active_window {
+        app.dispatch_window_event(wid, ev);
+    } else {
+        app.dispatch_event(ev);
+    }
+}
+
+/// Moves the pointer to logical scene coordinates `(x, y)` on the active window.
+pub mut fn SeamTestDriver.move_to(app: &mut SeamApp, x: f32, y: f32) {
+    let scale = dpi_scale_for(app, self.active_window);
+    let ev = SeamInputEvent::pointer_move { x: x * scale, y: y * scale };
+    self.dispatch_active(app, &ev);
+}
+
+mut fn SeamTestDriver.click_button_at(app: &mut SeamApp, x: f32, y: f32, button: u8) {
+    let scale = dpi_scale_for(app, self.active_window);
+    let px = x * scale;
+    let py = y * scale;
+    let mv = SeamInputEvent::pointer_move { x: px, y: py };
+    self.dispatch_active(app, &mv);
+    let down = SeamInputEvent::pointer_down {
+        x: px,
+        y: py,
+        button: button,
+        now_ms: self.now_ms,
+    };
+    self.dispatch_active(app, &down);
+    let up = SeamInputEvent::pointer_up { x: px, y: py, button: button };
+    self.dispatch_active(app, &up);
+    if (button == 1) {
+        self.last_click_x = x;
+        self.last_click_y = y;
+        self.last_click_ms = self.now_ms;
+        self.has_last_click = true;
+    }
+    self.now_ms += self.step_ms;
+    discard app.step_frame(self.now_ms);
+}
+
+/// Dispatches a primary click (button 1) at logical scene coordinates `(x, y)` and steps a frame.
+pub mut fn SeamTestDriver.click_at(app: &mut SeamApp, x: f32, y: f32) {
+    self.click_button_at(app, x, y, 1);
+}
+
+fn require_target_center(
+    driver: &SeamTestDriver,
+    app: &SeamApp,
+    target: StringView,
+): (f32, f32) fails SeamError {
+    if let node = driver.find_target(app, driver.active_window, target) {
+        let cx = node.bounds[0] + node.bounds[2] * 0.5;
+        let cy = node.bounds[1] + node.bounds[3] * 0.5;
+        return ok((cx, cy));
+    }
+    var msg = String::from("target not found in semantic tree: \"");
+    msg.push_str(target);
+    msg.push('"');
+    return err(SeamError::invalid_config(msg.view()));
+}
+
+/// Resolves `target` by `id` or `label`, clicks its center, advances the clock, and steps a frame.
+/// @fails Reports `invalid_config` if `target` cannot be found in the active window's tree.
+pub mut fn SeamTestDriver.click(app: &mut SeamApp, target: StringView) fails SeamError {
+    let (cx, cy) = try require_target_center(self, app, target);
+    self.click_button_at(app, cx, cy, 1);
+    return ok();
+}
+
+/// Dispatches two primary clicks within 150 ms at the center of `target` and steps a frame.
+/// @fails Reports `invalid_config` if `target` cannot be found in the active window's tree.
+pub mut fn SeamTestDriver.double_click(app: &mut SeamApp, target: StringView) fails SeamError {
+    let (cx, cy) = try require_target_center(self, app, target);
+    let scale = dpi_scale_for(app, self.active_window);
+    let px = cx * scale;
+    let py = cy * scale;
+    let mv = SeamInputEvent::pointer_move { x: px, y: py };
+    self.dispatch_active(app, &mv);
+
+    let d1 = SeamInputEvent::pointer_down { x: px, y: py, button: 1, now_ms: self.now_ms };
+    let u1 = SeamInputEvent::pointer_up { x: px, y: py, button: 1 };
+    self.dispatch_active(app, &d1);
+    self.dispatch_active(app, &u1);
+
+    self.now_ms += 50;
+    let d2 = SeamInputEvent::pointer_down { x: px, y: py, button: 1, now_ms: self.now_ms };
+    let u2 = SeamInputEvent::pointer_up { x: px, y: py, button: 1 };
+    self.dispatch_active(app, &d2);
+    self.dispatch_active(app, &u2);
+
+    self.last_click_x = cx;
+    self.last_click_y = cy;
+    self.last_click_ms = self.now_ms;
+    self.has_last_click = true;
+    self.now_ms += self.step_ms;
+    discard app.step_frame(self.now_ms);
+    return ok();
+}
+
+/// Dispatches a secondary/right click (button 2 = `MouseButton::secondary`) at the center of `target`.
+/// @fails Reports `invalid_config` if `target` cannot be found in the active window's tree.
+pub mut fn SeamTestDriver.right_click(app: &mut SeamApp, target: StringView) fails SeamError {
+    let (cx, cy) = try require_target_center(self, app, target);
+    self.click_button_at(app, cx, cy, 2);
+    return ok();
+}
+
+/// Presses primary button at `(x1, y1)`, interpolates `steps` (min 1) pointer moves to `(x2, y2)`
+/// while stepping frames, and releases at `(x2, y2)`.
+/// @fails Propagates frame errors returned by `SeamApp.step_frame`.
+pub mut fn SeamTestDriver.drag(
+    app: &mut SeamApp,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    steps: u32,
+) fails SeamError {
+    let scale = dpi_scale_for(app, self.active_window);
+    let n = if (steps == 0) { 1 } else { steps };
+    let sx = x1 * scale;
+    let sy = y1 * scale;
+    let mv0 = SeamInputEvent::pointer_move { x: sx, y: sy };
+    let down = SeamInputEvent::pointer_down { x: sx, y: sy, button: 1, now_ms: self.now_ms };
+    self.dispatch_active(app, &mv0);
+    self.dispatch_active(app, &down);
+
+    for (i in 1..=n) {
+        let t = (i as f32) / (n as f32);
+        let lx = x1 + (x2 - x1) * t;
+        let ly = y1 + (y2 - y1) * t;
+        let mv = SeamInputEvent::pointer_move { x: lx * scale, y: ly * scale };
+        self.dispatch_active(app, &mv);
+        self.now_ms += self.step_ms;
+        try app.step_frame(self.now_ms);
+    }
+
+    let up = SeamInputEvent::pointer_up { x: x2 * scale, y: y2 * scale, button: 1 };
+    self.dispatch_active(app, &up);
+    self.now_ms += self.step_ms;
+    try app.step_frame(self.now_ms);
+    return ok();
+}
+
+/// Dispatches a scroll wheel event at logical scene coordinates `(x, y)` on the active window.
+pub mut fn SeamTestDriver.scroll(app: &mut SeamApp, x: f32, y: f32, dx: i32, dy: i32) {
+    let scale = dpi_scale_for(app, self.active_window);
+    let ev = SeamInputEvent::scroll { x: x * scale, y: y * scale, dx: dx, dy: dy };
+    self.dispatch_active(app, &ev);
+}
+
+/// Dispatches a `key_down` followed by `key_up` on the active window.
+pub mut fn SeamTestDriver.key(app: &mut SeamApp, vk: u32, mods: u8) {
+    let kd = SeamInputEvent::key_down { key: vk, mods: mods };
+    let ku = SeamInputEvent::key_up { key: vk };
+    self.dispatch_active(app, &kd);
+    self.dispatch_active(app, &ku);
+}
+
+/// Dispatches a UTF-8 `text_input` event on the active window.
+pub mut fn SeamTestDriver.text(app: &mut SeamApp, utf8: StringView) {
+    let ev = SeamInputEvent::text_input { text: String::from(utf8) };
+    self.dispatch_active(app, &ev);
+}
+
+/// Enables inspection on all open windows and pumps frames until primary and all secondary windows
+/// report `is_settled == true` (pumping at least 1 frame), returning total frames pumped.
+/// @fails Propagates frame errors or returns `limit_exceeded` if still dirty after `timeout_ms`.
+pub mut fn SeamTestDriver.wait_settled(app: &mut SeamApp, timeout_ms: u32): u32 fails SeamError {
+    enable_inspection_all(app);
+    var frames: u32 = 0;
+    var elapsed_ms: u64 = 0;
+    let limit_ms = timeout_ms as u64;
+
+    while (true) {
+        try app.step_frame(self.now_ms);
+        self.now_ms += self.step_ms;
+        frames += 1;
+        enable_inspection_all(app);
+        if (all_windows_settled(app)) {
+            return ok(frames);
+        }
+        elapsed_ms += self.step_ms;
+        if (elapsed_ms >= limit_ms) {
+            var msg = String::from("timed out waiting for windows to settle after ");
+            append_u64_dec(&mut msg, elapsed_ms);
+            msg.push_str(" ms");
+            return err(SeamError::new(.limit_exceeded, msg.view()));
+        }
+    }
+}
+
+/// Detects pairwise overlaps (> 0.5 DIP on both axes) between clipped visible text runs.
+pub fn SeamTestDriver.find_text_overlaps(
+    app: &SeamApp,
+    window_id: WindowId?,
+    canvas_id: StringView?,
+): ArrayList<TextOverlapViolation> {
+    let norm = normalize_window_id(window_id);
+    let runs = app.inspected_text_runs(norm);
+    var filtered = ArrayList<CanvasTextRunRecord>::new();
+    var clipped_bounds = ArrayList<f32[4]>::new();
+
+    for (i in 0..runs.len()) {
+        let r = &runs[i];
+        if let cid = canvas_id {
+            if (r.canvas_id.view() != cid) {
+                continue;
+            }
+        }
+        if (is_whitespace_only(r.text.view())) {
+            continue;
+        }
+        let cb = intersect_rect(r.bounds, r.clip_rect);
+        if (cb[2] <= 0.5 || cb[3] <= 0.5) {
+            continue;
+        }
+        filtered.push(r.clone());
+        clipped_bounds.push(cb);
+    }
+
+    var out = ArrayList<TextOverlapViolation>::new();
+    let n = filtered.len();
+    for (i in 0..n) {
+        let a = &filtered[i];
+        let ba = clipped_bounds[i];
+        for (j in (i + 1)..n) {
+            let b = &filtered[j];
+            if (a.canvas_id.view() != b.canvas_id.view()) {
+                continue;
+            }
+            let bb = clipped_bounds[j];
+            let inter = intersect_rect(ba, bb);
+            if (inter[2] > 0.5 && inter[3] > 0.5) {
+                out.push(
+                    TextOverlapViolation {
+                        canvas_id: String::from(a.canvas_id.view()),
+                        text_a: String::from(a.text.view()),
+                        bounds_a: ba,
+                        text_b: String::from(b.text.view()),
+                        bounds_b: bb,
+                        overlap_area: inter[2] * inter[3],
+                    }
+                );
+            }
+        }
+    }
+    return out;
+}
+
+/// Asserts that no visible text runs overlap inside the active window (optionally scoped to `canvas_id`).
+/// @fails Reports `render_failed` with overlap details when any violation is detected.
+pub fn SeamTestDriver.assert_no_text_overlap(
+    app: &SeamApp,
+    canvas_id: StringView?,
+) fails SeamError {
+    let violations = self.find_text_overlaps(app, self.active_window, canvas_id);
+    if (!violations.is_empty()) {
+        return err(SeamError::new(.render_failed, format_overlap_error(&violations).view()));
+    }
+    return ok();
+}
+
+/// Detects un-ellipsized non-empty text runs extending > 1.0 DIP past their clip or region bounds.
+pub fn SeamTestDriver.find_text_clipping(
+    app: &SeamApp,
+    window_id: WindowId?,
+    canvas_id: StringView?,
+): ArrayList<TextClippingViolation> {
+    let norm = normalize_window_id(window_id);
+    let runs = app.inspected_text_runs(norm);
+    let regions = app.inspected_canvas_regions(norm);
+    var out = ArrayList<TextClippingViolation>::new();
+
+    for (i in 0..runs.len()) {
+        let r = &runs[i];
+        if let cid = canvas_id {
+            if (r.canvas_id.view() != cid) {
+                continue;
+            }
+        }
+        if (r.ellipsized || is_whitespace_only(r.text.view())) {
+            continue;
+        }
+        let tb = r.bounds;
+        var eff_clip = r.clip_rect;
+        if (!r.region_id.is_empty()) {
+            for (ri in 0..regions.len()) {
+                let reg = &regions[ri];
+                if (
+                    reg.canvas_id.view() == r.canvas_id.view() &&
+                        reg.id.view() == r.region_id.view()
+                ) {
+                    if (has_positive_area(eff_clip)) {
+                        eff_clip = intersect_rect(eff_clip, reg.bounds);
+                    } else {
+                        eff_clip = reg.bounds;
+                    }
+                    break;
+                }
+            }
+        }
+        let tol: f32 = 1.0;
+        let overflow_left = tb[0] < eff_clip[0] - tol;
+        let overflow_top = tb[1] < eff_clip[1] - tol;
+        let overflow_right = tb[0] + tb[2] > eff_clip[0] + eff_clip[2] + tol;
+        let overflow_bottom = tb[1] + tb[3] > eff_clip[1] + eff_clip[3] + tol;
+        if (overflow_left || overflow_top || overflow_right || overflow_bottom) {
+            out.push(
+                TextClippingViolation {
+                    canvas_id: String::from(r.canvas_id.view()),
+                    region_id: String::from(r.region_id.view()),
+                    text: String::from(r.text.view()),
+                    text_bounds: tb,
+                    clip_bounds: eff_clip,
+                }
+            );
+        }
+    }
+    return out;
+}
+
+/// Asserts that no un-ellipsized text runs overflow their clip or region bounds in the active window.
+/// @fails Reports `render_failed` with clipping details when any violation is detected.
+pub fn SeamTestDriver.assert_no_text_clipping(
+    app: &SeamApp,
+    canvas_id: StringView?,
+) fails SeamError {
+    let violations = self.find_text_clipping(app, self.active_window, canvas_id);
+    if (!violations.is_empty()) {
+        return err(SeamError::new(.render_failed, format_clipping_error(&violations).view()));
+    }
+    return ok();
+}
+
+/// Captures the active window's offscreen RGBA8 framebuffer (optionally cropped to logical DIP
+/// `region` `[x, y, w, h]`), encodes it as PNG, and writes it atomically to `path`.
+/// @fails Reports `invalid_config` for empty paths or out-of-bounds crop regions, `render_failed`
+/// on capture/encode errors, or `storage_io` on filesystem failures.
+pub mut fn SeamTestDriver.capture_png(
+    app: &mut SeamApp,
+    path: StringView,
+    region: f32[4]?,
+) fails SeamError {
+    if (path.is_empty()) {
+        return err(SeamError::invalid_config("capture_png path must not be empty"));
+    }
+    let (fb_w, fb_h, rgba) = try app.capture_rgba(self.active_window);
+
+    var out_w = fb_w;
+    var out_h = fb_h;
+    var cropped = ArrayList<u8>::new();
+    let use_crop = region != null;
+
+    if let reg = region {
+        let scale = dpi_scale_for(app, self.active_window);
+        let x0_f = reg[0] * scale;
+        let y0_f = reg[1] * scale;
+        let w_f = reg[2] * scale;
+        let h_f = reg[3] * scale;
+        if (x0_f < 0.0 || y0_f < 0.0 || w_f <= 0.0 || h_f <= 0.0) {
+            return err(SeamError::invalid_config("capture_png region must be non-negative with positive size"));
+        }
+        // Checked non-negative values truncated to pixel coordinates within fb bounds.
+        let x0 = x0_f as u64;
+        // Checked non-negative value truncated to pixel coordinate.
+        let y0 = y0_f as u64;
+        // Positive width rounded and truncated to pixel count.
+        let cw = (w_f + 0.5) as u64;
+        // Positive height rounded and truncated to pixel count.
+        let ch = (h_f + 0.5) as u64;
+        if (cw == 0 || ch == 0 || x0 + cw > (fb_w as u64) || y0 + ch > (fb_h as u64)) {
+            return err(SeamError::invalid_config("capture_png region exceeds framebuffer bounds"));
+        }
+        // Bounded by fb_w (u32), so cw fits in u32.
+        out_w = cw as u32;
+        // Bounded by fb_h (u32), so ch fits in u32.
+        out_h = ch as u32;
+        let src = rgba.as_slice();
+        let src_stride = (fb_w as usize) * 4;
+        let row_bytes = (out_w as usize) * 4;
+        for (row in 0..(out_h as usize)) {
+            let src_start = ((y0 as usize) + row) * src_stride + (x0 as usize) * 4;
+            for (k in 0..row_bytes) {
+                cropped.push(src[src_start + k]);
+            }
+        }
+    }
+
+    let pix_slice = if (use_crop) { cropped.as_slice() } else { rgba.as_slice() };
+    let png = match encode_png(out_w, out_h, pix_slice) {
+        ok(b) => move b,
+        err(_) => {
+            return err(SeamError::new(.render_failed, "failed to encode captured RGBA buffer as PNG"));
+        },
+    };
+
+    let pv = PathView::new(path);
+    if let parent = pv.parent() {
+        if (!parent.is_empty()) {
+            match fs::create_dir_all(parent) {
+                ok() => {},
+                err(e) => {
+                    return err(SeamError::storage_io(e.description()));
+                },
+            };
+        }
+    }
+    match fs::write_atomic(path, png.as_slice()) {
+        ok() => {
+            return ok();
+        },
+        err(e) => {
+            return err(SeamError::storage_io(e.description()));
+        },
+    }
+}
+
+/// Reads two PNG files from disk and compares them pixel-by-pixel via `veyl::diff_png_bytes`.
+/// @fails Reports `invalid_config` for empty paths, `storage_io` if reading fails, or `render_failed`
+/// if PNG decoding fails.
+pub fn SeamTestDriver::diff_png(
+    actual_path: StringView,
+    golden_path: StringView,
+    tolerance: u8,
+): PngDiffReport fails SeamError {
+    if (actual_path.is_empty() || golden_path.is_empty()) {
+        return err(SeamError::invalid_config("diff_png paths must not be empty"));
+    }
+    let actual = match fs::read_file(PathView::new(actual_path)) {
+        ok(b) => move b,
+        err(e) => {
+            return err(SeamError::storage_io(e.description()));
+        },
+    };
+    let golden = match fs::read_file(PathView::new(golden_path)) {
+        ok(b) => move b,
+        err(e) => {
+            return err(SeamError::storage_io(e.description()));
+        },
+    };
+    return match diff_png_bytes(actual.as_slice(), golden.as_slice(), tolerance) {
+        ok(rep) => ok(rep),
+        err(_) => err(SeamError::new(.render_failed, "failed to decode PNG files for diff")),
+    };
+}
+
+/// Dispatches a single JSONL IPC command line against `app` and returns a compact JSON response line.
+pub mut fn SeamTestDriver.handle_ipc_command(app: &mut SeamApp, line: StringView): String {
+    let req = match parse_ipc_request(line) {
+        ok(r) => move r,
+        err(e) => {
+            return ipc_err_json(e.message.view());
+        },
+    };
+    let prev_win = self.active_window;
+    if (req.window_id != null) {
+        self.active_window = normalize_window_id(req.window_id);
+    }
+    let op = req.op.view();
+    var resp = String::new();
+
+    if (op == "tree") {
+        let nodes = self.tree(app, self.active_window);
+        resp = String::from("{\"ok\":true,\"nodes\":[");
+        for (i in 0..nodes.len()) {
+            if (i > 0) {
+                resp.push(',');
+            }
+            append_driver_node_json(&mut resp, &nodes[i]);
+        }
+        resp.push_str("]}");
+    } else if (op == "click") {
+        resp = if (!req.target.is_empty()) {
+            match self.click(app, req.target.view()) {
+                ok() => String::from("{\"ok\":true}"),
+                err(e) => ipc_err_json(e.message.view()),
+            }
+        } else {
+            self.click_at(app, req.x, req.y);
+            String::from("{\"ok\":true}")
+        };
+    } else if (op == "double_click") {
+        resp = match self.double_click(app, req.target.view()) {
+            ok() => String::from("{\"ok\":true}"),
+            err(e) => ipc_err_json(e.message.view()),
+        };
+    } else if (op == "right_click") {
+        resp = match self.right_click(app, req.target.view()) {
+            ok() => String::from("{\"ok\":true}"),
+            err(e) => ipc_err_json(e.message.view()),
+        };
+    } else if (op == "move") {
+        self.move_to(app, req.x, req.y);
+        resp = String::from("{\"ok\":true}");
+    } else if (op == "drag") {
+        resp = match self.drag(app, req.x1, req.y1, req.x2, req.y2, req.steps) {
+            ok() => String::from("{\"ok\":true}"),
+            err(e) => ipc_err_json(e.message.view()),
+        };
+    } else if (op == "scroll") {
+        self.scroll(app, req.x, req.y, req.dx, req.dy);
+        resp = String::from("{\"ok\":true}");
+    } else if (op == "key") {
+        self.key(app, req.vk, req.mods);
+        resp = String::from("{\"ok\":true}");
+    } else if (op == "text") {
+        self.text(app, req.text.view());
+        resp = String::from("{\"ok\":true}");
+    } else if (op == "wait_settled") {
+        match self.wait_settled(app, req.timeout_ms) {
+            ok(frames) => {
+                resp = String::from("{\"ok\":true,\"frames\":");
+                append_u64_dec(&mut resp, frames);
+                resp.push('}');
+            },
+            err(e) => {
+                resp = ipc_err_json(e.message.view());
+            },
+        };
+    } else if (op == "assert_no_text_overlap") {
+        let cid: StringView? = if (req.has_canvas_id) { req.canvas_id.view() } else { null };
+        resp = match self.assert_no_text_overlap(app, cid) {
+            ok() => String::from("{\"ok\":true}"),
+            err(e) => ipc_err_json(e.message.view()),
+        };
+    } else if (op == "assert_no_text_clipping") {
+        let cid: StringView? = if (req.has_canvas_id) { req.canvas_id.view() } else { null };
+        resp = match self.assert_no_text_clipping(app, cid) {
+            ok() => String::from("{\"ok\":true}"),
+            err(e) => ipc_err_json(e.message.view()),
+        };
+    } else if (op == "capture_png") {
+        resp = match self.capture_png(app, req.path.view(), req.region) {
+            ok() => String::from("{\"ok\":true}"),
+            err(e) => ipc_err_json(e.message.view()),
+        };
+    } else if (op == "frame_stats") {
+        let fs = app.last_frame_stats(self.active_window);
+        resp = String::from("{\"ok\":true,\"stats\":");
+        append_frame_stats_json(&mut resp, &fs);
+        resp.push('}');
+    } else if (op == "inspect_tree") {
+        let nodes = app.inspect_tree(self.active_window, req.max_nodes);
+        resp = String::from("{\"ok\":true,\"nodes\":[");
+        for (i in 0..nodes.len()) {
+            if (i > 0) {
+                resp.push(',');
+            }
+            append_scene_node_json(&mut resp, &nodes[i]);
+        }
+        resp.push_str("]}");
+    } else {
+        var msg = String::from("unknown IPC op: \"");
+        msg.push_str(op);
+        msg.push('"');
+        resp = ipc_err_json(msg.view());
+    }
+
+    if (req.window_id != null) {
+        self.active_window = prev_win;
+    }
+    return resp;
+}
+
+/// Reads any pending JSONL command lines from `req_path`, executes each via `handle_ipc_command`,
+/// writes newline-delimited JSON responses atomically to `resp_path`, and clears `req_path`.
+/// Returns the number of commands processed (`0` when `req_path` is absent or empty).
+/// @fails Reports `invalid_config` for empty paths or `storage_io` on read/write failures.
+pub mut fn SeamTestDriver.poll_pipe_file(
+    app: &mut SeamApp,
+    req_path: StringView,
+    resp_path: StringView,
+): usize fails SeamError {
+    if (req_path.is_empty() || resp_path.is_empty()) {
+        return err(SeamError::invalid_config("pipe file paths must not be empty"));
+    }
+    let req_pv = PathView::new(req_path);
+    let exists = match fs::exists(req_pv) {
+        ok(b) => b,
+        err(e) => {
+            return err(SeamError::storage_io(e.description()));
+        },
+    };
+    if (!exists) {
+        return ok(0);
+    }
+    let content = match fs::read_to_string(req_pv) {
+        ok(s) => move s,
+        err(e) => {
+            return err(SeamError::storage_io(e.description()));
+        },
+    };
+    if (is_whitespace_only(content.view())) {
+        return ok(0);
+    }
+
+    var responses = String::new();
+    var count: usize = 0;
+    let bytes = content.view().bytes();
+    var start: usize = 0;
+    while (start <= bytes.len()) {
+        var end = start;
+        while (end < bytes.len() && bytes[end] != b'\n') {
+            end += 1;
+        }
+        let line = content.view().slice(start, end).trim();
+        if (!line.is_empty()) {
+            let r = self.handle_ipc_command(app, line);
+            responses.push_str(r.view());
+            responses.push('\n');
+            count += 1;
+        }
+        if (end >= bytes.len()) {
+            break;
+        }
+        start = end + 1;
+    }
+
+    if (count > 0) {
+        let resp_pv = PathView::new(resp_path);
+        if let parent = resp_pv.parent() {
+            if (!parent.is_empty()) {
+                match fs::create_dir_all(parent) {
+                    ok() => {},
+                    err(e) => {
+                        return err(SeamError::storage_io(e.description()));
+                    },
+                };
+            }
+        }
+        match fs::write_atomic(resp_path, responses.as_bytes()) {
+            ok() => {},
+            err(e) => {
+                return err(SeamError::storage_io(e.description()));
+            },
+        };
+        let empty: u8[0] = [];
+        match fs::write_atomic(req_path, &empty[..]) {
+            ok() => {},
+            err(e) => {
+                return err(SeamError::storage_io(e.description()));
+            },
+        };
+    }
+
+    return ok(count);
+}

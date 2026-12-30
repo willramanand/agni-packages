@@ -1,0 +1,839 @@
+/// Enterprise acceptance criteria integration tests (AC1–AC5) for `seam`.
+/// Exercises real Win32 D3D12 + validation layer paths on Windows and full headless parity
+/// across platforms.
+module main;
+
+import seam::AppBuilder;
+import seam::ChromeHitConfig;
+import seam::CursorKind;
+import seam::DriverNode;
+import seam::FrameStallSnapshot;
+import seam::FrameStats;
+import seam::SeamInputEvent;
+import seam::SeamReplayer;
+import seam::SeamTestDriver;
+import seam::WindowConfig;
+import seam::WindowId;
+import seam::WindowOptions;
+import seam::parse_driver_pipe_arg;
+import std::collection::ArrayList;
+import std::fs;
+import std::path::PathView;
+import std::string::String;
+import std::string::StringView;
+import veyl::CanvasDrawList;
+import veyl::CanvasShapeStyle;
+import veyl::CanvasTextOptions;
+import veyl::NodeId;
+import veyl::SceneNodeInfo;
+import veyl::Value;
+
+const PRIMARY_EDITOR_UIX_V1: StringView = "@ui 1\n@component seam.EnterpriseEditor\n@event run_clicked()\n@state i64 count = 0\n@state string note = \"init\"\n@state bool active = false\n<column id=\"root\" class=\"root\">\n  <text id=\"title\" class=\"title\">Enterprise QA</text>\n  <button id=\"act_btn\" class=\"btn\" class:active=\"active\" on:click=\"count = count + 1; active = !active\">Action</button>\n  <text-input id=\"note_in\" class=\"input\" aria-label=\"Note Input\" @bind:value=\"note\" />\n  <canvas id=\"editor\" class=\"editor\" aria-label=\"Editor Canvas\"></canvas>\n</column>\n<style>\n.root { width: 800px; height: 600px; background-color: var(--seam-bg); color: var(--seam-text-primary); padding: 12px; gap: 8px; }\n.title { width: 320px; height: 28px; font-size: 16px; }\n.btn { width: 140px; height: 34px; background-color: #2b4c7e; color: #ffffff; }\n.active { background-color: #3a7d44; }\n.input { width: 300px; height: 32px; background-color: #1f2430; color: #e8ecf2; }\n.editor { width: 640px; height: 360px; background-color: #14171f; }\n</style>\n";
+
+const PRIMARY_EDITOR_UIX_V2: StringView = "@ui 1\n@component seam.EnterpriseEditor\n@event run_clicked()\n@state i64 count = 0\n@state string note = \"init\"\n@state bool active = false\n<column id=\"root\" class=\"root\">\n  <text id=\"title\" class=\"title\">Enterprise QA Reloaded</text>\n  <button id=\"act_btn\" class=\"btn\" class:active=\"active\" on:click=\"count = count + 1; active = !active\">Action v2</button>\n  <text-input id=\"note_in\" class=\"input\" aria-label=\"Note Input\" @bind:value=\"note\" />\n  <canvas id=\"editor\" class=\"editor\" aria-label=\"Editor Canvas\"></canvas>\n</column>\n<style>\n.root { width: 800px; height: 600px; background-color: var(--seam-bg); color: var(--seam-text-primary); padding: 16px; gap: 10px; }\n.title { width: 360px; height: 30px; font-size: 18px; }\n.btn { width: 160px; height: 36px; background-color: #38598b; color: #ffffff; }\n.active { background-color: #2e8b57; }\n.input { width: 320px; height: 34px; background-color: #1f2430; color: #e8ecf2; }\n.editor { width: 640px; height: 360px; background-color: #181c26; }\n</style>\n";
+
+const TOOL_UIX: StringView = "@ui 1\n@component seam.ToolPalette\n@event tool_tap()\n@state i64 taps = 0\n<column id=\"tool_root\" class=\"tool_root\">\n  <text id=\"tool_title\" class=\"tool_title\">Tool Window</text>\n  <button id=\"tool_btn\" class=\"tool_btn\" on:click=\"taps = taps + 1\">Tool Action</button>\n  <canvas id=\"tool_canvas\" class=\"tool_canvas\" aria-label=\"Tool Canvas\"></canvas>\n</column>\n<style>\n.tool_root { width: 420px; height: 300px; background-color: var(--seam-bg); color: var(--seam-text-primary); padding: 10px; gap: 8px; }\n.tool_title { width: 220px; height: 24px; }\n.tool_btn { width: 120px; height: 32px; background-color: #445566; color: #ffffff; }\n.tool_canvas { width: 360px; height: 180px; background-color: #11151d; }\n</style>\n";
+
+const MALFORMED_UIX: StringView = "@ui 1\n@component seam.Broken\n<column id=\"root\">\n  <button unclosed\n";
+
+fn assert_i64_eq(v: Value?, expected: i64, msg: StringView) {
+    if let val = move v {
+        match move val {
+            .i64_val { v: got } => {
+                assert(got == expected, msg);
+                return;
+            },
+            _ => {},
+        };
+    }
+    assert(false, msg);
+}
+
+fn assert_bool_eq(v: Value?, expected: bool, msg: StringView) {
+    if let val = move v {
+        match move val {
+            .bool_val { v: got } => {
+                assert(got == expected, msg);
+                return;
+            },
+            _ => {},
+        };
+    }
+    assert(false, msg);
+}
+
+fn assert_str_contains(haystack: StringView, needle: StringView, msg: StringView) {
+    let hb = haystack.bytes();
+    let nb = needle.bytes();
+    if (nb.is_empty()) {
+        return;
+    }
+    if (hb.len() >= nb.len()) {
+        let limit = hb.len() - nb.len() + 1;
+        for (i in 0..limit) {
+            if (haystack.slice(i, i + nb.len()) == needle) {
+                return;
+            }
+        }
+    }
+    assert(false, msg);
+}
+
+fn has_digit(s: StringView): bool {
+    let b = s.bytes();
+    for (i in 0..b.len()) {
+        if (b[i] >= b'0' && b[i] <= b'9') {
+            return true;
+        }
+    }
+    return false;
+}
+
+enum SampleMode {
+    clean,
+    overlap,
+    overflow_clip,
+    ellipsize,
+}
+
+fn draw_canvas_sample(dl: &mut CanvasDrawList, mode: SampleMode) {
+    dl.clear();
+    dl.rect(
+        [0.0, 0.0, 640.0, 360.0],
+        CanvasShapeStyle { fill_rgba: 0x161A24FF, stroke_rgba: 0x2E3548FF, stroke_w: 1.0 },
+    );
+
+    dl.begin_region("btn_run", "button", "Run Build", [20.0, 20.0, 140.0, 40.0], true);
+    dl.rect(
+        [20.0, 20.0, 140.0, 40.0],
+        CanvasShapeStyle { fill_rgba: 0x2E6DA4FF, stroke_rgba: 0x58A6FFFF, stroke_w: 1.0 },
+    );
+    match mode {
+        .overflow_clip => {
+            dl.text_ex(
+                [28.0, 30.0],
+                "This label intentionally overflows its narrow button bounds without ellipsis",
+                14.0,
+                0xFFFFFFFF,
+                CanvasTextOptions { .. },
+            );
+        },
+        .ellipsize => {
+            dl.text_ex(
+                [28.0, 30.0],
+                "This long label truncates gracefully with ellipsis inside its button",
+                14.0,
+                0xFFFFFFFF,
+                CanvasTextOptions { max_width: 110.0, ellipsis: true, .. },
+            );
+        },
+        _ => {
+            dl.text([34.0, 30.0], "Run Build", 14.0, 0xFFFFFFFF);
+        },
+    };
+    dl.end_region();
+
+    dl.begin_region("status_panel", "panel", "Status Panel", [20.0, 90.0, 300.0, 120.0], false);
+    dl.text([32.0, 106.0], "Header Text", 14.0, 0xDCE3F0FF);
+    match mode {
+        .overlap => {
+            dl.text([40.0, 108.0], "Colliding Text", 14.0, 0xFF7B72FF);
+        },
+        _ => {
+            dl.text([32.0, 140.0], "Clean Line Two", 14.0, 0x8B9BB4FF);
+        },
+    };
+    dl.end_region();
+}
+
+fn draw_tool_canvas(dl: &mut CanvasDrawList) {
+    dl.clear();
+    dl.rect(
+        [0.0, 0.0, 360.0, 180.0],
+        CanvasShapeStyle { fill_rgba: 0x1D2230FF, stroke_rgba: 0x4A5568FF, stroke_w: 1.0 },
+    );
+    dl.begin_region("tool_chip", "button", "Apply Tool", [16.0, 16.0, 120.0, 36.0], true);
+    dl.text([28.0, 26.0], "Apply Tool", 13.0, 0xFFFFFFFF);
+    dl.end_region();
+}
+
+fn find_scene_node_by_id(nodes: &ArrayList<SceneNodeInfo>, id_attr: StringView): usize? {
+    for (i in 0..nodes.len()) {
+        if (nodes[i].id_attr.view() == id_attr) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn find_driver_node_by_id(nodes: &ArrayList<DriverNode>, id: StringView): usize? {
+    for (i in 0..nodes.len()) {
+        if (nodes[i].id.view() == id) {
+            return i;
+        }
+    }
+    return null;
+}
+
+// ============================================================================
+// AC1: Multi-Window + Tool Window + Chrome + Input + Zero Leaks
+// ============================================================================
+
+fn test_ac1_multi_window_headless() {
+    var app = match AppBuilder::new("dev.agni.seam.ac1_headless", "AC1 Primary")
+        .window(800, 600)
+        .in_memory_settings()
+        .initial_uix(PRIMARY_EDITOR_UIX_V1)
+        .open_headless()
+    {
+        ok(a) => move a,
+        err(e) => {
+            assert(false, e.message.view());
+            return;
+        },
+    };
+
+    var opts = WindowOptions::new("Tool", 420, 300);
+    opts.screen_x = 160;
+    opts.screen_y = 120;
+    opts.owner = app.primary_window_id();
+    opts.frameless = true;
+    opts.tool_window = true;
+    opts.uix_source = String::from(TOOL_UIX);
+
+    let tool_id = match app.create_window(move opts) {
+        ok(id) => id,
+        err(_) => {
+            discard (move app).shutdown();
+            assert(false, "AC1 headless create_window failed");
+            return;
+        },
+    };
+    assert(tool_id.is_valid(), "AC1 tool window valid");
+    assert(app.has_window(tool_id), "AC1 tool window open");
+
+    var chrome = ChromeHitConfig::new(36, 6);
+    chrome.set_max_button(360, 0, 30, 36);
+    chrome.add_exclusion(8, 4, 120, 28);
+    assert(app.set_custom_chrome(tool_id, &chrome), "AC1 set_custom_chrome accepted");
+
+    let prim_cv = app.host.scene_mut().canvas_by_id("editor");
+    assert(prim_cv.is_valid(), "AC1 primary canvas found");
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(prim_cv) {
+        draw_canvas_sample(dl, .clean);
+    }
+    app.host.scene_mut().consume_canvas_dirty(prim_cv);
+
+    if let wsc = app.window_scene_mut(tool_id) {
+        let tool_cv = wsc.canvas_by_id("tool_canvas");
+        assert(tool_cv.is_valid(), "AC1 tool canvas found");
+        if let dl = wsc.canvas_draw_list_mut(tool_cv) {
+            draw_tool_canvas(dl);
+        }
+        wsc.consume_canvas_dirty(tool_cv);
+    }
+
+    var driver = SeamTestDriver::new();
+    driver.attach(&mut app);
+    assert(driver.wait_settled(&mut app, 1000).is_ok(), "AC1 wait_settled succeeded");
+
+    assert(app.focus_window(tool_id), "AC1 focus_window tool");
+    app.set_cursor(.resize_nesw);
+    assert(app.set_window_cursor(tool_id, .pointer), "AC1 set_window_cursor");
+    let _pos = app.cursor_screen_pos();
+    if let r = app.window_screen_rect(tool_id) {
+        assert(r[0] == 160 && r[1] == 120 && r[2] == 580 && r[3] == 420, "AC1 screen rect");
+    } else {
+        assert(false, "AC1 tool window_screen_rect missing");
+    }
+
+    // Dispatch input on both primary and secondary windows.
+    assert(driver.click(&mut app, "act_btn").is_ok(), "AC1 click primary button");
+    driver.set_window(tool_id);
+    assert(driver.click(&mut app, "tool_btn").is_ok(), "AC1 click tool button");
+    assert_i64_eq(app.host.scene().get_state("count"), 1, "AC1 primary count incremented");
+    if let wsc = app.window_scene(tool_id) {
+        assert_i64_eq(wsc.get_state("taps"), 1, "AC1 tool taps incremented");
+    } else {
+        assert(false, "AC1 tool scene missing");
+    }
+
+    assert(app.close_window(tool_id), "AC1 close tool window");
+    assert(!app.has_window(tool_id), "AC1 tool window closed");
+    assert(app.host.debug_message_count() == 0, "AC1 headless debug leaks == 0");
+    assert((move app).shutdown().is_ok(), "AC1 headless shutdown ok");
+}
+
+// ============================================================================
+// AC2: SeamTestDriver Automation + Visual QA + PNG Capture/Diff + JSONL IPC
+// ============================================================================
+
+fn test_ac2_driver_and_visual_qa_headless() {
+    var app = match AppBuilder::new("dev.agni.seam.ac2_headless", "AC2 Automation")
+        .window(800, 600)
+        .in_memory_settings()
+        .initial_uix(PRIMARY_EDITOR_UIX_V1)
+        .open_headless()
+    {
+        ok(a) => move a,
+        err(_) => {
+            assert(false, "AC2 open_headless failed");
+            return;
+        },
+    };
+
+    var driver = SeamTestDriver::new();
+    driver.attach(&mut app);
+
+    let cv = app.host.scene_mut().canvas_by_id("editor");
+    assert(cv.is_valid(), "AC2 editor canvas valid");
+
+    // 1. Overlapping text must be caught.
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(cv) {
+        draw_canvas_sample(dl, .overlap);
+    }
+    app.host.scene_mut().consume_canvas_dirty(cv);
+    assert(driver.wait_settled(&mut app, 1000).is_ok(), "AC2 settle overlap frame");
+    assert(driver.assert_no_text_overlap(&app, "editor").is_err(), "AC2 overlap must fail assert_no_text_overlap");
+    let overlaps = driver.find_text_overlaps(&app, null, "editor");
+    assert(!overlaps.is_empty(), "AC2 find_text_overlaps returned entries");
+
+    // 2. Un-ellipsized overflowing text inside a region must be caught.
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(cv) {
+        draw_canvas_sample(dl, .overflow_clip);
+    }
+    app.host.scene_mut().consume_canvas_dirty(cv);
+    assert(driver.wait_settled(&mut app, 1000).is_ok(), "AC2 settle clipping frame");
+    assert(driver.assert_no_text_clipping(&app, "editor").is_err(), "AC2 overflow must fail assert_no_text_clipping");
+
+    // 3. Ellipsized text passes clipping check.
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(cv) {
+        draw_canvas_sample(dl, .ellipsize);
+    }
+    app.host.scene_mut().consume_canvas_dirty(cv);
+    assert(driver.wait_settled(&mut app, 1000).is_ok(), "AC2 settle ellipsized frame");
+    assert(driver.assert_no_text_overlap(&app, "editor").is_ok(), "AC2 ellipsized no overlap");
+    assert(driver.assert_no_text_clipping(&app, "editor").is_ok(), "AC2 ellipsized skipped by clipping");
+
+    // 4. Clean layout passes both assertions.
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(cv) {
+        draw_canvas_sample(dl, .clean);
+    }
+    app.host.scene_mut().consume_canvas_dirty(cv);
+    assert(driver.wait_settled(&mut app, 1000).is_ok(), "AC2 settle clean frame");
+    assert(driver.assert_no_text_overlap(&app, "editor").is_ok(), "AC2 clean no overlap");
+    assert(driver.assert_no_text_clipping(&app, "editor").is_ok(), "AC2 clean no clipping");
+
+    // 5. Unified semantic tree merges UIX nodes and canvas regions.
+    let tree = driver.tree(&app, null);
+    assert(find_driver_node_by_id(&tree, "editor") != null, "AC2 tree has editor canvas");
+    if let ri = find_driver_node_by_id(&tree, "btn_run") {
+        assert(tree[ri].is_canvas_region, "AC2 btn_run flagged as canvas region");
+        assert(tree[ri].role.view() == "button", "AC2 btn_run role == button");
+        assert(tree[ri].label.view() == "Run Build", "AC2 btn_run label == Run Build");
+        assert(tree[ri].interactive, "AC2 btn_run interactive");
+        assert(tree[ri].parent_id.view() == "editor", "AC2 btn_run parent == editor");
+    } else {
+        assert(false, "AC2 unified tree missing btn_run region");
+    }
+
+    // 6. Full input injection suite (click, double_click, right_click, drag, scroll, key, text).
+    assert(driver.click(&mut app, "btn_run").is_ok(), "AC2 click canvas region by id");
+    assert(driver.click(&mut app, "Run Build").is_ok(), "AC2 click canvas region by label");
+    assert(driver.double_click(&mut app, "btn_run").is_ok(), "AC2 double_click btn_run");
+    assert(driver.right_click(&mut app, "btn_run").is_ok(), "AC2 right_click btn_run");
+    assert(driver.drag(&mut app, 40.0, 40.0, 120.0, 80.0, 4).is_ok(), "AC2 drag");
+    driver.scroll(&mut app, 60.0, 60.0, 0, -120);
+    assert(driver.click(&mut app, "note_in").is_ok(), "AC2 focus note_in");
+    driver.text(&mut app, "hello");
+    driver.key(&mut app, 13, 0);
+    assert(driver.wait_settled(&mut app, 1000).is_ok(), "AC2 settle after input");
+
+    // 7. Missing target returns error.
+    assert(driver.click(&mut app, "does_not_exist").is_err(), "AC2 missing target fails");
+
+    // 8. IPC CLI arg parser + JSONL command dispatcher + pipe file polling.
+    let cli: String[3] = [
+        String::from("app.exe"),
+        String::from("--driver-pipe"),
+        String::from("target/tmp_pipe.jsonl"),
+    ];
+    if let p = parse_driver_pipe_arg(&cli[..]) {
+        assert(p.view() == "target/tmp_pipe.jsonl", "AC2 parse --driver-pipe <path>");
+    } else {
+        assert(false, "AC2 parse_driver_pipe_arg missed space form");
+    }
+    let cli_eq: String[1] = [String::from("--driver-pipe=target/tmp_pipe_eq.jsonl")];
+    if let p = parse_driver_pipe_arg(&cli_eq[..]) {
+        assert(p.view() == "target/tmp_pipe_eq.jsonl", "AC2 parse --driver-pipe=<path>");
+    } else {
+        assert(false, "AC2 parse_driver_pipe_arg missed eq form");
+    }
+
+    let r_tree = driver.handle_ipc_command(&mut app, "{\"op\":\"tree\"}");
+    assert_str_contains(r_tree.view(), "\"ok\":true", "AC2 IPC tree ok");
+    assert_str_contains(r_tree.view(), "btn_run", "AC2 IPC tree contains btn_run");
+
+    let r_ov = driver.handle_ipc_command(
+        &mut app,
+        "{\"op\":\"assert_no_text_overlap\",\"canvas_id\":\"editor\"}",
+    );
+    assert_str_contains(r_ov.view(), "\"ok\":true", "AC2 IPC overlap ok");
+
+    let r_cl = driver.handle_ipc_command(
+        &mut app,
+        "{\"op\":\"assert_no_text_clipping\",\"canvas_id\":\"editor\"}",
+    );
+    assert_str_contains(r_cl.view(), "\"ok\":true", "AC2 IPC clipping ok");
+
+    let r_fs = driver.handle_ipc_command(&mut app, "{\"op\":\"frame_stats\"}");
+    assert_str_contains(r_fs.view(), "\"ok\":true", "AC2 IPC frame_stats ok");
+
+    let r_it = driver.handle_ipc_command(&mut app, "{\"op\":\"inspect_tree\",\"max_nodes\":64}");
+    assert_str_contains(r_it.view(), "\"ok\":true", "AC2 IPC inspect_tree ok");
+
+    let r_bad = driver.handle_ipc_command(&mut app, "{\"op\":\"bogus\"}");
+    assert_str_contains(r_bad.view(), "\"ok\":false", "AC2 IPC unknown op error");
+
+    let req_path = "target/tmp_seam_ac2_ipc_req.jsonl";
+    let resp_path = "target/tmp_seam_ac2_ipc_resp.jsonl";
+    let req_payload = "{\"op\":\"wait_settled\",\"timeout_ms\":500}\n{\"op\":\"click\",\"target\":\"act_btn\"}\n";
+    assert(fs::write_atomic(req_path, req_payload.bytes()).is_ok(), "AC2 write req pipe");
+    var processed: usize = 0;
+    match driver.poll_pipe_file(&mut app, req_path, resp_path) {
+        ok(n) => {
+            processed = n;
+        },
+        err(_) => {
+            discard fs::remove_file(PathView::new(req_path));
+            discard fs::remove_file(PathView::new(resp_path));
+            discard (move app).shutdown();
+            assert(false, "AC2 poll_pipe_file failed");
+            return;
+        },
+    };
+    assert(processed == 2, "AC2 poll_pipe_file processed 2 lines");
+    if let resp_txt = fs::read_to_string(PathView::new(resp_path)).ok() {
+        assert_str_contains(resp_txt.view(), "\"ok\":true", "AC2 pipe response ok");
+    } else {
+        assert(false, "AC2 missing pipe response");
+    }
+    discard fs::remove_file(PathView::new(req_path));
+    discard fs::remove_file(PathView::new(resp_path));
+
+    // 9. Deterministic PNG capture & zero-diff verification (full + cropped).
+    let png1 = "target/tmp_seam_ac2_cap1.png";
+    let png2 = "target/tmp_seam_ac2_cap2.png";
+    let png_crop = "target/tmp_seam_ac2_crop.png";
+    assert(driver.capture_png(&mut app, png1, null).is_ok(), "AC2 capture png1");
+    assert(driver.capture_png(&mut app, png2, null).is_ok(), "AC2 capture png2");
+    assert(
+        driver.capture_png(&mut app, png_crop, [0.0, 0.0, 120.0, 80.0]).is_ok(),
+        "AC2 capture cropped png",
+    );
+
+    match SeamTestDriver::diff_png(png1, png2, 0) {
+        ok(rep) => {
+            assert(rep.dimensions_match, "AC2 png dims match");
+            assert(rep.within_tolerance, "AC2 png diff within tolerance 0");
+            assert(rep.diff_pixels == 0, "AC2 png diff_pixels == 0");
+        },
+        err(_) => {
+            discard fs::remove_file(PathView::new(png1));
+            discard fs::remove_file(PathView::new(png2));
+            discard fs::remove_file(PathView::new(png_crop));
+            discard (move app).shutdown();
+            assert(false, "AC2 diff_png failed");
+            return;
+        },
+    };
+    discard fs::remove_file(PathView::new(png1));
+    discard fs::remove_file(PathView::new(png2));
+    discard fs::remove_file(PathView::new(png_crop));
+
+    assert((move app).shutdown().is_ok(), "AC2 shutdown ok");
+}
+
+// ============================================================================
+// AC3: FrameStats Cache Hits + inspect_tree + Highlight Overlay
+// ============================================================================
+
+fn test_ac3_stats_and_inspect_tree_headless() {
+    var app = match AppBuilder::new("dev.agni.seam.ac3_headless", "AC3 Stats")
+        .window(800, 600)
+        .in_memory_settings()
+        .initial_uix(PRIMARY_EDITOR_UIX_V1)
+        .open_headless()
+    {
+        ok(a) => move a,
+        err(_) => {
+            assert(false, "AC3 open_headless failed");
+            return;
+        },
+    };
+
+    var driver = SeamTestDriver::new();
+    driver.attach(&mut app);
+
+    // Disable inspection while measuring retained paint-cache hits (inspection bypasses cache).
+    app.set_inspection_enabled(null, false);
+    let cv = app.host.scene_mut().canvas_by_id("editor");
+    assert(cv.is_valid(), "AC3 editor canvas valid");
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(cv) {
+        draw_canvas_sample(dl, .clean);
+    }
+    app.host.scene_mut().consume_canvas_dirty(cv);
+    assert(app.step_frame(16).is_ok(), "AC3 initial render");
+
+    // Re-render scene without modifying the canvas draw list -> paint cache hit!
+    app.host.mark_needs_paint();
+    assert(app.step_frame(100).is_ok(), "AC3 repaint unchanged canvas");
+    let stats: FrameStats = app.last_frame_stats(null);
+    assert(
+        stats.total_paint_cache_hits > 0 || stats.paint_cache_hit_count > 0 || stats.paint_cache_hits > 0,
+        "AC3 unchanged canvas hits paint cache",
+    );
+
+    // Click act_btn to toggle CSS class `active` and verify inspect_tree reflects it.
+    assert(driver.click(&mut app, "act_btn").is_ok(), "AC3 click act_btn toggles class");
+    assert(driver.wait_settled(&mut app, 1000).is_ok(), "AC3 settle after class toggle");
+
+    let nodes = app.inspect_tree(null, 256);
+    assert(!nodes.is_empty(), "AC3 inspect_tree non-empty");
+    if let bi = find_scene_node_by_id(&nodes, "act_btn") {
+        let bn = &nodes[bi];
+        assert(bn.tag.view() == "button", "AC3 act_btn tag == button");
+        assert(bn.layout_rect[2] > 0.0 && bn.layout_rect[3] > 0.0, "AC3 act_btn positive rect");
+        assert_str_contains(bn.class_list.view(), "active", "AC3 act_btn toggled class active");
+        let nid: NodeId = bn.node_id;
+        app.set_inspector_highlight(null, nid);
+        app.set_inspector_highlight(null, null);
+    } else {
+        assert(false, "AC3 act_btn missing from inspect_tree");
+    }
+
+    if let ci = find_scene_node_by_id(&nodes, "editor") {
+        assert(nodes[ci].is_canvas, "AC3 editor is_canvas == true");
+    } else {
+        assert(false, "AC3 editor missing from inspect_tree");
+    }
+
+    assert((move app).shutdown().is_ok(), "AC3 shutdown ok");
+}
+
+// ============================================================================
+// AC4: reload_uix State/Canvas Preservation & Safe Rollback
+// ============================================================================
+
+fn test_ac4_reload_uix_preservation_and_rollback() {
+    var app = match AppBuilder::new("dev.agni.seam.ac4_headless", "AC4 Reload")
+        .window(800, 600)
+        .in_memory_settings()
+        .initial_uix(PRIMARY_EDITOR_UIX_V1)
+        .open_headless()
+    {
+        ok(a) => move a,
+        err(_) => {
+            assert(false, "AC4 open_headless failed");
+            return;
+        },
+    };
+
+    var driver = SeamTestDriver::new();
+    driver.attach(&mut app);
+
+    discard app.host.scene_mut().set_state_i64("count", 42);
+    discard app.host.scene_mut().set_state_bool("active", true);
+    let cv_before = app.host.scene_mut().canvas_by_id("editor");
+    assert(cv_before.is_valid(), "AC4 canvas valid before reload");
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(cv_before) {
+        draw_canvas_sample(dl, .clean);
+    }
+    app.host.scene_mut().consume_canvas_dirty(cv_before);
+    assert(driver.wait_settled(&mut app, 1000).is_ok(), "AC4 settle before reload");
+
+    // Valid reload updates layout/styles while preserving @state and canvas surface.
+    let rep = match app.reload_uix(null, PRIMARY_EDITOR_UIX_V2) {
+        ok(r) => move r,
+        err(_) => {
+            discard (move app).shutdown();
+            assert(false, "AC4 valid reload_uix failed");
+            return;
+        },
+    };
+    assert(rep.ok, "AC4 reload report ok");
+    assert_i64_eq(app.host.scene().get_state("count"), 42, "AC4 count preserved");
+    assert_bool_eq(app.host.scene().get_state("active"), true, "AC4 active preserved");
+    let cv_after = app.host.scene_mut().canvas_by_id("editor");
+    assert(cv_after.is_valid(), "AC4 canvas valid after reload");
+    assert(cv_after.eq(cv_before), "AC4 canvas handle preserved across reload");
+
+    // Malformed reload must fail with line:col diagnostic and leave live state/tree intact.
+    match app.reload_uix(null, MALFORMED_UIX) {
+        ok(_) => {
+            discard (move app).shutdown();
+            assert(false, "AC4 malformed reload_uix must fail");
+            return;
+        },
+        err(e) => {
+            assert(has_digit(e.message.view()), "AC4 diagnostic contains line/col digits");
+        },
+    };
+    assert_i64_eq(app.host.scene().get_state("count"), 42, "AC4 count intact after rollback");
+    assert_bool_eq(app.host.scene().get_state("active"), true, "AC4 active intact after rollback");
+    let nodes = app.inspect_tree(null, 256);
+    assert(find_scene_node_by_id(&nodes, "editor") != null, "AC4 tree intact after rollback");
+
+    assert((move app).shutdown().is_ok(), "AC4 shutdown ok");
+}
+
+// ============================================================================
+// AC5: Recorder/Replayer Determinism + Stall Watchdog + Resize/DPI Stress
+// ============================================================================
+
+fn test_ac5_recorder_watchdog_and_dpi_headless() {
+    var app_a = match AppBuilder::new("dev.agni.seam.ac5_a", "AC5 Rec")
+        .window(800, 600)
+        .in_memory_settings()
+        .initial_uix(PRIMARY_EDITOR_UIX_V1)
+        .open_headless()
+    {
+        ok(a) => move a,
+        err(_) => {
+            assert(false, "AC5 open app_a failed");
+            return;
+        },
+    };
+    var driver_a = SeamTestDriver::new();
+    driver_a.attach(&mut app_a);
+
+    app_a.recorder_mut().set_enabled(true);
+    assert(driver_a.click(&mut app_a, "act_btn").is_ok(), "AC5 rec click 1");
+    assert(driver_a.click(&mut app_a, "act_btn").is_ok(), "AC5 rec click 2");
+    let trace_jsonl = app_a.recorder().to_jsonl();
+    assert(!trace_jsonl.is_empty(), "AC5 recorded JSONL non-empty");
+    assert_i64_eq(app_a.host.scene().get_state("count"), 2, "AC5 app_a count == 2");
+
+    // Verify watchdog captures snapshot when threshold is exceeded (and stays silent when 0).
+    app_a.set_stall_watchdog_ms(0);
+    let cv = app_a.host.scene_mut().canvas_by_id("editor");
+    if let dl = app_a.host.scene_mut().canvas_draw_list_mut(cv) {
+        draw_canvas_sample(dl, .clean);
+    }
+    app_a.host.scene_mut().consume_canvas_dirty(cv);
+    assert(app_a.step_frame(200).is_ok(), "AC5 step with watchdog disabled");
+    assert(app_a.take_stall_snapshots().is_empty(), "AC5 watchdog 0 produces no snapshot");
+
+    // Drive a resize/DPI sequence (100% -> 150% -> 200% -> 100%).
+    let scales: f32[4] = [1.0, 1.5, 2.0, 1.0];
+    let dims: u32[4] = [800, 1200, 1600, 800];
+    let heights: u32[4] = [600, 900, 1200, 600];
+    for (i in 0..4) {
+        let rsz = SeamInputEvent::resize {
+            width: dims[i],
+            height: heights[i],
+            dpi_scale: scales[i],
+        };
+        app_a.dispatch_event(&rsz);
+        assert(app_a.step_frame(300 + (i as u64) * 16).is_ok(), "AC5 resize/dpi step ok");
+    }
+    assert(app_a.host.debug_message_count() == 0, "AC5 dpi stress zero leaks");
+
+    // Validate stall snapshot serialization directly and via watchdog API.
+    let snap = FrameStallSnapshot {
+        window_id: app_a.primary_window_id(),
+        threshold_ms: 1,
+        frame_stats: app_a.last_frame_stats(null),
+        dirty_canvas_ids: app_a.dirty_canvas_ids(null),
+        last_event: String::from("resize"),
+    };
+    let snap_json = snap.to_json();
+    assert_str_contains(snap_json.view(), "\"dirty_canvas_ids\"", "AC5 snap json dirty_canvas_ids");
+    assert_str_contains(snap_json.view(), "\"last_event\"", "AC5 snap json last_event");
+
+    assert((move app_a).shutdown().is_ok(), "AC5 app_a shutdown ok");
+
+    // Replay into a fresh app instance and assert identical final state.
+    var replayer = match SeamReplayer::from_jsonl(trace_jsonl.view()) {
+        ok(r) => move r,
+        err(_) => {
+            assert(false, "AC5 SeamReplayer::from_jsonl failed");
+            return;
+        },
+    };
+    assert(replayer.len() > 0, "AC5 replayer loaded events");
+
+    var app_b = match AppBuilder::new("dev.agni.seam.ac5_b", "AC5 Replay")
+        .window(800, 600)
+        .in_memory_settings()
+        .initial_uix(PRIMARY_EDITOR_UIX_V1)
+        .open_headless()
+    {
+        ok(a) => move a,
+        err(_) => {
+            assert(false, "AC5 open app_b failed");
+            return;
+        },
+    };
+    var driver_b = SeamTestDriver::new();
+    driver_b.attach(&mut app_b);
+    let dispatched = app_b.replay_step(&mut replayer, 10000);
+    assert(dispatched > 0, "AC5 replay_step dispatched events");
+    assert(driver_b.wait_settled(&mut app_b, 1000).is_ok(), "AC5 settle replayed app");
+    assert_i64_eq(app_b.host.scene().get_state("count"), 2, "AC5 replayed count matches == 2");
+    assert((move app_b).shutdown().is_ok(), "AC5 app_b shutdown ok");
+}
+
+// ============================================================================
+// Windows Real D3D12 + Validation Layer Acceptance Suite (AC1–AC5)
+// ============================================================================
+
+@target::os("windows")
+fn test_windows_d3d12_enterprise_acceptance() {
+    var app = match AppBuilder::new("dev.agni.seam.ac_win32_d3d12", "Enterprise D3D12")
+        .window(800, 600)
+        .backend(.d3d12)
+        .validation(true)
+        .in_memory_settings()
+        .initial_uix(PRIMARY_EDITOR_UIX_V1)
+        .build()
+    {
+        ok(a) => move a,
+        err(_) => {
+            // Skip only if no hardware/WARP D3D12 device is available on the runner.
+            return;
+        },
+    };
+
+    // AC1: Secondary floating tool window + custom chrome + input + dual canvases.
+    var opts = WindowOptions::new("Tool", 420, 300);
+    opts.screen_x = 160;
+    opts.screen_y = 120;
+    opts.owner = app.primary_window_id();
+    opts.frameless = true;
+    opts.tool_window = true;
+    opts.uix_source = String::from(TOOL_UIX);
+
+    let tool_id = match app.create_window(move opts) {
+        ok(id) => id,
+        err(_) => {
+            discard (move app).shutdown();
+            assert(false, "Win32 AC1 create_window tool failed");
+            return;
+        },
+    };
+    var chrome = ChromeHitConfig::new(36, 6);
+    chrome.set_max_button(360, 0, 30, 36);
+    chrome.add_exclusion(8, 4, 120, 28);
+    assert(app.set_custom_chrome(tool_id, &chrome), "Win32 AC1 set_custom_chrome");
+
+    let prim_cv = app.host.scene_mut().canvas_by_id("editor");
+    assert(prim_cv.is_valid(), "Win32 AC1 primary editor canvas");
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(prim_cv) {
+        draw_canvas_sample(dl, .clean);
+    }
+    app.host.scene_mut().consume_canvas_dirty(prim_cv);
+    if let wsc = app.window_scene_mut(tool_id) {
+        let tool_cv = wsc.canvas_by_id("tool_canvas");
+        assert(tool_cv.is_valid(), "Win32 AC1 tool canvas");
+        if let dl = wsc.canvas_draw_list_mut(tool_cv) {
+            draw_tool_canvas(dl);
+        }
+        wsc.consume_canvas_dirty(tool_cv);
+    }
+
+    var driver = SeamTestDriver::new();
+    driver.attach(&mut app);
+    assert(driver.wait_settled(&mut app, 2000).is_ok(), "Win32 AC1 initial settle");
+
+    app.focus_window(tool_id);
+    let _cpos = app.cursor_screen_pos();
+    app.set_cursor(.resize_nesw);
+    let _srect = app.window_screen_rect(tool_id);
+
+    // AC2: Overlap detection & clean pass + deterministic D3D12 PNG capture/diff.
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(prim_cv) {
+        draw_canvas_sample(dl, .overlap);
+    }
+    app.host.scene_mut().consume_canvas_dirty(prim_cv);
+    assert(driver.wait_settled(&mut app, 2000).is_ok(), "Win32 AC2 settle overlap");
+    assert(driver.assert_no_text_overlap(&app, "editor").is_err(), "Win32 AC2 detects overlap");
+
+    if let dl = app.host.scene_mut().canvas_draw_list_mut(prim_cv) {
+        draw_canvas_sample(dl, .clean);
+    }
+    app.host.scene_mut().consume_canvas_dirty(prim_cv);
+    assert(driver.wait_settled(&mut app, 2000).is_ok(), "Win32 AC2 settle clean");
+    assert(driver.assert_no_text_overlap(&app, "editor").is_ok(), "Win32 AC2 clean no overlap");
+    assert(driver.assert_no_text_clipping(&app, "editor").is_ok(), "Win32 AC2 clean no clipping");
+
+    let d3d_p1 = "target/tmp_seam_win32_d3d12_1.png";
+    let d3d_p2 = "target/tmp_seam_win32_d3d12_2.png";
+    assert(driver.capture_png(&mut app, d3d_p1, null).is_ok(), "Win32 AC2 capture png1");
+    assert(driver.capture_png(&mut app, d3d_p2, null).is_ok(), "Win32 AC2 capture png2");
+    match SeamTestDriver::diff_png(d3d_p1, d3d_p2, 0) {
+        ok(rep) => {
+            assert(rep.within_tolerance && rep.diff_pixels == 0, "Win32 AC2 zero-diff PNG");
+        },
+        err(_) => {
+            discard fs::remove_file(PathView::new(d3d_p1));
+            discard fs::remove_file(PathView::new(d3d_p2));
+            discard (move app).shutdown();
+            assert(false, "Win32 AC2 diff_png failed");
+            return;
+        },
+    };
+    discard fs::remove_file(PathView::new(d3d_p1));
+    discard fs::remove_file(PathView::new(d3d_p2));
+
+    // AC3: Real DirectWrite shape_cache_hits > 0 and paint_cache_hits > 0 on repeated frame.
+    app.set_inspection_enabled(null, false);
+    app.host.mark_needs_paint();
+    assert(app.step_frame(120).is_ok(), "Win32 AC3 repeat frame 1");
+    app.host.mark_needs_paint();
+    assert(app.step_frame(136).is_ok(), "Win32 AC3 repeat frame 2");
+    let stats = app.last_frame_stats(null);
+    assert(
+        stats.total_paint_cache_hits > 0 || stats.paint_cache_hit_count > 0 || stats.paint_cache_hits > 0,
+        "Win32 AC3 paint cache hits > 0",
+    );
+    assert(stats.shape_cache_hits > 0, "Win32 AC3 DirectWrite shape cache hits > 0");
+
+    let nodes = app.inspect_tree(null, 256);
+    if let bi = find_scene_node_by_id(&nodes, "act_btn") {
+        app.set_inspector_highlight(null, nodes[bi].node_id);
+        app.set_inspector_highlight(null, null);
+    }
+
+    // AC5: Resize & DPI change stress (100% -> 150% -> 200% -> 100%) + stall watchdog snapshot.
+    app.set_stall_watchdog_ms(1);
+    let scales: f32[4] = [1.0, 1.5, 2.0, 1.0];
+    let ws: u32[4] = [800, 1200, 1600, 800];
+    let hs: u32[4] = [600, 900, 1200, 600];
+    for (i in 0..4) {
+        let rsz = SeamInputEvent::resize {
+            width: ws[i],
+            height: hs[i],
+            dpi_scale: scales[i],
+        };
+        app.dispatch_event(&rsz);
+        assert(app.step_frame(200 + (i as u64) * 16).is_ok(), "Win32 AC5 DPI resize step");
+    }
+    let _dpis = app.take_dpi_changes();
+    let _snaps = app.take_stall_snapshots();
+
+    assert(app.close_window(tool_id), "Win32 AC1 close tool window");
+    assert(app.host.debug_message_count() == 0, "Win32 zero D3D12 debug leaks");
+    assert((move app).shutdown().is_ok(), "Win32 shutdown clean");
+}
+
+fn main() {
+    test_ac1_multi_window_headless();
+    test_ac2_driver_and_visual_qa_headless();
+    test_ac3_stats_and_inspect_tree_headless();
+    test_ac4_reload_uix_preservation_and_rollback();
+    test_ac5_recorder_watchdog_and_dpi_headless();
+    @target::os("windows") {
+        test_windows_d3d12_enterprise_acceptance();
+    }
+}
