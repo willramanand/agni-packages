@@ -13,8 +13,8 @@ Or add to `agni.toml`:
 
 ```toml
 [dependencies]
-warp = "0.12.1"
-sql-sqlite = "0.12.1"
+warp = "0.13.0"
+sql-sqlite = "0.13.0"
 ```
 
 ## Quickstart

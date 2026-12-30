@@ -12,7 +12,7 @@ Or add the release explicitly in `agni.toml`:
 
 ```toml
 [dependencies]
-tally = "0.12.1"
+tally = "0.13.0"
 ```
 
 ## Quickstart

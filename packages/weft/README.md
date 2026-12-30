@@ -12,7 +12,7 @@ Or pin in `agni.toml`:
 
 ```toml
 [dependencies]
-weft = "0.12.1"
+weft = "0.13.0"
 ```
 
 ## Quickstart

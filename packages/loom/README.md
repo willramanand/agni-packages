@@ -12,7 +12,7 @@ Or pin in `agni.toml`:
 
 ```toml
 [dependencies]
-loom = "0.12.1"
+loom = "0.13.0"
 ```
 
 ## Quickstart

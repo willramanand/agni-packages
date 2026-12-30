@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0
+
+- chore(ci): update first-party audit limits for veyl/seam perf updates ([25fe54d98](https://github.com/willramanand/agni-packages/commit/25fe54d98fb33c9aca9301975f580659ba875418))
+- feat(seam): add SeamApp.wait\_idle and SeamApp.next\_wake\_delay\_ms wrappers ([1261a5aec](https://github.com/willramanand/agni-packages/commit/1261a5aec6e59d219df60a32b2b3dc4c68e3da73))
+- feat(veyl/node\_store): add NodeStyle set\_top\_px/set\_right\_px/set\_bottom\_px/set\_left\_px setters ([3fb5ca31e](https://github.com/willramanand/agni-packages/commit/3fb5ca31e6580809bd8c2247605e90201cd62693))
+- perf(veyl/canvas): add retained per-canvas PaintList cache, single-shape fast path, and text\_spans ([0cb449a6a](https://github.com/willramanand/agni-packages/commit/0cb449a6ae1791fe347ce3bd9f2b5926d38c8f9a))
+- perf(veyl/dwrite): raise shape cache to 4096 with Clock LRU eviction ([66016280c](https://github.com/willramanand/agni-packages/commit/66016280caee7996c6de1427cd14929c5a4e8c68))
+
 ## 0.12.1
 
 - fix(rhift/capi): update panic-allowlist for AtomicShared.get/header split ([aa2a3078d](https://github.com/willramanand/agni-packages/commit/aa2a3078d7bb7ff8ae62621e26288dc6a74be6d9))
