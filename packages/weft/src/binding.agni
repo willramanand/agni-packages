@@ -539,7 +539,9 @@ fn invoke_struct_validator<T>(
 }
 
 /// Registry mapping `TypeId` -> typed `Validate` hook for cross-module private hooks.
-pub struct ValidatorRegistry {
+/// SAFETY(carried): entries contain only `Copy` `TypeId` tags and static `ErasedValidateFn`
+/// function pointers with no mutable interior state.
+pub struct ValidatorRegistry: unsafe Share, unsafe Transfer {
     entries: ArrayList<StructValidatorEntry>;
 }
 
@@ -571,6 +573,40 @@ pub fn ValidatorRegistry.lookup<T>(): StructValidatorEntry? {
             return self.entries[i];
         }
         i += 1;
+    }
+    return null;
+}
+
+/// Returns true when no validator entries are registered.
+pub fn ValidatorRegistry.is_empty(): bool {
+    return self.entries.is_empty();
+}
+
+/// App extension wrapper carrying an immutable shared `ValidatorRegistry`.
+pub struct InstalledValidators {
+    /// Immutable validator registry shared across requests on this `App`.
+    pub registry: AtomicShared<ValidatorRegistry>;
+}
+
+/// Installs this validator registry on `app` as an `InstalledValidators` extension.
+/// Enables automatic cross-module `Validate` resolution in `BindFromRequest` and `JsonBody<T>`.
+pub move fn ValidatorRegistry.install_on(app: &mut App) {
+    let shared = AtomicShared::new(move self);
+    app.set_extension<InstalledValidators>(InstalledValidators { registry: move shared });
+}
+
+/// Looks up a registered cross-module validator hook for `T` on `app`.
+pub fn lookup_installed_validator<T>(app: &App): StructValidatorEntry? {
+    if let inst = app.get_extension<InstalledValidators>() {
+        return inst.registry.get().lookup<T>();
+    }
+    return null;
+}
+
+/// Looks up a registered cross-module validator hook for `T` on `ctx`'s `App`.
+pub fn lookup_ctx_validator<T>(ctx: &RequestContext): StructValidatorEntry? {
+    if let inst = ctx.app_extension<InstalledValidators>() {
+        return inst.registry.get().lookup<T>();
     }
     return null;
 }
@@ -2022,6 +2058,11 @@ pub interface BindField {
         self.validate_body_field(owner_field_index, patterns, out);
     }
 
+    /// Looks up a registered cross-module validator hook for an embedded body type on `ctx`.
+    fn Self::lookup_body_validator(_ctx: &RequestContext): StructValidatorEntry {
+        return StructValidatorEntry::none();
+    }
+
     /// Recursively validates nested records or lists using wire-aliased paths
     /// (e.g. `addresses[2].postalCode`). Default is a no-op for scalars.
     fn validate_nested(
@@ -2881,26 +2922,11 @@ pub fn JsonBody::bind_request(
     ctx: &mut RequestContext,
     compiled_patterns: Slice<CompiledFieldPattern>
 ): Self fails BindingError {
-    let val = try bind_json_body<T>(ctx);
-    var out = JsonBody<T> { value: move val };
-    var val_errs = ValidationErrors::new();
-    out.validate_body_impl(null, compiled_patterns, &mut val_errs);
-    if (!val_errs.is_empty()) {
-        var berrs = ArrayList<BindingFieldError>::new();
-        var vi: usize = 0;
-        while (vi < val_errs.items.len()) {
-            berrs.push(
-                BindingFieldError {
-                    field: String::from(val_errs.items[vi].field.view()),
-                    code: String::from("validation"),
-                    message: String::from(val_errs.items[vi].message.view()),
-                }
-            );
-            vi += 1;
-        }
-        return err(BindingError::validation(move berrs));
+    var validator = StructValidatorEntry::none();
+    if let found = lookup_ctx_validator<T>(&*ctx) {
+        validator = found;
     }
-    return ok(out);
+    return JsonBody<T>::bind_body_with_plan(ctx, compiled_patterns, &validator);
 }
 
 /// Single-value URL route parameter extractor (`Route<T>.from_ctx(ctx, "id")`,
@@ -3313,6 +3339,14 @@ pub fn JsonBody.validate_body_field_with_validator(
     out: &mut ValidationErrors
 ) {
     self.validate_body_with_validator(owner_field_index, patterns, validator, out);
+}
+
+/// Looks up a registered cross-module validator hook for `T` on `ctx`'s `App`.
+pub fn JsonBody::lookup_body_validator(ctx: &RequestContext): StructValidatorEntry {
+    if let found = lookup_ctx_validator<T>(ctx) {
+        return found;
+    }
+    return StructValidatorEntry::none();
 }
 
 // --- JSON Body Binding Helper (shared by @FromBody & 3-arg controller actions) ---
@@ -4316,11 +4350,15 @@ fn bind_record_fields_with_plan<T: meta::Record>(
         validate_record_patterns<T>(&bound, compiled_patterns, &mut val_errs);
         const for <F: BindField>(f in meta::fields<T>()) {
             if (f.has<FromBody>()) {
+                var eff_body_v = *body_validator;
+                if (eff_body_v.kind == .none) {
+                    eff_body_v = F::lookup_body_validator(&*ctx);
+                }
                 F::validate_body_field_with_validator(
                     f.get(&bound),
                     f.index(),
                     compiled_patterns,
-                    body_validator,
+                    &eff_body_v,
                     &mut val_errs
                 );
             } else {
@@ -4343,9 +4381,11 @@ fn bind_record_fields_with_plan<T: meta::Record>(
                 F::validate_nested(f.get(&bound), wire, compiled_patterns, &mut val_errs);
             }
         }
-        // Single-dispatch struct validator (typed OR reflected, never both).
+        // Single-dispatch struct validator (explicit > InstalledValidators > reflected, never twice).
         if (struct_validator.kind != .none) {
             invoke_struct_validator<T>(struct_validator, &bound, &mut val_errs);
+        } else if let found = lookup_ctx_validator<T>(&*ctx) {
+            invoke_struct_validator<T>(&found, &bound, &mut val_errs);
         } else {
             const for (vm in meta::methods<T>()) {
                 if (vm.name() == "validate_struct") {

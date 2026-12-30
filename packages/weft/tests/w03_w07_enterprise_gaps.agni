@@ -1,0 +1,634 @@
+module w03_w07_enterprise_gaps;
+
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::http::message::Request;
+import std::http::message::Response;
+import std::json::Options as JsonOptions;
+import std::json::document as json;
+import std::json::typed::Decode;
+import std::option;
+import std::result;
+import std::string::String;
+import std::string::StringView;
+import validate::Validate;
+import validate;
+import weft::binding::BindFromRequest;
+import weft::binding::JsonBody;
+import weft::binding;
+import weft::patch::PatchField;
+import weft::patch::PatchValue;
+import weft::patch;
+import weft::precondition;
+import weft::router::App;
+import weft::router::ConfigError;
+import weft::router::RequestContext;
+
+// --- Gap 1: InstalledValidators automatic live plumbing ---
+
+static ORDER_BODY_VAL_HITS: Atomic<u32> = Atomic::new(0);
+static ORDER_REQ_VAL_HITS: Atomic<u32> = Atomic::new(0);
+
+struct OrderBody: Decode, Validate {
+    pub total: i32;
+    pub discount: i32;
+}
+
+fn OrderBody.validate_struct(out: &mut validate::ValidationErrors) {
+    ORDER_BODY_VAL_HITS.fetch_add_wrapping_explicit(1, .acq_rel);
+    if (self.discount > self.total) {
+        out.push("discount", "discount cannot exceed total");
+    }
+}
+
+struct OrderReq: BindFromRequest, Validate {
+    @binding::FromBody
+    pub body: JsonBody<OrderBody>;
+}
+
+fn OrderReq.validate_struct(out: &mut validate::ValidationErrors) {
+    ORDER_REQ_VAL_HITS.fetch_add_wrapping_explicit(1, .acq_rel);
+    if (self.body.value.total == 13) {
+        out.push("body.total", "unlucky total rejected");
+    }
+}
+
+struct UnregisteredBody: Decode {
+    pub ok: bool;
+}
+
+fn make_json_post(path: StringView, body: StringView): Request {
+    var req = Request::new(.post, path).ok().expect("post req");
+    discard req.headers.append("Content-Type", "application/json");
+    req.body_buf.extend_from_slice(body.bytes());
+    req.body_loaded = true;
+    return req;
+}
+
+fn test_installed_validators_live_plumbing() {
+    ORDER_BODY_VAL_HITS.store_explicit(0, .release);
+    ORDER_REQ_VAL_HITS.store_explicit(0, .release);
+
+    var app = App::new();
+    var vreg = binding::ValidatorRegistry::new();
+    assert(vreg.is_empty());
+    vreg.register<OrderBody>();
+    vreg.register<OrderReq>();
+    assert(!vreg.is_empty());
+    (move vreg).install_on(&mut app);
+
+    var has_body = false;
+    if let _v = binding::lookup_installed_validator<OrderBody>(&app) {
+        has_body = true;
+    }
+    assert(has_body);
+    var has_req = false;
+    if let _v = binding::lookup_installed_validator<OrderReq>(&app) {
+        has_req = true;
+    }
+    assert(has_req);
+    var has_unreg = false;
+    if let _v = binding::lookup_installed_validator<UnregisteredBody>(&app) {
+        has_unreg = true;
+    }
+    assert(!has_unreg);
+
+    app.post(
+        "/orders/body",
+        fn(ctx: &mut RequestContext): Response {
+            let empty_pats = ArrayList<binding::CompiledFieldPattern>::new();
+            match JsonBody<OrderBody>::bind_request(ctx, empty_pats.as_slice()) {
+                ok(_) => {
+                    return Response::text(200, "ok");
+                },
+                err(be) => {
+                    return Response::text(be.status, be.detail.view());
+                },
+            }
+        }
+    );
+    app.post(
+        "/orders/req",
+        fn(ctx: &mut RequestContext): Response {
+            let empty_pats = ArrayList<binding::CompiledFieldPattern>::new();
+            match OrderReq::bind_request(ctx, empty_pats.as_slice()) {
+                ok(_) => {
+                    return Response::text(200, "ok");
+                },
+                err(be) => {
+                    return Response::text(be.status, be.detail.view());
+                },
+            }
+        }
+    );
+
+    // 1. Standalone JsonBody<OrderBody>: valid -> 200, hook fired EXACTLY ONCE
+    let r1 = app.dispatch(make_json_post("/orders/body", "{\"total\":100,\"discount\":10}"));
+    assert(r1.status.code == 200);
+    assert(ORDER_BODY_VAL_HITS.load_explicit(.acquire) == 1);
+
+    // 2. Standalone JsonBody<OrderBody>: invalid -> 422, hook fired EXACTLY ONCE
+    let r2 = app.dispatch(make_json_post("/orders/body", "{\"total\":10,\"discount\":20}"));
+    assert(r2.status.code == 422);
+    assert(ORDER_BODY_VAL_HITS.load_explicit(.acquire) == 2);
+
+    // 3. Embedded @FromBody JsonBody<OrderBody> inside OrderReq: BOTH hooks fire EXACTLY ONCE each
+    let r3 = app.dispatch(make_json_post("/orders/req", "{\"total\":13,\"discount\":0}"));
+    assert(r3.status.code == 422);
+    assert(ORDER_BODY_VAL_HITS.load_explicit(.acquire) == 3);
+    assert(ORDER_REQ_VAL_HITS.load_explicit(.acquire) == 1);
+
+    let r4 = app.dispatch(make_json_post("/orders/req", "{\"total\":50,\"discount\":5}"));
+    assert(r4.status.code == 200);
+    assert(ORDER_BODY_VAL_HITS.load_explicit(.acquire) == 4);
+    assert(ORDER_REQ_VAL_HITS.load_explicit(.acquire) == 2);
+}
+
+// --- Gap 2 & 3: Patch nesting depth DoS guard + strict RFC 7396 media separation ---
+
+struct ChildPatch: PatchValue {
+    pub name: PatchField<String>;
+}
+
+fn ChildPatch::collect_patch_patterns(
+    owner_field_index: usize,
+    out: &mut ArrayList<binding::CompiledFieldPattern>
+) fails ConfigError {
+    return patch::collect_nested_patch_patterns<ChildPatch>(owner_field_index, out);
+}
+
+fn ChildPatch::decode_patch_value(
+    val: json::Value,
+    path: StringView,
+    owner_field_index: usize?,
+    opts: &patch::PatchOptions,
+    patterns: Slice<binding::CompiledFieldPattern>,
+    supplied: &mut ArrayList<String>,
+    issues: &mut patch::PatchIssues
+): Self fails bool {
+    return patch::decode_patch_object<ChildPatch>(
+        val,
+        path,
+        owner_field_index,
+        opts,
+        patterns,
+        supplied,
+        issues
+    );
+}
+
+struct SmallPatch {
+    pub name: PatchField<String>;
+    pub child: PatchField<ChildPatch>;
+}
+
+fn build_deep_object_json(levels: usize): String {
+    var s = String::new();
+    var i: usize = 0;
+    while (i < levels) {
+        s.push_str("{\"a\":");
+        i += 1;
+    }
+    s.push_str("1");
+    i = 0;
+    while (i < levels) {
+        s.push_str("}");
+        i += 1;
+    }
+    return s;
+}
+
+fn build_deep_array_json(levels: usize): String {
+    var s = String::new();
+    var i: usize = 0;
+    while (i < levels) {
+        s.push_str("[");
+        i += 1;
+    }
+    s.push_str("1");
+    i = 0;
+    while (i < levels) {
+        s.push_str("]");
+        i += 1;
+    }
+    return s;
+}
+
+fn build_malformed_opens(levels: usize): String {
+    var s = String::new();
+    var i: usize = 0;
+    while (i < levels) {
+        s.push_str("{");
+        i += 1;
+    }
+    return s;
+}
+
+fn make_patch_ctx(content_type: StringView, body: StringView): RequestContext {
+    var req = Request::new(.patch, "/item").ok().expect("patch req");
+    discard req.headers.append("Content-Type", content_type);
+    req.body_buf.extend_from_slice(body.bytes());
+    req.body_loaded = true;
+    return RequestContext::from_request(move req, 4096);
+}
+
+fn test_patch_depth_and_media_separation() {
+    let pats = patch::prepare_patch_patterns<SmallPatch>().ok().expect("pats");
+
+    // 1. Iterative depth guard rejects 500-deep objects & arrays even with reject_duplicates = false
+    var no_dup_opts = patch::PatchOptions::json_partial();
+    no_dup_opts.reject_duplicates = false;
+    no_dup_opts.max_depth = 32;
+
+    let deep_obj = build_deep_object_json(500);
+    match patch::decode_patch_bytes<SmallPatch>(
+        deep_obj.view().bytes(),
+        &no_dup_opts,
+        pats.as_slice()
+    ) {
+        ok(_) => {
+            assert(false);
+        },
+        err(be) => {
+            assert(be.status == 400);
+            assert(be.detail.view().find("nesting depth") != null);
+        },
+    }
+
+    let deep_arr = build_deep_array_json(500);
+    match patch::decode_patch_bytes<SmallPatch>(
+        deep_arr.view().bytes(),
+        &no_dup_opts,
+        pats.as_slice()
+    ) {
+        ok(_) => {
+            assert(false);
+        },
+        err(be) => {
+            assert(be.status == 400);
+            assert(be.detail.view().find("nesting depth") != null);
+        },
+    }
+
+    // 2. Duplicate-key scanner bounds malformed unclosed braces without deep recursion
+    let open_bomb = build_malformed_opens(500);
+    match patch::check_no_duplicate_json_keys(open_bomb.view().bytes(), 32) {
+        ok() => {
+            assert(false);
+        },
+        err(be) => {
+            assert(be.status == 400);
+            assert(be.detail.view().find("nesting depth") != null);
+        },
+    }
+
+    // 3. Braces/brackets inside JSON strings (including escaped quotes & backslashes) do NOT count
+    assert(
+        match patch::check_json_nesting_depth(
+            "{\"name\":\"{{{[[[\\\"\\\\{{\"}".bytes(),
+            1
+        ) {
+            ok() => true,
+            err(_) => false,
+        }
+    );
+
+    // 4. max_depth = 1 accepts flat object, rejects nested object
+    var d1_opts = patch::PatchOptions::json_partial();
+    d1_opts.max_depth = 1;
+    assert(
+        match patch::decode_patch_bytes<SmallPatch>(
+            "{\"name\":\"ada\"}".bytes(),
+            &d1_opts,
+            pats.as_slice()
+        ) {
+            ok(_) => true,
+            err(_) => false,
+        }
+    );
+    assert(
+        match patch::decode_patch_bytes<SmallPatch>(
+            "{\"child\":{\"name\":\"x\"}}".bytes(),
+            &d1_opts,
+            pats.as_slice()
+        ) {
+            ok(_) => false,
+            err(be) => be.status == 400,
+        }
+    );
+
+    // 5. Bounded RFC 7396 merge patch & node conversion reject deep docs cleanly
+    let jopts = JsonOptions::default();
+    let doc_deep = json::parse_bytes("{\"a\":{\"b\":{\"c\":1}}}".bytes(), &jopts)
+        .ok().expect("doc deep");
+    assert(
+        match patch::merge_node_from_json_bounded(doc_deep.root(), 1) {
+            ok(_) => false,
+            err(be) => be.status == 400,
+        }
+    );
+    var tgt = patch::MergeNode::null_val;
+    assert(
+        match patch::apply_rfc7396_merge_patch_bounded(&mut tgt, doc_deep.root(), 1) {
+            ok() => false,
+            err(be) => be.status == 400,
+        }
+    );
+    assert(
+        match patch::apply_rfc7396_merge_patch_bounded(&mut tgt, doc_deep.root(), 4) {
+            ok() => true,
+            err(_) => false,
+        }
+    );
+
+    // 6. Strict media-type separation between .json_partial and .merge_patch
+    var c_jp_ok = make_patch_ctx("application/json", "{\"name\":\"ada\"}");
+    assert(
+        match patch::PatchBody<SmallPatch>::bind_request(&mut c_jp_ok, pats.as_slice()) {
+            ok(_) => true,
+            err(_) => false,
+        }
+    );
+    var c_jp_vnd = make_patch_ctx("application/vnd.api+json", "{\"name\":\"ada\"}");
+    assert(
+        match patch::PatchBody<SmallPatch>::bind_request(&mut c_jp_vnd, pats.as_slice()) {
+            ok(_) => true,
+            err(_) => false,
+        }
+    );
+    var c_jp_reject_mp = make_patch_ctx("application/merge-patch+json", "{\"name\":\"ada\"}");
+    assert(
+        match patch::PatchBody<SmallPatch>::bind_request(&mut c_jp_reject_mp, pats.as_slice()) {
+            ok(_) => false,
+            err(be) => be.status == 415,
+        }
+    );
+    var c_jp_reject_mp_case = make_patch_ctx(
+        "Application/Merge-Patch+JSON; charset=utf-8",
+        "{\"name\":\"ada\"}"
+    );
+    assert(
+        match patch::PatchBody<SmallPatch>::bind_request(
+            &mut c_jp_reject_mp_case,
+            pats.as_slice()
+        ) {
+            ok(_) => false,
+            err(be) => be.status == 415,
+        }
+    );
+    var c_mp_ok = make_patch_ctx(
+        "Application/Merge-Patch+JSON; charset=utf-8",
+        "{\"name\":\"ada\"}"
+    );
+    assert(
+        match patch::PatchBody<SmallPatch>::from_ctx_merge_patch(&mut c_mp_ok, pats.as_slice()) {
+            ok(_) => true,
+            err(_) => false,
+        }
+    );
+    var c_mp_reject_json = make_patch_ctx("application/json", "{\"name\":\"ada\"}");
+    assert(
+        match patch::PatchBody<SmallPatch>::from_ctx_merge_patch(
+            &mut c_mp_reject_json,
+            pats.as_slice()
+        ) {
+            ok(_) => false,
+            err(be) => be.status == 415,
+        }
+    );
+}
+
+// --- Audit: If-Match weak/strong & RFC 9110 §8.8.3 / §13.1.1 edge cases ---
+
+fn assert_if_match_bad_400(header_val: StringView) {
+    var req = Request::new(.patch, "/doc").ok().expect("req");
+    match req.headers.append("If-Match", header_val) {
+        ok() => {},
+        err(_) => {
+            assert(false);
+        },
+    }
+    match precondition::parse_if_match(&req) {
+        ok(_) => {
+            assert(false);
+        },
+        err(pe) => {
+            assert(pe.status == 400);
+        },
+    }
+}
+
+fn test_precondition_edge_cases() {
+    let strong_v1 = precondition::EntityTag::strong("v1").ok().expect("strong v1");
+    let weak_v1 = precondition::EntityTag::weak("v1").ok().expect("weak v1");
+    let strong_empty = precondition::EntityTag::strong("").ok().expect("strong empty");
+    let req_pol = precondition::PreconditionPolicy::required();
+
+    // Weak tag NEVER satisfies If-Match (even weak-vs-weak)
+    var r_ww = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_ww.headers.append("If-Match", "W/\"v1\"");
+    let im_ww = precondition::parse_if_match(&r_ww).ok().expect("im_ww");
+    assert(
+        match precondition::evaluate_if_match(&im_ww, &weak_v1, req_pol) {
+            ok() => false,
+            err(pe) => pe.status == 412,
+        }
+    );
+
+    // Strong If-Match against weak current tag -> 412
+    var r_sw = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_sw.headers.append("If-Match", "\"v1\"");
+    let im_sw = precondition::parse_if_match(&r_sw).ok().expect("im_sw");
+    assert(
+        match precondition::evaluate_if_match(&im_sw, &weak_v1, req_pol) {
+            ok() => false,
+            err(pe) => pe.status == 412,
+        }
+    );
+
+    // Weak + strong list matches strong target
+    var r_mix = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_mix.headers.append("If-Match", "W/\"v1\", \"v1\"");
+    let im_mix = precondition::parse_if_match(&r_mix).ok().expect("im_mix");
+    assert(
+        match precondition::evaluate_if_match(&im_mix, &strong_v1, req_pol) {
+            ok() => true,
+            err(_) => false,
+        }
+    );
+
+    // Multi-header If-Match list combines cleanly
+    var r_mh = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_mh.headers.append("If-Match", "\"other\"");
+    discard r_mh.headers.append("If-Match", "\"v1\"");
+    let im_mh = precondition::parse_if_match(&r_mh).ok().expect("im_mh");
+    assert(
+        match precondition::evaluate_if_match(&im_mh, &strong_v1, req_pol) {
+            ok() => true,
+            err(_) => false,
+        }
+    );
+
+    // Multi-header tag + wildcard -> 400; duplicate wildcard -> 400
+    var r_mh_wc = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_mh_wc.headers.append("If-Match", "\"v1\"");
+    discard r_mh_wc.headers.append("If-Match", "*");
+    assert(
+        match precondition::parse_if_match(&r_mh_wc) {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+    var r_mh_wc2 = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_mh_wc2.headers.append("If-Match", "*");
+    discard r_mh_wc2.headers.append("If-Match", "*");
+    assert(
+        match precondition::parse_if_match(&r_mh_wc2) {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+
+    // Literal backslash inside quoted tag does NOT escape closing quote
+    var r_bs = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_bs.headers.append("If-Match", "\"a\\\", \"v1\"");
+    let im_bs = precondition::parse_if_match(&r_bs).ok().expect("im_bs");
+    assert(
+        match precondition::evaluate_if_match(&im_bs, &strong_v1, req_pol) {
+            ok() => true,
+            err(_) => false,
+        }
+    );
+
+    // Weak empty vs strong empty
+    var r_we = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_we.headers.append("If-Match", "W/\"\"");
+    let im_we = precondition::parse_if_match(&r_we).ok().expect("im_we");
+    assert(
+        match precondition::evaluate_if_match(&im_we, &strong_empty, req_pol) {
+            ok() => false,
+            err(pe) => pe.status == 412,
+        }
+    );
+    var r_se = Request::new(.patch, "/doc").ok().expect("req");
+    discard r_se.headers.append("If-Match", "\"\"");
+    let im_se = precondition::parse_if_match(&r_se).ok().expect("im_se");
+    assert(
+        match precondition::evaluate_if_match(&im_se, &strong_empty, req_pol) {
+            ok() => true,
+            err(_) => false,
+        }
+    );
+
+    // Malformed syntax rejects -> 400
+    assert_if_match_bad_400("w/\"v1\"");
+    assert_if_match_bad_400("W/ \"v1\"");
+    assert_if_match_bad_400("W/");
+    assert_if_match_bad_400("\"a\" \"b\"");
+    assert_if_match_bad_400("\"a\",");
+    assert_if_match_bad_400(",\"a\"");
+    assert_if_match_bad_400("\" \"");
+    var del_bytes: u8[4] = [b'"', b'a', 0x7F, b'"'];
+    let del_str = String::from_utf8_lossy(del_bytes[0..4]);
+    var req_del = Request::new(.patch, "/doc").ok().expect("req del");
+    assert(
+        match req_del.headers.append("If-Match", del_str.view()) {
+            ok() => false,
+            err(_) => true,
+        }
+    );
+    assert(
+        match precondition::EntityTag::parse(del_str.view()) {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+    // CR/LF are rejected both at HeaderMap.append (CRLF injection guard) and in EntityTag::parse (400)
+    var req_cr = Request::new(.patch, "/doc").ok().expect("req cr");
+    assert(
+        match req_cr.headers.append("If-Match", "\"a\rb\"") {
+            ok() => false,
+            err(_) => true,
+        }
+    );
+    var req_lf = Request::new(.patch, "/doc").ok().expect("req lf");
+    assert(
+        match req_lf.headers.append("If-Match", "\"a\nb\"") {
+            ok() => false,
+            err(_) => true,
+        }
+    );
+    assert(
+        match precondition::EntityTag::parse("\"a\rb\"") {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+    assert(
+        match precondition::EntityTag::parse("\"a\nb\"") {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+
+    // Wildcard '*' on absent resource: 404 default, 412 when opted in
+    let any_im = precondition::IfMatch::any;
+    assert(
+        match precondition::evaluate_if_match(&any_im, null, req_pol) {
+            ok() => false,
+            err(pe) => pe.status == 404,
+        }
+    );
+    var pol_412 = precondition::PreconditionPolicy::required();
+    pol_412.missing_resource_as_412_for_wildcard = true;
+    assert(
+        match precondition::evaluate_if_match(&any_im, null, pol_412) {
+            ok() => false,
+            err(pe) => pe.status == 412,
+        }
+    );
+
+    // Authorization ALWAYS precedes 428 / 404 / 412
+    assert(
+        match precondition::evaluate_if_match_authorized(
+            false,
+            &precondition::IfMatch::absent,
+            null,
+            req_pol
+        ) {
+            ok() => false,
+            err(pe) => pe.status == 403,
+        }
+    );
+
+    // strong_for_version rejects empty/space/quote/CR/LF variants
+    assert(
+        match precondition::EntityTag::strong_for_version(1, "") {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+    assert(
+        match precondition::EntityTag::strong_for_version(1, "bad variant") {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+    assert(
+        match precondition::EntityTag::strong_for_version(1, "bad\"v") {
+            ok(_) => false,
+            err(pe) => pe.status == 400,
+        }
+    );
+
+    // Business conflict (409) stays distinct from 428/412
+    let c409 = precondition::business_conflict("dup_email", "email already in use");
+    assert(c409.status == 409);
+}
+
+fn main(): i32 {
+    test_installed_validators_live_plumbing();
+    test_patch_depth_and_media_separation();
+    test_precondition_edge_cases();
+    return 0;
+}

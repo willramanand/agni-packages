@@ -39,6 +39,7 @@ import std::string::StringView;
 import std::string::ascii;
 import std::string::utf8;
 import std::sync::AtomicShared;
+import std::task;
 import std::thread;
 import std::time::clock::ManualClock;
 import std::time::system::SystemTime;
@@ -851,6 +852,11 @@ pub mut fn TestClient.with_bearer(token: StringView): &mut Self {
     return self;
 }
 
+/// Returns the underlying `App` reference for direct native async dispatch tests.
+pub fn TestClient.app(): &App {
+    return self.app_shared.get();
+}
+
 /// Clears all cookies stored in the client's RFC 6265 cookie jar.
 pub mut fn TestClient.clear_cookies() {
     self.cookies.entries.clear();
@@ -1066,10 +1072,13 @@ fn build_target_path_and_query(path: StringView, query_params: Slice<QueryParam>
     return out;
 }
 
-/// Executes the built request against `.in_memory` (`App.dispatch`) or `.live_http` (`http::Client`),
-/// updating the client's RFC 6265 `CookieJar` from response `Set-Cookie` headers.
-pub move fn TestRequestBuilder.send(): TestResponse {
-    var b = move self;
+struct PreparedTestRequest {
+    target: String;
+    req_host: String;
+    merged: Headers;
+}
+
+fn prepare_test_request(b: &mut TestRequestBuilder): PreparedTestRequest {
     let target = build_target_path_and_query(
         b.path.view(),
         b.query_params.as_slice()
@@ -1106,63 +1115,79 @@ pub move fn TestRequestBuilder.send(): TestResponse {
             discard merged.set("Cookie", c_hdr.view());
         }
     }
+    return PreparedTestRequest {
+        target: move target,
+        req_host: move req_host,
+        merged: move merged,
+    };
+}
 
-    if (b.client.mode == .in_memory) {
-        match Request::new(b.method, target.view()) {
-            ok(req_v) => {
-                var req = move req_v;
-                let ml = merged.as_slice();
-                var mi: usize = 0;
-                while (mi < ml.len()) {
-                    discard req.headers.append(
-                        ml[mi].name.view(),
-                        ml[mi].value.view()
-                    );
-                    mi += 1;
-                }
-                if (!req.headers.contains("Host")) {
-                    discard req.headers.set("Host", req_host.view());
-                }
-                let req_final = (move req).with_bytes_body(b.body.as_slice());
-
-                let resp = b.client.app_shared.get().dispatch(move req_final);
-                b.client.cookies.ingest_set_cookies(
-                    &resp.headers,
-                    req_host.view(),
-                    req_path
+fn build_in_memory_request(b: &TestRequestBuilder, prep: &mut PreparedTestRequest): Request {
+    match Request::new(b.method, prep.target.view()) {
+        ok(req_v) => {
+            var req = move req_v;
+            let ml = prep.merged.as_slice();
+            var mi: usize = 0;
+            while (mi < ml.len()) {
+                discard req.headers.append(
+                    ml[mi].name.view(),
+                    ml[mi].value.view()
                 );
-
-                var body_copy = ArrayList<u8>::new();
-                body_copy.extend_from_slice(resp.body_bytes());
-                return TestResponse {
-                    status: resp.status.code,
-                    headers: move resp.headers,
-                    body: move body_copy,
-                };
-            },
-            err(he) => {
-                discard io::stderr().write_str(he.description());
-                assert(false, "TestRequestBuilder.send invalid request target");
-            },
-        }
-        assert(false, "unreachable");
-        while (true) {}
+                mi += 1;
+            }
+            if (!req.headers.contains("Host")) {
+                discard req.headers.set("Host", prep.req_host.view());
+            }
+            return (move req).with_bytes_body(b.body.as_slice());
+        },
+        err(he) => {
+            discard io::stderr().write_str(he.description());
+            assert(false, "TestRequestBuilder invalid request target");
+        },
     }
+    assert(false, "unreachable");
+    while (true) {}
+}
 
-    // Live HTTP loopback mode
+fn finish_in_memory_response(
+    client: &mut TestClient,
+    prep: &PreparedTestRequest,
+    resp: Response
+): TestResponse {
+    let req_path = strip_query_from_path(prep.target.view());
+    client.cookies.ingest_set_cookies(
+        &resp.headers,
+        prep.req_host.view(),
+        req_path
+    );
+    var body_copy = ArrayList<u8>::new();
+    body_copy.extend_from_slice(resp.body_bytes());
+    return TestResponse {
+        status: resp.status.code,
+        headers: move resp.headers,
+        body: move body_copy,
+    };
+}
+
+fn send_live_http_request(
+    b: &mut TestRequestBuilder,
+    prep: PreparedTestRequest,
+    ctx: &Context,
+    diag_label: StringView
+): TestResponse {
     var full_url = String::from(b.client.base_url.view());
-    full_url.push_str(target.view());
+    full_url.push_str(prep.target.view());
     var creq = ClientRequest::new(b.method, full_url.view());
-    creq.headers = move merged;
+    creq.headers = move prep.merged;
     let creq_final = (move creq).body_bytes(b.body.as_slice());
 
     if let cli = &b.client.http_client {
-        let send_ctx = Context::none();
-        match cli.send(&send_ctx, move creq_final) {
+        match cli.send(ctx, move creq_final) {
             ok(cresp) => {
+                let req_path = strip_query_from_path(prep.target.view());
                 b.client.cookies.ingest_set_cookies(
                     &cresp.headers,
-                    req_host.view(),
+                    prep.req_host.view(),
                     req_path
                 );
                 return TestResponse {
@@ -1173,12 +1198,62 @@ pub move fn TestRequestBuilder.send(): TestResponse {
             },
             err(he) => {
                 discard io::stderr().write_str(he.description());
-                assert(false, "TestRequestBuilder.send live_http request failed");
+                assert(false, diag_label);
             },
         }
     }
     assert(false, "TestServer.live_http client missing http_client");
     while (true) {}
+}
+
+/// Executes the built request against `.in_memory` (`App.dispatch`) or `.live_http` (`http::Client`),
+/// updating the client's RFC 6265 `CookieJar` from response `Set-Cookie` headers.
+pub move fn TestRequestBuilder.send(): TestResponse {
+    var b = move self;
+    var prep = prepare_test_request(&mut b);
+
+    if (b.client.mode == .in_memory) {
+        let req_final = build_in_memory_request(&b, &mut prep);
+        let resp = b.client.app_shared.get().dispatch(move req_final);
+        return finish_in_memory_response(b.client, &prep, move resp);
+    }
+
+    let send_ctx = Context::none();
+    return send_live_http_request(
+        &mut b,
+        move prep,
+        &send_ctx,
+        "TestRequestBuilder.send live_http request failed"
+    );
+}
+
+/// Executes the built request natively through `App.dispatch_async_with_context` (`.in_memory`)
+/// or `http::Client.send(ctx, ...)` (`.live_http`), preserving cancellation and cookie jar updates.
+@task::local
+pub async move fn TestRequestBuilder.send_async_with_context(ctx: &Context): TestResponse {
+    var b = move self;
+    var prep = prepare_test_request(&mut b);
+
+    if (b.client.mode == .in_memory) {
+        let req_final = build_in_memory_request(&b, &mut prep);
+        let resp = await b.client.app_shared.get().dispatch_async_with_context(move req_final, ctx);
+        return finish_in_memory_response(b.client, &prep, move resp);
+    }
+
+    return send_live_http_request(
+        &mut b,
+        move prep,
+        ctx,
+        "TestRequestBuilder.send_async live_http request failed"
+    );
+}
+
+/// Executes the built request natively through `App.dispatch_async` (`.in_memory`)
+/// or `http::Client.send` (`.live_http`), updating the client's RFC 6265 `CookieJar`.
+@task::local
+pub async move fn TestRequestBuilder.send_async(): TestResponse {
+    let ctx = Context::none();
+    return await (move self).send_async_with_context(&ctx);
 }
 
 /// Captured HTTP test response returned by `TestRequestBuilder.send`.

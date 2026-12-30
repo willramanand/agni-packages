@@ -1,3 +1,5 @@
+> **Superseded (historical M2 record):** References to `Bindable`/`FromParam`/`EmptyInput`/`_v2` below are superseded by [`../migration-guide.md`](../migration-guide.md).
+
 # `weft` M2 Architecture — MVC Ergonomics (`D4`, `D5`, `D6`, `D8`, `D9`, `samples/todo_api`)
 
 > **Status**: Phase A Architecture & Design Specification (M2 — Revised for Review Parity)

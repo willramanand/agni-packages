@@ -9,6 +9,7 @@ import advice::ErrorAdviceRegistry;
 import advice::ProblemConfig;
 import advice::ProblemDetails;
 import advice::normalize_and_respond;
+import async_frame::AsyncRequestFrame;
 import di::InjectField;
 import extractor::ExtractorError;
 import filter::ActionFilter;
@@ -35,8 +36,11 @@ import knot::KnotErrorKind;
 import knot::VerifyKey as KnotVerifyKey;
 import knot::jws as knot_jws;
 import router::App;
+import router::AsyncMiddlewareFn;
+import router::AsyncNext;
 import router::ConfigError;
 import router::ConfigErrorKind;
+import router::MiddlewareFn;
 import router::Next;
 import router::RequestContext;
 import router::RouteMeta;
@@ -54,7 +58,9 @@ import std::crypto;
 import std::encoding::base64;
 import std::fmt;
 import std::http::cookie;
+import std::http::message::Request;
 import std::http::message::Response;
+import std::http::server::Exchange;
 import std::http::types::Method;
 import std::http::types::QueryParam;
 import std::io::buffered::ByteWriter;
@@ -63,6 +69,7 @@ import std::json::document::ValueKind as JKind;
 import std::json::document as jdoc;
 import std::json::writer::Format;
 import std::json::writer::Writer;
+import std::memory::core as memory;
 import std::memory::secret::SecretBytes;
 import std::ops::Eq;
 import std::random::os;
@@ -71,6 +78,8 @@ import std::string::StringView;
 import std::string::utf8;
 import std::sync::AtomicShared;
 import std::sync::RwLock;
+import std::task::erased::BoxedOp;
+import std::task::erased::boxed;
 import std::time::duration::Duration;
 import std::time::system::SystemTime;
 
@@ -2539,6 +2548,34 @@ pub fn CookieSessionManager.should_refresh(p: &Principal, now_unix: i64): bool {
 }
 
 /// Stamps a refreshed `Set-Cookie` onto `resp` preserving existing CSRF token if `rolling_refresh` threshold was met.
+pub fn CookieSessionManager.maybe_refresh_response_for_principal(
+    p: &Principal,
+    resp: &mut Response,
+    now_unix: i64
+) {
+    if (!self.cfg.rolling_refresh || !self.should_refresh(p, now_unix)) {
+        return;
+    }
+    let csrf_opt = p.claim("csrf");
+    match self.issue_value_at(p, now_unix, csrf_opt) {
+        ok(pair) => {
+            let ma = if (self.cfg.ttl.as_secs() > U64_I64_MAX) {
+                I64_MAX_VAL
+            } else {
+                // Refresh uses the same clamped lifetime as issuance.
+                self.cfg.ttl.as_secs() as i64
+            };
+            let hdr = self.build_set_cookie(pair.0.view(), ma);
+            if (!hdr.is_empty()) {
+                discard resp.headers.append("Set-Cookie", hdr.view());
+            }
+        },
+        // Refreshing a cookie is best effort. Keep the existing response if a replacement
+        // cannot be issued.
+        err(_) => {},
+    }
+}
+
 pub fn CookieSessionManager.maybe_refresh_response(
 
     ctx: &RequestContext,
@@ -2549,46 +2586,69 @@ pub fn CookieSessionManager.maybe_refresh_response(
         return;
     }
     if let p = principal(ctx) {
-        if (!self.should_refresh(p, now_unix)) {
-            return;
-        }
-        let csrf_opt = p.claim("csrf");
-        match self.issue_value_at(p, now_unix, csrf_opt) {
-            ok(pair) => {
-                let ma = if (self.cfg.ttl.as_secs() > U64_I64_MAX) {
-                    I64_MAX_VAL
-                } else {
-                    // Refresh uses the same clamped lifetime as issuance.
-                    self.cfg.ttl.as_secs() as i64
-                };
-                let hdr = self.build_set_cookie(pair.0.view(), ma);
-                if (!hdr.is_empty()) {
-                    discard resp.headers.append("Set-Cookie", hdr.view());
-                }
-            },
-            // Refreshing a cookie is best effort. Keep the existing response if a replacement
-            // cannot be issued.
-            err(_) => {},
-        }
+        self.maybe_refresh_response_for_principal(p, resp, now_unix);
     }
 }
 
-/// Stage 0 middleware applying AEAD cookie session rolling refresh when configured on `HostBuilder`.
+async fn run_cookie_refresh_async(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    next: &mut AsyncNext,
+    mgr: AtomicShared<CookieSessionManager>
+): Response {
+    var resp = await next.run(ex, frame);
+    let m = mgr.get();
+    if (!m.cfg.rolling_refresh) {
+        return resp;
+    }
+    let now_unix = SystemTime::now().unix_secs();
+    if let sp = frame.get<AtomicShared<Principal>>() {
+        m.maybe_refresh_response_for_principal(sp.get(), &mut resp, now_unix);
+        return resp;
+    }
+    if let p = frame.get<Principal>() {
+        m.maybe_refresh_response_for_principal(p, &mut resp, now_unix);
+        return resp;
+    }
+    if let cv = ex.req.cookie(m.cfg.cookie_name.view()) {
+        match m.verify_value_at(cv, now_unix) {
+            ok(pair) => {
+                m.maybe_refresh_response_for_principal(&pair.0, &mut resp, now_unix);
+            },
+            err(_) => {},
+        }
+    }
+    return resp;
+}
+
+/// Stage 0 dual sync+async middleware applying AEAD cookie session rolling refresh when
+/// configured on `HostBuilder` (compatible with async routes without triggering `around_sync`).
 pub fn install_cookie_session_refresh_middleware(
     app: &mut App,
     mgr: AtomicShared<CookieSessionManager>
 ) {
-    app.use_middleware(
-        fn [move mgr](ctx: &mut RequestContext, next: &mut Next): Response {
-            var resp = next.run(ctx);
-            mgr.get().maybe_refresh_response(
-                &*ctx,
-                &mut resp,
-                SystemTime::now().unix_secs()
-            );
-            return resp;
-        }
-    );
+    let mgr_async = mgr.clone();
+    let sync_mw: MiddlewareFn = new fn [move mgr](
+        ctx: &mut RequestContext,
+        next: &mut Next
+    ): Response {
+        var resp = next.run(ctx);
+        mgr.get().maybe_refresh_response(
+            &*ctx,
+            &mut resp,
+            SystemTime::now().unix_secs()
+        );
+        return resp;
+    };
+    let async_mw: AsyncMiddlewareFn = new fn [move mgr_async](
+        ex: &mut Exchange,
+        frame: &mut AsyncRequestFrame,
+        next: &mut AsyncNext,
+        out: &mut BoxedOp<Response>
+    ) {
+        *out = boxed(run_cookie_refresh_async(ex, frame, next, mgr_async.clone()));
+    };
+    app.prepend_dual_middleware(move sync_mw, move async_mw);
 }
 
 // --- AuthScheme & AuthRegistry & AuthFilter ---
@@ -3791,6 +3851,145 @@ pub struct InstalledAuthRegistry {
     pub shared: AtomicShared<AuthRegistry>;
     /// Cached route requirements reused across requests.
     pub spec_cache: AtomicShared<AuthSpecCache>;
+}
+
+fn make_auth_placeholder_req(): Request {
+    match Request::new(.get, "/") {
+        ok(r) => {
+            return move r;
+        },
+        err(_) => {
+            assert(false, "weft::auth: placeholder request failed");
+            while (true) {}
+        },
+    }
+}
+
+async fn run_async_auth_middleware(
+    ex: &mut Exchange,
+    frame: &mut AsyncRequestFrame,
+    next: &mut AsyncNext,
+    reg_shared: AtomicShared<AuthRegistry>,
+    spec_cache: AtomicShared<AuthSpecCache>
+): Response {
+    if (frame.auth_ran || frame.route_pattern.is_empty()) {
+        return await next.run(ex, frame);
+    }
+    let spec_shared = spec_cache.get().get_or_compile(
+        ex.req.method,
+        frame.route_pattern.view(),
+        frame.route_tags.as_slice()
+    );
+    let orig_req = memory::replace(&mut ex.req, make_auth_placeholder_req());
+    var tmp_ctx = RequestContext::from_request_with_context(
+        move orig_req,
+        0,
+        ex.context()
+    );
+    tmp_ctx.route_pattern = String::from(frame.route_pattern.view());
+    tmp_ctx.controller_name = String::from(frame.controller_name.view());
+    tmp_ctx.action_name = String::from(frame.action_name.view());
+    var ti: usize = 0;
+    while (ti < frame.route_tags.len()) {
+        tmp_ctx.route_tags.push(
+            QueryParam {
+                key: String::from(frame.route_tags[ti].key.view()),
+                value: String::from(frame.route_tags[ti].value.view()),
+            }
+        );
+        ti += 1;
+    }
+    if let existing_sp = frame.get<AtomicShared<Principal>>() {
+        tmp_ctx.set<AtomicShared<Principal>>(existing_sp.clone());
+    }
+
+    var early_resp: Response? = null;
+    var authed_sp: AtomicShared<Principal>? = null;
+    var mark_ran = false;
+    {
+        let p1 = eval_auth_phase1(reg_shared.get(), spec_shared.get(), &tmp_ctx);
+        match move p1 {
+            .done => {
+                mark_ran = true;
+            },
+            .early { resp } => {
+                mark_ran = true;
+                early_resp = move resp;
+            },
+            .authenticated { principal } => {
+                let sp = AtomicShared::new(move principal);
+                tmp_ctx.set<AtomicShared<Principal>>(sp.clone());
+                if let e2 = eval_auth_phase2(reg_shared.get(), spec_shared.get(), &mut tmp_ctx) {
+                    mark_ran = true;
+                    early_resp = move e2;
+                } else {
+                    mark_ran = true;
+                    authed_sp = move sp;
+                }
+            },
+            .proceed => {
+                if let e2 = eval_auth_phase2(reg_shared.get(), spec_shared.get(), &mut tmp_ctx) {
+                    mark_ran = true;
+                    early_resp = move e2;
+                } else {
+                    mark_ran = true;
+                }
+            },
+        }
+    }
+
+    let restored_req = memory::replace(&mut tmp_ctx.req, make_auth_placeholder_req());
+    ex.req = move restored_req;
+    if (mark_ran) {
+        frame.auth_ran = true;
+    }
+    if let sp = move authed_sp {
+        frame.set<AtomicShared<Principal>>(move sp);
+    }
+    if let r = move early_resp {
+        return r;
+    }
+    return await next.run(ex, frame);
+}
+
+/// Installs a dual sync+async middleware enforcing D11 `AuthRegistry` on async routes
+/// (the sync arm is a pass-through because `AuthFilter` runs inside the sync filter pipeline).
+/// Must be called after `install_cookie_session_refresh_middleware` so async auth attaches
+/// `AtomicShared<Principal>` before rolling cookie refresh runs.
+pub fn install_async_auth_middleware(app: &mut App) {
+    var reg_opt: AtomicShared<AuthRegistry>? = null;
+    var cache_opt: AtomicShared<AuthSpecCache>? = null;
+    if let inst = app.get_extension<InstalledAuthRegistry>() {
+        reg_opt = inst.shared.clone();
+        cache_opt = inst.spec_cache.clone();
+    }
+    if let reg_shared = move reg_opt {
+        if let spec_cache = move cache_opt {
+            let sync_mw: MiddlewareFn = new fn(
+                ctx: &mut RequestContext,
+                next: &mut Next
+            ): Response {
+                return next.run(ctx);
+            };
+            let async_mw: AsyncMiddlewareFn = new fn [move reg_shared, move spec_cache](
+                ex: &mut Exchange,
+                frame: &mut AsyncRequestFrame,
+                next: &mut AsyncNext,
+                out: &mut BoxedOp<Response>
+            ) {
+                *out = boxed(
+                    run_async_auth_middleware(
+                        ex,
+                        frame,
+                        next,
+                        reg_shared.clone(),
+                        spec_cache.clone()
+                    )
+                );
+            };
+            app.prepend_dual_middleware(move sync_mw, move async_mw);
+        }
+    }
 }
 
 /// Installs an existing `AtomicShared<AuthRegistry>` onto `app` (as `InstalledAuthRegistry`), wires

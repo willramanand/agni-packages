@@ -1,0 +1,449 @@
+module test_w04_w10_enterprise_gaps;
+
+import std::http::message::Request;
+import std::http::message::Response;
+import std::http::server::Exchange;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::task;
+import std::time::duration::Duration;
+import std::time::system::SystemTime;
+import validate::Validate;
+import validate::ValidationErrors;
+import weft::admission::AdmissionPolicy;
+import weft::async_frame::AsyncAction;
+import weft::async_frame::AsyncRequestFrame;
+import weft::auth::ApiKeyAuth;
+import weft::auth::CookieSessionConfig;
+import weft::auth::CookieSessionManager;
+import weft::auth::Principal;
+import weft::auth;
+import weft::binding::lookup_installed_validator;
+import weft::config;
+import weft::host::AllowedHostsConfig;
+import weft::host::ConfigRegistrar;
+import weft::host::Host;
+import weft::host::HostBuilder;
+import weft::ops::OpsConfig;
+import weft::proxy::TrustedProxyConfig;
+import weft::rate_limit::RateLimitMetricsSnapshot;
+import weft::rate_limit::RateLimitPolicy;
+import weft::rate_limit::RateLimitRegistry;
+import weft::router::App;
+import weft::router::ConfigError;
+import weft::router::ConfigErrorKind;
+import weft::router::RequestContext;
+import weft::router::RouteMeta;
+import weft;
+
+@config::Section { name: "app" }
+struct HostCfg: config::ConfigBind {
+    @config::DefaultStr { value: "dev" }
+    pub env: String;
+}
+
+struct AsyncPing: AsyncAction {}
+
+struct CheckedDto: Validate {
+    pub name: String;
+}
+
+fn CheckedDto.validate_struct(errs: &mut ValidationErrors) {
+    if (self.name.is_empty()) {
+        errs.push("name", "must not be empty");
+    }
+}
+
+async fn AsyncPing.handle(_ex: &mut Exchange, _frame: &mut AsyncRequestFrame): Response {
+    return Response::text(200, "async-ok");
+}
+
+fn make_req(path: StringView, host_hdr: StringView?): Request {
+    match Request::new(.get, path) {
+        ok(r) => {
+            var req = move r;
+            req.remote_addr = String::from("198.51.100.10:12345");
+            if let h = host_hdr {
+                discard req.headers.set("Host", h);
+            }
+            return req;
+        },
+        err(_) => {
+            assert(false, "Request::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn body_str(resp: &Response): String {
+    return String::from_utf8_lossy(resp.body_bytes());
+}
+
+fn is_cfg_val(k: ConfigErrorKind): bool {
+    return match k {
+        .config_validation => true,
+        _ => false,
+    };
+}
+
+fn must_build(hb: &mut HostBuilder, label: StringView): Host {
+    match hb.build() {
+        ok(h) => {
+            return move h;
+        },
+        err(_) => {
+            assert(false, label);
+            while (true) {}
+        },
+    }
+}
+
+fn expect_build_cfg_err(hb: &mut HostBuilder, label: StringView) {
+    match hb.build() {
+        ok(_) => {
+            assert(false, label);
+        },
+        err(e) => {
+            assert(is_cfg_val(e.kind), label);
+        },
+    }
+}
+
+fn must_rl_di(h: &Host): AtomicShared<RateLimitRegistry> {
+    match h.services().shared<RateLimitRegistry>() {
+        ok(s) => {
+            return move s;
+        },
+        err(_) => {
+            assert(false, "RateLimitRegistry missing");
+            while (true) {}
+        },
+    }
+}
+
+fn must_rl_snap(rl: &RateLimitRegistry, name: StringView): RateLimitMetricsSnapshot {
+    if let s = rl.snapshot(name) {
+        return s;
+    }
+    assert(false, "snapshot missing");
+    while (true) {}
+}
+
+fn ok_handler(_ctx: &mut RequestContext): Response {
+    return Response::text(200, "sync-ok");
+}
+
+fn test_allow_hosts_validation_rejects() {
+    var empty = AllowedHostsConfig::new();
+    match empty.validate() {
+        ok() => {
+            assert(false, "empty AllowedHostsConfig rejected");
+        },
+        err(e) => {
+            assert(is_cfg_val(e.kind), "empty cfg err");
+        },
+    }
+
+    let bad_list: StringView[14] = [
+        "",
+        "*",
+        "*.*.example.com",
+        "api.*.example.com",
+        "user@example.com",
+        "api.example.com/path",
+        "bad host",
+        "api.example.com\r\n",
+        "[::1",
+        "api.example.com?x=1",
+        "[api.example.com]",
+        "..example.com",
+        "api.example.com:8080",
+        "*.bad..example.com",
+    ];
+    var i: usize = 0;
+    while (i < bad_list.len()) {
+        var hb = Host::builder();
+        let one: StringView[1] = [bad_list[i]];
+        hb.allow_hosts(one[..]);
+        expect_build_cfg_err(&mut hb, "bad allow_hosts entry rejected");
+        i += 1;
+    }
+}
+
+fn test_allow_hosts_matching_and_short_circuits_before_rate_limit() {
+    var hb = Host::builder();
+    let hosts: StringView[4] = [
+        "api.example.com",
+        "*.example.com",
+        "127.0.0.1",
+        "[::1]",
+    ];
+    hb.allow_hosts(hosts[..]);
+    hb.add_rate_limit_policy(
+        RateLimitPolicy::token_bucket("g_rl", 2, 1.0).with_partition(.client_ip)
+    );
+    hb.use_global_rate_limit("g_rl");
+    hb.get("/ping", ok_handler);
+
+    let host = must_build(&mut hb, "allow_hosts build");
+
+    // Hostile/missing/malformed/duplicate Host headers MUST return 400 host.invalid_host
+    // AND MUST NOT consume rate-limit tokens!
+    let r_miss = host.dispatch(make_req("/ping", null));
+    assert(r_miss.status.code == 400, "missing Host -> 400");
+    assert(body_str(&r_miss).view().find("host.invalid_host") != null, "code missing");
+
+    let r_empty = host.dispatch(make_req("/ping", ""));
+    assert(r_empty.status.code == 400, "empty Host -> 400");
+
+    let r_evil = host.dispatch(make_req("/ping", "evil.attacker.com"));
+    assert(r_evil.status.code == 400, "disallowed Host -> 400");
+
+    let r_bare_sub = host.dispatch(make_req("/ping", "example.com"));
+    assert(r_bare_sub.status.code == 400, "bare domain does not match *.example.com");
+
+    let r_suffix_spoof = host.dispatch(make_req("/ping", "evil-example.com"));
+    assert(r_suffix_spoof.status.code == 400, "suffix spoof rejected");
+
+    let r_userinfo = host.dispatch(make_req("/ping", "user@api.example.com"));
+    assert(r_userinfo.status.code == 400, "userinfo rejected");
+
+    let r_bad_port = host.dispatch(make_req("/ping", "api.example.com:99999"));
+    assert(r_bad_port.status.code == 400, "port > 65535 rejected");
+
+    let r_zero_port = host.dispatch(make_req("/ping", "api.example.com:0"));
+    assert(r_zero_port.status.code == 400, "port 0 rejected");
+
+    let r_alpha_port = host.dispatch(make_req("/ping", "api.example.com:abc"));
+    assert(r_alpha_port.status.code == 400, "non-numeric port rejected");
+
+    let r_bare_v6 = host.dispatch(make_req("/ping", "::1"));
+    assert(r_bare_v6.status.code == 400, "unbracketed v6 Host rejected");
+
+    let r_fake_v6 = host.dispatch(make_req("/ping", "[api.example.com]"));
+    assert(r_fake_v6.status.code == 400, "non-IPv6 bracketed Host rejected");
+
+    var dup_req = make_req("/ping", "api.example.com");
+    discard dup_req.headers.append("Host", "evil.com");
+    assert(host.dispatch(move dup_req).status.code == 400, "duplicate Host -> 400");
+
+    let rl = must_rl_di(&host);
+    let snap0 = must_rl_snap(rl.get(), "g_rl");
+    assert(
+        snap0.accepted == 0 && snap0.rejected == 0,
+        "bad Host rejected before rate limiter"
+    );
+
+    // Valid Hosts match exact, case-insensitive, ports, IPv4, IPv6, and subdomains.
+    assert(host.dispatch(make_req("/ping", "API.EXAMPLE.COM:8443")).status.code == 200, "case+port");
+    assert(host.dispatch(make_req("/ping", "sub.example.com")).status.code == 200, "sub ok");
+    // 3rd valid request hits global burst cap=2 -> 429.
+    assert(host.dispatch(make_req("/ping", "a.b.example.com")).status.code == 429, "burst 429");
+
+    // Verify IPv4 & IPv6 literals pass on a fresh host.
+    var hb2 = Host::builder();
+    let hosts2: StringView[2] = ["127.0.0.1", "[::1]"];
+    hb2.allow_hosts(hosts2[..]);
+    hb2.get("/ping", ok_handler);
+    let h2 = must_build(&mut hb2, "h2 build");
+    assert(h2.dispatch(make_req("/ping", "127.0.0.1:8080")).status.code == 200, "v4+port");
+    assert(h2.dispatch(make_req("/ping", "[::1]:8080")).status.code == 200, "v6+port");
+    assert(h2.dispatch(make_req("/ping", "[::1]")).status.code == 200, "v6 bare bracketed");
+}
+
+fn must_csm_di(h: &Host): AtomicShared<CookieSessionManager> {
+    match h.services().shared<CookieSessionManager>() {
+        ok(m) => {
+            return move m;
+        },
+        err(_) => {
+            assert(false, "CookieSessionManager missing in DI");
+            while (true) {}
+        },
+    }
+}
+
+fn must_issue_cookie(
+    mgr: &CookieSessionManager,
+    p: &Principal,
+    now_s: i64
+): String {
+    match mgr.issue_value_at(p, now_s, null) {
+        ok(pair) => {
+            return move pair.0;
+        },
+        err(_) => {
+            assert(false, "issue_value_at failed");
+            while (true) {}
+        },
+    }
+}
+
+fn must_csm_new(
+    cfg: CookieSessionConfig,
+    kid: StringView,
+    key: Slice<u8>
+): CookieSessionManager {
+    match CookieSessionManager::new(move cfg, kid, key) {
+        ok(m) => {
+            return move m;
+        },
+        err(_) => {
+            assert(false, "CookieSessionManager::new");
+            while (true) {}
+        },
+    }
+}
+
+@task::local
+async fn dispatch_op(app: &App, req: Request): Response {
+    return await app.dispatch_async(move req);
+}
+
+fn test_allow_hosts_via_after_config_and_full_async_enterprise_stack() {
+    var key_bytes: u8[32] = [7; 32];
+    let sess_cfg = CookieSessionConfig::new()
+        .with_cookie_name("sid")
+        .with_ttl(Duration::from_secs(3600))
+        .with_rolling_refresh(true, Duration::from_secs(900));
+    let csm = must_csm_new(move sess_cfg, "k1", key_bytes[..]);
+
+    var hb = Host::builder();
+    hb.add_toml_str("[app]\nenv = \"prod\"\n", "inline");
+    hb.configure<HostCfg>();
+    hb.after_config<HostCfg>(
+        fn(cfg: &HostCfg, reg: &mut ConfigRegistrar): void fails ConfigError {
+            assert(cfg.env.view() == "prod", "cfg bound");
+            let list: StringView[1] = ["service.internal"];
+            reg.allow_hosts(list[..]);
+            return ok();
+        }
+    );
+    var tp = TrustedProxyConfig::new();
+    match tp.trust("10.0.0.0/8") {
+        ok() => {},
+        err(_) => {
+            assert(false, "trust 10.0.0.0/8");
+        },
+    }
+    hb.with_trusted_proxies(move tp);
+    var ops = OpsConfig::with_service("enterprise-test", "1.0.0");
+    ops.log_requests = false;
+    hb.enable_ops(move ops);
+    hb.add_api_key_auth(
+        ApiKeyAuth::new().add_key("k1", Principal::new("alice", "ApiKey"))
+    );
+    hb.add_cookie_session(move csm);
+    hb.add_rate_limit_policy(
+        RateLimitPolicy::token_bucket("edge_rl", 2, 1.0).with_partition(.client_ip)
+    );
+    hb.use_global_rate_limit("edge_rl");
+    hb.add_admission_policy(AdmissionPolicy::new("edge_adm", 4));
+    hb.use_global_admission("edge_adm");
+    hb.add_validator<CheckedDto>();
+    hb.get("/sync", ok_handler);
+    hb.app().get_async("/async", AsyncPing {});
+    var am = RouteMeta::new();
+    auth::require_auth(&mut am, "");
+    match hb.app().route_async_action<AsyncPing>(.get, "/async-auth", move am, AsyncPing {}) {
+        ok() => {},
+        err(_) => {
+            assert(false, "route_async_action /async-auth");
+        },
+    }
+
+    // MUST pass validate_routes() with zero around_sync collision across:
+    // trusted_proxies (dual) + ops (dual) + cookie_session_refresh (dual) +
+    // allowed_hosts (split) + global_rl (split) + global_admission (filter) + async route!
+    let host = must_build(&mut hb, "full async enterprise stack must build");
+    assert(
+        lookup_installed_validator<CheckedDto>(host.app().get()) != null,
+        "HostBuilder.add_validator installed onto App"
+    );
+
+    assert(host.dispatch(make_req("/sync", "evil.invalid")).status.code == 400, "bad host 400");
+    // Requests via trusted proxy 10.0.0.1 resolve distinct client IPs via X-Forwarded-For.
+    var r_a1 = make_req("/sync", "service.internal:443");
+    r_a1.remote_addr = String::from("10.0.0.1:9000");
+    discard r_a1.headers.set("X-Forwarded-For", "203.0.113.50");
+    assert(host.dispatch(move r_a1).status.code == 200, "proxied A 1 -> 200");
+
+    var r_a2 = make_req("/sync", "service.internal");
+    r_a2.remote_addr = String::from("10.0.0.1:9001");
+    discard r_a2.headers.set("X-Forwarded-For", "203.0.113.50");
+    assert(host.dispatch(move r_a2).status.code == 200, "proxied A 2 -> 200");
+
+    var r_a3 = make_req("/sync", "service.internal");
+    r_a3.remote_addr = String::from("10.0.0.1:9002");
+    discard r_a3.headers.set("X-Forwarded-For", "203.0.113.50");
+    assert(host.dispatch(move r_a3).status.code == 429, "proxied A burst -> 429");
+
+    var r_b1 = make_req("/sync", "service.internal");
+    r_b1.remote_addr = String::from("10.0.0.1:9003");
+    discard r_b1.headers.set("X-Forwarded-For", "203.0.113.51");
+    assert(host.dispatch(move r_b1).status.code == 200, "proxied B isolated -> 200");
+
+    // Live /async dispatch through ALL dual/split middlewares simultaneously:
+    // 1. Bad Host rejected 400 on async path.
+    let app_ref = host.app().get();
+    let r_ab = task::block_on(dispatch_op(app_ref, make_req("/async", "evil.invalid")));
+    assert(r_ab.status.code == 400, "async bad host -> 400");
+
+    // 2. Proxied IP C through trusted proxy reaches async handler (200) and triggers rolling
+    //    Set-Cookie refresh when an issued session cookie is inside the refresh window!
+    let csm_di = must_csm_di(&host);
+    let alice_p = Principal::new("alice", "Cookie");
+    let now_s = SystemTime::now().unix_secs();
+    // Issue a session cookie created ~3000s ago (600s remaining <= 900s refresh threshold).
+    let issued_val = must_issue_cookie(csm_di.get(), &alice_p, now_s - 3000);
+    var r_ac1 = make_req("/async", "service.internal");
+    r_ac1.remote_addr = String::from("10.0.0.1:9010");
+    discard r_ac1.headers.set("X-Forwarded-For", "203.0.113.70");
+    var ck = String::from("sid=");
+    ck.push_str(issued_val.view());
+    discard r_ac1.headers.set("Cookie", ck.view());
+    let resp_ac1 = task::block_on(dispatch_op(app_ref, move r_ac1));
+    assert(resp_ac1.status.code == 200, "async proxied C 1 -> 200");
+    assert(resp_ac1.headers.get("Set-Cookie") != null, "async rolling cookie refresh emitted");
+
+    var r_ac2 = make_req("/async", "service.internal");
+    r_ac2.remote_addr = String::from("10.0.0.1:9011");
+    discard r_ac2.headers.set("X-Forwarded-For", "203.0.113.70");
+    assert(
+        task::block_on(dispatch_op(app_ref, move r_ac2)).status.code == 200,
+        "async C 2 -> 200"
+    );
+
+    var r_ac3 = make_req("/async", "service.internal");
+    r_ac3.remote_addr = String::from("10.0.0.1:9012");
+    discard r_ac3.headers.set("X-Forwarded-For", "203.0.113.70");
+    assert(
+        task::block_on(dispatch_op(app_ref, move r_ac3)).status.code == 429,
+        "async proxied C burst -> 429"
+    );
+
+    // 3. Protected async route enforces real D11 auth fail-closed (401 unauth, 200 with X-API-Key).
+    var r_unauth = make_req("/async-auth", "service.internal");
+    r_unauth.remote_addr = String::from("10.0.0.1:9020");
+    discard r_unauth.headers.set("X-Forwarded-For", "203.0.113.80");
+    let resp_unauth = task::block_on(dispatch_op(app_ref, move r_unauth));
+    assert(resp_unauth.status.code == 401, "async-auth unauth -> 401");
+    assert(resp_unauth.headers.get("WWW-Authenticate") != null, "async-auth WWW-Authenticate");
+
+    var r_auth = make_req("/async-auth", "service.internal");
+    r_auth.remote_addr = String::from("10.0.0.1:9021");
+    discard r_auth.headers.set("X-Forwarded-For", "203.0.113.80");
+    discard r_auth.headers.set("X-API-Key", "k1");
+    assert(
+        task::block_on(dispatch_op(app_ref, move r_auth)).status.code == 200,
+        "async-auth valid key -> 200"
+    );
+}
+
+fn main(): i32 {
+    test_allow_hosts_validation_rejects();
+    test_allow_hosts_matching_and_short_circuits_before_rate_limit();
+    test_allow_hosts_via_after_config_and_full_async_enterprise_stack();
+    return 0;
+}

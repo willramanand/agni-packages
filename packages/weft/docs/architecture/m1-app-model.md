@@ -1,3 +1,5 @@
+> **Superseded (historical M1 record):** Additive controller/config startup notes below are superseded by `after_config<T>` and the breaking cutover in [`../migration-guide.md`](../migration-guide.md).
+
 # Weft M1 Architecture: Production App Model (D7 + D1 + D2 + D3)
 
 Status: Proposed (Phase A Design)  

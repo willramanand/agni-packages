@@ -1,3 +1,5 @@
+> **Superseded (historical M0 record):** The additive controller stance below is superseded by the pre-1.0 breaking API cutover documented in [`../migration-guide.md`](../migration-guide.md).
+
 # Weft — design
 
 Status: draft for review (2026-12-08). Nothing moved yet.

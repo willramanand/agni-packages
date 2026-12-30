@@ -1,0 +1,302 @@
+/// W15 enterprise gap closure verification:
+/// - Reflection wiring of `@rate_limit::UseRateLimit`, `@rate_limit::ReplaceRateLimit`,
+///   `@admission::UseAdmission`, and `@admission::AdmissionClassAttr` in `controller_plan`.
+/// - `limit.rate` / `limit.admission` / `limit.class` propagation to runtime filters,
+///   OpenAPI 429/503 responses, and `EndpointExportRegistry.to_json()`.
+/// - `record_route_export_view` exposing `execution_model: "async"` cleanly.
+module test_w15_enterprise_gaps;
+
+import std::http;
+import std::result;
+import std::string::String;
+import std::string::StringView;
+import std::sync::AtomicShared;
+import std::time::clock::ManualClock;
+import weft::admission;
+import weft::controller as ctrl;
+import weft::openapi;
+import weft::rate_limit;
+import weft::router::ConfigError;
+import weft::router::ConfigErrorKind;
+import weft::router::RouteMeta;
+import weft;
+
+@ctrl::Controller { prefix: "/lim" }
+@rate_limit::UseRateLimit { name: "ctrl_rl" }
+struct LimitedCtrl {}
+
+/// Inherits controller `@UseRateLimit { name: "ctrl_rl" }` (capacity 1).
+@ctrl::Get { path: "/inherited" }
+pub fn LimitedCtrl.inherited(): ctrl::NoContent {
+    return ctrl::NoContent {};
+}
+
+/// Stacks action `@UseRateLimit { name: "act_rl" }` with controller `"ctrl_rl"`.
+@ctrl::Get { path: "/stacked" }
+@rate_limit::UseRateLimit { name: "act_rl" }
+pub fn LimitedCtrl.stacked(): ctrl::NoContent {
+    return ctrl::NoContent {};
+}
+
+/// Replaces controller `"ctrl_rl"` with `"relaxed_rl"` (capacity 5).
+@ctrl::Get { path: "/replaced" }
+@rate_limit::ReplaceRateLimit { name: "relaxed_rl" }
+pub fn LimitedCtrl.replaced(): ctrl::NoContent {
+    return ctrl::NoContent {};
+}
+
+@ctrl::Controller { prefix: "/adm" }
+@admission::UseAdmission { name: "stream_adm" }
+@admission::AdmissionClassAttr { class: "stream" }
+struct StreamAdmCtrl {}
+
+@ctrl::Get { path: "/events" }
+pub fn StreamAdmCtrl.events(): ctrl::NoContent {
+    return ctrl::NoContent {};
+}
+
+@ctrl::Controller { prefix: "/bad-ctrl" }
+@rate_limit::UseRateLimit { name: "ctrl_rl" }
+@rate_limit::ReplaceRateLimit { name: "relaxed_rl" }
+struct BadComboCtrl {}
+
+@ctrl::Get { path: "/x" }
+pub fn BadComboCtrl.x(): ctrl::NoContent {
+    return ctrl::NoContent {};
+}
+
+@ctrl::Controller { prefix: "/bad-act" }
+struct BadComboActCtrl {}
+
+@ctrl::Get { path: "/x" }
+@rate_limit::UseRateLimit { name: "ctrl_rl" }
+@rate_limit::ReplaceRateLimit { name: "relaxed_rl" }
+pub fn BadComboActCtrl.x(): ctrl::NoContent {
+    return ctrl::NoContent {};
+}
+
+@ctrl::Controller { prefix: "/bad-cls" }
+struct BadClassCtrl {}
+
+@ctrl::Get { path: "/x" }
+@admission::AdmissionClassAttr { class: "bogus" }
+pub fn BadClassCtrl.x(): ctrl::NoContent {
+    return ctrl::NoContent {};
+}
+
+fn req_get(path: StringView): http::Request {
+    match http::Request::new(.get, path) {
+        ok(r) => { return r; },
+        err(_) => {
+            assert(false, "Request::new failed");
+            while (true) {}
+        },
+    }
+}
+
+fn is_policy_violation(k: ConfigErrorKind): bool {
+    return match k {
+        .policy_violation => true,
+        _ => false,
+    };
+}
+
+fn test_controller_rate_limit_and_admission_attrs() {
+    var app = weft::App::new();
+    openapi::install_openapi(&mut app, openapi::OpenApiConfig::new("W15", "1.0.0"));
+
+    let mc = ManualClock::zero();
+    var rl_reg = rate_limit::RateLimitRegistry::with_clock(rate_limit::RateLimitClock::manual(move mc));
+    assert(
+        rl_reg.add_policy(
+            rate_limit::RateLimitPolicy::token_bucket("ctrl_rl", 1, 0.1)
+                .with_partition(.global)
+                .with_retry_after(true)
+        ).is_ok()
+    );
+    assert(
+        rl_reg.add_policy(
+            rate_limit::RateLimitPolicy::token_bucket("act_rl", 2, 0.1)
+                .with_partition(.global)
+                .with_retry_after(true)
+        ).is_ok()
+    );
+    assert(
+        rl_reg.add_policy(
+            rate_limit::RateLimitPolicy::token_bucket("relaxed_rl", 5, 0.1)
+                .with_partition(.global)
+        ).is_ok()
+    );
+    let shared_rl = AtomicShared::new(move rl_reg);
+    rate_limit::install_shared_rate_limits(&mut app, move shared_rl);
+
+    var adm_reg = admission::AdmissionRegistry::new();
+    assert(
+        adm_reg.add_policy(
+            admission::AdmissionPolicy::new("stream_adm", 2)
+                .with_class(.stream)
+                .with_retry_after(1)
+        ).is_ok()
+    );
+    let shared_adm = AtomicShared::new(move adm_reg);
+    admission::install_shared_admissions(&mut app, move shared_adm);
+
+    let lc = AtomicShared::new(LimitedCtrl {});
+    assert(ctrl::register(&mut app, &lc).is_ok(), "LimitedCtrl registration should succeed");
+
+    let sc = AtomicShared::new(StreamAdmCtrl {});
+    assert(ctrl::register(&mut app, &sc).is_ok(), "StreamAdmCtrl registration should succeed");
+
+    // Verify route export JSON captures stamped tags from controller/action annotations.
+    let exp_json = ctrl::endpoint_export_json(&app);
+    assert(exp_json.view().contains("tag:limit.rate=ctrl_rl"), "inherited ctrl_rl tag missing");
+    assert(
+        exp_json.view().contains("tag:limit.rate=ctrl_rl,act_rl"),
+        "stacked ctrl_rl,act_rl tag missing"
+    );
+    assert(
+        exp_json.view().contains("tag:limit.rate=relaxed_rl"),
+        "replaced relaxed_rl tag missing"
+    );
+    assert(
+        exp_json.view().contains("tag:limit.admission=stream_adm"),
+        "stream_adm tag missing"
+    );
+    assert(exp_json.view().contains("tag:limit.class=stream"), "limit.class=stream tag missing");
+
+    // Verify OpenAPI derives 429 and 503 automatically from annotation-stamped tags.
+    if let doc = openapi::openapi_document(&app) {
+        let oa = doc.to_json(false);
+        assert(oa.view().contains("\"429\""), "OpenAPI must derive 429 from @UseRateLimit");
+        assert(oa.view().contains("\"503\""), "OpenAPI must derive 503 from @UseAdmission");
+    } else {
+        assert(false, "missing OpenApiDoc");
+    }
+
+    // Validate routes through real limit registries.
+    assert(app.validate_routes().is_ok(), "all annotated controller routes should validate");
+
+    // Runtime check: `/lim/replaced` uses `relaxed_rl` (capacity 5), NOT `ctrl_rl` (capacity 1).
+    var i: i32 = 0;
+    while (i < 5) {
+        assert(app.dispatch(req_get("/lim/replaced")).status.code == 204, "relaxed_rl 1..5 must pass");
+        i += 1;
+    }
+    assert(app.dispatch(req_get("/lim/replaced")).status.code == 429, "relaxed_rl #6 must 429");
+
+    // Runtime check: `/lim/inherited` enforces `ctrl_rl` (capacity 1).
+    assert(app.dispatch(req_get("/lim/inherited")).status.code == 204, "ctrl_rl #1 must pass");
+    assert(app.dispatch(req_get("/lim/inherited")).status.code == 429, "ctrl_rl #2 must 429");
+
+    // Runtime check: `/lim/stacked` enforces BOTH `ctrl_rl` and `act_rl` on a fresh registry.
+    var stack_app = weft::App::new();
+    let mc2 = ManualClock::zero();
+    var rl_reg2 = rate_limit::RateLimitRegistry::with_clock(rate_limit::RateLimitClock::manual(move mc2));
+    assert(
+        rl_reg2.add_policy(
+            rate_limit::RateLimitPolicy::token_bucket("ctrl_rl", 10, 0.1)
+                .with_partition(.global)
+        ).is_ok()
+    );
+    assert(
+        rl_reg2.add_policy(
+            rate_limit::RateLimitPolicy::token_bucket("act_rl", 2, 0.1)
+                .with_partition(.global)
+        ).is_ok()
+    );
+    assert(
+        rl_reg2.add_policy(
+            rate_limit::RateLimitPolicy::token_bucket("relaxed_rl", 5, 0.1)
+                .with_partition(.global)
+        ).is_ok()
+    );
+    rate_limit::install_shared_rate_limits(&mut stack_app, AtomicShared::new(move rl_reg2));
+    assert(ctrl::register(&mut stack_app, &lc).is_ok());
+    assert(stack_app.dispatch(req_get("/lim/stacked")).status.code == 204, "stacked #1 must pass");
+    assert(stack_app.dispatch(req_get("/lim/stacked")).status.code == 204, "stacked #2 must pass");
+    assert(stack_app.dispatch(req_get("/lim/stacked")).status.code == 429, "stacked #3 must hit act_rl 429");
+
+    // Bare App without RateLimitFilter/AdmissionFilter must fail closed at registration time.
+    var bare_app = weft::App::new();
+    match ctrl::register(&mut bare_app, &lc) {
+        ok() => { assert(false, "expected bare App @UseRateLimit fail-closed reject"); },
+        err(ce) => { assert(is_policy_violation(ce.kind), "expected policy_violation for missing RateLimitFilter"); },
+    }
+    match ctrl::register(&mut bare_app, &sc) {
+        ok() => { assert(false, "expected bare App @UseAdmission fail-closed reject"); },
+        err(ce) => { assert(is_policy_violation(ce.kind), "expected policy_violation for missing AdmissionFilter"); },
+    }
+
+    // Runtime check: `/adm/events` passes with stream admission permit.
+    assert(app.dispatch(req_get("/adm/events")).status.code == 204, "stream_adm route must pass");
+
+    // Reject conflicting `@UseRateLimit` + `@ReplaceRateLimit` on controller and action.
+    let bc = AtomicShared::new(BadComboCtrl {});
+    match ctrl::register(&mut app, &bc) {
+        ok() => { assert(false, "expected controller combo rejection"); },
+        err(ce) => { assert(is_policy_violation(ce.kind), "expected policy_violation"); },
+    }
+    let ba = AtomicShared::new(BadComboActCtrl {});
+    match ctrl::register(&mut app, &ba) {
+        ok() => { assert(false, "expected action combo rejection"); },
+        err(ce) => { assert(is_policy_violation(ce.kind), "expected policy_violation"); },
+    }
+    let bcls = AtomicShared::new(BadClassCtrl {});
+    match ctrl::register(&mut app, &bcls) {
+        ok() => { assert(false, "expected invalid AdmissionClassAttr rejection"); },
+        err(ce) => { assert(is_policy_violation(ce.kind), "expected policy_violation"); },
+    }
+}
+
+fn test_async_route_export_view() {
+    var app = weft::App::new();
+    var meta = RouteMeta::new();
+    meta.set_tag("api.version", "2");
+    meta.controller_name = String::from("AsyncFeed");
+    meta.action_name = String::from("stream");
+    assert(
+        ctrl::record_route_export_view(
+            &mut app,
+            .get,
+            "/async/feed",
+            "AsyncFeed_stream",
+            "async",
+            null,
+            &meta
+        ).is_ok()
+    );
+    let j = ctrl::endpoint_export_json(&app);
+    assert(j.view().contains("\"execution_model\":\"async\""), "missing async execution_model");
+    assert(j.view().contains("\"version\":\"2\""), "missing version from api.version tag");
+
+    match ctrl::record_route_export_view(
+        &mut app,
+        .get,
+        "/async/bad",
+        "bad",
+        "bogus",
+        null,
+        &meta
+    ) {
+        ok() => { assert(false, "expected invalid execution_model rejection"); },
+        err(_) => {},
+    }
+    match ctrl::record_route_export_view(
+        &mut app,
+        .get,
+        "/bad/{id}/{id}",
+        "bad_pat",
+        "async",
+        null,
+        &meta
+    ) {
+        ok() => { assert(false, "expected invalid route template rejection"); },
+        err(_) => {},
+    }
+}
+
+fn main(): i32 {
+    test_controller_rate_limit_and_admission_attrs();
+    test_async_route_export_view();
+    return 0;
+}

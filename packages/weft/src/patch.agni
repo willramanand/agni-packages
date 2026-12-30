@@ -513,12 +513,55 @@ fn scan_json_value_for_dups(
     }
 }
 
+/// Checks JSON container nesting depth iteratively (O(n) time, O(1) stack, O(1) heap).
+/// Rejects hostile deeply nested payloads before any recursive scanner or parser executes.
+/// Braces and brackets inside JSON string literals (respecting `\"` and `\\`) are ignored.
+/// @fails Returns 400 malformed body when container depth exceeds `max_depth`.
+pub fn check_json_nesting_depth(
+    bytes: Slice<u8>,
+    max_depth: usize
+) fails BindingError {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == b'\\') {
+                escaped = true;
+            } else if (b == b'"') {
+                in_string = false;
+            }
+        } else {
+            if (b == b'"') {
+                in_string = true;
+            } else if (b == b'{' || b == b'[') {
+                depth += 1;
+                if (depth > max_depth) {
+                    return err(BindingError::malformed_body("JSON nesting depth exceeded"));
+                }
+            } else if (b == b'}' || b == b']') {
+                if (depth > 0) {
+                    depth -= 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return ok();
+}
+
 /// Checks raw JSON bytes for duplicate keys at any object nesting level.
+/// Runs iterative nesting-depth guard first so recursion is strictly bounded by `max_depth`.
 /// @fails Returns 400 on duplicate key, nesting limit, or malformed JSON.
 pub fn check_no_duplicate_json_keys(
     bytes: Slice<u8>,
     max_depth: usize
 ) fails BindingError {
+    try check_json_nesting_depth(bytes, max_depth);
     var pos: usize = 0;
     try scan_json_value_for_dups(bytes, &mut pos, 0, max_depth);
     return ok();
@@ -1337,6 +1380,7 @@ pub fn decode_patch_bytes<P: meta::Record>(
     opts: &PatchOptions,
     patterns: Slice<CompiledFieldPattern>
 ): PatchResult<P> fails BindingError {
+    try check_json_nesting_depth(bytes, opts.max_depth);
     if (opts.reject_duplicates) {
         try check_no_duplicate_json_keys(bytes, opts.max_depth);
     }
@@ -1387,9 +1431,11 @@ fn check_patch_content_type(
         ok(mt) => {
             let valid = match media {
                 .merge_patch => mt.essence.view() == "application/merge-patch+json",
-                .json_partial => mt.essence.view() == "application/json" ||
-                    (mt.type_part.view() == "application" &&
-                        mt.subtype_part.view().ends_with("+json")),
+                .json_partial => (
+                    mt.essence.view() == "application/json" ||
+                        (mt.type_part.view() == "application" &&
+                            mt.subtype_part.view().ends_with("+json"))
+                ) && mt.essence.view() != "application/merge-patch+json",
             };
             if (!valid) {
                 return err(BindingError::unsupported_media(expected));
@@ -1613,6 +1659,75 @@ pub struct MergeEntry {
     pub value: MergeNode;
 }
 
+fn merge_node_from_json_depth(
+    val: json::Value,
+    depth: usize,
+    max_depth: usize
+): MergeNode fails BindingError {
+    if (depth > max_depth) {
+        return err(BindingError::malformed_body("JSON nesting depth exceeded"));
+    }
+    match val.kind() {
+        .null_value => {
+            return ok(MergeNode::null_val);
+        },
+        .boolean => {
+            return ok(MergeNode::bool_val { value: val.as_bool() ?? false });
+        },
+        .number => {
+            if let iv = val.as_i64() {
+                return ok(MergeNode::int_val { value: iv });
+            }
+            return ok(MergeNode::float_val { value: val.as_f64() ?? 0.0 });
+        },
+        .string => {
+            return ok(MergeNode::str_val { value: String::from(val.as_str() ?? "") });
+        },
+        .array => {
+            var items = ArrayList<MergeNode>::new();
+            var it = val.items();
+            while (true) {
+                if let elem = it.next() {
+                    items.push(try merge_node_from_json_depth(elem, depth + 1, max_depth));
+                } else {
+                    break;
+                }
+            }
+            return ok(MergeNode::array_val { items: move items });
+        },
+        .object => {
+            var entries = ArrayList<MergeEntry>::new();
+            var it = val.members();
+            while (true) {
+                if let m = it.next() {
+                    entries.push(
+                        MergeEntry {
+                            key: String::from(m.key),
+                            value: try merge_node_from_json_depth(m.value, depth + 1, max_depth),
+                        }
+                    );
+                } else {
+                    break;
+                }
+            }
+            return ok(MergeNode::object_val { entries: move entries });
+        },
+        .missing => {
+            return ok(MergeNode::null_val);
+        },
+    }
+}
+
+/// Converts a parsed `std::json::document::Value` into an owned `MergeNode`
+/// while enforcing `max_depth` against deeply nested hostile JSON.
+/// @fails Returns 400 when container nesting exceeds `max_depth`.
+pub fn merge_node_from_json_bounded(
+    val: json::Value,
+    max_depth: usize
+): MergeNode fails BindingError {
+    return merge_node_from_json_depth(val, 0, max_depth);
+}
+
 /// Converts a parsed `std::json::document::Value` into an owned `MergeNode`.
 pub fn merge_node_from_json(val: json::Value): MergeNode {
     match val.kind() {
@@ -1683,6 +1798,86 @@ pub fn MergeNode.get(key: StringView): (&MergeNode)? {
             return null;
         },
     }
+}
+
+fn apply_rfc7396_merge_patch_depth(
+    target: &mut MergeNode,
+    patch: json::Value,
+    depth: usize,
+    max_depth: usize
+) fails BindingError {
+    if (depth > max_depth) {
+        return err(BindingError::malformed_body("JSON nesting depth exceeded"));
+    }
+    if (patch.kind() != .object) {
+        *target = try merge_node_from_json_depth(patch, depth, max_depth);
+        return ok();
+    }
+    var target_is_obj = false;
+    match target {
+        .object_val { entries: _ } => {
+            target_is_obj = true;
+        },
+        _ => {},
+    }
+    if (!target_is_obj) {
+        *target = MergeNode::object_val { entries: ArrayList<MergeEntry>::new() };
+    }
+    match target {
+        .object_val { entries } => {
+            var it = patch.members();
+            while (true) {
+                if let m = it.next() {
+                    var found_idx: usize? = null;
+                    var i: usize = 0;
+                    while (i < entries.len()) {
+                        if (entries[i].key.view() == m.key) {
+                            found_idx = i;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if (m.value.kind() == .null_value) {
+                        if let idx = found_idx {
+                            discard entries.swap_remove(idx);
+                        }
+                    } else if let idx = found_idx {
+                        try apply_rfc7396_merge_patch_depth(
+                            &mut entries[idx].value,
+                            m.value,
+                            depth + 1,
+                            max_depth
+                        );
+                    } else {
+                        var fresh = MergeNode::null_val;
+                        try apply_rfc7396_merge_patch_depth(
+                            &mut fresh,
+                            m.value,
+                            depth + 1,
+                            max_depth
+                        );
+                        entries.push(
+                            MergeEntry { key: String::from(m.key), value: move fresh }
+                        );
+                    }
+                } else {
+                    break;
+                }
+            }
+        },
+        _ => {},
+    }
+    return ok();
+}
+
+/// Applies RFC 7396 §2 JSON Merge Patch onto `target` while enforcing `max_depth`.
+/// @fails Returns 400 when patch nesting exceeds `max_depth`.
+pub fn apply_rfc7396_merge_patch_bounded(
+    target: &mut MergeNode,
+    patch: json::Value,
+    max_depth: usize
+) fails BindingError {
+    return apply_rfc7396_merge_patch_depth(target, patch, 0, max_depth);
 }
 
 /// Applies RFC 7396 §2 JSON Merge Patch algorithm onto `target`:

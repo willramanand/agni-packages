@@ -101,6 +101,13 @@ Preserved: `ControllerGroup.group`, `mount`/`mount_json`/`mount_ctx`, `binding::
 
 Validation note: invalid payloads now consistently return `422` RFC 9457 `ProblemDetails` across direct, grouped, and host registrations (legacy `register` previously returned `400`).
 
+Wave 4 contract tightenings:
+- `EntityTag.weak` renamed to `EntityTag.is_weak` (avoids colliding with constructor `EntityTag::weak`).
+- `SseEvent::data` constructor renamed to `SseEvent::from_data`; `SseReleaseHookFn` replaced by `Transfer`-safe `SseReleaseHook`.
+- `PatchBody` `.json_partial` rejects `application/merge-patch+json` with HTTP `415`, and `decode_patch_bytes` enforces `max_depth` unconditionally (even when `reject_duplicates == false`).
+- `controller_plan` now fails closed with `.policy_violation` if `limit.rate`/`limit.admission`/`limit.class` is present on a bare `App` missing `RateLimitFilter`/`AdmissionFilter`.
+- `AllowedHostsConfig` rejects raw control/CR/LF bytes, non-IPv6 `:port` patterns, invalid RFC labels, and spoofed suffixes; `HostBuilder.allow_hosts` rejects invalid `Host` headers with `400` (`host.invalid_host`).
+
 ## Weft and HTTP
 
 Pass `message::ResponseWriteOptions { keep_alive: reuse, is_head: head }` to `Response.write_to` after the writer. Low-level head encoders take `h1::HeadOptions { content_len: length, chunked: chunks, keep_alive: reuse }`.

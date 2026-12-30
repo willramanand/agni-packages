@@ -1,3 +1,5 @@
+> **Superseded (historical M3 record):** Earlier additive OpenAPI/auth/controller notes below are superseded by [`../migration-guide.md`](../migration-guide.md).
+
 # Weft M3 — Platform Architecture (D10 OpenAPI 3.1 + D11 Auth + D12 Ops + WebSocket Helpers)
 
 Design specification for Milestone 3 (**Platform**) of `packages/weft`, building directly on M0 (`router`, `controller`), M1 (`config`, `di`, `host`), and M2 (`filter`, `advice`, `binding`, `negotiate`, `testkit`).

@@ -11,6 +11,7 @@ import advice::ErrorAdviceRegistry;
 import advice::ProblemConfig;
 import advice::ProblemDetails;
 import advice::install_error_advice;
+import async_frame::SplitBeforeFn;
 import auth::ApiKeyAuth;
 import auth::AuthError;
 import auth::AuthFilter;
@@ -25,10 +26,12 @@ import auth::JwtVerifier;
 import auth::JwtVerifyConfig;
 import auth::Principal;
 import auth::check_auth_registry_extensions;
+import auth::install_async_auth_middleware;
 import auth::install_cookie_session_refresh_middleware;
 import auth::install_shared_auth_registry;
 import auth::register_auth_route_checks;
 import binding::BindingError;
+import binding::ValidatorRegistry;
 import config::ConfigBind;
 import config::ConfigBuilder;
 import config::ConfigSnapshot;
@@ -107,6 +110,7 @@ import std::http::types::ServerLimits;
 import std::log::json_logger as jlog;
 import std::memory::core as memory;
 import std::meta;
+import std::net::addr::Ipv6Addr;
 import std::net::addr::SocketAddr;
 import std::net::tcp::TcpListener;
 import std::net::tls::ServerContext;
@@ -268,6 +272,331 @@ fn BoundSections.borrow<T>(tid: TypeId, tname: StringView): &T fails ConfigError
     );
 }
 
+/// Opt-in DNS rebinding / Host header injection allowlist guard (`weft::host`).
+/// Supports exact hostnames (`"localhost"`, `"api.example.com"`), IPv4 (`"127.0.0.1"`),
+/// IPv6 (`"::1"` / `"[::1]"`), and single-prefix subdomain wildcards (`"*.example.com"`).
+pub struct AllowedHostsConfig {
+    entries: ArrayList<String>;
+}
+
+/// Creates an empty `AllowedHostsConfig`.
+pub fn AllowedHostsConfig::new(): Self {
+    return AllowedHostsConfig { entries: ArrayList<String>::new() };
+}
+
+fn has_bad_host_byte(raw: StringView): bool {
+    let b = raw.bytes();
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (
+            ch <= 32 || ch >= 127 || ch == 64 || ch == 47 || ch == 63 || ch == 35 ||
+                ch == 92
+        ) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn parse_valid_port(port_sv: StringView): bool {
+    let b = port_sv.bytes();
+    if (b.is_empty() || b.len() > 5) {
+        return false;
+    }
+    var val: u32 = 0;
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch < 48 || ch > 57) {
+            return false;
+        }
+        val = val * 10 + ((ch - 48) as u32);
+        i += 1;
+    }
+    return val >= 1 && val <= 65535;
+}
+
+fn is_valid_rfc_hostname(host: StringView): bool {
+    let b = host.bytes();
+    if (b.is_empty() || b.len() > 253) {
+        return false;
+    }
+    var label_len: usize = 0;
+    var prev_hyphen = false;
+    var i: usize = 0;
+    while (i < b.len()) {
+        let ch = b[i];
+        if (ch == 46) {
+            // Empty label (leading '.', trailing '.', or '..') or trailing '-' in label.
+            if (label_len == 0 || prev_hyphen || label_len > 63) {
+                return false;
+            }
+            label_len = 0;
+            prev_hyphen = false;
+        } else if (
+            (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        ) {
+            label_len += 1;
+            prev_hyphen = false;
+        } else if (ch == 45) {
+            if (label_len == 0) {
+                return false;
+            }
+            label_len += 1;
+            prev_hyphen = true;
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    return label_len > 0 && !prev_hyphen && label_len <= 63;
+}
+
+/// Extracts hostname without optional `:port` from an HTTP `Host` header value.
+/// Returns `null` on empty, malformed, control-char, userinfo, path, invalid-IPv6, or invalid-port inputs.
+fn extract_host_only(raw: StringView): StringView? {
+    if (raw.is_empty() || has_bad_host_byte(raw)) {
+        return null;
+    }
+    let b = raw.bytes();
+    if (b[0] == 91) {
+        // Bracketed IPv6 literal: "[addr]" or "[addr]:port".
+        if let close = raw.find("]") {
+            if (close <= 1) {
+                return null;
+            }
+            let inner = raw.slice(1, close);
+            match Ipv6Addr::parse(inner) {
+                ok(_) => {},
+                err(_) => {
+                    return null;
+                },
+            }
+            if (close + 1 < b.len()) {
+                if (b[close + 1] != 58) {
+                    return null;
+                }
+                let port_sv = raw.slice(close + 2, b.len());
+                if (!parse_valid_port(port_sv)) {
+                    return null;
+                }
+            }
+            return inner;
+        }
+        return null;
+    }
+    // Check for single ':' (host:port); multiple ':' without brackets is malformed in Host header.
+    var first_colon: usize? = null;
+    var i: usize = 0;
+    while (i < b.len()) {
+        if (b[i] == 58) {
+            if (first_colon != null) {
+                return null;
+            }
+            first_colon = i;
+        }
+        i += 1;
+    }
+    let host_part = if let cp = first_colon {
+        if (cp == 0) {
+            return null;
+        }
+        let port_sv = raw.slice(cp + 1, b.len());
+        if (!parse_valid_port(port_sv)) {
+            return null;
+        }
+        raw.slice(0, cp)
+    } else {
+        raw
+    };
+    if (!is_valid_rfc_hostname(host_part)) {
+        return null;
+    }
+    return host_part;
+}
+
+fn validate_allow_host_pattern(raw: StringView): String fails ConfigError {
+    // Reject CR/LF, control chars, whitespace, userinfo, path/query/fragment before any handling.
+    if (raw.is_empty() || has_bad_host_byte(raw)) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                "allow_hosts",
+                "invalid or empty Host allowlist pattern"
+            )
+        );
+    }
+    let t = raw;
+    if (t == "*") {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                "allow_hosts",
+                "bare '*' wildcard is disallowed; use explicit hosts or '*.domain'"
+            )
+        );
+    }
+    let b = t.bytes();
+    if (b[0] == 91) {
+        if (b[b.len() - 1] != 93 || b.len() <= 2) {
+            return err(
+                ConfigError::of(
+                    .config_validation,
+                    "allow_hosts",
+                    "malformed bracketed IPv6 host pattern"
+                )
+            );
+        }
+        let inner = t.slice(1, b.len() - 1);
+        match Ipv6Addr::parse(inner) {
+            ok(_) => {
+                return ok(String::from(inner));
+            },
+            err(_) => {
+                return err(
+                    ConfigError::of(
+                        .config_validation,
+                        "allow_hosts",
+                        "invalid IPv6 literal inside bracketed host pattern"
+                    )
+                );
+            },
+        }
+    }
+    if (t.starts_with("*.")) {
+        let suffix = t.slice(2, b.len());
+        if (!is_valid_rfc_hostname(suffix)) {
+            return err(
+                ConfigError::of(
+                    .config_validation,
+                    "allow_hosts",
+                    "wildcard host pattern must have valid RFC '*.domain' form"
+                )
+            );
+        }
+        return ok(String::from(t));
+    }
+    // Accept bare IPv6 literal (e.g. "::1") without brackets.
+    if (t.find(":") != null) {
+        match Ipv6Addr::parse(t) {
+            ok(_) => {
+                return ok(String::from(t));
+            },
+            err(_) => {
+                return err(
+                    ConfigError::of(
+                        .config_validation,
+                        "allow_hosts",
+                        "ports are not allowed in Host allowlist patterns (use hostname or IPv6)"
+                    )
+                );
+            },
+        }
+    }
+    if (!is_valid_rfc_hostname(t)) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                "allow_hosts",
+                "invalid hostname pattern (disallowed characters, empty label, or wildcard)"
+            )
+        );
+    }
+    return ok(String::from(t));
+}
+
+/// Adds an allowed host pattern (exact hostname, IP, or `*.example.com`).
+/// @fails Rejects invalid, empty, control-char, or bare-wildcard patterns.
+pub mut fn AllowedHostsConfig.allow(pattern: StringView) fails ConfigError {
+    let norm = try validate_allow_host_pattern(pattern);
+    self.entries.push(move norm);
+    return ok();
+}
+
+/// Returns `true` if no host patterns are configured.
+pub fn AllowedHostsConfig.is_empty(): bool {
+    return self.entries.is_empty();
+}
+
+/// Validates that at least one valid host pattern is configured.
+pub fn AllowedHostsConfig.validate() fails ConfigError {
+    if (self.entries.is_empty()) {
+        return err(
+            ConfigError::of(
+                .config_validation,
+                "allow_hosts",
+                "AllowedHostsConfig must contain at least one host pattern"
+            )
+        );
+    }
+    var i: usize = 0;
+    while (i < self.entries.len()) {
+        match validate_allow_host_pattern(self.entries[i].view()) {
+            ok(_) => {},
+            err(e) => {
+                return err(e);
+            },
+        }
+        i += 1;
+    }
+    return ok();
+}
+
+fn host_matches_pattern(host: StringView, pat: StringView): bool {
+    if (pat.starts_with("*.")) {
+        let suffix = pat.slice(1, pat.byte_len()); // includes leading '.'
+        let hb = host.byte_len();
+        let sb = suffix.byte_len();
+        if (hb <= sb) {
+            return false;
+        }
+        let tail = host.slice(hb - sb, hb);
+        return tail.eq_ignore_ascii_case(suffix);
+    }
+    return host.eq_ignore_ascii_case(pat);
+}
+
+/// Returns `true` if `req` carries a single valid `Host` header matching `self`.
+pub fn AllowedHostsConfig.is_request_allowed(req: &Request): bool {
+    let all = req.headers.get_all("Host");
+    if (all.len() != 1) {
+        return false;
+    }
+    if let host_only = extract_host_only(all[0].view()) {
+        var i: usize = 0;
+        while (i < self.entries.len()) {
+            if (host_matches_pattern(host_only, self.entries[i].view())) {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    return false;
+}
+
+/// Installs the async-safe `AllowedHostsConfig` split guard (rejects invalid/disallowed `Host`
+/// with `400 Bad Request` `ProblemDetails` code `"host.invalid_host"`).
+pub fn install_allowed_hosts(app: &mut App, cfg: AllowedHostsConfig) fails ConfigError {
+    try cfg.validate();
+    let shared = AtomicShared::new(move cfg);
+    let before: SplitBeforeFn = new fn [move shared](req: &Request): Response? {
+        if (shared.get().is_request_allowed(req)) {
+            return null;
+        }
+        var pd = ProblemDetails::new(400, "Bad Request")
+            .with_code("host.invalid_host")
+            .with_detail("Invalid or disallowed Host header");
+        if (!req.uri.path.is_empty()) {
+            pd.instance = String::from(req.uri.path.view());
+        }
+        return Response::problem_json(400, pd.to_json_string());
+    };
+    app.prepend_split_middleware(move before, null);
+    return ok();
+}
+
 /// Restricted post-binding registrar passed to `HostBuilder.after_config<T>` callbacks.
 /// Allows wiring auth, ops, health, advice, filters, codecs, CORS, security headers, OpenAPI,
 /// and DI service factories. Disallows mutating config sources, recursive `configure`/`build`/`run`,
@@ -292,6 +621,11 @@ pub mut fn ConfigRegistrar.add_extractor<
     F: Fn(&mut RequestContext): Result<A, ExtractorError> + Share + Transfer
 >(desc: ExtractorDescriptor, factory: F) {
     self.hb.add_extractor<A, F>(move desc, move factory);
+}
+
+/// Registers a cross-module `Validate` struct validator during `after_config`.
+pub mut fn ConfigRegistrar.add_validator<T: meta::Record + Validate>() {
+    self.hb.add_validator<T>();
 }
 
 /// Applies explicit HTTP/TLS/H3 `ServerLimits`.
@@ -444,6 +778,16 @@ pub mut fn ConfigRegistrar.with_trusted_proxies(cfg: TrustedProxyConfig) {
     self.hb.with_trusted_proxies(move cfg);
 }
 
+/// Opts in to Host-header allowlist enforcement during `after_config`.
+pub mut fn ConfigRegistrar.allow_hosts(hosts: Slice<StringView>) {
+    self.hb.allow_hosts(hosts);
+}
+
+/// Opts in to Host-header allowlist enforcement with an `AllowedHostsConfig` during `after_config`.
+pub mut fn ConfigRegistrar.allow_hosts_config(cfg: AllowedHostsConfig) {
+    self.hb.allow_hosts_config(move cfg);
+}
+
 /// Registers a typed `HealthCheck`.
 pub mut fn ConfigRegistrar.add_health_check<C: HealthCheck + Share + Transfer>(chk: C) {
     self.hb.add_health_check<C>(move chk);
@@ -563,6 +907,7 @@ pub struct HostBuilder {
     advice_reg: ErrorAdviceRegistry;
     filter_reg: FilterRegistry;
     codec_reg: CodecRegistry;
+    validator_reg: ValidatorRegistry;
     extractor_reg: ExtractorRegistry;
     limits_override: ServerLimits?;
     drain: Duration;
@@ -581,6 +926,7 @@ pub struct HostBuilder {
     ops_cfg: OpsConfig?;
     ops_logger: jlog::JsonLogger?;
     trusted_proxies: TrustedProxyConfig?;
+    allowed_hosts: AllowedHostsConfig?;
     health_reg: HealthRegistry;
     rate_limit_reg: RateLimitRegistry;
     admission_reg: AdmissionRegistry;
@@ -617,6 +963,7 @@ pub fn Host::builder(): HostBuilder {
         advice_reg: ErrorAdviceRegistry::with_defaults(ProblemConfig::default()),
         filter_reg: FilterRegistry::new(),
         codec_reg: CodecRegistry::new(),
+        validator_reg: ValidatorRegistry::new(),
         extractor_reg: ExtractorRegistry::new(),
         limits_override: null,
         drain: Duration::from_secs(10),
@@ -635,6 +982,7 @@ pub fn Host::builder(): HostBuilder {
         ops_cfg: null,
         ops_logger: null,
         trusted_proxies: null,
+        allowed_hosts: null,
         health_reg: HealthRegistry::new(),
         rate_limit_reg: RateLimitRegistry::new(),
         admission_reg: AdmissionRegistry::new(),
@@ -968,6 +1316,18 @@ pub mut fn HostBuilder.extractors(): &mut ExtractorRegistry {
     return &mut self.extractor_reg;
 }
 
+/// Borrows the underlying `ValidatorRegistry`.
+pub mut fn HostBuilder.validators(): &mut ValidatorRegistry {
+    return &mut self.validator_reg;
+}
+
+/// Registers a cross-module `T: meta::Record + Validate` struct validator into `InstalledValidators`
+/// so controllers and `JsonBody<T>` dispatch it seamlessly across module boundaries.
+pub mut fn HostBuilder.add_validator<T: meta::Record + Validate>(): &mut Self {
+    self.validator_reg.register<T>();
+    return self;
+}
+
 /// Registers a typed application extractor (`CurrentUser`, etc.) validated against the DI graph
 /// during `HostBuilder.build()`. Deferring any duplicate/descriptor `ConfigError` to `build()`.
 pub mut fn HostBuilder.add_extractor<
@@ -1277,6 +1637,38 @@ pub mut fn HostBuilder.with_logger(logger: jlog::JsonLogger): &mut Self {
 /// rightmost untrusted hop). Installed outermost, so access logs, auth, and rate limits all see the client address.
 pub mut fn HostBuilder.with_trusted_proxies(cfg: TrustedProxyConfig): &mut Self {
     self.trusted_proxies = move cfg;
+    return self;
+}
+
+/// Opts in to DNS rebinding / Host header injection protection (validates exact hosts, IPv4/IPv6,
+/// and `*.domain` subdomain wildcards; rejects missing, duplicate, malformed, or disallowed `Host`
+/// headers with `400 Bad Request` code `"host.invalid_host"`). Async-route compatible.
+pub mut fn HostBuilder.allow_hosts(hosts: Slice<StringView>): &mut Self {
+    var cfg = AllowedHostsConfig::new();
+    var i: usize = 0;
+    while (i < hosts.len()) {
+        match cfg.allow(hosts[i]) {
+            ok() => {},
+            err(e) => {
+                self.deferred_errors.push(move e);
+                return self;
+            },
+        }
+        i += 1;
+    }
+    return self.allow_hosts_config(move cfg);
+}
+
+/// Opts in to Host header allowlist enforcement using an `AllowedHostsConfig`.
+pub mut fn HostBuilder.allow_hosts_config(cfg: AllowedHostsConfig): &mut Self {
+    match cfg.validate() {
+        ok() => {
+            self.allowed_hosts = move cfg;
+        },
+        err(e) => {
+            self.deferred_errors.push(move e);
+        },
+    }
     return self;
 }
 
@@ -2010,6 +2402,10 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
         );
     }
     let known_service_ids = provider.registered_type_ids();
+    var val_reg = memory::replace(&mut self.validator_reg, ValidatorRegistry::new());
+    if (!val_reg.is_empty()) {
+        (move val_reg).install_on(&mut self.app_inner);
+    }
     let compiled_extractors = try memory::replace(
         &mut self.extractor_reg,
         ExtractorRegistry::new()
@@ -2094,10 +2490,14 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
     if let csm = move csm_opt {
         install_cookie_session_refresh_middleware(&mut self.app_inner, move csm);
     }
+    // Enforce D11 AuthRegistry on async routes (runs BEFORE cookie_session_refresh, AFTER
+    // allowed_hosts and global_rl; sync arm is a pass-through since AuthFilter handles sync).
+    install_async_auth_middleware(&mut self.app_inner);
 
-    // Pre-auth global IP/global/route rate-limit middleware (zero permits held; prepended BEFORE
-    // ops and trusted_proxies so LIFO runtime order is: trusted_proxies -> ops -> global_rl ->
-    // cookie_session_refresh -> di_scope -> route -> Auth(-1000) -> RateLimit(-600) -> Admission(-500)).
+    // Pre-auth global IP/global rate-limit middleware (zero permits held; prepended BEFORE
+    // allowed_hosts, ops, and trusted_proxies so LIFO runtime order is:
+    // trusted_proxies -> ops -> allowed_hosts -> global_rl -> cookie_session_refresh -> di_scope ->
+    // route -> Auth(-1000) -> RateLimit(-600) -> Admission(-500)).
     if let rl_mw = move global_rl_shared {
         var pcopy: String? = null;
         if let pol_name = rl_mw.get().global_policy_name() {
@@ -2110,6 +2510,11 @@ pub mut fn HostBuilder.build(): Host fails ConfigError {
                 p.view()
             );
         }
+    }
+
+    // Async-safe Host header allowlist guard (rejects hostile Host before rate-limit/auth/DI).
+    if let ah = memory::replace(&mut self.allowed_hosts, null) {
+        try install_allowed_hosts(&mut self.app_inner, move ah);
     }
 
     // 5.6. Install D12 OpsMiddleware outermost (prepended after DI scope middleware) and attach

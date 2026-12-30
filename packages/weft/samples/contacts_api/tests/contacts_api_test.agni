@@ -1,16 +1,20 @@
 module test_contacts_api;
 
+import contacts_api::AvatarInfo;
 import contacts_api::Contact;
 import contacts_api::ContactPage;
+import contacts_api::ContactRepo;
+import contacts_api::ContactStore;
 import contacts_api::CreateContact;
 import contacts_api::SqliteContactRepo;
 import contacts_api::UpdateContact;
-import contacts_api::configure_host;
+import contacts_api::configure_host_with_store;
 import std::collection::ArrayList;
 import std::io;
 import std::json::typed;
 import std::string::String;
 import std::string::StringView;
+import std::sync::AtomicShared;
 import weft::testkit::TestServer;
 import weft::testkit::TestServerMode;
 
@@ -26,21 +30,35 @@ fn check(cond: bool, label: StringView) {
     }
 }
 
-fn start(mode: TestServerMode): TestServer {
+fn start_with_store(mode: TestServerMode, store: AtomicShared<ContactStore>): TestServer {
     var tb = TestServer::new().with_mode(mode);
-    configure_host(tb.host_builder(), READ_KEY, WRITE_KEY);
+    configure_host_with_store(tb.host_builder(), move store, READ_KEY, WRITE_KEY);
     match (move tb).start() {
         ok(s) => { return move s; },
         err(e) => {
             discard io::stderr().write_str(e.detail.view());
             assert(false, "contacts_api server start failed");
-            return start(mode);
+            while (true) {}
         },
     }
 }
 
-fn run_workflow(mode: TestServerMode) {
-    var srv = start(mode);
+fn run_workflow(mode: TestServerMode, use_sqlite: bool) {
+    let store = if (use_sqlite) {
+        let repo = match SqliteContactRepo::open_memory() {
+            ok(r) => move r,
+            err(_) => { check(false, "sqlite open_memory"); return; },
+        };
+        match repo.migrate() {
+            ok() => {},
+            err(_) => { check(false, "sqlite migrate"); return; },
+        }
+        AtomicShared::new(ContactStore::sqlite(AtomicShared::new(move repo)))
+    } else {
+        AtomicShared::new(ContactStore::in_memory(AtomicShared::new(ContactRepo::new())))
+    };
+
+    var srv = start_with_store(mode, move store);
     var cli = srv.client();
 
     // 1. Auth enforcement: anonymous -> 401, reader on write -> 403
@@ -68,8 +86,7 @@ fn run_workflow(mode: TestServerMode) {
         ok(p) => move p,
         err(_) => { check(false, "decode absent page"); return; },
     };
-    check(p_abs.limit == 25, "default limit 25");
-    check(p_abs.tag_mode.view() == "absent", "tag absent");
+    check(p_abs.limit == 25 && p_abs.tag_mode.view() == "absent", "default limit 25 + absent");
 
     let r_emp = cli.get("/contacts?tag=").header("X-API-Key", READ_KEY).send();
     r_emp.assert_ok();
@@ -91,7 +108,7 @@ fn run_workflow(mode: TestServerMode) {
     cli.get("/contacts?limit=abc").header("X-API-Key", READ_KEY).send().assert_status(400);
     cli.get("/contacts?limit=0").header("X-API-Key", READ_KEY).send().assert_status(422);
 
-    // 4. Create -> 201 + Location follow-up -> 200
+    // 4. Create -> 201 + Created::at Location follow-up -> 200 + strong ETag
     let r_created = cli.post("/contacts")
         .header("X-API-Key", WRITE_KEY)
         .json(&c1)
@@ -107,147 +124,116 @@ fn run_workflow(mode: TestServerMode) {
 
     let r_get = cli.get(loc.view()).header("X-API-Key", READ_KEY).send();
     r_get.assert_ok();
+    let etag1 = if let et = r_get.headers.get("ETag") {
+        String::from(et)
+    } else {
+        check(false, "missing ETag");
+        return;
+    };
     let created = match typed::decode<Contact>(r_get.text()) {
         ok(c) => move c,
         err(_) => { check(false, "decode contact"); return; },
     };
-    check(created.email.view() == "ada@example.com" && created.version == 1, "created contact v1");
+    check(created.email.view() == "ada@example.com" && created.version == 1, "created v1");
 
     // 5. Duplicate email -> 409
-    let r_dup = cli.post("/contacts")
-        .header("X-API-Key", WRITE_KEY)
-        .json(&c1)
-        .send();
-    r_dup.assert_status(409);
+    cli.post("/contacts").header("X-API-Key", WRITE_KEY).json(&c1).send().assert_status(409);
 
     // 6. Missing ID -> 404
     cli.get("/contacts/999").header("X-API-Key", READ_KEY).send().assert_status(404);
 
-    // 7. Optimistic versioned update: v1 succeeds -> v2, stale v1 fails -> 412
-    let u1 = UpdateContact {
-        display_name: String::from("Ada Byron"),
-        note: null,
-        expected_version: 1,
+    // 7. Conditional PATCH: missing If-Match -> 428, weak ETag -> 412, valid strong -> 200, stale -> 412
+    cli.patch("/contacts/1")
+        .header("X-API-Key", WRITE_KEY)
+        .header("Content-Type", "application/json")
+        .text("{\"display_name\":\"Ada Byron\"}")
+        .send()
+        .assert_status(428);
+
+    cli.patch("/contacts/1")
+        .header("X-API-Key", WRITE_KEY)
+        .header("Content-Type", "application/json")
+        .header("If-Match", "W/\"v1-json\"")
+        .text("{\"display_name\":\"Ada Byron\"}")
+        .send()
+        .assert_status(412);
+
+    let r_patched = cli.patch("/contacts/1")
+        .header("X-API-Key", WRITE_KEY)
+        .header("Content-Type", "application/json")
+        .header("If-Match", etag1.view())
+        .text("{\"display_name\":\"Ada Byron\",\"note\":null}")
+        .send();
+    r_patched.assert_ok();
+    let patched = match typed::decode<Contact>(r_patched.text()) {
+        ok(c) => move c,
+        err(_) => { check(false, "decode patched"); return; },
     };
-    cli.put("/contacts/1").header("X-API-Key", WRITE_KEY).json(&u1).send().assert_ok();
-    cli.put("/contacts/1").header("X-API-Key", WRITE_KEY).json(&u1).send().assert_status(412);
+    check(patched.display_name.view() == "Ada Byron" && patched.note == null && patched.version == 2, "patched v2 + cleared note");
+
+    // NonClearable field set to null -> 422
+    let etag2 = if let et = r_patched.headers.get("ETag") { String::from(et) } else { check(false, "missing ETag2"); return; };
+    cli.patch("/contacts/1")
+        .header("X-API-Key", WRITE_KEY)
+        .header("Content-Type", "application/json")
+        .header("If-Match", etag2.view())
+        .text("{\"display_name\":null}")
+        .send()
+        .assert_status(422);
+
+    // Stale ETag -> 412
+    cli.patch("/contacts/1")
+        .header("X-API-Key", WRITE_KEY)
+        .header("Content-Type", "application/json")
+        .header("If-Match", etag1.view())
+        .text("{\"display_name\":\"Stale\"}")
+        .send()
+        .assert_status(412);
+
+    // 8. SSE feed returns text/event-stream + respects Last-Event-ID (stream body drained over live HTTP)
+    let r_sse = cli.get("/contacts/events").header("Last-Event-ID", "7").send();
+    r_sse.assert_ok().assert_header_contains("Content-Type", "text/event-stream");
+    if (mode == .live_http) {
+        check(r_sse.text().contains("id: 7"), "SSE echoed Last-Event-ID");
+    }
+
+    // 8b. Bounded multipart avatar upload (missing contact -> 404; traversal filename never reaches disk name)
+    let mp_body = "--b123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../evil/passwd.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA12345\r\n--b123--\r\n";
+    cli.post("/contacts/999/avatar")
+        .header("X-API-Key", WRITE_KEY)
+        .header("Content-Type", "multipart/form-data; boundary=b123")
+        .text(mp_body)
+        .send()
+        .assert_status(404);
+
+    let r_av = cli.post("/contacts/1/avatar")
+        .header("X-API-Key", WRITE_KEY)
+        .header("Content-Type", "multipart/form-data; boundary=b123")
+        .text(mp_body)
+        .send();
+    r_av.assert_ok();
+    let av = match typed::decode<AvatarInfo>(r_av.text()) {
+        ok(a) => move a,
+        err(_) => { check(false, "decode avatar"); return; },
+    };
+    check(av.contact_id == 1 && av.bytes == 12, "avatar bytes 12");
+    check(av.display_name.view() == "passwd.png", "avatar sanitized display_name");
+    check(!av.stored_name.view().contains("passwd") && !av.stored_name.view().contains(".."), "avatar safe server stored_name");
+
+    // 9. DELETE -> 204, subsequent GET -> 404
+    cli.delete("/contacts/1").header("X-API-Key", WRITE_KEY).send().assert_status(204);
+    cli.get("/contacts/1").header("X-API-Key", READ_KEY).send().assert_status(404);
+
+    // 10. OpenAPI endpoint serves 3.1 contract
+    cli.get("/openapi.json").send().assert_ok();
 
     srv.shutdown();
 }
 
-fn test_sqlite_contract_parity() {
-    let repo = match SqliteContactRepo::open_memory() {
-        ok(r) => move r,
-        err(_) => { check(false, "sqlite open_memory"); return; },
-    };
-    match repo.migrate() {
-        ok() => {},
-        err(_) => { check(false, "sqlite migrate"); return; },
-    }
-    var tags = ArrayList<String>::new();
-    tags.push(String::from("vip"));
-    tags.push(String::from("west"));
-    let c1 = CreateContact {
-        account_id: 7,
-        email: String::from("Grace@Example.com"),
-        display_name: String::from("Grace Hopper"),
-        note: String::from("compiler pioneer"),
-        tags: move tags,
-    };
-    let created = match repo.create(move c1) {
-        ok(c) => move c,
-        err(_) => { check(false, "sqlite create"); return; },
-    };
-    check(created.id == 1 && created.version == 1 && created.tags.len() == 2, "sqlite created v1 + tags");
-
-    // Case-insensitive per-account duplicate email check -> duplicate_email
-    let dup = CreateContact {
-        account_id: 7,
-        email: String::from("grace@example.com"),
-        display_name: String::from("Dup"),
-        note: null,
-        tags: null,
-    };
-    match repo.create(move dup) {
-        ok(_) => { check(false, "sqlite duplicate should fail"); },
-        err(e) => {
-            let is_dup = match &e {
-                .duplicate_email { email: _ } => true,
-                _ => false,
-            };
-            check(is_dup, "sqlite duplicate_email error");
-        },
-    }
-
-    // List absent vs empty vs ordered values
-    let p_abs = match repo.list(7, 25, null, null) {
-        ok(p) => move p,
-        err(_) => { check(false, "sqlite list absent"); return; },
-    };
-    check(p_abs.items.len() == 1 && p_abs.tag_mode.view() == "absent", "sqlite list absent");
-    var emp = ArrayList<String>::new();
-    emp.push(String::new());
-    let p_emp = match repo.list(7, 25, null, move emp) {
-        ok(p) => move p,
-        err(_) => { check(false, "sqlite list empty"); return; },
-    };
-    check(p_emp.tag_mode.view() == "empty", "sqlite list empty");
-    var vals = ArrayList<String>::new();
-    vals.push(String::from("vip"));
-    vals.push(String::from("west"));
-    let p_val = match repo.list(7, 25, null, move vals) {
-        ok(p) => move p,
-        err(_) => { check(false, "sqlite list values"); return; },
-    };
-    check(p_val.items.len() == 1 && p_val.tag_mode.view() == "values" && p_val.tag_count == 2, "sqlite list values");
-
-    // Atomic version CAS update: v1 succeeds -> v2, stale v1 -> conflict_version
-    let u1 = UpdateContact {
-        display_name: String::from("Admiral Grace"),
-        note: null,
-        expected_version: 1,
-    };
-    let updated = match repo.update(1, move u1) {
-        ok(c) => move c,
-        err(_) => { check(false, "sqlite update v1"); return; },
-    };
-    check(updated.version == 2 && updated.note == null, "sqlite updated v2 + cleared note");
-    let u_stale = UpdateContact {
-        display_name: String::from("Stale"),
-        note: null,
-        expected_version: 1,
-    };
-    match repo.update(1, move u_stale) {
-        ok(_) => { check(false, "sqlite stale update should fail"); },
-        err(e) => {
-            let is_conflict = match &e {
-                .conflict_version { id: _, expected: _, actual: _ } => true,
-                _ => false,
-            };
-            check(is_conflict, "sqlite conflict_version error");
-        },
-    }
-    // Missing ID update -> not_found
-    let u_miss = UpdateContact {
-        display_name: String::from("Missing"),
-        note: null,
-        expected_version: 1,
-    };
-    match repo.update(999, move u_miss) {
-        ok(_) => { check(false, "sqlite missing update should fail"); },
-        err(e) => {
-            let is_nf = match &e {
-                .not_found { id: _ } => true,
-                _ => false,
-            };
-            check(is_nf, "sqlite not_found error");
-        },
-    }
-}
-
 fn main(): i32 {
-    run_workflow(.in_memory);
-    run_workflow(.live_http);
-    test_sqlite_contract_parity();
+    run_workflow(.in_memory, false);
+    run_workflow(.live_http, false);
+    run_workflow(.in_memory, true);
+    run_workflow(.live_http, true);
     return 0;
 }

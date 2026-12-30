@@ -1,6 +1,6 @@
 # weft
 
-HTTP/1.1, HTTP/2, HTTP/3, and WebSocket web framework for Agni, built on `knot`, `loom`, `validate`, `http3`, `quic`, and `http-conditional`.
+HTTP/1.1, HTTP/2, HTTP/3, WebSocket, and SSE web framework for Agni, built on `knot`, `loom`, `validate`, `http3`, `quic`, and `http-conditional`.
 
 ## Install
 
@@ -17,13 +17,15 @@ weft = "0.12.1"
 
 ## Quickstart
 
-From [examples/hello_server.agni](examples/hello_server.agni):
+From [examples/hello_server.agni](examples/hello_server.agni) (listens on `127.0.0.1:8080`, override with `WEFT_ADDR`):
 
 ```agni
 module main;
 
+import std::env;
 import std::http::message::Response;
 import std::io;
+import std::string::String;
 import weft;
 
 fn build_host(): weft::HostBuilder {
@@ -39,10 +41,16 @@ fn build_host(): weft::HostBuilder {
 
 fn main(): i32 {
     var hb = build_host();
-    match hb.build() {
-        ok(_host) => {
-            return 0;
+    hb.bind_http("127.0.0.1:8080");
+    var host = match hb.build() {
+        ok(h) => move h,
+        err(e) => {
+            discard io::eprintln(e.description());
+            return 1;
         },
+    };
+    match host.run_until_signal() {
+        ok() => { return 0; },
         err(e) => {
             discard io::eprintln(e.description());
             return 1;
@@ -51,84 +59,44 @@ fn main(): i32 {
 }
 ```
 
-To listen on a socket, call `hb.run("127.0.0.1:8080")` (or `hb.bind_http(...)` / `hb.bind_https(...)` / `hb.bind_h3(...)` followed by `build()` and `run_until_signal()`).
+## Developer CLI (`weft_cli`)
+
+Because `agni 0.19.0` does not provide `agni new --template`, `agni run --watch`, or `agni <plugin>` delegation, Weft ships a standalone package-owned CLI under [tools/weft_cli](tools/weft_cli/README.md):
+
+- `weft_cli new <dir> [--name <pkg>] [--weft-path <path>]` — runnable, tested, offline-inspectable starter (`--inspect` skips secrets/sockets/DB).
+- `weft_cli routes [--json] --input <routes.json>` — Alloy/tooling route & policy inspection (`schema_version: 1`).
+- `weft_cli openapi --output <out> --input <in>` / `--check` / `--diff <prev>` — canonical check & compatibility classifier (exit codes `0` compatible, `1` breaking/drift, `2` usage/error, `3` indeterminate).
+- `weft_cli client --input <api.json> --output-dir <dir>` — deterministic zero-Weft-dependency Agni client codegen.
+- `weft_cli watch [--dir <dir>] [--agni <path>] [--run-exe <path>]` — content-hashed debounce rebuild loop preserving last-good child process on compile errors.
 
 ## Features
 
-- `HostBuilder` / `Host` routing HTTP/1.1, HTTP/2, HTTPS (including reloadable TLS), and HTTP/3 with drain timeouts and signal/service integration.
-- Annotation-driven controllers (`@Controller`, `@Get`, `@Post`, `@Put`, `@Delete`, `@Patch`) with typed extractors (`binding::Route<T>`, `binding::JsonBody<T>`, `@FromQuery`, `@FromHeader`, `@FromCookie`, `@FromForm`, `@FromMultipart`, `@FromServices`, `@FromPrincipal`), `validate` rules, content negotiation, and RFC 9457 `ProblemDetails`.
-- Middleware and ops helpers: CORS (`enable_cors`), security headers (`enable_security_headers`), compression, static / SPA / embedded assets (`serve_static`), OpenAPI 3.1 + `/docs` (`enable_openapi`), JSON access logging, Prometheus `/metrics`, and `/health/live` + `/health/ready` probes (`enable_ops`, `use_loom_health`).
-- Auth helpers (`weft::auth`) backed by `knot`: JWT/JWKS bearer auth (including ML-DSA / RFC 9964 AKP keys), API keys, Basic auth, cookie sessions, and route annotations (`@AllowAnonymous`, `@Authorize`, `@RequireRole`, `@RequireAnyRole`, `@RequireScope`, `@RequirePolicy`).
-- WebSocket routes (`ws`, `ws_with`, `ws_async`, `WsRouteConfig`, `WsSession`) with configurable same-origin check and auth integration.
-- `weft::testkit` (`TestServer`, `TestClient`, `TestResponse`) for in-memory or loopback HTTP testing with config/DI overrides and cookie jars.
+- **Single canonical controller & binding API** (no legacy `Bindable`/`FromParam`/`EmptyInput`/`_v2` aliases; see [docs/migration-guide.md](docs/migration-guide.md)): modular endpoint plans (`EndpointExportRegistry.to_json()`), typed extractor graph (`AppExtractor`, `ExtractorRegistry`), bidirectional route capture validation, wire-aliased nested validation (`addresses[2].postalCode`), `ValidatorRegistry` cross-module hooks, and `DuplicatePolicy`.
+- **Safe PATCH, preconditions & reverse links:** 3-state `PatchField<T>` (`missing`/`null_val`/`value`), `@NonClearable`, RFC 7396 merge patch, strict RFC 9110 `EntityTag` + `IfMatch` (`428`/`412`/`409`), `RouteHandle` / `LinkRegistry` / `Created::at` (double-mount safe, RFC 3986 per-segment encoding, traversal rejection).
+- **Host lifecycle & security:** single-bind `after_config<T>` with restricted `ConfigRegistrar` (zero `SecretString` cloning), offline `inspect_plan()`, root-only captive-dependency DI checks, fail-closed auth (`knot` JWT/JWKS, API key, Basic, AEAD cookie + CSRF), DNS-rebinding `Host` allowlist (`allow_hosts`), named opt-in token-bucket rate limiting (`429`) & bounded FIFO concurrency admission (`503` + `Retry-After`).
+- **Native async, budgets, SSE & bounded uploads:** `AsyncRequestFrame`, `AsyncFilter` / `AsyncMiddleware`, zero-preread H2 async routes (explicit H3+async build guard), `RequestBudget` monotonic deadlines with `ManualClock` & `acquire_cancellable`, `OpsFrameState` bounded-label stage timings, UTF-8 `text/event-stream` (`sse.agni`), and streaming `StagedUploadFile` sinks.
+- **OpenAPI 3.1 contract & TestKit:** single-source canonical byte-identical JSON export (query-only `422`, advice descriptor join, `limit.*` `429`/`503`, `free_form` vs `unresolved`, strict mode, per-group export, golden fixture `tests/fixtures/openapi_golden.json`), `openapi_diff`, and dual-mode (`in_memory` + `live_http`) `TestServer` with native async `send_async` / `send_async_with_context`, nested path, absence, problem code, op-ID, documented-response, `Location` follow-up, `ManualClock`, and header-redacting assertions.
 
-## Common Patterns
+## Reference Samples
 
-### Typed controller with `binding::Route<T>` and `binding::JsonBody<T>`
-
-From [examples/routing.agni](examples/routing.agni):
-
-```agni
-@ctrl::Controller { prefix: "/api/items" }
-struct ItemsController {}
-
-@ctrl::Get { path: "/{id}" }
-pub fn ItemsController.get(
-    _ctx: &mut RequestContext,
-    id: binding::Route<i64>
-): ctrl::Json<ItemView> {
-    return ctrl::Json<ItemView>::ok(
-        ItemView { id: (move id).into_inner(), title: String::from("widget") }
-    );
-}
-
-@ctrl::Post { path: "" }
-pub fn ItemsController.create(
-    _ctx: &mut RequestContext,
-    body: binding::JsonBody<CreateItem>
-): ctrl::Created<ItemView> {
-    let input = (move body).into_inner();
-    return ctrl::Created<ItemView>::new(
-        "/api/items/1",
-        ItemView { id: 1, title: move input.title }
-    );
-}
-```
-
-### Auth route annotation
-
-```agni
-@ctrl::Get { path: "/admin" }
-@auth::RequireRole { roles: "admin" }
-pub fn SecureController.admin(self: &Self, ctx: &mut RequestContext): Response {
-    if let p = auth::principal(ctx) {
-        return Response::text(200, p.subject.view());
-    }
-    return Response::text(401, "unauthorized");
-}
-```
-
-For a full multi-file application showcase (config, DI, filters, error advice, auth, OpenAPI, ops, WebSockets, and tests), see [samples/todo_api/README.md](samples/todo_api/README.md).
+- [samples/contacts_api](samples/contacts_api/README.md) — Target reference app (`GET/POST/GET-id/PATCH-id/DELETE-id`, `PatchField<T>` + `If-Match`, `Created::at`, SSE events, bounded avatar upload, opt-in rate limiting, in-memory + migrated SQLite 3.54.1 contract parity).
+- [samples/todo_api](samples/todo_api/README.md) — Multi-file showcase (config via `after_config<T>`, DI, filters, advice, API-key auth, OpenAPI + `/docs`, ops, WebSocket change feed).
 
 ## API Summary
 
 | Area | Key Symbols |
 | --- | --- |
-| Host & Routing | `Host::builder()`, `get`/`post`/`put`/`delete`/`patch`/`route`, `add_controller<C>()`, `add_scoped_controller<C>()`, `add_controller_in<C>(&group)`, `add_scoped_controller_in<C>(&group)`, `bind_http`, `bind_https`, `bind_https_reloadable`, `bind_h3`, `bind_h3_config`, `build()`, `run(addr)`, `run_until_signal()`, `run_as_service(name)` |
-| Controllers & Binding | `@Controller`, `@Get`/`@Post`/`@Put`/`@Delete`/`@Patch`, `binding::Route<T>`, `binding::JsonBody<T>`, `@FromQuery`/`@FromRoute`/`@FromHeader`/`@FromCookie`/`@FromForm`/`@FromMultipart`/`@FromServices`/`@FromPrincipal`, `ctrl::Json<T>`, `ctrl::Created<T>`, `ctrl::NoContent`, `BindingError::from_fields` |
-| Auth (`weft::auth`) | `JwtVerifyConfig`, `JwtVerifier`, `JwtSigner`, `JwksCache`, `ApiKeyAuth`, `BasicAuth`, `CookieSessionManager`, `AuthRegistry`, `Principal`, `@AllowAnonymous`, `@Authorize`, `@RequireRole`, `@RequireAnyRole`, `@RequireScope`, `@RequirePolicy` |
-| Middleware & Ops | `CorsConfig`, `SecurityHeadersConfig`, `CompressionConfig`, `StaticConfig`, `TrustedProxyConfig`, `OpsConfig`, `HealthRegistry`, `OpenApiConfig`, `@Summary`, `@Description`, `@ResponseDoc`, `@Extension`, `@HideFromDocs` |
-| WebSockets (`weft::ws`) | `WsRouteConfig`, `WsSession`, `AsyncWsSession`, `ws_route`, `ws_async_route` |
-| Testing (`weft::testkit`) | `TestServer`, `TestHostBuilder`, `TestClient`, `TestRequestBuilder`, `TestResponse` |
-| Errors | `ConfigError`, `BindingError` (`FieldFailure`), `AuthError`, `WsSessionError`, `ProblemDetails` |
+| Host & Lifecycle | `Host::builder()`, `configure`, `configure_validated`, `after_config<T>`, `ConfigRegistrar`, `declare_*_auth`, `inspect_plan()`, `allow_hosts`, `add_validator<T>`, `add_controller<C>()`, `add_scoped_controller<C>()`, `add_controller_in<C>(&group)`, `add_scoped_controller_in<C>(&group)`, `bind_http`, `bind_https`, `bind_h3`, `build()`, `run_until_signal()` |
+| Controllers, Binding & Extractors | `@Controller`, `@Get`/`@Post`/`@Put`/`@Patch`/`@Delete`, `@NoCtx`, `binding::BindFromRequest`, `binding::BindField`, `binding::Route<T>`, `binding::JsonBody<T>`, `FieldParseError`, `DuplicatePolicy`, `ValidatorRegistry`, `AppExtractor`, `ExtractorRegistry`, `EndpointExportRegistry`, `endpoint_export_json`, `record_route_export_view`, `ctrl::Json<T>`, `ctrl::Created<T>` (`Created::at`), `ctrl::NoContent` |
+| PATCH, Preconditions & Links | `PatchField<T>`, `PatchBody<P>`, `@NonClearable`, `EntityTag`, `IfMatch`, `parse_if_match`, `evaluate_if_match`, `business_conflict`, `RouteHandle`, `LinkTarget`, `LinkRegistry`, `LocationPolicy` |
+| Auth, Rate Limits & Admission | `JwtVerifyConfig`, `ApiKeyAuth`, `BasicAuth`, `CookieSessionManager`, `AuthRegistry`, `@AllowAnonymous`, `@RequirePolicy`, `@RequireRole`, `RateLimitPolicy`, `@UseRateLimit`, `@ReplaceRateLimit`, `AdmissionPolicy`, `@UseAdmission`, `@AdmissionClassAttr` |
+| Async, Budgets, SSE & Uploads | `AsyncRequestFrame`, `AsyncFilter`, `AsyncMiddlewareFn`, `get_async`/`post_async`, `RequestBudget`, `BudgetClock`, `acquire_cancellable`, `SseEvent`, `sse_channel`, `sse_response`, `StagedUploadFile`, `copy_part_to_sink`, `upload_capabilities` |
+| Outcomes, OpenAPI & TestKit | `ErrorAdviceRegistry`, `OutcomeDesc`, `Diagnostic`, `ProblemDetails`, `OpenApiConfig`, `openapi_document_for_prefix`, `openapi_diff::diff_openapi_json`, `TestServer`, `TestClient`, `TestResponse` |
 
-## Notes for Consumers
+## Migration & Security Notes
 
-- **Controller API migration (breaking):** Legacy `ctrl::Bindable`, `ctrl::FromParam`, `ctrl::EmptyInput`, `ctrl::register_v2*`, `HostBuilder.add_*_controller_v2*`, unified dispatch, and `@ctrl::{Path,PathAs,Query,QueryAs,Header,Body}` have been removed. Use unversioned `register*` / `add_*_controller*`, `binding::BindFromRequest`, `binding::BindField`, `@binding::From*`, and `binding::JsonBody<T>` (see [../../docs/first-party-migrations.md](../../docs/first-party-migrations.md)).
-- **Binding & validation details:** Optional repeated fields (`ArrayList<String>?`) distinguish omitted (`null`) from empty (`?tag=` -> `[""]`). For cross-field `validate_struct` on auto-registered JSON bodies, declare `pub fn MyBody.validate_struct(...)`; private methods from another module are not discovered by reflective binding. Construct field errors with `BindingError::from_fields(move issues, category)` (`.parse_or_missing` -> 400, `.validation` / `.combined` -> 422).
-- **OpenAPI & media negotiation:** Register request/response records with `HostBuilder.openapi_register_record<T>()` and verify generated schemas, headers, and error responses against live HTTP tests. Custom codecs accept a bare media type or a single `charset=utf-8` parameter.
-- **Security responsibilities:** `weft` supplies authentication, CORS, security-header, CSRF, origin-check, proxy, and TLS policy hooks, but your application must configure and verify them for its threat model—including explicit auth requirements on sensitive routes (e.g., `/metrics`, admin APIs), trusted proxy CIDRs, CORS origins, secret key storage/rotation, request/upload size limits, TLS certificates and policies (`KeyExchangePolicy`, `PeerSignaturePolicy`), and error-response redaction.
-- Optional `@FromServices` fields return `null` only when unregistered; lookup/factory errors produce a binding error (HTTP 500).
+- **Breaking controller migration:** See [docs/migration-guide.md](docs/migration-guide.md) and [../../docs/first-party-migrations.md](../../docs/first-party-migrations.md) for all 9 before/after examples and the full replacement table.
+- **Security responsibilities:** Applications must configure and verify auth requirements on sensitive routes (e.g. `/metrics`, admin APIs), `allow_hosts`, trusted proxy CIDRs, CORS origins, secret custody/rotation, upload/body limits, TLS policies, and production error redaction.
 
 ## License
 
