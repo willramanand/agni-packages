@@ -260,7 +260,80 @@ pub mut fn PaintList.clear() {
     self.damage.clear();
 }
 
-/// Adds a solid rectangle unless its area, opacity or color alpha is zero.
+/// Reports whether a quad's `payload_offset` indexes into `PaintList.paint_words`.
+pub(pkg) fn quad_uses_paint_words(flags: u32): bool {
+    let kind = flags & 0xF;
+    return kind == QUAD_KIND_GLYPH_A8 || kind == QUAD_KIND_GLYPH_SUBPIXEL ||
+        kind == QUAD_KIND_IMAGE || kind == QUAD_KIND_GRADIENT || kind == QUAD_KIND_BACKDROP ||
+        kind == QUAD_KIND_PATH_TILE || kind == QUAD_KIND_SHADOW || kind == QUAD_KIND_LINE ||
+        (kind == QUAD_KIND_BORDER && (flags & QUAD_FLAG_DASHED_BORDER) != 0);
+}
+
+/// Copies emitted quads from `q_start..` and paint words from `w_start..` into caller-owned
+/// cache buffers, rebasing `payload_offset` relative to `w_start` while preserving capacity.
+pub(pkg) fn PaintList.snapshot_slice_into(
+    q_start: usize,
+    w_start: usize,
+    out_quads: &mut ArrayList<QuadInstance>,
+    out_words: &mut ArrayList<PaintWord>,
+) {
+    out_quads.clear();
+    out_words.clear();
+    if (w_start < self.paint_words.len()) {
+        out_words.extend_from_slice(
+            self.paint_words.as_slice()[w_start..self.paint_words.len()]
+        );
+    }
+    if (q_start >= self.quads.len()) {
+        return;
+    }
+    let q_count = self.quads.len() - q_start;
+    out_quads.reserve(q_count);
+    let w_off = w_start.checked_to_u32().expect("paint_words offset fits u32");
+    var qi = q_start;
+    while (qi < self.quads.len()) {
+        var q = self.quads[qi];
+        if (quad_uses_paint_words(q.flags)) {
+            assert(q.payload_offset >= w_off, "paint payload_offset must be >= w_off");
+            q.payload_offset -= w_off;
+        }
+        out_quads.push(q);
+        qi += 1;
+    }
+}
+
+/// Appends a cached slice of quads and paint words, relocating `payload_offset` by the
+/// current `paint_words` length.
+pub(pkg) mut fn PaintList.append_cached_slice(
+    quads: Slice<QuadInstance>,
+    words: Slice<PaintWord>,
+) {
+    let w_base = self.paint_words.len().checked_to_u32().expect("paint_words fits u32");
+    if (!words.is_empty()) {
+        self.paint_words.extend_from_slice(words);
+        self.paint_words.len().checked_to_u32().expect("paint_words length fits u32");
+    }
+    if (quads.is_empty()) {
+        return;
+    }
+    self.quads.reserve(quads.len());
+    let u32_max: u32 = 0xFFFF_FFFF;
+    var i: usize = 0;
+    while (i < quads.len()) {
+        var q = quads[i];
+        if (quad_uses_paint_words(q.flags)) {
+            assert(
+                q.payload_offset <= u32_max - w_base,
+                "relocated paint payload_offset fits u32"
+            );
+            q.payload_offset += w_base;
+        }
+        self.quads.push(q);
+        i += 1;
+    }
+}
+
+/// Emits a solid rectangle unless its area, opacity or color alpha is zero.
 // agni:allow(public_excessive_parameters) - flat zero-copy draw arguments on the hot PaintList push path
 pub mut fn PaintList.push_solid_rect(
 
@@ -759,6 +832,132 @@ pub mut fn PaintList.push_shaped_paragraph_aligned_scaled(
                         false,
                         opacity
                     );
+                }
+            }
+            pen_x += sg.x_advance;
+            gi += 1;
+        }
+        cur_y += line.line_height;
+    }
+}
+
+/// Emits positioned A8 glyph quads for every line/glyph in a shaped paragraph from `atlas`,
+/// coloring each glyph by resolving `sg.cluster` against `span_ends`/`span_colors` and skipping
+/// glyphs whose resolved color alpha is zero.
+pub(pkg) mut fn PaintList.push_shaped_paragraph_colored_scaled(
+    para: &ShapedParagraph,
+    origin_x: f32,
+    origin_y: f32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+    font_size: f32,
+    opacity: f32,
+    dpi_scale: f32,
+    max_width: f32,
+    align: u8,
+    span_ends: Slice<u32>,
+    span_colors: Slice<u32>,
+    atlas: &GlyphAtlas,
+) {
+    let span_count = span_ends.len();
+    if (
+        opacity <= 0.0 || span_count == 0 || span_colors.len() < span_count ||
+            atlas.page_count() == 0
+    ) {
+        return;
+    }
+    let pw = atlas.page_width as f32;
+    let ph = atlas.page_height as f32;
+    if (pw <= 0.0 || ph <= 0.0) {
+        return;
+    }
+    var dpr = dpi_scale;
+    if (dpr < 0.5) {
+        dpr = 1.0;
+    }
+    let inv_dpr = 1.0 / dpr;
+    let size_q16 = glyph_size_key(font_size * dpr);
+
+    var cur_y = origin_y;
+    var si: usize = 0;
+    for (li in 0..para.lines.len()) {
+        let line = &para.lines[li];
+        let baseline_y = cur_y + line.ascent;
+        let baseline_px_y = (baseline_y * dpr + 0.5).floor();
+        var pen_x = origin_x;
+        if (max_width > 0.0 && max_width > line.width) {
+            if (align == 1) {
+                pen_x = origin_x + (max_width - line.width) * 0.5;
+            } else if (align == 2) {
+                pen_x = origin_x + (max_width - line.width);
+            }
+        }
+        let g0 = line.glyph_start as usize;
+        let g1 = g0 + (line.glyph_count as usize);
+        var gi = g0;
+        while (gi < g1 && gi < para.glyphs.len()) {
+            let sg = &para.glyphs[gi];
+            if (si > 0 && sg.cluster < span_ends[si - 1]) {
+                si = 0;
+            }
+            while (si + 1 < span_count && sg.cluster >= span_ends[si]) {
+                si += 1;
+            }
+            let color_rgba = span_colors[si];
+            if ((color_rgba & 0xFF) != 0) {
+                let exact_px_x = (pen_x + sg.x_offset) * dpr;
+                let floor_px_x = exact_px_x.floor();
+                let frac_x = exact_px_x - floor_px_x;
+                let bin = glyph_phase(frac_x);
+                let key = GlyphKey {
+                    font_id: sg.font_id.raw(),
+                    glyph_id: sg.glyph_id,
+                    size_q16: size_q16,
+                    subpixel_bin: bin,
+                    format: ATLAS_FMT_A8,
+                };
+                var ag_opt = atlas.get_glyph(&key);
+                if (ag_opt == null && bin != 0) {
+                    let fallback_key = GlyphKey {
+                        font_id: sg.font_id.raw(),
+                        glyph_id: sg.glyph_id,
+                        size_q16: size_q16,
+                        subpixel_bin: 0,
+                        format: ATLAS_FMT_A8,
+                    };
+                    ag_opt = atlas.get_glyph(&fallback_key);
+                }
+                if let ag = ag_opt {
+                    if (ag.rect.page == 0 && ag.rect.w > 0 && ag.rect.h > 0) {
+                        let gx = (floor_px_x + (ag.bearing_x as f32)) * inv_dpr;
+                        let gy = (baseline_px_y - (sg.y_offset * dpr) - (ag.bearing_y as f32)) * inv_dpr;
+                        let gw = (ag.rect.w as f32) * inv_dpr;
+                        let gh = (ag.rect.h as f32) * inv_dpr;
+                        let u0 = (ag.rect.x as f32) / pw;
+                        let v0 = (ag.rect.y as f32) / ph;
+                        let u1 = ((ag.rect.x + ag.rect.w) as f32) / pw;
+                        let v1 = ((ag.rect.y + ag.rect.h) as f32) / ph;
+                        self.push_glyph_quad_for_atlas(
+                            gx,
+                            gy,
+                            gw,
+                            gh,
+                            clip_x,
+                            clip_y,
+                            clip_w,
+                            clip_h,
+                            u0,
+                            v0,
+                            u1,
+                            v1,
+                            atlas.id,
+                            color_rgba,
+                            false,
+                            opacity
+                        );
+                    }
                 }
             }
             pen_x += sg.x_advance;

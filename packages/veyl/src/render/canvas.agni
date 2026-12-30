@@ -3,6 +3,8 @@ module render::canvas;
 
 import std::math;
 
+import render::backend::PaintWord;
+import render::backend::QuadInstance;
 import std::collection::ArrayList;
 import std::memory;
 import std::option;
@@ -265,6 +267,24 @@ pub(pkg) const CMD_IMAGE: u8 = 5;
 pub(pkg) const CMD_PUSH_CLIP: u8 = 6;
 /// Command tag popping the current clip rectangle.
 pub(pkg) const CMD_POP_CLIP: u8 = 7;
+/// Command tag for a batched multi-color single-line text run.
+pub(pkg) const CMD_TEXT_SPANS: u8 = 8;
+
+/// Retained byte-end boundary and RGBA color for a span recorded by `CanvasDrawList.text_spans`.
+pub(pkg) struct CanvasSpanRec: Copy {
+    /// Exclusive UTF-8 byte end offset relative to the start of the concatenated text run.
+    pub byte_end: u32;
+    /// Packed RGBA text color (`0xRRGGBBAA`).
+    pub color_rgba: u32;
+}
+
+/// Colored UTF-8 text fragment for batched single-line shaping via `CanvasDrawList.text_spans`.
+pub ref struct CanvasTextSpan {
+    /// UTF-8 text fragment for this colored run.
+    pub text: StringView;
+    /// Packed RGBA text color (`0xRRGGBBAA`).
+    pub color_rgba: u32;
+}
 
 /// Flat retained draw command stored inside `CanvasDrawList`.
 pub(pkg) struct CanvasCmd: Copy {
@@ -324,6 +344,9 @@ pub struct CanvasDrawList {
     cmds: ArrayList<CanvasCmd>;
     text_arena: String;
     text_styles: ArrayList<CanvasTextStyle>;
+    span_recs: ArrayList<CanvasSpanRec>;
+    /// Monotonic counter bumped on every mutation to invalidate retained paint caches.
+    pub(pkg) generation: u64;
 }
 
 /// Creates an empty retained canvas draw list.
@@ -332,6 +355,8 @@ pub fn CanvasDrawList::new(): CanvasDrawList {
         cmds: ArrayList<CanvasCmd>::new(),
         text_arena: String::new(),
         text_styles: ArrayList<CanvasTextStyle>::new(),
+        span_recs: ArrayList<CanvasSpanRec>::new(),
+        generation: 0,
     };
 }
 
@@ -340,6 +365,8 @@ pub mut fn CanvasDrawList.clear() {
     self.cmds.clear();
     self.text_arena.clear();
     self.text_styles.clear();
+    self.span_recs.clear();
+    self.generation += 1;
 }
 
 /// Pre-allocates capacity for at least `cmd_cap` commands.
@@ -381,6 +408,12 @@ pub(pkg) fn CanvasDrawList.text_style_at(resource_id: u32): CanvasTextStyle? {
     return self.text_styles[idx];
 }
 
+/// Returns the retained colored span record at `index`, bounds-checked.
+pub(pkg) fn CanvasDrawList.span_rec_at(index: usize): CanvasSpanRec {
+    assert(index < self.span_recs.len(), "canvas span record index in bounds");
+    return self.span_recs[index];
+}
+
 /// Appends an anti-aliased line segment from `p0` to `p1`.
 pub mut fn CanvasDrawList.line(p0: f32[2], p1: f32[2], stroke: CanvasStroke) {
     if ((stroke.color_rgba & 0xFF) == 0 || stroke.width <= 0.0) {
@@ -404,6 +437,7 @@ pub mut fn CanvasDrawList.line(p0: f32[2], p1: f32[2], stroke: CanvasStroke) {
             text_len: 0,
         }
     );
+    self.generation += 1;
 }
 
 /// Appends connected anti-aliased line segments through `points`. When `closed` is true and at
@@ -576,6 +610,7 @@ pub mut fn CanvasDrawList.rounded_rect(
             text_len: 0,
         }
     );
+    self.generation += 1;
 }
 
 /// Appends a filled and/or stroked anti-aliased circle centered at `center`.
@@ -607,6 +642,7 @@ pub mut fn CanvasDrawList.circle(center: f32[2], radius: f32, style: CanvasShape
             text_len: 0,
         }
     );
+    self.generation += 1;
 }
 
 /// Appends a retained vector path command referencing a mesh ID in `PathMeshTable`.
@@ -632,6 +668,7 @@ pub mut fn CanvasDrawList.path(path_id: u32, origin: f32[2], color_rgba: u32) {
             text_len: 0,
         }
     );
+    self.generation += 1;
 }
 
 /// Horizontal alignment applied to canvas text when `max_width > 0`.
@@ -1195,6 +1232,40 @@ pub mut fn CanvasDrawList.text(
     self.text_ex(origin, text, font_size, color_rgba, CanvasTextOptions { .. });
 }
 
+mut fn CanvasDrawList.record_text_style(opts: &CanvasTextOptions): u32 {
+    let fam_blen = opts.family.bytes().len();
+    let weight = normalize_canvas_weight(opts.weight);
+    let line_h: f32 = if (opts.line_height > 0.0) { opts.line_height } else { 0.0 };
+    let has_custom_style = fam_blen > 0 || weight != 400 || opts.italic ||
+        opts.letter_spacing != 0.0 || opts.wrap || line_h > 0.0 || opts.max_lines > 0;
+    if (!has_custom_style) {
+        return 0;
+    }
+    var fam_off: u32 = 0;
+    var fam_len: u32 = 0;
+    if (fam_blen > 0) {
+        fam_off = self.text_arena.len().checked_to_u32().expect(
+            "canvas font family offset fits u32"
+        );
+        fam_len = fam_blen.checked_to_u32().expect("canvas font family length fits u32");
+        self.text_arena.push_str(opts.family);
+    }
+    let idx = self.text_styles.len().checked_to_u32().expect("canvas text style id fits u32");
+    self.text_styles.push(
+        CanvasTextStyle {
+            family_off: fam_off,
+            family_len: fam_len,
+            weight: weight,
+            italic: opts.italic,
+            letter_spacing: opts.letter_spacing,
+            wrap: opts.wrap,
+            line_height: line_h,
+            max_lines: opts.max_lines,
+        }
+    );
+    return idx + 1;
+}
+
 mut fn CanvasDrawList.text_ex_ref(
     origin: f32[2],
     text: StringView,
@@ -1209,39 +1280,7 @@ mut fn CanvasDrawList.text_ex_ref(
     let off = self.text_arena.len().checked_to_u32().expect("canvas text arena offset fits u32");
     let len_u32 = blen.checked_to_u32().expect("canvas text run length fits u32");
     self.text_arena.push_str(text);
-
-    let fam_blen = opts.family.bytes().len();
-    let weight = normalize_canvas_weight(opts.weight);
-    let line_h: f32 = if (opts.line_height > 0.0) { opts.line_height } else { 0.0 };
-    let has_custom_style = fam_blen > 0 || weight != 400 || opts.italic ||
-        opts.letter_spacing != 0.0 || opts.wrap || line_h > 0.0 || opts.max_lines > 0;
-    var style_id: u32 = 0;
-    if (has_custom_style) {
-        var fam_off: u32 = 0;
-        var fam_len: u32 = 0;
-        if (fam_blen > 0) {
-            fam_off = self.text_arena.len().checked_to_u32().expect(
-                "canvas font family offset fits u32"
-            );
-            fam_len = fam_blen.checked_to_u32().expect("canvas font family length fits u32");
-            self.text_arena.push_str(opts.family);
-        }
-        let idx = self.text_styles.len().checked_to_u32().expect("canvas text style id fits u32");
-        self.text_styles.push(
-            CanvasTextStyle {
-                family_off: fam_off,
-                family_len: fam_len,
-                weight: weight,
-                italic: opts.italic,
-                letter_spacing: opts.letter_spacing,
-                wrap: opts.wrap,
-                line_height: line_h,
-                max_lines: opts.max_lines,
-            }
-        );
-        style_id = idx + 1;
-    }
-
+    let style_id = self.record_text_style(opts);
     let max_w: f32 = if (opts.max_width > 0.0) { opts.max_width } else { 0.0 };
     let ellipsis_f: f32 = if (opts.ellipsis) { 1.0 } else { 0.0 };
     self.cmds.push(
@@ -1262,6 +1301,75 @@ mut fn CanvasDrawList.text_ex_ref(
             text_len: len_u32,
         }
     );
+    self.generation += 1;
+}
+
+/// Appends a single-line multi-color text run shaped once as a contiguous UTF-8 string.
+pub mut fn CanvasDrawList.text_spans(
+    origin: f32[2],
+    spans: Slice<CanvasTextSpan>,
+    font_size: f32,
+    opts: CanvasTextOptions,
+) {
+    if (spans.len() == 0 || font_size <= 0.0) {
+        return;
+    }
+    var any_visible = false;
+    var check_i: usize = 0;
+    while (check_i < spans.len()) {
+        if (
+            !spans[check_i].text.bytes().is_empty() && (spans[check_i].color_rgba & 0xFF) != 0
+        ) {
+            any_visible = true;
+            break;
+        }
+        check_i += 1;
+    }
+    if (!any_visible) {
+        return;
+    }
+    let off = self.text_arena.len().checked_to_u32().expect("canvas text arena offset fits u32");
+    let span_first = self.span_recs.len().checked_to_u32().expect("canvas span offset fits u32");
+    var total_bytes: usize = 0;
+    var span_count: u32 = 0;
+    var i: usize = 0;
+    while (i < spans.len()) {
+        let sp = &spans[i];
+        let blen = sp.text.bytes().len();
+        if (blen > 0) {
+            self.text_arena.push_str(sp.text);
+            total_bytes += blen;
+            let byte_end = total_bytes.checked_to_u32().expect("canvas span byte end fits u32");
+            self.span_recs.push(
+                CanvasSpanRec { byte_end: byte_end, color_rgba: sp.color_rgba }
+            );
+            span_count += 1;
+        }
+        i += 1;
+    }
+    let len_u32 = total_bytes.checked_to_u32().expect("canvas text run length fits u32");
+    let style_id = self.record_text_style(&opts);
+    let max_w: f32 = if (opts.max_width > 0.0) { opts.max_width } else { 0.0 };
+    let ellipsis_f: f32 = if (opts.ellipsis) { 1.0 } else { 0.0 };
+    self.cmds.push(
+        CanvasCmd {
+            kind: CMD_TEXT_SPANS,
+            x: origin[0],
+            y: origin[1],
+            w: max_w,
+            h: 0.0,
+            p0: font_size,
+            p1: encode_canvas_text_align(opts.align),
+            p2: ellipsis_f,
+            p3: 0.0,
+            color_rgba: span_count,
+            stroke_rgba: span_first,
+            resource_id: style_id,
+            text_off: off,
+            text_len: len_u32,
+        }
+    );
+    self.generation += 1;
 }
 
 /// Appends a text run with optional `max_width`, wrapping, `line_height`, `max_lines`, ellipsis
@@ -1325,6 +1433,7 @@ pub mut fn CanvasDrawList.texture(
             text_len: 0,
         }
     );
+    self.generation += 1;
 }
 
 /// Pushes a canvas-world clipping rectangle `[x, y, w, h]` intersected with the active clip region.
@@ -1347,6 +1456,7 @@ pub mut fn CanvasDrawList.push_clip(bounds: f32[4]) {
             text_len: 0,
         }
     );
+    self.generation += 1;
 }
 
 /// Pops the most recent clip rectangle pushed with `push_clip`.
@@ -1369,6 +1479,7 @@ pub mut fn CanvasDrawList.pop_clip() {
             text_len: 0,
         }
     );
+    self.generation += 1;
 }
 
 /// Minimal text shaping/packing interface used by `render::canvas_replay::emit_canvas_surface`
@@ -1398,6 +1509,61 @@ pub interface CanvasTextSink {
     );
 }
 
+/// Retained per-canvas paint output cache reused across unchanged frames.
+pub(pkg) struct CanvasPaintCache {
+    /// Whether `quads` and `paint_words` hold a valid snapshot matching the key fields below.
+    pub valid: bool;
+    /// Surface revision captured when this snapshot was built.
+    pub revision: u64;
+    /// Draw list mutation generation captured when this snapshot was built.
+    pub draw_list_gen: u64;
+    /// Transform horizontal pan captured for this snapshot.
+    pub pan_x: f32;
+    /// Transform vertical pan captured for this snapshot.
+    pub pan_y: f32;
+    /// Transform zoom factor captured for this snapshot.
+    pub zoom: f32;
+    /// Screen-space element bounds `[x, y, w, h]` captured for this snapshot.
+    pub bounds: f32[4];
+    /// Intersected base clip `[x, y, w, h]` captured for this snapshot.
+    pub clip: f32[4];
+    /// DPI scale captured for this snapshot.
+    pub dpi_scale: f32;
+    /// Propagated opacity captured for this snapshot.
+    pub eff_op: f32;
+    /// Glyph atlas epoch captured for this snapshot.
+    pub atlas_epoch: u64;
+    /// Cached quads with paint-word payload offsets rebased to zero.
+    pub quads: ArrayList<QuadInstance>;
+    /// Cached auxiliary paint words referenced by `quads`.
+    pub paint_words: ArrayList<PaintWord>;
+    /// Number of cache hits served by this surface.
+    pub hit_count: u64;
+    /// Number of cache misses replayed for this surface.
+    pub miss_count: u64;
+}
+
+/// Creates an empty invalid paint cache.
+pub(pkg) fn CanvasPaintCache::new(): CanvasPaintCache {
+    return CanvasPaintCache {
+        valid: false,
+        revision: 0,
+        draw_list_gen: 0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        zoom: 1.0,
+        bounds: [0.0; 4],
+        clip: [0.0; 4],
+        dpi_scale: 1.0,
+        eff_op: 1.0,
+        atlas_epoch: 0,
+        quads: ArrayList<QuadInstance>::new(),
+        paint_words: ArrayList<PaintWord>::new(),
+        hit_count: 0,
+        miss_count: 0,
+    };
+}
+
 /// Retained state for a single `<canvas>` element in a scene.
 pub struct CanvasSurface {
     /// Owning scene node handle.
@@ -1424,6 +1590,8 @@ pub struct CanvasSurface {
     pub ime_composing: bool = false;
     /// Last painted screen-space bounds `[x, y, w, h]` in logical DIPs.
     pub bounds: f32[4];
+    /// Retained paint snapshot reused when draw list, transform, target, and atlas epoch match.
+    pub(pkg) paint_cache: CanvasPaintCache;
 }
 
 /// Creates an empty dirty canvas surface associated with `node`.
@@ -1441,6 +1609,7 @@ pub fn CanvasSurface::new(node: NodeId): CanvasSurface {
         capture_tab: false,
         ime_composing: false,
         bounds: [0.0; 4],
+        paint_cache: CanvasPaintCache::new(),
     };
 }
 
@@ -1448,8 +1617,12 @@ pub fn CanvasSurface::new(node: NodeId): CanvasSurface {
 pub(pkg) struct CanvasReplayScratch {
     /// Active screen-space clip rectangle stack during replay.
     pub clip_stack: ArrayList<f32[4]>;
-    /// Reusable shaped paragraph buffer for `CMD_TEXT` replay.
+    /// Reusable shaped paragraph buffer for `CMD_TEXT` and `CMD_TEXT_SPANS` replay.
     pub scratch_para: ShapedParagraph;
+    /// Reusable byte-end buffer for `CMD_TEXT_SPANS` replay.
+    pub span_ends: ArrayList<u32>;
+    /// Reusable RGBA color buffer for `CMD_TEXT_SPANS` replay.
+    pub span_colors: ArrayList<u32>;
 }
 
 /// Registry owning all retained `<canvas>` surfaces and reusable replay scratch storage.
@@ -1466,6 +1639,8 @@ pub fn CanvasRegistry::new(): CanvasRegistry {
         replay_scratch: CanvasReplayScratch {
             clip_stack: ArrayList<f32[4]>::new(),
             scratch_para: ShapedParagraph::new(),
+            span_ends: ArrayList<u32>::new(),
+            span_colors: ArrayList<u32>::new(),
         },
     };
 }
@@ -1475,6 +1650,8 @@ pub mut fn CanvasRegistry.clear() {
     self.surfaces.clear();
     self.replay_scratch.clip_stack.clear();
     self.replay_scratch.scratch_para.clear();
+    self.replay_scratch.span_ends.clear();
+    self.replay_scratch.span_colors.clear();
 }
 
 /// Temporarily moves out the reusable replay scratch buffers without reallocating.
@@ -1484,6 +1661,8 @@ pub(pkg) mut fn CanvasRegistry.take_replay_scratch(): CanvasReplayScratch {
         CanvasReplayScratch {
             clip_stack: ArrayList<f32[4]>::new(),
             scratch_para: ShapedParagraph::new(),
+            span_ends: ArrayList<u32>::new(),
+            span_colors: ArrayList<u32>::new(),
         },
     );
 }
@@ -1881,4 +2060,79 @@ test "canvas_text_multiline_wrap_clamp_ellipsis_and_measured" {
     } else {
         assert(false, "style entry missing");
     }
+}
+
+test "canvas_draw_list_generation_and_text_spans" {
+    var list = CanvasDrawList::new();
+    var gen = list.generation;
+    assert(gen == 0, "initial generation is 0");
+
+    list.line(
+        [0.0, 0.0],
+        [10.0, 10.0],
+        CanvasStroke { width: 1.0, color_rgba: 0xFFFF_FFFF }
+    );
+    assert(list.generation == gen + 1, "line bumps generation");
+    gen = list.generation;
+
+    list.rounded_rect(
+        [0.0, 0.0, 20.0, 20.0],
+        4.0,
+        CanvasShapeStyle { fill_rgba: 0xFFFF_FFFF, .. },
+    );
+    assert(list.generation == gen + 1, "rounded_rect bumps generation");
+    gen = list.generation;
+
+    list.circle([5.0, 5.0], 3.0, CanvasShapeStyle { fill_rgba: 0xFFFF_FFFF, .. });
+    assert(list.generation == gen + 1, "circle bumps generation");
+    gen = list.generation;
+
+    list.path(1, [0.0, 0.0], 0xFFFF_FFFF);
+    assert(list.generation == gen + 1, "path bumps generation");
+    gen = list.generation;
+
+    list.text_ex([0.0, 0.0], "hi", 12.0, 0xFFFF_FFFF, CanvasTextOptions { .. });
+    assert(list.generation == gen + 1, "text_ex bumps generation");
+    gen = list.generation;
+
+    let spans: CanvasTextSpan[4] = [
+        CanvasTextSpan { text: "let ", color_rgba: 0xFF00_00FF },
+        CanvasTextSpan { text: "", color_rgba: 0x0000_FFFF },
+        CanvasTextSpan { text: "x", color_rgba: 0x00FF_00FF },
+        CanvasTextSpan { text: "=1", color_rgba: 0x0000_FFFF },
+    ];
+    list.text_spans([4.0, 8.0], spans[0..4], 14.0, CanvasTextOptions { .. });
+    assert(list.generation == gen + 1, "text_spans bumps generation");
+    gen = list.generation;
+    let scmd = list.cmd_at(list.cmd_count() - 1);
+    assert(scmd.kind == CMD_TEXT_SPANS, "recorded CMD_TEXT_SPANS");
+    assert(scmd.stroke_rgba == 0, "first span index is 0");
+    assert(scmd.color_rgba == 3, "empty span skipped leaving 3 records");
+    if let full = list.text_slice(scmd.text_off, scmd.text_len) {
+        assert(full == "let x=1", "spans concatenated cleanly");
+    } else {
+        assert(false, "span text slice missing");
+    }
+    let r0 = list.span_rec_at(0);
+    let r1 = list.span_rec_at(1);
+    let r2 = list.span_rec_at(2);
+    assert(r0.byte_end == 4 && r0.color_rgba == 0xFF00_00FF, "span 0 rec");
+    assert(r1.byte_end == 5 && r1.color_rgba == 0x00FF_00FF, "span 1 rec");
+    assert(r2.byte_end == 7 && r2.color_rgba == 0x0000_FFFF, "span 2 rec");
+
+    list.texture([0.0, 0.0, 8.0, 8.0], 7, [0.0, 0.0, 1.0, 1.0], 0xFFFF_FFFF);
+    assert(list.generation == gen + 1, "texture bumps generation");
+    gen = list.generation;
+
+    list.push_clip([0.0, 0.0, 10.0, 10.0]);
+    assert(list.generation == gen + 1, "push_clip bumps generation");
+    gen = list.generation;
+
+    list.pop_clip();
+    assert(list.generation == gen + 1, "pop_clip bumps generation");
+    gen = list.generation;
+
+    list.clear();
+    assert(list.generation == gen + 1, "clear bumps generation");
+    assert(list.cmd_count() == 0, "clear resets commands");
 }
