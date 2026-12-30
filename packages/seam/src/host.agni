@@ -24,12 +24,15 @@ import veyl::AvailableSpace;
 import veyl::DesktopHostError;
 import veyl::EmbeddedHost;
 import veyl::FontId;
+import veyl::FrameStats;
 import veyl::GlyphAtlas;
+import veyl::GpuTelemetry;
 import veyl::HotReloadReport;
 import veyl::LeafMeasurer;
 import veyl::MeasuredSize;
 import veyl::MockTextBackend;
 import veyl::NodeId;
+import veyl::NodeMetadata;
 import veyl::NodeStore;
 import veyl::ParagraphReq;
 import veyl::RenderFrameResult;
@@ -39,11 +42,16 @@ import veyl::ShapedParagraph;
 import veyl::StateError;
 import veyl::TextBackend;
 import veyl::TextSyncSink;
+import veyl::UiCompileDiag;
 import veyl::UiCompileResult;
 import veyl::UiEmittedEvent;
 import veyl::Value;
+import veyl::WindowId;
+import veyl::logical_dim_for_dpi;
 import veyl::measure_text_with_backend_dpi;
 import veyl::monotonic_ms;
+import veyl::monotonic_us;
+import veyl::prepare_scene_with_text;
 import window::BackdropStyle;
 import window::BackendPreference;
 import window::WindowConfig;
@@ -89,6 +97,8 @@ import std::dylib::Library;
 import veyl::LinuxBackendOptions;
 @target::os("linux")
 import veyl::LinuxDesktopHost;
+@target::os("linux")
+import veyl::LinuxHostWindow;
 @target::os("linux")
 import veyl::LinuxWindow;
 @target::os("linux")
@@ -644,8 +654,8 @@ fn set_xcb_title(win: &LinuxWindow, title: StringView) {
 }
 
 @target::os("linux")
-fn apply_linux_window_config(host: &LinuxDesktopHost<Vulkan>, config: &WindowConfig) {
-    match &host.host_window {
+fn apply_linux_window_config_win(hw: &LinuxHostWindow, config: &WindowConfig) {
+    match hw {
         .wayland { session: _, surface } => {
             surface.set_title(config.title.view());
             if (!config.resizable) {
@@ -668,9 +678,115 @@ fn apply_linux_window_config(host: &LinuxDesktopHost<Vulkan>, config: &WindowCon
     };
 }
 
+@target::os("linux")
+fn apply_linux_window_config(host: &LinuxDesktopHost<Vulkan>, config: &WindowConfig) {
+    apply_linux_window_config_win(&host.host_window, config);
+}
+
+// ============================================================================
+// Headless Secondary Telemetry Helpers
+// ============================================================================
+
+fn elapsed_ms_since(start_us: u64): f32 {
+    let end_us = monotonic_us();
+    if (end_us <= start_us) {
+        return 0.0;
+    }
+    // Narrow microsecond delta in milliseconds to f32 for FrameStats.
+    return ((end_us - start_us) as f64 / 1000.0) as f32;
+}
+
+fn record_headless_secondary_telemetry(
+    sc: &mut SceneHost,
+    prev_paint_hits: &mut u64,
+    prev_paint_misses: &mut u64,
+    cpu_prepare_ms: f32,
+) {
+    let (paint_hits_total, paint_misses_total) = sc.canvases.paint_cache_totals();
+    let paint_hits = if (paint_hits_total >= *prev_paint_hits) {
+        paint_hits_total - *prev_paint_hits
+    } else {
+        paint_hits_total
+    };
+    let paint_misses = if (paint_misses_total >= *prev_paint_misses) {
+        paint_misses_total - *prev_paint_misses
+    } else {
+        paint_misses_total
+    };
+    *prev_paint_hits = paint_hits_total;
+    *prev_paint_misses = paint_misses_total;
+
+    let safe_cpu_ms = if (cpu_prepare_ms > 0.0) { cpu_prepare_ms } else { 0.0 };
+    let qlen = sc.paint.quads.len();
+    // Bounded to u32 range before narrowing.
+    let quad_count = if (qlen <= 0xFFFF_FFFF) { qlen as u32 } else { 0xFFFF_FFFF };
+
+    sc.last_frame_stats = FrameStats {
+        draw_calls: 0,
+        quad_count: quad_count,
+        quad_batches: 0,
+        path_batches: 0,
+        layer_passes: 0,
+        backdrop_passes: 0,
+        shape_cache_hits: 0,
+        shape_cache_misses: 0,
+        shape_cache_hit_rate: 0.0,
+        shape_cache_entries: 0,
+        shape_cache_capacity: 0,
+        paint_cache_hit_count: paint_hits,
+        paint_cache_miss_count: paint_misses,
+        total_paint_cache_hits: paint_hits_total,
+        gpu_pass_ms: 0.0,
+        cpu_prepare_ms: safe_cpu_ms,
+        frame_total_ms: safe_cpu_ms,
+        frames_rendered: sc.frames_rendered,
+        frames_skipped_idle: sc.frames_skipped_idle,
+    };
+}
+
+fn closed_window_compile_error(): UiCompileResult {
+    return UiCompileResult {
+        ok: false,
+        diagnostics: ArrayList<UiCompileDiag>::new(),
+        error: String::from("secondary window is not open"),
+    };
+}
+
+fn closed_window_hot_reload_error(): HotReloadReport {
+    return HotReloadReport {
+        ok: false,
+        preserved_states: 0,
+        reset_states: 0,
+        restored_focus: false,
+        error: String::from("secondary window is not open"),
+    };
+}
+
 // ============================================================================
 // SeamHostBackend & Unified SeamHost
 // ============================================================================
+
+struct HeadlessSecondarySlot {
+    id: WindowId;
+    gen: u32;
+    open: bool;
+    scene: SceneHost;
+    x: i32;
+    y: i32;
+    phys_w: u32;
+    phys_h: u32;
+    prev_paint_hits: u64;
+    prev_paint_misses: u64;
+}
+
+struct SecondaryWindowMeta {
+    id: WindowId;
+    config: WindowConfig;
+    shown: bool;
+    raw_uix_src: String;
+    has_mounted_uix: bool;
+    dispatched_keys: ArrayList<SeamKeyPress>;
+}
 
 /// Headless embedded UI host state inside `SeamHostBackend.headless`.
 pub struct HeadlessHostState {
@@ -682,6 +798,153 @@ pub struct HeadlessHostState {
     target_view: TextureView?;
     target_w: u32;
     target_h: u32;
+    secondary_windows: ArrayList<HeadlessSecondarySlot>;
+}
+
+fn HeadlessHostState.find_secondary_index(id: WindowId): usize? {
+    if (!id.is_valid()) {
+        return null;
+    }
+    let idx = id.index() as usize;
+    if (
+        idx >= self.secondary_windows.len() ||
+            !self.secondary_windows[idx].open ||
+            self.secondary_windows[idx].gen != id.generation()
+    ) {
+        return null;
+    }
+    return idx;
+}
+
+mut fn HeadlessHostState.open_secondary_at(
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+): WindowId fails SeamError {
+    let w = if (width == 0) { 1 } else { width };
+    let h = if (height == 0) { 1 } else { height };
+    for (var i: usize = 0; i < self.secondary_windows.len(); i += 1) {
+        if (!self.secondary_windows[i].open && self.secondary_windows[i].gen < 0xFFFF_FFFF) {
+            let next_g = self.secondary_windows[i].gen + 1;
+            let idx = if let v = i.checked_to_u32() {
+                v
+            } else {
+                return err(SeamError::host_init("secondary window ID space exhausted"));
+            };
+            let wid = WindowId::from_parts(idx, next_g);
+            var sc = SceneHost::new(w, h, 4096);
+            sc.set_key_log_limit(256);
+            let slot = &mut self.secondary_windows[i];
+            slot.id = wid;
+            slot.gen = next_g;
+            slot.open = true;
+            slot.scene = move sc;
+            slot.x = x;
+            slot.y = y;
+            slot.phys_w = w;
+            slot.phys_h = h;
+            slot.prev_paint_hits = 0;
+            slot.prev_paint_misses = 0;
+            return ok(wid);
+        }
+    }
+    let idx = if let v = self.secondary_windows.len().checked_to_u32() {
+        v
+    } else {
+        return err(SeamError::host_init("secondary window ID space exhausted"));
+    };
+    let wid = WindowId::from_parts(idx, 1);
+    var sc = SceneHost::new(w, h, 4096);
+    sc.set_key_log_limit(256);
+    self.secondary_windows.push(
+        HeadlessSecondarySlot {
+            id: wid,
+            gen: 1,
+            open: true,
+            scene: move sc,
+            x: x,
+            y: y,
+            phys_w: w,
+            phys_h: h,
+            prev_paint_hits: 0,
+            prev_paint_misses: 0,
+        }
+    );
+    return ok(wid);
+}
+
+mut fn HeadlessHostState.close_secondary(id: WindowId): bool {
+    if let idx = self.find_secondary_index(id) {
+        let slot = &mut self.secondary_windows[idx];
+        slot.open = false;
+        slot.phys_w = 0;
+        slot.phys_h = 0;
+        slot.prev_paint_hits = 0;
+        slot.prev_paint_misses = 0;
+        return true;
+    }
+    return false;
+}
+
+fn HeadlessHostState.secondary_count(): usize {
+    var n: usize = 0;
+    for (i in 0..self.secondary_windows.len()) {
+        if (self.secondary_windows[i].open) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn HeadlessHostState.secondary_ids(): ArrayList<WindowId> {
+    var ids = ArrayList<WindowId>::new();
+    for (i in 0..self.secondary_windows.len()) {
+        if (self.secondary_windows[i].open) {
+            ids.push(self.secondary_windows[i].id);
+        }
+    }
+    return ids;
+}
+
+fn HeadlessHostState.secondary_scene(id: WindowId): (&SceneHost)? {
+    if let idx = self.find_secondary_index(id) {
+        return &self.secondary_windows[idx].scene;
+    }
+    return null;
+}
+
+mut fn HeadlessHostState.secondary_scene_mut(id: WindowId): (&mut SceneHost)? {
+    if let idx = self.find_secondary_index(id) {
+        return &mut self.secondary_windows[idx].scene;
+    }
+    return null;
+}
+
+mut fn HeadlessHostState.set_secondary_pos(id: WindowId, x: i32, y: i32): bool {
+    if let idx = self.find_secondary_index(id) {
+        self.secondary_windows[idx].x = x;
+        self.secondary_windows[idx].y = y;
+        return true;
+    }
+    return false;
+}
+
+fn HeadlessHostState.secondary_screen_rect(id: WindowId): i32[4]? {
+    if let idx = self.find_secondary_index(id) {
+        let s = &self.secondary_windows[idx];
+        let right = s.x.saturating_add(s.phys_w.saturating_to_i32());
+        let bottom = s.y.saturating_add(s.phys_h.saturating_to_i32());
+        return [s.x, s.y, right, bottom];
+    }
+    return null;
+}
+
+fn HeadlessHostState.secondary_frame_stats(id: WindowId): FrameStats? {
+    if let idx = self.find_secondary_index(id) {
+        return self.secondary_windows[idx].scene.frame_stats();
+    }
+    return null;
 }
 
 /// Platform-specific backend held by `SeamHost`.
@@ -722,6 +985,7 @@ pub struct SeamHost {
     has_mounted_uix: bool;
     diag: FrameDiagTracker;
     dispatched_keys: ArrayList<SeamKeyPress>;
+    secondary_meta: ArrayList<SecondaryWindowMeta>;
 }
 
 /// Opens a headless `SeamHost` with explicit `app_id` backed by `rhift::Instance<Null>` and `veyl::EmbeddedHost<Null>`.
@@ -789,6 +1053,7 @@ pub fn SeamHost::open_headless_with_id(
                     target_view: null,
                     target_w: 0,
                     target_h: 0,
+                    secondary_windows: ArrayList<HeadlessSecondarySlot>::new(),
                 },
             },
             platform: move plat,
@@ -800,6 +1065,7 @@ pub fn SeamHost::open_headless_with_id(
             has_mounted_uix: false,
             diag: FrameDiagTracker::new(),
             dispatched_keys: ArrayList<SeamKeyPress>::new(),
+            secondary_meta: ArrayList<SecondaryWindowMeta>::new(),
         }
     );
 }
@@ -883,6 +1149,7 @@ pub fn SeamHost::open_native(
                 has_mounted_uix: false,
                 diag: FrameDiagTracker::new(),
                 dispatched_keys: ArrayList<SeamKeyPress>::new(),
+                secondary_meta: ArrayList<SecondaryWindowMeta>::new(),
             }
         );
     }
@@ -923,6 +1190,7 @@ pub fn SeamHost::open_native(
             has_mounted_uix: false,
             diag: FrameDiagTracker::new(),
             dispatched_keys: ArrayList<SeamKeyPress>::new(),
+            secondary_meta: ArrayList<SecondaryWindowMeta>::new(),
         }
     );
 }
@@ -1010,6 +1278,7 @@ pub fn SeamHost::open_native(
             has_mounted_uix: false,
             diag: FrameDiagTracker::new(),
             dispatched_keys: ArrayList<SeamKeyPress>::new(),
+            secondary_meta: ArrayList<SecondaryWindowMeta>::new(),
         }
     );
 }
@@ -1114,15 +1383,71 @@ pub mut fn SeamHost.hot_reload_uix(src: StringView): HotReloadReport {
     return rep;
 }
 
+/// Injects the active `SeamTheme` design tokens and reloads a UIX template while preserving
+/// compatible `@state`, live focused text edits, scroll offsets, `<canvas>` surfaces, and focus.
+pub mut fn SeamHost.reload_uix_template(src: StringView): HotReloadReport {
+    let themed = self.cur_theme.inject_into_uix(src);
+    let theme_name = self.cur_theme.resolved_theme_name();
+    let rep = self.scene_mut().reload_uix_template(themed.view());
+    if (rep.ok) {
+        self.raw_uix_src = String::from(src);
+        self.has_mounted_uix = true;
+        let sc = self.scene_mut();
+        if (sc.has_comp) {
+            sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
+        }
+    }
+    return rep;
+}
+
+/// Injects the active `SeamTheme` design tokens, reloads a UIX template, and returns full compile diagnostics.
+pub mut fn SeamHost.reload_uix_template_checked(src: StringView): UiCompileResult {
+    let themed = self.cur_theme.inject_into_uix(src);
+    let theme_name = self.cur_theme.resolved_theme_name();
+    let res = self.scene_mut().reload_uix_template_checked(themed.view());
+    if (res.ok) {
+        self.raw_uix_src = String::from(src);
+        self.has_mounted_uix = true;
+        let sc = self.scene_mut();
+        if (sc.has_comp) {
+            sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
+        }
+    }
+    return res;
+}
+
+/// Reads a UTF-8 UIX template file from disk and reloads it with active `SeamTheme` tokens injected.
+pub mut fn SeamHost.reload_uix_template_file(path: StringView): HotReloadReport {
+    match fs::read_to_string(PathView::new(path)) {
+        ok(content) => {
+            return self.reload_uix_template(content.view());
+        },
+        err(e) => {
+            var msg = String::from("failed to read UIX template file '");
+            msg.push_str(path);
+            msg.push_str("': ");
+            msg.push_str(e.description());
+            return HotReloadReport {
+                ok: false,
+                preserved_states: 0,
+                reset_states: 0,
+                restored_focus: false,
+                error: move msg,
+            };
+        },
+    };
+}
+
 /// Applies a new `SeamTheme` live (updates Win32 titlebar dark mode when applicable, uses O(1)
-/// UIX theme-table switch when possible, or hot-reloads tokens).
+/// UIX theme-table switch when possible, or hot-reloads tokens) on primary and all secondary windows.
 pub mut fn SeamHost.apply_theme(theme: SeamTheme): bool {
     let preset_changed = !(self.cur_theme.preset == theme.preset);
     self.cur_theme = move theme;
     self.platform.set_headless_dark_mode(self.cur_theme.is_dark());
 
+    let theme_dark = self.cur_theme.is_dark();
     @target::os("windows") {
-        let dark_bar = self.cur_theme.is_dark() && self.cur_config.dark_titlebar;
+        let dark_bar = theme_dark && self.cur_config.dark_titlebar;
         match &self.backend {
             .win32_d3d12 { host, inst: _, shown: _ } => {
                 set_window_dark_mode(host.window.hwnd_raw(), dark_bar);
@@ -1135,33 +1460,94 @@ pub mut fn SeamHost.apply_theme(theme: SeamTheme): bool {
     }
 
     let theme_name = self.cur_theme.resolved_theme_name();
+    var all_ok = true;
     {
         let sc = self.scene_mut();
         sc.needs_paint = true;
         sc.force_full_present = true;
     }
-    if (!self.has_mounted_uix) {
-        return true;
+    if (self.has_mounted_uix) {
+        var primary_done = false;
+        if (!preset_changed) {
+            let sc = self.scene_mut();
+            if (sc.has_comp && sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store)) {
+                sc.needs_layout = true;
+                sc.needs_paint = true;
+                primary_done = true;
+            }
+        }
+        if (!primary_done) {
+            let themed = self.cur_theme.inject_into_uix(self.raw_uix_src.view());
+            let rep = self.scene_mut().hot_reload_uix(themed.view());
+            if (rep.ok) {
+                let sc = self.scene_mut();
+                if (sc.has_comp) {
+                    sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
+                }
+                sc.needs_layout = true;
+                sc.needs_paint = true;
+            } else {
+                all_ok = false;
+            }
+        }
     }
-    if (!preset_changed) {
-        let sc = self.scene_mut();
-        if (sc.has_comp && sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store)) {
-            sc.needs_layout = true;
+
+    for (var i: usize = 0; i < self.secondary_meta.len(); i += 1) {
+        let wid = self.secondary_meta[i].id;
+        let sec_dark_bar = theme_dark && self.secondary_meta[i].config.dark_titlebar;
+        let has_uix = self.secondary_meta[i].has_mounted_uix;
+        @target::os("windows") {
+            match &self.backend {
+                .win32_d3d12 { host, inst: _, shown: _ } => {
+                    if let hwnd = host.secondary_hwnd_raw(wid) {
+                        set_window_dark_mode(hwnd, sec_dark_bar);
+                    }
+                },
+                .win32_vulkan { host, inst: _, shown: _ } => {
+                    if let hwnd = host.secondary_hwnd_raw(wid) {
+                        set_window_dark_mode(hwnd, sec_dark_bar);
+                    }
+                },
+                .headless { state: _ } => {},
+            };
+        }
+        if let sc = self.window_scene_mut(wid) {
             sc.needs_paint = true;
-            return true;
+            sc.force_full_present = true;
+        } else {
+            continue;
+        }
+        if (!has_uix) {
+            continue;
+        }
+        var sec_done = false;
+        if (!preset_changed) {
+            if let sc = self.window_scene_mut(wid) {
+                if (sc.has_comp && sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store)) {
+                    sc.needs_layout = true;
+                    sc.needs_paint = true;
+                    sec_done = true;
+                }
+            }
+        }
+        if (!sec_done) {
+            let raw_copy = String::from(self.secondary_meta[i].raw_uix_src.view());
+            let themed = self.cur_theme.inject_into_uix(raw_copy.view());
+            if let sc = self.window_scene_mut(wid) {
+                let rep = sc.reload_uix_template(themed.view());
+                if (rep.ok) {
+                    if (sc.has_comp) {
+                        sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
+                    }
+                    sc.needs_layout = true;
+                    sc.needs_paint = true;
+                } else {
+                    all_ok = false;
+                }
+            }
         }
     }
-    let themed = self.cur_theme.inject_into_uix(self.raw_uix_src.view());
-    let rep = self.scene_mut().hot_reload_uix(themed.view());
-    if (rep.ok) {
-        let sc = self.scene_mut();
-        if (sc.has_comp) {
-            sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
-        }
-        sc.needs_layout = true;
-        sc.needs_paint = true;
-    }
-    return rep.ok;
+    return all_ok;
 }
 
 /// Convenience helper to switch `ThemeMode` live on the mounted UI.
@@ -1392,6 +1778,56 @@ pub mut fn SeamHost.tick_frame(now_ms: u64): bool fails SeamError {
         scale = state.embedded.scene.dpi_scale;
         rendered_cnt = state.embedded.scene.frames_rendered;
         skipped_cnt = state.embedded.scene.frames_skipped_idle;
+
+        for (var i: usize = 0; i < state.secondary_windows.len(); i += 1) {
+            let slot = &mut state.secondary_windows[i];
+            if (!slot.open) {
+                continue;
+            }
+            slot.scene.now_ms = now_ms;
+            slot.scene.tick_animations(now_ms);
+            slot.scene.tick_media(now_ms);
+            if (slot.scene.needs_layout || slot.scene.needs_paint) {
+                var smeas = HeadlessTextMeasurerPtr {
+                    backend: &raw mut state.text_sink.backend,
+                    dpi_scale: slot.scene.dpi_scale,
+                };
+                let t0 = monotonic_us();
+                match prepare_scene_with_text<
+                    HeadlessTextSink,
+                    HeadlessTextMeasurerPtr,
+                    Null
+                >(
+                    &mut slot.scene,
+                    &mut state.embedded.renderer,
+                    &mut state.text_sink,
+                    &mut smeas,
+                ) {
+                    ok() => {},
+                    err(ge) => {
+                        return err(
+                            gpu_err_to_seam(
+                                .render_failed,
+                                "secondary prepare_scene_with_text",
+                                ge
+                            )
+                        );
+                    },
+                };
+                let cpu_ms = elapsed_ms_since(t0);
+                slot.scene.needs_paint = false;
+                slot.scene.frames_rendered += 1;
+                record_headless_secondary_telemetry(
+                    &mut slot.scene,
+                    &mut slot.prev_paint_hits,
+                    &mut slot.prev_paint_misses,
+                    cpu_ms,
+                );
+            } else {
+                slot.scene.frames_skipped_idle += 1;
+                slot.scene.last_frame_stats.frames_skipped_idle = slot.scene.frames_skipped_idle;
+            }
+        }
     }
 
     self.diag.record(
@@ -1634,6 +2070,112 @@ pub mut fn SeamHost.tick_present(now_ms: u64): bool fails SeamError {
         rendered_cnt,
         skipped_cnt,
     );
+
+    for (var i: usize = 0; i < self.secondary_meta.len(); i += 1) {
+        let wid = self.secondary_meta[i].id;
+        let already_shown = self.secondary_meta[i].shown;
+        let sec_max = self.secondary_meta[i].config.maximized;
+        var became_shown = false;
+
+        @target::os("windows") {
+            match &mut self.backend {
+                .win32_d3d12 { host, inst: _, shown: _ } => {
+                    if (!host.has_secondary_window(wid)) {
+                        continue;
+                    }
+                    if let sc = host.secondary_scene_mut(wid) {
+                        sc.tick_animations(now_ms);
+                    }
+                    match host.tick_present_secondary(wid, clear) {
+                        ok(_) => {},
+                        err(ge) => {
+                            return err(
+                                gpu_err_to_seam(
+                                    .render_failed,
+                                    "Win32DesktopHost<D3d12>.tick_present_secondary",
+                                    ge
+                                )
+                            );
+                        },
+                    };
+                    if (!already_shown) {
+                        host.show_secondary_window(wid);
+                        if let hwnd = host.secondary_hwnd_raw(wid) {
+                            show_win32_window(hwnd, sec_max);
+                        }
+                        became_shown = true;
+                    }
+                },
+                .win32_vulkan { host, inst: _, shown: _ } => {
+                    if (!host.has_secondary_window(wid)) {
+                        continue;
+                    }
+                    if let sc = host.secondary_scene_mut(wid) {
+                        sc.tick_animations(now_ms);
+                    }
+                    match host.tick_present_secondary(wid, clear) {
+                        ok(_) => {},
+                        err(ge) => {
+                            return err(
+                                gpu_err_to_seam(
+                                    .render_failed,
+                                    "Win32DesktopHost<Vulkan>.tick_present_secondary",
+                                    ge
+                                )
+                            );
+                        },
+                    };
+                    if (!already_shown) {
+                        host.show_secondary_window(wid);
+                        if let hwnd = host.secondary_hwnd_raw(wid) {
+                            show_win32_window(hwnd, sec_max);
+                        }
+                        became_shown = true;
+                    }
+                },
+                .headless { state: _ } => {},
+            };
+        }
+
+        @target::os("linux") {
+            match &mut self.backend {
+                .linux_vulkan { host, inst: _, shown: _ } => {
+                    if (!host.has_secondary_window(wid)) {
+                        continue;
+                    }
+                    if let sc = host.secondary_scene_mut(wid) {
+                        sc.tick_animations(now_ms);
+                    }
+                    match host.tick_present_secondary(wid, clear) {
+                        ok(_) => {},
+                        err(ge) => {
+                            return err(
+                                gpu_err_to_seam(
+                                    .render_failed,
+                                    "LinuxDesktopHost<Vulkan>.tick_present_secondary",
+                                    ge
+                                )
+                            );
+                        },
+                    };
+                    if (!already_shown) {
+                        if let hw = host.secondary_host_window(wid) {
+                            if let .xcb { win } = hw {
+                                show_xcb_window(win);
+                            }
+                        }
+                        became_shown = true;
+                    }
+                },
+                .headless { state: _ } => {},
+            };
+        }
+
+        if (became_shown) {
+            self.secondary_meta[i].shown = true;
+        }
+    }
+
     return ok(rendered);
 }
 
@@ -1737,6 +2279,696 @@ pub fn SeamHost.debug_message_count(): u64 {
             .linux_vulkan { host, inst: _, shown: _ } => host.renderer.debug_message_count(),
         };
     }
+}
+
+// ============================================================================
+// GPU Frame Telemetry & Read-Only Scene Tree Inspection
+// ============================================================================
+
+/// Returns the most recent per-frame GPU, cache, and timing telemetry snapshot for the primary scene.
+pub fn SeamHost.frame_stats(): FrameStats {
+    return self.scene().frame_stats();
+}
+
+/// Returns cumulative GPU resource, cache, and frame counters from the active renderer.
+pub fn SeamHost.gpu_telemetry(): GpuTelemetry {
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state } => state.embedded.renderer.telemetry(),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.renderer.telemetry(),
+            .win32_vulkan { host, inst: _, shown: _ } => host.renderer.telemetry(),
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state } => state.embedded.renderer.telemetry(),
+            .linux_vulkan { host, inst: _, shown: _ } => host.renderer.telemetry(),
+        };
+    }
+}
+
+/// Returns the live root node identifier for the primary scene tree.
+pub fn SeamHost.root_node(): NodeId {
+    return self.scene().root_node();
+}
+
+/// Returns a read-only metadata snapshot for node `id` in the primary scene, or `null` if dead.
+pub fn SeamHost.node_metadata(id: NodeId): NodeMetadata? {
+    return self.scene().node_metadata(id);
+}
+
+/// Returns ordered direct child node handles of `id` in the primary scene.
+pub fn SeamHost.node_children(id: NodeId): ArrayList<NodeId> {
+    return self.scene().node_children(id);
+}
+
+/// Returns a pre-order read-only metadata snapshot of all live nodes in the primary scene tree.
+pub fn SeamHost.snapshot_scene_tree(): ArrayList<NodeMetadata> {
+    return self.scene().snapshot_scene_tree();
+}
+
+/// Returns a read-only metadata snapshot for node `id` inside secondary window `win`.
+pub fn SeamHost.window_node_metadata(win: WindowId, id: NodeId): NodeMetadata? {
+    if let sc = self.window_scene(win) {
+        return sc.node_metadata(id);
+    }
+    return null;
+}
+
+/// Returns a pre-order read-only metadata snapshot of all live nodes in secondary window `win`.
+pub fn SeamHost.window_snapshot_scene_tree(win: WindowId): ArrayList<NodeMetadata> {
+    if let sc = self.window_scene(win) {
+        return sc.snapshot_scene_tree();
+    }
+    return ArrayList<NodeMetadata>::new();
+}
+
+// ============================================================================
+// Multi-Window Secondary Top-Level Windows
+// ============================================================================
+
+fn SeamHost.find_secondary_meta_index(id: WindowId): usize? {
+    for (i in 0..self.secondary_meta.len()) {
+        if (self.secondary_meta[i].id.eq(id)) {
+            return i;
+        }
+    }
+    return null;
+}
+
+mut fn SeamHost.remove_secondary_meta(id: WindowId) {
+    if let idx = self.find_secondary_meta_index(id) {
+        self.secondary_meta.swap_remove(idx);
+    }
+}
+
+mut fn SeamHost.open_window_impl(
+    config: WindowConfig,
+    pos: i32[2]?,
+): WindowId fails SeamError {
+    try config.validate();
+    let theme_dark = self.cur_theme.is_dark();
+    var wid = WindowId::invalid();
+
+    @target::os("windows") {
+        match &mut self.backend {
+            .headless { state } => {
+                let x: i32 = if let p = pos { p[0] } else { 0 };
+                let y: i32 = if let p = pos { p[1] } else { 0 };
+                wid = try state.open_secondary_at(config.width, config.height, x, y);
+            },
+            .win32_d3d12 { host, inst: _, shown: _ } => {
+                let opts = Win32HostOptions { visible: false, with_swapchain: true };
+                let ext = Extent2D { width: config.width, height: config.height };
+                wid = if let p = pos {
+                    match host.open_secondary_window_at(config.title.view(), p[0], p[1], ext, opts) {
+                        ok(id) => id,
+                        err(de) => {
+                            return err(
+                                desktop_host_err_to_seam(
+                                    "Win32DesktopHost<D3d12>.open_secondary_window_at",
+                                    move de
+                                )
+                            );
+                        },
+                    }
+                } else {
+                    match host.open_secondary_window(config.title.view(), ext, opts) {
+                        ok(id) => id,
+                        err(de) => {
+                            return err(
+                                desktop_host_err_to_seam(
+                                    "Win32DesktopHost<D3d12>.open_secondary_window",
+                                    move de
+                                )
+                            );
+                        },
+                    }
+                };
+                if let sc = host.secondary_scene_mut(wid) {
+                    sc.set_key_log_limit(256);
+                }
+                if let hwnd = host.secondary_hwnd_raw(wid) {
+                    apply_win32_window_config(hwnd, &config, theme_dark);
+                }
+            },
+            .win32_vulkan { host, inst: _, shown: _ } => {
+                let opts = Win32HostOptions { visible: false, with_swapchain: true };
+                let ext = Extent2D { width: config.width, height: config.height };
+                wid = if let p = pos {
+                    match host.open_secondary_window_at(config.title.view(), p[0], p[1], ext, opts) {
+                        ok(id) => id,
+                        err(de) => {
+                            return err(
+                                desktop_host_err_to_seam(
+                                    "Win32DesktopHost<Vulkan>.open_secondary_window_at",
+                                    move de
+                                )
+                            );
+                        },
+                    }
+                } else {
+                    match host.open_secondary_window(config.title.view(), ext, opts) {
+                        ok(id) => id,
+                        err(de) => {
+                            return err(
+                                desktop_host_err_to_seam(
+                                    "Win32DesktopHost<Vulkan>.open_secondary_window",
+                                    move de
+                                )
+                            );
+                        },
+                    }
+                };
+                if let sc = host.secondary_scene_mut(wid) {
+                    sc.set_key_log_limit(256);
+                }
+                if let hwnd = host.secondary_hwnd_raw(wid) {
+                    apply_win32_window_config(hwnd, &config, theme_dark);
+                }
+            },
+        };
+    }
+
+    @target::os("linux") {
+        let app_id_copy = String::from(self.app_id_val.view());
+        match &mut self.backend {
+            .headless { state } => {
+                let x: i32 = if let p = pos { p[0] } else { 0 };
+                let y: i32 = if let p = pos { p[1] } else { 0 };
+                wid = try state.open_secondary_at(config.width, config.height, x, y);
+            },
+            .linux_vulkan { host, inst: _, shown: _ } => {
+                let opts = LinuxBackendOptions {
+                    backend: LinuxWindowBackend::auto,
+                    role: SurfaceRole::toplevel,
+                    extent: Extent2D { width: config.width, height: config.height },
+                    visible: false,
+                    alpha: AlphaMode::opaque,
+                    with_swapchain: true,
+                };
+                wid = if let p = pos {
+                    match host.open_secondary_window_at(
+                        config.title.view(),
+                        app_id_copy.view(),
+                        p[0],
+                        p[1],
+                        opts,
+                    ) {
+                        ok(id) => id,
+                        err(de) => {
+                            return err(
+                                desktop_host_err_to_seam(
+                                    "LinuxDesktopHost<Vulkan>.open_secondary_window_at",
+                                    move de
+                                )
+                            );
+                        },
+                    }
+                } else {
+                    match host.open_secondary_window(
+                        config.title.view(),
+                        app_id_copy.view(),
+                        opts,
+                    ) {
+                        ok(id) => id,
+                        err(de) => {
+                            return err(
+                                desktop_host_err_to_seam(
+                                    "LinuxDesktopHost<Vulkan>.open_secondary_window",
+                                    move de
+                                )
+                            );
+                        },
+                    }
+                };
+                if let sc = host.secondary_scene_mut(wid) {
+                    sc.set_key_log_limit(256);
+                }
+                if let hw = host.secondary_host_window(wid) {
+                    apply_linux_window_config_win(hw, &config);
+                }
+            },
+        };
+    }
+
+    self.secondary_meta.push(
+        SecondaryWindowMeta {
+            id: wid,
+            config: move config,
+            shown: false,
+            raw_uix_src: String::new(),
+            has_mounted_uix: false,
+            dispatched_keys: ArrayList<SeamKeyPress>::new(),
+        }
+    );
+    return ok(wid);
+}
+
+/// Opens a secondary top-level window sharing this host's renderer, text service, and theme.
+/// @fails Reports invalid `WindowConfig` or native secondary window/swapchain creation failures.
+pub mut fn SeamHost.open_window(config: WindowConfig): WindowId fails SeamError {
+    return self.open_window_impl(move config, null);
+}
+
+/// Opens a secondary top-level window positioned at `(x, y)` where the platform supports placement.
+/// @fails Reports invalid `WindowConfig` or native secondary window/swapchain creation failures.
+pub mut fn SeamHost.open_window_at(
+    config: WindowConfig,
+    x: i32,
+    y: i32,
+): WindowId fails SeamError {
+    let pos: i32[2] = [x, y];
+    return self.open_window_impl(move config, pos);
+}
+
+/// Closes a secondary window and releases its associated metadata, swapchain, and native window.
+pub mut fn SeamHost.close_window(id: WindowId): bool {
+    var closed = false;
+    @target::os("windows") {
+        closed = match &mut self.backend {
+            .headless { state } => state.close_secondary(id),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.close_secondary_window(id),
+            .win32_vulkan { host, inst: _, shown: _ } => host.close_secondary_window(id),
+        };
+    }
+    @target::os("linux") {
+        closed = match &mut self.backend {
+            .headless { state } => state.close_secondary(id),
+            .linux_vulkan { host, inst: _, shown: _ } => host.close_secondary_window(id),
+        };
+    }
+    if (closed) {
+        self.remove_secondary_meta(id);
+    }
+    return closed;
+}
+
+/// Reports whether `id` identifies an open secondary window.
+pub fn SeamHost.has_window(id: WindowId): bool {
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state } => state.find_secondary_index(id) != null,
+            .win32_d3d12 { host, inst: _, shown: _ } => host.has_secondary_window(id),
+            .win32_vulkan { host, inst: _, shown: _ } => host.has_secondary_window(id),
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state } => state.find_secondary_index(id) != null,
+            .linux_vulkan { host, inst: _, shown: _ } => host.has_secondary_window(id),
+        };
+    }
+}
+
+/// Returns the number of currently open secondary windows.
+pub fn SeamHost.secondary_window_count(): usize {
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state } => state.secondary_count(),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.secondary_window_count(),
+            .win32_vulkan { host, inst: _, shown: _ } => host.secondary_window_count(),
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state } => state.secondary_count(),
+            .linux_vulkan { host, inst: _, shown: _ } => host.secondary_window_count(),
+        };
+    }
+}
+
+/// Returns the identifiers of all currently open secondary windows.
+pub fn SeamHost.secondary_window_ids(): ArrayList<WindowId> {
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state } => state.secondary_ids(),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.secondary_window_ids(),
+            .win32_vulkan { host, inst: _, shown: _ } => host.secondary_window_ids(),
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state } => state.secondary_ids(),
+            .linux_vulkan { host, inst: _, shown: _ } => host.secondary_window_ids(),
+        };
+    }
+}
+
+/// Borrows the retained `SceneHost` belonging to secondary window `id`.
+pub fn SeamHost.window_scene(id: WindowId): (&SceneHost)? {
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state } => state.secondary_scene(id),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.secondary_scene(id),
+            .win32_vulkan { host, inst: _, shown: _ } => host.secondary_scene(id),
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state } => state.secondary_scene(id),
+            .linux_vulkan { host, inst: _, shown: _ } => host.secondary_scene(id),
+        };
+    }
+}
+
+/// Mutably borrows the retained `SceneHost` belonging to secondary window `id`.
+pub mut fn SeamHost.window_scene_mut(id: WindowId): (&mut SceneHost)? {
+    @target::os("windows") {
+        return match &mut self.backend {
+            .headless { state } => state.secondary_scene_mut(id),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.secondary_scene_mut(id),
+            .win32_vulkan { host, inst: _, shown: _ } => host.secondary_scene_mut(id),
+        };
+    }
+    @target::os("linux") {
+        return match &mut self.backend {
+            .headless { state } => state.secondary_scene_mut(id),
+            .linux_vulkan { host, inst: _, shown: _ } => host.secondary_scene_mut(id),
+        };
+    }
+}
+
+/// Injects the active `SeamTheme` design tokens and mounts `src` into secondary window `id`.
+pub mut fn SeamHost.mount_window_uix(id: WindowId, src: StringView): UiCompileResult {
+    let meta_idx = if let mi = self.find_secondary_meta_index(id) {
+        mi
+    } else {
+        return closed_window_compile_error();
+    };
+    let themed = self.cur_theme.inject_into_uix(src);
+    let theme_name = self.cur_theme.resolved_theme_name();
+    let res = if let sc = self.window_scene_mut(id) {
+        sc.compile_and_mount_uix_checked(themed.view())
+    } else {
+        return closed_window_compile_error();
+    };
+    if (res.ok) {
+        self.secondary_meta[meta_idx].raw_uix_src = String::from(src);
+        self.secondary_meta[meta_idx].has_mounted_uix = true;
+        if let sc = self.window_scene_mut(id) {
+            if (sc.has_comp) {
+                sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
+            }
+            sc.needs_layout = true;
+            sc.needs_paint = true;
+        }
+    }
+    return res;
+}
+
+/// Injects active `SeamTheme` tokens and hot-reloads `src` in secondary window `id`.
+pub mut fn SeamHost.hot_reload_window_uix(id: WindowId, src: StringView): HotReloadReport {
+    let meta_idx = if let mi = self.find_secondary_meta_index(id) {
+        mi
+    } else {
+        return closed_window_hot_reload_error();
+    };
+    let themed = self.cur_theme.inject_into_uix(src);
+    let theme_name = self.cur_theme.resolved_theme_name();
+    let rep = if let sc = self.window_scene_mut(id) {
+        sc.hot_reload_uix(themed.view())
+    } else {
+        return closed_window_hot_reload_error();
+    };
+    if (rep.ok) {
+        self.secondary_meta[meta_idx].raw_uix_src = String::from(src);
+        self.secondary_meta[meta_idx].has_mounted_uix = true;
+        if let sc = self.window_scene_mut(id) {
+            if (sc.has_comp) {
+                sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
+            }
+        }
+    }
+    return rep;
+}
+
+/// Injects active `SeamTheme` tokens and state-preserving template-reloads `src` in secondary window `id`.
+pub mut fn SeamHost.reload_window_uix_template(id: WindowId, src: StringView): HotReloadReport {
+    let meta_idx = if let mi = self.find_secondary_meta_index(id) {
+        mi
+    } else {
+        return closed_window_hot_reload_error();
+    };
+    let themed = self.cur_theme.inject_into_uix(src);
+    let theme_name = self.cur_theme.resolved_theme_name();
+    let rep = if let sc = self.window_scene_mut(id) {
+        sc.reload_uix_template(themed.view())
+    } else {
+        return closed_window_hot_reload_error();
+    };
+    if (rep.ok) {
+        self.secondary_meta[meta_idx].raw_uix_src = String::from(src);
+        self.secondary_meta[meta_idx].has_mounted_uix = true;
+        if let sc = self.window_scene_mut(id) {
+            if (sc.has_comp) {
+                sc.comp.set_theme_by_name(theme_name, 0, &mut sc.store);
+            }
+        }
+    }
+    return rep;
+}
+
+/// Updates the title of secondary window `id`. Returns `false` if closed or invalid.
+pub mut fn SeamHost.set_window_title(id: WindowId, title: StringView): bool {
+    var ok_title = false;
+    @target::os("windows") {
+        ok_title = match &mut self.backend {
+            .headless { state } => state.find_secondary_index(id) != null,
+            .win32_d3d12 { host, inst: _, shown: _ } => host.set_secondary_title(id, title),
+            .win32_vulkan { host, inst: _, shown: _ } => host.set_secondary_title(id, title),
+        };
+    }
+    @target::os("linux") {
+        match &self.backend {
+            .headless { state } => {
+                ok_title = state.find_secondary_index(id) != null;
+            },
+            .linux_vulkan { host, inst: _, shown: _ } => {
+                if let hw = host.secondary_host_window(id) {
+                    match hw {
+                        .wayland { session: _, surface } => {
+                            surface.set_title(title);
+                            surface.commit();
+                        },
+                        .xcb { win } => {
+                            set_xcb_title(win, title);
+                        },
+                    };
+                    ok_title = true;
+                }
+            },
+        };
+    }
+    if (ok_title) {
+        if let mi = self.find_secondary_meta_index(id) {
+            self.secondary_meta[mi].config.title = String::from(title);
+        }
+    }
+    return ok_title;
+}
+
+/// Moves secondary window `id` to screen coordinates `(x, y)` where supported.
+pub mut fn SeamHost.set_window_position(id: WindowId, x: i32, y: i32): bool {
+    @target::os("windows") {
+        return match &mut self.backend {
+            .headless { state } => state.set_secondary_pos(id, x, y),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.set_secondary_position(id, x, y),
+            .win32_vulkan { host, inst: _, shown: _ } => host.set_secondary_position(id, x, y),
+        };
+    }
+    @target::os("linux") {
+        return match &mut self.backend {
+            .headless { state } => state.set_secondary_pos(id, x, y),
+            .linux_vulkan { host: _, inst: _, shown: _ } => false,
+        };
+    }
+}
+
+/// Returns the outer screen rectangle `[left, top, right, bottom]` of secondary window `id`, if available.
+pub fn SeamHost.window_screen_rect(id: WindowId): i32[4]? {
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state } => state.secondary_screen_rect(id),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.secondary_screen_rect(id),
+            .win32_vulkan { host, inst: _, shown: _ } => host.secondary_screen_rect(id),
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state } => state.secondary_screen_rect(id),
+            .linux_vulkan { host: _, inst: _, shown: _ } => null,
+        };
+    }
+}
+
+/// Returns `true` if secondary window `id` is open and has a pending close request.
+pub fn SeamHost.window_close_requested(id: WindowId): bool {
+    if let sc = self.window_scene(id) {
+        return sc.close_requested;
+    }
+    return false;
+}
+
+/// Returns the most recent per-frame telemetry snapshot for secondary window `id`, or `null` if closed.
+pub fn SeamHost.window_frame_stats(id: WindowId): FrameStats? {
+    @target::os("windows") {
+        return match &self.backend {
+            .headless { state } => state.secondary_frame_stats(id),
+            .win32_d3d12 { host, inst: _, shown: _ } => host.secondary_frame_stats(id),
+            .win32_vulkan { host, inst: _, shown: _ } => host.secondary_frame_stats(id),
+        };
+    }
+    @target::os("linux") {
+        return match &self.backend {
+            .headless { state } => state.secondary_frame_stats(id),
+            .linux_vulkan { host, inst: _, shown: _ } => host.secondary_frame_stats(id),
+        };
+    }
+}
+
+/// Dispatches an input or resize event to secondary window `id`. Returns `false` if closed or invalid.
+pub mut fn SeamHost.dispatch_window_event(id: WindowId, ev: &SeamInputEvent): bool {
+    let meta_idx = if let mi = self.find_secondary_meta_index(id) {
+        mi
+    } else {
+        return false;
+    };
+    if let .key_down { key, mods } = ev {
+        var held: u8 = 0;
+        if let sc = self.window_scene(id) {
+            held = sc.held_mods;
+        } else {
+            return false;
+        }
+        if (self.secondary_meta[meta_idx].dispatched_keys.len() < 256) {
+            self.secondary_meta[meta_idx].dispatched_keys.push(
+                SeamKeyPress { key: *key, mods: *mods | held }
+            );
+        }
+    }
+    if let .headless { state } = &mut self.backend {
+        if let idx = state.find_secondary_index(id) {
+            let slot = &mut state.secondary_windows[idx];
+            var scale = slot.scene.dpi_scale;
+            if (scale <= 0.0) {
+                scale = 1.0;
+            }
+            match ev {
+                .pointer_move { x, y } => {
+                    slot.scene.dispatch_pointer_move(*x / scale, *y / scale);
+                },
+                .pointer_down { x, y, button, now_ms } => {
+                    slot.scene.dispatch_pointer_down_at(*x / scale, *y / scale, *button, *now_ms);
+                },
+                .pointer_up { x, y, button } => {
+                    slot.scene.dispatch_pointer_up(*x / scale, *y / scale, *button);
+                },
+                .scroll { x, y, dx, dy } => {
+                    slot.scene.dispatch_scroll_at(*x / scale, *y / scale, *dx, *dy);
+                },
+                .key_down { key, mods } => {
+                    slot.scene.dispatch_key_down(*key, *mods);
+                },
+                .key_up { key } => {
+                    slot.scene.dispatch_key_up(*key);
+                },
+                .text_input { text } => {
+                    slot.scene.dispatch_text_str(text.view());
+                },
+                .resize { width, height, dpi_scale } => {
+                    let eff_scale = if (*dpi_scale > 0.0) { *dpi_scale } else { scale };
+                    let pw = if (*width == 0) { 1 } else { *width };
+                    let ph = if (*height == 0) { 1 } else { *height };
+                    slot.phys_w = pw;
+                    slot.phys_h = ph;
+                    slot.scene.dpi_scale = eff_scale;
+                    let lw = logical_dim_for_dpi(pw, eff_scale);
+                    let lh = logical_dim_for_dpi(ph, eff_scale);
+                    slot.scene.resize(lw, lh);
+                },
+            };
+            return true;
+        }
+        return false;
+    }
+
+    if let sc = self.window_scene_mut(id) {
+        var scale = sc.dpi_scale;
+        if (scale <= 0.0) {
+            scale = 1.0;
+        }
+        match ev {
+            .pointer_move { x, y } => {
+                sc.dispatch_pointer_move(*x / scale, *y / scale);
+            },
+            .pointer_down { x, y, button, now_ms } => {
+                sc.dispatch_pointer_down_at(*x / scale, *y / scale, *button, *now_ms);
+            },
+            .pointer_up { x, y, button } => {
+                sc.dispatch_pointer_up(*x / scale, *y / scale, *button);
+            },
+            .scroll { x, y, dx, dy } => {
+                sc.dispatch_scroll_at(*x / scale, *y / scale, *dx, *dy);
+            },
+            .key_down { key, mods } => {
+                sc.dispatch_key_down(*key, *mods);
+            },
+            .key_up { key } => {
+                sc.dispatch_key_up(*key);
+            },
+            .text_input { text } => {
+                sc.dispatch_text_str(text.view());
+            },
+            .resize { width, height, dpi_scale } => {
+                if (*dpi_scale > 0.0) {
+                    sc.dpi_scale = *dpi_scale;
+                }
+                sc.resize(*width, *height);
+            },
+        };
+        return true;
+    }
+    return false;
+}
+
+/// Drains emitted UI component events from secondary window `id`.
+pub mut fn SeamHost.drain_window_events(id: WindowId): ArrayList<UiEmittedEvent> {
+    if let sc = self.window_scene_mut(id) {
+        return sc.drain_events();
+    }
+    return ArrayList<UiEmittedEvent>::new();
+}
+
+/// Drains recently pressed keys paired with modifier bitflags from secondary window `id`.
+pub mut fn SeamHost.take_window_key_presses(id: WindowId): ArrayList<SeamKeyPress> {
+    var raw_keys = ArrayList<u32>::new();
+    var held: u8 = 0;
+    if let sc = self.window_scene_mut(id) {
+        sc.take_keys(&mut raw_keys);
+        held = sc.held_mods;
+    } else {
+        return ArrayList<SeamKeyPress>::new();
+    }
+    let meta_idx = if let mi = self.find_secondary_meta_index(id) {
+        mi
+    } else {
+        return ArrayList<SeamKeyPress>::new();
+    };
+    let dk = &mut self.secondary_meta[meta_idx].dispatched_keys;
+    var out = ArrayList<SeamKeyPress>::with_capacity(raw_keys.len());
+    var di: usize = 0;
+    for (i in 0..raw_keys.len()) {
+        let k = raw_keys[i];
+        var m = held;
+        if (di < dk.len() && dk[di].key == k) {
+            m = dk[di].mods;
+            di += 1;
+        }
+        out.push(SeamKeyPress { key: k, mods: m });
+    }
+    dk.clear();
+    return out;
 }
 
 /// Releases GPU and window resources owned by this `SeamHost`.
