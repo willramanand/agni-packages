@@ -1,6 +1,6 @@
-/// Binding v2 & validation (`weft::binding`):
+/// Request binding & validation (`weft::binding`):
 /// `@FromRoute`, `@FromQuery`, `@FromHeader`, `@FromCookie`, `@FromForm`, `@FromBody`,
-/// `@FromServices`, `@FromMultipart`, `@Required`, `@Default*`, `@Pattern`,
+/// `@FromServices`, `@FromMultipart`, `@FromPrincipal`, `@Required`, `@Default*`, `@Pattern`,
 /// `BindField`, `BindFromRequest` (`memory::Uninit` + `FieldMask` rollback),
 /// startup binding validation & `Regex` caching, form parser, and bounded multipart (`with_multipart` / `MultipartForm`).
 module binding;
@@ -16,6 +16,8 @@ pub import config::DefaultFloat;
 pub import config::DefaultInt;
 pub import config::DefaultStr;
 pub import config::Required;
+import describe::FieldSchemaDesc;
+import describe::RecordSchemaDesc;
 import di::InjectField;
 import negotiate::parse_media_type;
 import router::App;
@@ -38,12 +40,15 @@ import std::http::types::QueryParam;
 import std::http::types::percent_decode;
 import std::json::Options as JsonOptions;
 import std::json::typed::Decode;
+import std::json::typed::Rename as JsonRename;
 import std::json::typed::decode_bytes;
 import std::memory::core as memory;
 import std::meta;
 import std::ops;
 import std::reflect;
 import std::regex::Regex;
+import std::serial::Rename as SerialRename;
+import std::serial::Skip as SerialSkip;
 import std::string::String;
 import std::string::StringView;
 import std::string;
@@ -144,39 +149,6 @@ pub struct FromMultipart: Copy {}
 /// Binds an authenticated `auth::Principal` (or `Principal?`) from `RequestContext`.
 @meta::annotation("field")
 pub struct FromPrincipal: Copy {}
-
-/// Binds an input struct field from the URL route parameter matching the field's name.
-@meta::annotation("field")
-pub struct Path: Copy {}
-
-/// Binds an input struct field from an explicitly named URL route parameter `{name}`.
-@meta::annotation("field")
-pub ref struct PathAs: Copy {
-    /// Explicit route parameter name.
-    pub name: StringView;
-}
-
-/// Binds an input struct field from a query string parameter matching the field's name (`@ctrl::Query`).
-@meta::annotation("field")
-pub struct QueryAttr: Copy {}
-
-/// Binds an input struct field from an explicitly named query string parameter `name`.
-@meta::annotation("field")
-pub ref struct QueryAs: Copy {
-    /// Explicit query parameter key.
-    pub name: StringView;
-}
-
-/// Binds an input struct field (`String` or `String?`) from an HTTP request header `name` (case-insensitive) (`@ctrl::Header`).
-@meta::annotation("field")
-pub ref struct HeaderAttr: Copy {
-    /// HTTP header name.
-    pub name: StringView;
-}
-
-/// Marks an input struct field as an explicit request body placeholder (at most one permitted per input struct).
-@meta::annotation("field")
-pub struct Body: Copy {}
 
 /// Enforces linear-time regular expression match (`std::regex::Regex`) on a `String` or `String?` field.
 @meta::annotation("field")
@@ -395,17 +367,163 @@ pub fn BindingError::from_fields(
     };
 }
 
-// Keep the first fatal error. Otherwise preserve every field issue in input order,
-// including validation errors discovered after a parse failure.
+/// Failure returned by `BindField::parse_field` when a binder needs explicit
+/// status/code classification rather than a generic 400 parse failure.
+pub enum FieldParseError {
+    /// Standard syntax/type parse failure -> code `"parse"`, `FieldFailure::parse_or_missing` (400).
+    parse { pub message: String },
+    /// Domain/format validation failure -> accumulates with other fields, `FieldFailure::validation` (422).
+    validation { pub code: String, pub message: String },
+    /// Explicit HTTP problem (custom status, title, detail, optional field entries).
+    /// Lower priority than fatal transport/service errors (413/415/malformed_body/500).
+    problem { pub error: BindingError },
+}
+
+fn field_parse_error_to_binding(field: StringView, err_val: FieldParseError): BindingError {
+    match move err_val {
+        .parse { message } => {
+            var errs = ArrayList<BindingFieldError>::new();
+            errs.push(
+                BindingFieldError {
+                    field: String::from(field),
+                    code: String::from("parse"),
+                    message: move message,
+                }
+            );
+            return BindingError::from_fields(move errs, .parse_or_missing);
+        },
+        .validation { code, message } => {
+            var errs = ArrayList<BindingFieldError>::new();
+            errs.push(
+                BindingFieldError {
+                    field: String::from(field),
+                    code: move code,
+                    message: move message,
+                }
+            );
+            return BindingError::from_fields(move errs, .validation);
+        },
+        .problem { error } => {
+            return error;
+        },
+    }
+}
+
+/// Primary request body mode consumed by a `BindFromRequest` input type.
+pub enum BodyMode: u8 impl Copy, ops::Eq {
+    none = 0,
+    json,
+    form,
+    multipart,
+    raw_stream,
+}
+
+/// Equality check for `BodyMode`.
+pub fn BodyMode.eq(other: &Self): bool {
+    return self.raw() == other.raw();
+}
+
+/// Immutable binding metadata produced at route registration for endpoint planning,
+/// bidirectional capture checks, and OpenAPI generation.
+pub struct BindingPlanSummary {
+    /// Compiled `@Pattern` matchers for top-level and body fields.
+    pub patterns: ArrayList<CompiledFieldPattern>;
+    /// Route capture names explicitly bound by this input.
+    pub bound_route_params: ArrayList<String>;
+    /// Primary request body mode consumed by this input.
+    pub body_mode: BodyMode;
+    /// True when the input requires an authenticated principal (non-optional `@FromPrincipal`).
+    pub requires_auth: bool;
+}
+
+/// Scans reflected fields of `T` to determine whether it consumes a request body.
+pub fn record_body_mode<T: meta::Record>(): BodyMode {
+    var mode = BodyMode::none;
+    const for <ref F>(f in meta::fields<T>()) {
+        if (f.has<FromForm>() || f.has<FromFormAs>()) {
+            mode = .form;
+        } else if (f.has<FromMultipart>() || f.is<MultipartForm>()) {
+            mode = .multipart;
+        } else if (f.has<FromBody>()) {
+            mode = .json;
+        }
+    }
+    return mode;
+}
+
+/// Validates bidirectional route capture coverage between `route_param_names` and `bound_params`.
+/// @fails Reports unknown bound parameters or unbound route captures (unless `allow_raw_context`).
+pub fn validate_capture_coverage(
+    route_param_names: Slice<String>,
+    bound_params: Slice<String>,
+    allow_raw_context: bool
+) fails ConfigError {
+    var bi: usize = 0;
+    while (bi < bound_params.len()) {
+        var found = false;
+        var ri: usize = 0;
+        while (ri < route_param_names.len()) {
+            if (route_param_names[ri].view() == bound_params[bi].view()) {
+                found = true;
+                break;
+            }
+            ri += 1;
+        }
+        if (!found) {
+            return err(
+                ConfigError::of(
+                    .unknown_path_param,
+                    bound_params[bi].view(),
+                    "route binding parameter missing from route path template"
+                )
+            );
+        }
+        bi += 1;
+    }
+    if (!allow_raw_context) {
+        var ri: usize = 0;
+        while (ri < route_param_names.len()) {
+            var found = false;
+            var bi2: usize = 0;
+            while (bi2 < bound_params.len()) {
+                if (bound_params[bi2].view() == route_param_names[ri].view()) {
+                    found = true;
+                    break;
+                }
+                bi2 += 1;
+            }
+            if (!found) {
+                return err(
+                    ConfigError::of(
+                        .missing_path_binding,
+                        route_param_names[ri].view(),
+                        "route path parameter has no bound input field"
+                    )
+                );
+            }
+            ri += 1;
+        }
+    }
+    return ok();
+}
+
+// Keep the first fatal error (413/415/malformed_body/500 service). Lower-priority
+// `typed_problem` holds explicit `FieldParseError::problem` rejections (e.g. CustomId 422)
+// so they never mask fatal errors. Otherwise preserve every field issue in input order.
 struct BindingIssues {
     errors: ArrayList<BindingFieldError>;
     fatal: BindingError?;
+    typed_problem: BindingError?;
     parse_or_missing: bool = false;
     validation: bool = false;
 }
 
 fn BindingIssues::new(): Self {
-    return Self { errors: ArrayList<BindingFieldError>::new(), fatal: null };
+    return Self {
+        errors: ArrayList<BindingFieldError>::new(),
+        fatal: null,
+        typed_problem: null,
+    };
 }
 
 fn BindingIssues.category(): FieldFailure {
@@ -429,6 +547,17 @@ mut fn BindingIssues.invalid(field: StringView, code: StringView, msg: String) {
     );
 }
 
+mut fn BindingIssues.validation_issue(field: StringView, code: StringView, msg: String) {
+    self.validation = true;
+    self.errors.push(
+        BindingFieldError {
+            field: String::from(field),
+            code: String::from(code),
+            message: move msg,
+        }
+    );
+}
+
 mut fn BindingIssues.required(field: StringView, message: StringView) {
     self.validation = true;
     self.errors.push(
@@ -443,6 +572,12 @@ mut fn BindingIssues.required(field: StringView, message: StringView) {
 mut fn BindingIssues.stop(err_value: BindingError) {
     if (self.fatal == null) {
         self.fatal = move err_value;
+    }
+}
+
+mut fn BindingIssues.record_problem(err_value: BindingError) {
+    if (self.typed_problem == null) {
+        self.typed_problem = move err_value;
     }
 }
 
@@ -537,28 +672,26 @@ type PrepareInputPlanFn = fn(
     bool
 ): Result<ArrayList<CompiledFieldPattern>, ConfigError>;
 
-/// Validates field sources on `T` and pre-compiles all `@Pattern` regexes at mount time.
-/// @fails Reports invalid source annotations, route captures or field pattern declarations.
-pub fn prepare_binding_plan_with_params<T: meta::Record>(
+type PrepareInputPlanSummaryFn = fn(
+    Slice<String>,
+    bool
+): Result<BindingPlanSummary, ConfigError>;
+
+fn prepare_binding_plan_summary_fields<T: meta::Record>(
     route_param_names: Slice<String>,
     check_params: bool
-): ArrayList<CompiledFieldPattern> fails ConfigError {
+): BindingPlanSummary fails ConfigError {
     static_assert(
         !meta::has_hidden<T>(),
         "BindFromRequest requires every field pub or @meta::fields(\"all\")"
     );
 
-    const for (pm in meta::methods<T>()) {
-        if (pm.name() == "prepare_input_plan") {
-            if let pf = pm.as_fn<PrepareInputPlanFn>() {
-                return pf(route_param_names, check_params);
-            }
-        }
-    }
-
     var err_opt: ConfigError? = null;
     var body_consumers: usize = 0;
     var has_form = false;
+    var body_mode = BodyMode::none;
+    var bound_route_params = ArrayList<String>::new();
+    var requires_auth = false;
 
     const for <ref F>(f in meta::fields<T>()) {
         if (err_opt == null) {
@@ -594,14 +727,17 @@ pub fn prepare_binding_plan_with_params<T: meta::Record>(
             if (f.has<FromForm>()) {
                 src_count += 1;
                 has_form = true;
+                body_mode = .form;
             }
             if (f.has<FromFormAs>()) {
                 src_count += 1;
                 has_form = true;
+                body_mode = .form;
             }
             if (f.has<FromBody>()) {
                 src_count += 1;
                 body_consumers += 1;
+                body_mode = .json;
             }
             if (f.has<FromServices>()) {
                 src_count += 1;
@@ -609,6 +745,7 @@ pub fn prepare_binding_plan_with_params<T: meta::Record>(
             if (f.has<FromMultipart>()) {
                 src_count += 1;
                 body_consumers += 1;
+                body_mode = .multipart;
             }
             if (f.has<FromPrincipal>()) {
                 src_count += 1;
@@ -622,9 +759,10 @@ pub fn prepare_binding_plan_with_params<T: meta::Record>(
             } else if (src_count == 0) {
                 err_opt = format_binding_cfg_err(
                     f.name(),
-                    "BindFromRequest field requires a @FromRoute/@FromQuery/@FromHeader/@FromCookie/@FromForm/@FromBody/@FromServices/@FromMultipart annotation"
+                    "BindFromRequest field requires a @FromRoute/@FromQuery/@FromHeader/@FromCookie/@FromForm/@FromBody/@FromServices/@FromMultipart/@FromPrincipal annotation"
                 );
             } else if let rw = route_wire {
+                bound_route_params.push(String::from(rw));
                 if (check_params) {
                     var found = false;
                     var i: usize = 0;
@@ -636,7 +774,8 @@ pub fn prepare_binding_plan_with_params<T: meta::Record>(
                         i += 1;
                     }
                     if (!found) {
-                        err_opt = format_binding_cfg_err(
+                        err_opt = ConfigError::of(
+                            .unknown_path_param,
                             rw,
                             "@FromRoute parameter missing from route path template"
                         );
@@ -649,7 +788,8 @@ pub fn prepare_binding_plan_with_params<T: meta::Record>(
     if (err_opt == null) {
         let total_body_modes = body_consumers + (if (has_form) { 1 as usize } else { 0 as usize });
         if (total_body_modes > 1) {
-            err_opt = format_binding_cfg_err(
+            err_opt = ConfigError::of(
+                .multiple_body_binders,
                 "",
                 "input struct cannot combine multiple body consumers (@FromBody, @FromForm, @FromMultipart)"
             );
@@ -662,13 +802,21 @@ pub fn prepare_binding_plan_with_params<T: meta::Record>(
     var out = try prepare_patterns_for<T>();
     var body_pat_err: ConfigError? = null;
     const for <F: BindField>(f in meta::fields<T>()) {
-        if (
-            body_pat_err == null && f.has<FromPrincipal>() && !F::is_principal_field()
-        ) {
-            body_pat_err = format_binding_cfg_err(
-                f.name(),
-                "@FromPrincipal requires Principal or Principal?"
-            );
+        if (f.has<FromPrincipal>()) {
+            if (body_pat_err == null && !F::is_principal_field()) {
+                body_pat_err = format_binding_cfg_err(
+                    f.name(),
+                    "@FromPrincipal requires Principal or Principal?"
+                );
+            } else if (!F::is_optional_field()) {
+                requires_auth = true;
+            }
+        }
+        if (F::is_body_field() && body_mode == .none) {
+            body_mode = .json;
+        }
+        if (F::is_multipart_field() && body_mode == .none) {
+            body_mode = .multipart;
         }
         if (body_pat_err == null && f.has<FromBody>()) {
             match F::collect_body_patterns(f.index(), &mut out) {
@@ -682,7 +830,60 @@ pub fn prepare_binding_plan_with_params<T: meta::Record>(
     if let ce = move body_pat_err {
         return err(ce);
     }
-    return ok(out);
+    return ok(
+        BindingPlanSummary {
+            patterns: move out,
+            bound_route_params: move bound_route_params,
+            body_mode: body_mode,
+            requires_auth: requires_auth,
+        }
+    );
+}
+
+/// Validates field sources on `T`, pre-compiles all `@Pattern` regexes at mount time,
+/// and returns full plan metadata (bound route params, body mode, auth requirement).
+/// @fails Reports invalid source annotations, route captures, body conflicts, or patterns.
+pub fn prepare_binding_plan_summary<T: meta::Record>(
+    route_param_names: Slice<String>,
+    check_params: bool
+): BindingPlanSummary fails ConfigError {
+    static_assert(
+        !meta::has_hidden<T>(),
+        "BindFromRequest requires every field pub or @meta::fields(\"all\")"
+    );
+
+    const for (pm in meta::methods<T>()) {
+        if (pm.name() == "prepare_input_plan_summary") {
+            if let pf = pm.as_fn<PrepareInputPlanSummaryFn>() {
+                return pf(route_param_names, check_params);
+            }
+        }
+    }
+
+    return prepare_binding_plan_summary_fields<T>(route_param_names, check_params);
+}
+
+/// Validates field sources on `T` and pre-compiles all `@Pattern` regexes at mount time.
+/// @fails Reports invalid source annotations, route captures or field pattern declarations.
+pub fn prepare_binding_plan_with_params<T: meta::Record>(
+    route_param_names: Slice<String>,
+    check_params: bool
+): ArrayList<CompiledFieldPattern> fails ConfigError {
+    static_assert(
+        !meta::has_hidden<T>(),
+        "BindFromRequest requires every field pub or @meta::fields(\"all\")"
+    );
+
+    const for (pm in meta::methods<T>()) {
+        if (pm.name() == "prepare_input_plan") {
+            if let pf = pm.as_fn<PrepareInputPlanFn>() {
+                return pf(route_param_names, check_params);
+            }
+        }
+    }
+
+    let summary = try prepare_binding_plan_summary_fields<T>(route_param_names, check_params);
+    return ok(summary.patterns);
 }
 
 /// Validates field sources on `T` (at most 1 source per field, at most 1 body consumer per struct)
@@ -1308,11 +1509,54 @@ pub interface BindField {
 
     fn Self::parse_single(raw: StringView): Self fails String;
 
+    /// Parses a single wire value with typed rejection classification.
+    /// Defaults to wrapping `Self::parse_single` as `FieldParseError::parse` (HTTP 400).
+    fn Self::parse_field(_field: StringView, raw: StringView): Self fails FieldParseError {
+        match Self::parse_single(raw) {
+            ok(v) => {
+                return ok(v);
+            },
+            err(msg) => {
+                return err(FieldParseError::parse { message: move msg });
+            },
+        }
+    }
+
     fn Self::parse_many(values: Slice<String>): Self fails String {
         if (values.is_empty()) {
             return Self::absent_value();
         }
         return Self::parse_single(values[values.len() - 1].view());
+    }
+
+    /// Parses repeated wire values with typed rejection classification.
+    /// Repeated binders (`is_repeated_field() == true`) default to `Self::parse_many`;
+    /// scalar binders default to calling `Self::parse_field` on the last value.
+    fn Self::parse_many_field(
+        field: StringView,
+        values: Slice<String>
+    ): Self fails FieldParseError {
+        if (values.is_empty()) {
+            match Self::absent_value() {
+                ok(v) => {
+                    return ok(v);
+                },
+                err(msg) => {
+                    return err(FieldParseError::parse { message: move msg });
+                },
+            }
+        }
+        if (Self::is_repeated_field()) {
+            match Self::parse_many(values) {
+                ok(v) => {
+                    return ok(v);
+                },
+                err(msg) => {
+                    return err(FieldParseError::parse { message: move msg });
+                },
+            }
+        }
+        return Self::parse_field(field, values[values.len() - 1].view());
     }
 
     fn Self::absent_value(): Self fails String {
@@ -1717,6 +1961,15 @@ pub fn Option<T: BindField>::parse_single(raw: StringView): Self fails String {
     let inner = try T::parse_single(raw);
     return ok(inner);
 }
+/// Forward typed single-value parsing to the inner binder.
+/// @fails Propagates typed rejection of the supplied text by the inner parser.
+pub fn Option<T: BindField>::parse_field(
+    field: StringView,
+    raw: StringView
+): Self fails FieldParseError {
+    let inner = try T::parse_field(field, raw);
+    return ok(inner);
+}
 /// An empty slice means absence. Otherwise pass the whole slice to the inner binder once.
 /// @fails Propagates rejection of nonempty input by the inner repeated binder.
 pub fn Option<T: BindField>::parse_many(values: Slice<String>): Self fails String {
@@ -1724,6 +1977,18 @@ pub fn Option<T: BindField>::parse_many(values: Slice<String>): Self fails Strin
         return ok(null);
     }
     let inner = try T::parse_many(values);
+    return ok(inner);
+}
+/// Forward typed repeated parsing to the inner binder; empty means absent null.
+/// @fails Propagates typed rejection of nonempty input by the inner repeated binder.
+pub fn Option<T: BindField>::parse_many_field(
+    field: StringView,
+    values: Slice<String>
+): Self fails FieldParseError {
+    if (values.is_empty()) {
+        return ok(null);
+    }
+    let inner = try T::parse_many_field(field, values);
     return ok(inner);
 }
 /// Produce null only for absent input when no default overrides it.
@@ -1785,6 +2050,17 @@ pub fn array_list::ArrayList<T: BindField>::parse_single(raw: StringView): Self 
     out.push(move item);
     return ok(out);
 }
+/// Parse one element with typed rejection and wrap it in a new list.
+/// @fails Propagates the typed item rejection without returning a partial list.
+pub fn array_list::ArrayList<T: BindField>::parse_field(
+    field: StringView,
+    raw: StringView
+): Self fails FieldParseError {
+    let item = try T::parse_field(field, raw);
+    var out = ArrayList<T>::new();
+    out.push(move item);
+    return ok(out);
+}
 /// Reserve one slot per occurrence and parse in wire order. Drop the decoded prefix on failure.
 /// @fails Propagates the first item parser error without returning a partial list.
 pub fn array_list::ArrayList<T: BindField>::parse_many(
@@ -1793,6 +2069,20 @@ pub fn array_list::ArrayList<T: BindField>::parse_many(
     var out = ArrayList<T>::with_capacity(values.len());
     for (value in values) {
         let item = try T::parse_single(value.view());
+        out.push(move item);
+    }
+    return ok(out);
+}
+/// Reserve one slot per occurrence and parse via `T::parse_field` in wire order.
+/// Drop the decoded prefix on failure.
+/// @fails Propagates the first typed item rejection without returning a partial list.
+pub fn array_list::ArrayList<T: BindField>::parse_many_field(
+    field: StringView,
+    values: Slice<String>
+): Self fails FieldParseError {
+    var out = ArrayList<T>::with_capacity(values.len());
+    for (value in values) {
+        let item = try T::parse_field(field, value.view());
         out.push(move item);
     }
     return ok(out);
@@ -1939,6 +2229,133 @@ pub fn JsonBody::from_ctx(ctx: &mut RequestContext): Self fails BindingError {
     return JsonBody<T>::bind_request(ctx, pats.as_slice());
 }
 
+fn apply_native_default_desc<ref T>(val: &T, fd: &mut FieldSchemaDesc) {
+    let tid = reflect::type_id<T>();
+    /// SAFETY(carried): Each branch checks the exact reflected TypeId before reading a matching
+    /// concrete value from the borrowed default.
+    unsafe {
+        if (tid == reflect::type_id<bool>()) {
+            fd.default_bool = *memory::transmute<const bool*>(&raw *val);
+        } else if (tid == reflect::type_id<i8>()) {
+            fd.default_int = (*memory::transmute<const i8*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<i16>()) {
+            fd.default_int = (*memory::transmute<const i16*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<i32>()) {
+            fd.default_int = (*memory::transmute<const i32*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<i64>()) {
+            fd.default_int = *memory::transmute<const i64*>(&raw *val);
+        } else if (tid == reflect::type_id<isize>()) {
+            fd.default_int = (*memory::transmute<const isize*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<u8>()) {
+            fd.default_int = (*memory::transmute<const u8*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<u16>()) {
+            fd.default_int = (*memory::transmute<const u16*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<u32>()) {
+            fd.default_int = (*memory::transmute<const u32*>(&raw *val)) as i64;
+        } else if (tid == reflect::type_id<f32>()) {
+            fd.default_float = (*memory::transmute<const f32*>(&raw *val)) as f64;
+        } else if (tid == reflect::type_id<f64>()) {
+            fd.default_float = *memory::transmute<const f64*>(&raw *val);
+        } else if (tid == reflect::type_id<String>()) {
+            fd.default_str = String::from(
+                (*memory::transmute<const String*>(&raw *val)).view()
+            );
+        }
+    }
+}
+
+/// Builds a pure-std `RecordSchemaDesc` for `T: meta::Record`, capturing wire names,
+/// validation attributes, `@Default*`, and native field defaults.
+pub fn describe_record_schema<T: meta::Record>(): RecordSchemaDesc {
+    var rec = RecordSchemaDesc::new(reflect::type_id<T>(), reflect::type_name<T>());
+    const for <ref F>(f in meta::fields<T>()) {
+        if (
+            !f.has<FromServices>() && !f.has<FromPrincipal>() && !f.has<SerialSkip>()
+        ) {
+            let wire_name = if let jm = f.annotation<JsonRename>() {
+                jm.name
+            } else if let sm = f.annotation<SerialRename>() {
+                sm.name
+            } else {
+                f.name()
+            };
+            let ftn = reflect::type_name<F>();
+            var fd = FieldSchemaDesc::new(
+                wire_name,
+                reflect::type_id<F>(),
+                ftn,
+                reflect::reflect_kind<F>()
+            );
+            fd.is_nullable = ftn.starts_with("std::option::Option<") ||
+                ftn.starts_with("Option<") || ftn.ends_with("?");
+            fd.explicit_required = f.has<Required>();
+            if let l = f.annotation<Length>() {
+                fd.min_length = l.min;
+                fd.max_length = l.max;
+            }
+            if let tl = f.annotation<TrimmedLength>() {
+                fd.trimmed_min_length = tl.min;
+                fd.trimmed_max_length = tl.max;
+            }
+            fd.non_blank = f.has<NonBlank>();
+            if let r = f.annotation<Range>() {
+                fd.minimum_i64 = r.min;
+                fd.maximum_i64 = r.max;
+            }
+            if let fr = f.annotation<FloatRange>() {
+                fd.minimum_f64 = fr.min;
+                fd.maximum_f64 = fr.max;
+            }
+            fd.positive = f.has<Positive>();
+            if let oo = f.annotation<OneOf>() {
+                fd.one_of_values = String::from(oo.values);
+            }
+            fd.is_email = f.has<Email>();
+            if let pat = f.annotation<Pattern>() {
+                fd.pattern = String::from(pat.regex);
+            }
+            if let ds = f.annotation<DefaultStr>() {
+                fd.has_attr_default = true;
+                fd.default_str = String::from(ds.value);
+            } else if let di = f.annotation<DefaultInt>() {
+                fd.has_attr_default = true;
+                fd.default_int = di.value;
+            } else if let df = f.annotation<DefaultFloat>() {
+                fd.has_attr_default = true;
+                fd.default_float = df.value;
+            } else if let db = f.annotation<DefaultBool>() {
+                fd.has_attr_default = true;
+                fd.default_bool = db.value;
+            }
+            if (f.has_default()) {
+                fd.has_native_default = true;
+                if (!fd.has_attr_default) {
+                    let dv = f.default();
+                    apply_native_default_desc<F>(&dv, &mut fd);
+                }
+            }
+            rec.fields.push(move fd);
+        }
+    }
+    return rec;
+}
+
+/// JsonBody always consumes a JSON request body.
+pub fn JsonBody::body_mode(): BodyMode {
+    return .json;
+}
+
+/// JsonBody always consumes the request body.
+pub fn JsonBody::consumes_body(): bool {
+    return true;
+}
+
+/// Emits the pure-std `RecordSchemaDesc` for `T` so OpenAPI can register the body schema
+/// without relying on reflection across generic wrappers.
+pub fn JsonBody::describe_body_schema(out: &mut ArrayList<RecordSchemaDesc>) {
+    out.push(describe_record_schema<T>());
+}
+
 /// Compile the body record’s patterns once without inspecting route parameters.
 /// @fails Reports the field whose pattern could not be compiled.
 pub fn JsonBody::prepare_input_plan(
@@ -1946,6 +2363,23 @@ pub fn JsonBody::prepare_input_plan(
     _check_params: bool
 ): ArrayList<CompiledFieldPattern> fails ConfigError {
     return prepare_patterns_for<T>();
+}
+
+/// Return full plan metadata for `JsonBody<T>`.
+/// @fails Reports the field whose pattern could not be compiled.
+pub fn JsonBody::prepare_input_plan_summary(
+    _route_param_names: Slice<String>,
+    _check_params: bool
+): BindingPlanSummary fails ConfigError {
+    let pats = try prepare_patterns_for<T>();
+    return ok(
+        BindingPlanSummary {
+            patterns: move pats,
+            bound_route_params: ArrayList<String>::new(),
+            body_mode: .json,
+            requires_auth: false,
+        }
+    );
 }
 
 /// Decode the body and collect validation issues using the supplied compiled patterns.
@@ -1988,24 +2422,27 @@ pub move fn Route.into_inner(): T {
     return self.value;
 }
 
-/// Parse a named route parameter. A missing or invalid parameter produces a 400 field error.
-/// @fails Returns a field error for missing or invalid input.
+/// Route<T> reads only URL path parameters, never the request body.
+pub fn Route::body_mode(): BodyMode {
+    return .none;
+}
+
+/// Route<T> never consumes the request body.
+pub fn Route::consumes_body(): bool {
+    return false;
+}
+
+/// Parse a named route parameter. A missing or invalid parameter produces a 400 field error
+/// (or the binder's explicit typed rejection via `T::parse_field`).
+/// @fails Returns a field error or typed rejection for missing or invalid input.
 pub fn Route::from_ctx(ctx: &RequestContext, name: StringView): Self fails BindingError {
     if let raw = ctx.req.path_param(name) {
-        match T::parse_single(raw) {
+        match T::parse_field(name, raw) {
             ok(val) => {
                 return ok(Route<T> { value: move val });
             },
-            err(msg) => {
-                var errs = ArrayList<BindingFieldError>::new();
-                errs.push(
-                    BindingFieldError {
-                        field: String::from(name),
-                        code: String::from("parse"),
-                        message: move msg,
-                    }
-                );
-                return err(BindingError::from_fields(move errs, .parse_or_missing));
+            err(pe) => {
+                return err(field_parse_error_to_binding(name, move pe));
             },
         }
     }
@@ -2051,6 +2488,36 @@ pub fn Route::prepare_input_plan(
     return ok(ArrayList<CompiledFieldPattern>::new());
 }
 
+/// Return full plan metadata for `Route<T>`, recording its bound route capture.
+/// @fails Rejects a checked template without exactly one capture.
+pub fn Route::prepare_input_plan_summary(
+    route_param_names: Slice<String>,
+    check_params: bool
+): BindingPlanSummary fails ConfigError {
+    if (check_params && route_param_names.len() != 1) {
+        return err(
+            format_binding_cfg_err(
+                "",
+                "Route<T> controller parameter requires a route template with exactly one {param}"
+            )
+        );
+    }
+    var bound = ArrayList<String>::new();
+    var i: usize = 0;
+    while (i < route_param_names.len()) {
+        bound.push(String::from(route_param_names[i].view()));
+        i += 1;
+    }
+    return ok(
+        BindingPlanSummary {
+            patterns: ArrayList<CompiledFieldPattern>::new(),
+            bound_route_params: move bound,
+            body_mode: .none,
+            requires_auth: false,
+        }
+    );
+}
+
 /// Bind the sole path parameter without consuming the request body.
 /// @fails Reports ambiguous or missing captures and failures to parse the sole value.
 pub fn Route::bind_request(
@@ -2074,43 +2541,27 @@ pub move fn Query.into_inner(): T {
 }
 
 /// Decode the first matching scalar query value or pass every match to the repeated binder.
-/// @fails Reports a field error when the input is absent without a fallback or cannot be parsed.
+/// @fails Reports a field error or typed rejection when the input is absent without a fallback or cannot be parsed.
 pub fn Query::from_ctx(ctx: &RequestContext, name: StringView): Self fails BindingError {
     if (T::is_repeated_field()) {
         var scratch = ArrayList<String>::new();
         let all = repeated_values(&ctx.req, name, .query, &mut scratch);
-        match T::parse_many(all) {
+        match T::parse_many_field(name, all) {
             ok(val) => {
                 return ok(Query<T> { value: move val });
             },
-            err(msg) => {
-                var errs = ArrayList<BindingFieldError>::new();
-                errs.push(
-                    BindingFieldError {
-                        field: String::from(name),
-                        code: String::from("parse"),
-                        message: move msg,
-                    }
-                );
-                return err(BindingError::from_fields(move errs, .parse_or_missing));
+            err(pe) => {
+                return err(field_parse_error_to_binding(name, move pe));
             },
         }
     }
     if let raw = ctx.req.query_param(name) {
-        match T::parse_single(raw) {
+        match T::parse_field(name, raw) {
             ok(val) => {
                 return ok(Query<T> { value: move val });
             },
-            err(msg) => {
-                var errs = ArrayList<BindingFieldError>::new();
-                errs.push(
-                    BindingFieldError {
-                        field: String::from(name),
-                        code: String::from("parse"),
-                        message: move msg,
-                    }
-                );
-                return err(BindingError::from_fields(move errs, .parse_or_missing));
+            err(pe) => {
+                return err(field_parse_error_to_binding(name, move pe));
             },
         }
     }
@@ -2160,43 +2611,27 @@ pub move fn Header.into_inner(): T {
 }
 
 /// Match header names ignoring ASCII case and preserve occurrence order for list binders.
-/// @fails Reports a field error when the input is absent without a fallback or cannot be parsed.
+/// @fails Reports a field error or typed rejection when the input is absent without a fallback or cannot be parsed.
 pub fn Header::from_ctx(ctx: &RequestContext, name: StringView): Self fails BindingError {
     if (T::is_repeated_field()) {
         var scratch = ArrayList<String>::new();
         let all = repeated_values(&ctx.req, name, .header, &mut scratch);
-        match T::parse_many(all) {
+        match T::parse_many_field(name, all) {
             ok(val) => {
                 return ok(Header<T> { value: move val });
             },
-            err(msg) => {
-                var errs = ArrayList<BindingFieldError>::new();
-                errs.push(
-                    BindingFieldError {
-                        field: String::from(name),
-                        code: String::from("parse"),
-                        message: move msg,
-                    }
-                );
-                return err(BindingError::from_fields(move errs, .parse_or_missing));
+            err(pe) => {
+                return err(field_parse_error_to_binding(name, move pe));
             },
         }
     }
     if let raw = ctx.req.header(name) {
-        match T::parse_single(raw) {
+        match T::parse_field(name, raw) {
             ok(val) => {
                 return ok(Header<T> { value: move val });
             },
-            err(msg) => {
-                var errs = ArrayList<BindingFieldError>::new();
-                errs.push(
-                    BindingFieldError {
-                        field: String::from(name),
-                        code: String::from("parse"),
-                        message: move msg,
-                    }
-                );
-                return err(BindingError::from_fields(move errs, .parse_or_missing));
+            err(pe) => {
+                return err(field_parse_error_to_binding(name, move pe));
             },
         }
     }
@@ -2434,6 +2869,37 @@ fn parse_result<X: BindField>(
     }
 }
 
+fn parse_result_typed<X: BindField>(
+    result: Result<X, FieldParseError>,
+    field: &FieldInput,
+    code: StringView,
+    check_empty: bool,
+    issues: &mut BindingIssues
+): FieldRead<X> {
+    match move result {
+        ok(val) => {
+            if (check_empty && field.required && val.is_empty_required()) {
+                issues.required(field.name, "is required");
+            }
+            return FieldRead<X>::value { item: move val };
+        },
+        err(pe) => {
+            match move pe {
+                .parse { message } => {
+                    issues.invalid(field.name, code, move message);
+                },
+                .validation { code: vcode, message } => {
+                    issues.validation_issue(field.name, vcode.view(), move message);
+                },
+                .problem { error } => {
+                    issues.record_problem(move error);
+                },
+            }
+            return FieldRead<X>::failed;
+        },
+    }
+}
+
 fn missing_field<X: BindField>(
     field: &FieldInput,
     check_empty: bool,
@@ -2480,8 +2946,8 @@ fn bind_form_field<X: BindField>(
         if (all.is_empty()) {
             return missing_field<X>(field, false, issues);
         }
-        return parse_result<X>(
-            X::parse_many(all.as_slice()),
+        return parse_result_typed<X>(
+            X::parse_many_field(field.wire, all.as_slice()),
             field,
             "parse",
             false,
@@ -2489,7 +2955,13 @@ fn bind_form_field<X: BindField>(
         );
     }
     if let raw = form.first(field.wire) {
-        return parse_result<X>(X::parse_single(raw), field, "parse", true, issues);
+        return parse_result_typed<X>(
+            X::parse_field(field.wire, raw),
+            field,
+            "parse",
+            true,
+            issues
+        );
     }
     return missing_field<X>(field, true, issues);
 }
@@ -2525,12 +2997,24 @@ fn bind_request_field<X: BindField>(
                     return FieldRead<X>::failed;
                 }
             }
-            return parse_result<X>(X::parse_many(all), field, "parse", false, issues);
+            return parse_result_typed<X>(
+                X::parse_many_field(field.wire, all),
+                field,
+                "parse",
+                false,
+                issues
+            );
         }
     }
     let raw = single_value(&ctx.req, field.source, field.wire);
     if let value = raw {
-        return parse_result<X>(X::parse_single(value), field, "parse", true, issues);
+        return parse_result_typed<X>(
+            X::parse_field(field.wire, value),
+            field,
+            "parse",
+            true,
+            issues
+        );
     }
     if (
         match field.source {
@@ -2950,8 +3434,14 @@ fn bind_record_fields<T: meta::Record>(
             complete = false;
         }
     }
-    if (!complete || issues.fatal != null || !issues.errors.is_empty()) {
-        if (issues.fatal == null && !issues.errors.is_empty()) {
+    if (
+        !complete || issues.fatal != null || issues.typed_problem != null ||
+            !issues.errors.is_empty()
+    ) {
+        if (
+            issues.fatal == null && issues.typed_problem == null &&
+                !issues.errors.is_empty()
+        ) {
             validate_partial_seen_fields<T>(
                 &mut slot,
                 &seen,
@@ -2973,6 +3463,9 @@ fn bind_record_fields<T: meta::Record>(
         let failure = issues.category();
         if let fatal = move issues.fatal {
             return err(fatal);
+        }
+        if let prob = move issues.typed_problem {
+            return err(prob);
         }
         if (issues.errors.is_empty()) {
             return err(
@@ -3025,6 +3518,20 @@ fn bind_record_fields<T: meta::Record>(
 /// reads only initialized fields and each written value is dropped once on error.
 /// Fatal service and body errors take precedence over field diagnostics.
 pub interface BindFromRequest {
+    /// Request body mode consumed by this input type.
+    fn Self::body_mode(): BodyMode {
+        return record_body_mode<Self>();
+    }
+
+    /// Returns true when binding `Self` consumes the HTTP request body.
+    fn Self::consumes_body(): bool {
+        return Self::body_mode() != .none;
+    }
+
+    /// Appends pure-std schema descriptors for any wrapped request body record(s)
+    /// (for example `JsonBody<T>` where `T: meta::Record` is statically known).
+    fn Self::describe_body_schema(_out: &mut ArrayList<RecordSchemaDesc>) {}
+
     /// Validate sources and compile patterns when registering the endpoint.
     /// Match route fields against known parameter names when check_params is enabled.
     /// @fails Reports invalid field sources, route parameters or patterns before mounting the
@@ -3033,7 +3540,20 @@ pub interface BindFromRequest {
         route_param_names: Slice<String>,
         check_params: bool
     ): ArrayList<CompiledFieldPattern> fails ConfigError {
-        return prepare_binding_plan_with_params<Self>(route_param_names, check_params);
+        let summary = try prepare_binding_plan_summary_fields<Self>(
+            route_param_names,
+            check_params
+        );
+        return ok(summary.patterns);
+    }
+
+    /// Validate sources, compile patterns, and return full binding plan metadata.
+    /// @fails Reports invalid field sources, route parameters, body conflicts, or patterns.
+    fn Self::prepare_input_plan_summary(
+        route_param_names: Slice<String>,
+        check_params: bool
+    ): BindingPlanSummary fails ConfigError {
+        return prepare_binding_plan_summary_fields<Self>(route_param_names, check_params);
     }
 
     /// Bind an owned record using the plan for this endpoint. The request

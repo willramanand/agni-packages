@@ -23,6 +23,7 @@ from pathlib import Path
 
 TARGETS = ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"]
 EXPECT_RE = re.compile(r"^//\s*expect-error:\s*(E\d{4})\s*$")
+EXPECT_TEXT_RE = re.compile(r"^//\s*expect-text:\s*(.+?)\s*$")
 DIAG_ERR_RE = re.compile(r":\s*error(?:\s+|\[)(E\d{4})(?:\]|:)")
 CONTROL = """module reject_fixture;
 
@@ -31,9 +32,9 @@ import weft;
 import weft::controller as ctrl;
 
 fn main(): i32 {
-    var app = weft::App.new();
+    var app = weft::App::new();
     discard &app;
-    let ce = weft::ConfigError.of(.invalid_route, "/", "ok");
+    let ce = weft::ConfigError::of(.invalid_route, "/", "ok");
     discard move ce;
     return 0;
 }
@@ -94,18 +95,38 @@ def check_source(agni: str, weft_root: Path, text: str) -> tuple[int, str]:
 
 def run_reject(agni: str, weft_root: Path, fx: Path) -> tuple[bool, str]:
     text = fx.read_text(encoding="utf-8")
-    first = text.splitlines()[0].strip() if text else ""
+    lines = text.splitlines()
+    first = lines[0].strip() if lines else ""
     m = EXPECT_RE.match(first)
     if not m:
         return False, f"{fx.name}: missing '// expect-error: E####' on line 1"
     want = m.group(1)
+    want_texts: list[str] = []
+    for ln in lines[1:]:
+        tm = EXPECT_TEXT_RE.match(ln.strip())
+        if tm:
+            want_texts.append(tm.group(1))
+        elif ln.strip() and not ln.strip().startswith("//"):
+            break
     code, out = check_source(agni, weft_root, text)
     got = set(DIAG_ERR_RE.findall(out))
     if code == 0:
         return False, f"{fx.name}: compiled, expected {want}"
     if want not in got:
         return False, f"{fx.name}: expected {want}, got {sorted(got)}\n{out}"
-    return True, f"{fx.name} -> {want}"
+    missing = [t for t in want_texts if t not in out]
+    if missing:
+        return False, f"{fx.name}: matched {want} but missing expect-text {missing}\n{out}"
+    suffix = f" (text ok: {len(want_texts)})" if want_texts else ""
+    return True, f"{fx.name} -> {want}{suffix}"
+
+
+def run_twin(agni: str, weft_root: Path, fx: Path) -> tuple[bool, str]:
+    text = fx.read_text(encoding="utf-8")
+    code, out = check_source(agni, weft_root, text)
+    if code != 0:
+        return False, f"twin/{fx.name}: failed to compile\n{out}"
+    return True, f"twin/{fx.name} -> compiles"
 
 
 def run_embed_fixture(agni: str, weft_root: Path) -> tuple[bool, str]:
@@ -186,6 +207,15 @@ def main() -> int:
     for ok, msg in results:
         failed += 0 if ok else 1
         print(f"[reject] {'ok  ' if ok else 'FAIL'} {msg}")
+
+    twins_dir = weft_root / "tests" / "reject" / "twins"
+    twins = sorted(twins_dir.glob("*.agni")) if twins_dir.is_dir() else []
+    if twins:
+        with ThreadPoolExecutor(max_workers=max(1, min(len(twins), os.cpu_count() or 4))) as pool:
+            t_results = list(pool.map(lambda fx: run_twin(agni, weft_root, fx), twins))
+        for ok, msg in t_results:
+            failed += 0 if ok else 1
+            print(f"[reject] {'ok  ' if ok else 'FAIL'} {msg}")
 
     if not args.no_test:
         ok, msg = run_embed_fixture(agni, weft_root)

@@ -8,7 +8,7 @@ These changes require source updates for callers of the affected APIs. The value
 
 ## Weft and Seam callbacks
 
-`App.visit_routes`, the controller registration callbacks for `register_with`, `register_scoped_with`, `register_v2_with` and `register_v2_scoped_with`, and the frame and event callbacks to `SeamApp.run_with` accept `FnMut`. Capture mutable state directly. A closure that only reads captures still works. Keep borrowed state alive while the caller can invoke the callback.
+`App.visit_routes`, the controller registration callbacks for `register_with` and `register_scoped_with`, and the frame and event callbacks to `SeamApp.run_with` accept `FnMut`. Capture mutable state directly. A closure that only reads captures still works. Keep borrowed state alive while the caller can invoke the callback.
 
 Keep `App.handle` for a synchronous exchange passed by value. `App.handle_async` borrows `&mut Exchange` while the server shard can suspend and resume the request. Choose `App.ws_async` or `HostBuilder.ws_async` for a WebSocket handler that runs on that shard. Their handler bounds express the scheduling and sharing requirements.
 
@@ -72,6 +72,34 @@ For `ScramClient.start`, replace the two positional switches with `auth::ScramOp
 ## Veyl
 
 In `PathBuilder.arc_to`, replace the two SVG flags with `ArcFlags { large_arc: large, sweep: clockwise }`. Preserve both values independently.
+
+## Weft — One Public Controller API (W01 Breaking Change)
+
+Legacy controller/binding APIs and unified compatibility dispatch have been removed with no forwarding aliases. The former v2 contract now occupies the ordinary unversioned names.
+
+| Removed | Replacement | Notes |
+| --- | --- | --- |
+| `HostBuilder.add_controller_v2<C>()` | `add_controller<C>()` | Singleton controller, auto-DI or existing registration |
+| `HostBuilder.add_scoped_controller_v2<C>()` | `add_scoped_controller<C>()` | Per-request scoped controller |
+| `HostBuilder.add_controller_v2_in<C>(group)` | `add_controller_in<C>(group)` | Group prefix, policies, filters, singleton |
+| `HostBuilder.add_scoped_controller_v2_in<C>(group)` | `add_scoped_controller_in<C>(group)` | Group prefix, policies, filters, scoped |
+| `register_v2` / `register_unified` | `register` | Free function and `ControllerGroup` method |
+| `register_v2_with` | `register_with` | Preserves `FnMut(StringView, EndpointSpec)` once per action |
+| `register_v2_scoped` / `register_unified_scoped` | `register_scoped` | Request-scope controller resolution |
+| `register_v2_scoped_with` | `register_scoped_with` | Scoped enrichment |
+| `ctrl::Bindable` / `default_record<T>` | `binding::BindFromRequest` | Native field defaults or `@config::Default*` |
+| `ctrl::FromParam` | `binding::BindField` | Use `FieldParseError::validation` / `problem` to preserve custom 422 |
+| `@ctrl::Path` / `PathAs` | `@binding::FromRoute` / `FromRouteAs` | Exact wire capture name |
+| `@ctrl::Query` / `QueryAs` | `@binding::FromQuery` / `FromQueryAs` | Preserves omitted/empty/repeated values |
+| `@ctrl::Header { name }` | `@binding::FromHeaderAs { name }` | Case-insensitive header lookup |
+| `@ctrl::Body` | `@binding::FromBody` on `binding::JsonBody<T>` | Explicit JSON body wrapper |
+| `ctrl::EmptyInput` | Omit the parameter | Use `(ctx)` or `(ctx, JsonBody<T>)` directly |
+| `ctrl::result_to_response` / `Result impl IntoResponse` | `advice::IntoActionResult` | Domain errors use explicit `HostBuilder.on_error<E>` |
+| `bind_input` / `validate_input_bindings` | Prepared binding plan + `Input::bind_request` | Bidirectional capture coverage checked at build |
+
+Preserved: `ControllerGroup.group`, `mount`/`mount_json`/`mount_ctx`, `binding::Route<T>`, `binding::Query<T>`, `binding::Header<T>`, `binding::JsonBody<T>`, `ctrl::Route`, `@Get`/`@Post`/`@Put`/`@Patch`/`@Delete`, and `advice::IntoHttpError` / `HttpProblem` for standalone use.
+
+Validation note: invalid payloads now consistently return `422` RFC 9457 `ProblemDetails` across direct, grouped, and host registrations (legacy `register` previously returned `400`).
 
 ## Weft and HTTP
 

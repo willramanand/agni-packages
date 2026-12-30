@@ -998,6 +998,145 @@ pub fn execute_filtered_pipeline<
     }
 }
 
+struct PipelineStateEnv<ref S, ref B, ref H> {
+    route_ptr: const RouteMetadata*;
+    plan_ptr: const PhaseFilterPlan*;
+    state_ptr: S*;
+    bind_ptr: const B*;
+    handler_ptr: const H*;
+}
+
+fn invoke_handler_state_ref<ref S, H: Fn(&mut S, &mut RequestContext): Response>(
+    h: &H,
+    state: &mut S,
+    ctx: &mut RequestContext
+): Response {
+    return h(state, ctx);
+}
+
+fn invoke_bind_state_ref<ref S, B: Fn(&mut S, &mut RequestContext): Result<void, Response>>(
+    b: &B,
+    state: &mut S,
+    ctx: &mut RequestContext
+): Result<void, Response> {
+    return b(state, ctx);
+}
+
+fn call_action_phase_with<
+    ref S,
+    ref B,
+    H: Fn(&mut S, &mut RequestContext): Response
+>(data: u8*, ctx: &mut RequestContext): Response {
+    // Shared choke point for every filtered handler: no AuthFilter ran on an auth route -> 500.
+    if let deny = ctx.auth_gate() {
+        return deny;
+    }
+    /// SAFETY(carried): This thunk is paired with the PipelineStateEnv<S, B, H> installed by the
+    /// enclosing synchronous pipeline. The state and handler remain alive for this call.
+    unsafe {
+        let env_ptr = memory::transmute<const PipelineStateEnv<S, B, H>*>(data);
+        return invoke_handler_state_ref(
+            &*(*env_ptr).handler_ptr,
+            &mut *(*env_ptr).state_ptr,
+            ctx
+        );
+    }
+}
+
+fn call_resource_phase_with<
+    ref S,
+    B: Fn(&mut S, &mut RequestContext): Result<void, Response>,
+    H: Fn(&mut S, &mut RequestContext): Response
+>(data: u8*, ctx: &mut RequestContext): Response {
+    /// SAFETY(carried): The erased pointer has the same S, B and H as this thunk. State and both
+    /// callbacks remain live during binding and the nested action phase.
+    unsafe {
+        let env_ptr = memory::transmute<const PipelineStateEnv<S, B, H>*>(data);
+        match invoke_bind_state_ref(
+            &*(*env_ptr).bind_ptr,
+            &mut *(*env_ptr).state_ptr,
+            ctx
+        ) {
+            ok() => {},
+            err(bind_err_resp) => {
+                return bind_err_resp;
+            },
+        }
+        let thunk: TargetThunkFn = call_action_phase_with<S, B, H>;
+        return run_phase(
+            ctx,
+            &*(*env_ptr).route_ptr,
+            .action,
+            (*(*env_ptr).plan_ptr).action.as_slice(),
+            data,
+            thunk
+        );
+    }
+}
+
+fn call_auth_phase_with<
+    ref S,
+    B: Fn(&mut S, &mut RequestContext): Result<void, Response>,
+    H: Fn(&mut S, &mut RequestContext): Response
+>(data: u8*, ctx: &mut RequestContext): Response {
+    /// SAFETY(carried): The pipeline retains the typed environment, state and callback owners
+    /// until the resource filters finish.
+    unsafe {
+        let env_ptr = memory::transmute<const PipelineStateEnv<S, B, H>*>(data);
+        let thunk: TargetThunkFn = call_resource_phase_with<S, B, H>;
+        return run_phase(
+            ctx,
+            &*(*env_ptr).route_ptr,
+            .resource,
+            (*(*env_ptr).plan_ptr).resource.as_slice(),
+            data,
+            thunk
+        );
+    }
+}
+
+/// Executes the full D4 filter onion around Stage 3 (`bind_fn`) and Stage 4 (`handler_fn`),
+/// passing typed mutable `state: &mut S` directly through both callbacks with zero integer-cast
+/// stack slot captures.
+pub fn execute_filtered_pipeline_with<
+    ref S,
+    B: Fn(&mut S, &mut RequestContext): Result<void, Response>,
+    H: Fn(&mut S, &mut RequestContext): Response
+>(
+    ctx: &mut RequestContext,
+    route: &RouteMetadata,
+    plan: &PhaseFilterPlan,
+    state: &mut S,
+    bind_fn: B,
+    handler_fn: H
+): Response {
+    let env = PipelineStateEnv<
+        S,
+        B,
+        H
+    > {
+        route_ptr: &raw *route,
+        plan_ptr: &raw *plan,
+        state_ptr: (&raw *state).cast_mut(),
+        bind_ptr: &raw bind_fn,
+        handler_ptr: &raw handler_fn,
+    };
+    /// SAFETY(confined): The thunks below use the exact S, B and H of this stack environment and
+    /// run synchronously. No callback owns its address or escapes this frame.
+    unsafe {
+        let data = memory::transmute<u8*>(&raw env);
+        let thunk: TargetThunkFn = call_auth_phase_with<S, B, H>;
+        return run_phase(
+            ctx,
+            route,
+            .authorization,
+            plan.authorization.as_slice(),
+            data,
+            thunk
+        );
+    }
+}
+
 /// Installs global filter execution onto `app` for plain closure routes (`app.get`, etc.)
 /// and stores `reg` as an `App` extension for controller registration and runtime inspection.
 ///
