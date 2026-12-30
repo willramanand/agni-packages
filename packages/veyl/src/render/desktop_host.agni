@@ -63,6 +63,7 @@ import render::canvas::CanvasEventKind;
 import render::canvas::CanvasRegistry;
 import render::canvas::CanvasSurface;
 import render::canvas::CanvasTransform;
+import render::canvas::CursorShape;
 import render::image::AnimatedImage;
 import render::image::GifFrame;
 import render::image::ImageCache;
@@ -82,6 +83,7 @@ import std::memory;
 import std::ops;
 import std::string::String;
 import std::string::StringView;
+import std::string::utf8;
 import text::atlas::GlyphAtlas;
 import text::edit::EditController;
 import tree::node_store::DIRTY_ALL_OWN;
@@ -239,6 +241,7 @@ pub struct SceneHost {
     pub hovered_node: NodeId;
     /// Node retaining a pointer gesture outside its bounds.
     pub captured_node: NodeId;
+    cursor_override: CursorShape? = null;
     /// Count of frames rendered by the host.
     pub frames_rendered: u64;
     /// Ticks skipped because no layout or paint work was pending.
@@ -376,6 +379,7 @@ pub fn SceneHost::new(width: u32, height: u32, max_nodes: u32): SceneHost {
         close_requested: false,
         hovered_node: NodeId::invalid(),
         captured_node: NodeId::invalid(),
+        cursor_override: null,
         frames_rendered: 0,
         frames_skipped_idle: 0,
         comp: ComponentInstance::empty(),
@@ -1503,6 +1507,24 @@ pub fn SceneHost.snapshot_list(name: StringView): UiList? {
     return null;
 }
 
+/// Converts a physical pixel dimension into a rounded logical DIP dimension for `dpi_scale`.
+/// Non-positive scales default to `1.0` and zero dimensions clamp to `1`.
+pub fn logical_dim_for_dpi(phys: u32, dpi_scale: f32): u32 {
+    var s = dpi_scale;
+    if (s <= 0.0) {
+        s = 1.0;
+    }
+    var p = phys;
+    if (p == 0) {
+        p = 1;
+    }
+    let v = (((p as f32) / s) + 0.5).saturating_to_u32();
+    if (v == 0) {
+        return 1;
+    }
+    return v;
+}
+
 /// Updates the viewport when its dimensions change. An unchanged size leaves layout alone.
 pub mut fn SceneHost.resize(width: u32, height: u32) {
     if (width == self.width && height == self.height) {
@@ -1518,6 +1540,13 @@ pub mut fn SceneHost.resize(width: u32, height: u32) {
         self.needs_layout = true;
         self.needs_paint = true;
     }
+}
+
+/// Resizes the logical viewport from physical pixel dimensions using `self.dpi_scale`.
+pub mut fn SceneHost.resize_physical(phys_width: u32, phys_height: u32) {
+    let lw = logical_dim_for_dpi(phys_width, self.dpi_scale);
+    let lh = logical_dim_for_dpi(phys_height, self.dpi_scale);
+    self.resize(lw, lh);
 }
 
 /// Computes the screen-space center `(x, y)` of a laid-out node inside `SceneHost`.
@@ -1687,9 +1716,44 @@ mut fn SceneHost.sync_interactive_states() {
     }
 }
 
-/// Resolves the cursor from the captured or hovered node and its ancestors. Zero selects the
-/// default.
+/// Overrides the OS cursor shape requested by the host until `clear_cursor` is called.
+pub mut fn SceneHost.set_cursor(shape: CursorShape) {
+    self.cursor_override = shape;
+}
+
+/// Clears any explicit host cursor override so resolution falls back to canvas or CSS cursors.
+pub mut fn SceneHost.clear_cursor() {
+    self.cursor_override = null;
+}
+
+/// Returns the active host cursor override, or `null` when automatic resolution is in effect.
+pub fn SceneHost.cursor_override_shape(): CursorShape? => self.cursor_override;
+
+/// Sets the cursor shape requested by `node`'s `<canvas>` surface.
+pub mut fn SceneHost.set_canvas_cursor(node: NodeId, shape: CursorShape) {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return;
+    }
+    let idx = self.canvases.ensure_surface(node);
+    self.canvases.surfaces[idx].cursor = shape;
+}
+
+/// Clears any cursor shape override stored on `node`'s `<canvas>` surface.
+pub mut fn SceneHost.clear_canvas_cursor(node: NodeId) {
+    if let surf = self.canvases.surface_mut(node) {
+        surf.cursor = null;
+    }
+}
+
+/// Resolves the active cursor as a typed `CursorShape`.
+pub fn SceneHost.current_cursor_shape(): CursorShape => CursorShape::from_code(self.current_cursor());
+
+/// Resolves the cursor from any host override, then canvas/CSS cursor walking from the captured
+/// or hovered node to the root. Zero selects the default.
 pub fn SceneHost.current_cursor(): u8 {
+    if let ov = self.cursor_override {
+        return ov.to_code();
+    }
     if (!self.store.is_alive(self.root)) {
         return 0;
     }
@@ -1698,6 +1762,11 @@ pub fn SceneHost.current_cursor(): u8 {
         cur = self.captured_node;
     }
     while (cur.is_valid() && self.store.is_alive(cur)) {
+        if let surf = self.canvases.surface(cur) {
+            if let c = surf.cursor {
+                return c.to_code();
+            }
+        }
         let c = self.store.style_at(cur.index()).cursor;
         if (c != 0) {
             return c;
@@ -3151,6 +3220,125 @@ fn SceneHost.is_canvas_node(nid: NodeId): bool {
 /// Reports whether keyboard focus currently rests on a `<canvas>` node.
 pub fn SceneHost.is_canvas_focused(): bool => self.is_canvas_node(self.focus.focused);
 
+fn SceneHost.focused_canvas_accepts_text(): bool {
+    return self.is_canvas_focused() && !self.focused_is_text_input() &&
+        (self.store.link_at(self.focus.focused.index()).flags & FLAG_DISABLED) == 0;
+}
+
+/// Sets whether a focused `<canvas>` node intercepts Tab / Shift+Tab key events instead of
+/// advancing keyboard focus.
+pub mut fn SceneHost.set_canvas_capture_tab(node: NodeId, capture: bool) {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return;
+    }
+    let idx = self.canvases.ensure_surface(node);
+    self.canvases.surfaces[idx].capture_tab = capture;
+}
+
+/// Reports whether `node`'s canvas surface opts into capturing Tab / Shift+Tab key events.
+pub fn SceneHost.canvas_captures_tab(node: NodeId): bool {
+    if let surf = self.canvases.surface(node) {
+        return surf.capture_tab;
+    }
+    return false;
+}
+
+/// Sets the IME candidate/caret anchor rectangle from canvas-local coordinates `[x, y, w, h]`.
+pub mut fn SceneHost.set_canvas_ime_rect(node: NodeId, local_rect: f32[4]) {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return;
+    }
+    var ox: f32 = 0.0;
+    var oy: f32 = 0.0;
+    var has_bounds = false;
+    if let surf = self.canvases.surface(node) {
+        if (surf.bounds[2] > 0.0 && surf.bounds[3] > 0.0) {
+            ox = surf.bounds[0];
+            oy = surf.bounds[1];
+            has_bounds = true;
+        }
+    }
+    if (!has_bounds) {
+        let pos = self.node_screen_pos(node);
+        ox = pos[0];
+        oy = pos[1];
+    }
+    self.ime_caret_rect = [
+        ox + local_rect[0],
+        oy + local_rect[1],
+        local_rect[2],
+        local_rect[3],
+    ];
+    self.has_ime_caret = true;
+}
+
+/// Clears the cached IME anchor rectangle.
+pub mut fn SceneHost.clear_canvas_ime_rect() {
+    self.has_ime_caret = false;
+}
+
+/// Reports whether any node or active interaction currently holds pointer capture.
+pub fn SceneHost.has_pointer_capture(): bool {
+    return self.captured_node.is_valid() || self.active_scroll_node.is_valid() ||
+        self.active_slider_node.is_valid() || self.text_selecting || self.dnd.is_dragging();
+}
+
+/// Captures subsequent pointer input to `node`. Also marks canvas capture when `node` is a
+/// `<canvas>` surface.
+pub mut fn SceneHost.capture_pointer(node: NodeId): bool {
+    if (!node.is_valid() || !self.store.is_alive(node)) {
+        return false;
+    }
+    self.focus.capture_pointer(&self.store, node);
+    self.set_captured_node(node);
+    if (self.is_canvas_node(node)) {
+        let idx = self.canvases.ensure_surface(node);
+        self.canvases.surfaces[idx].pointer_captured = true;
+    }
+    return true;
+}
+
+/// Releases any active host or canvas pointer capture and clears in-progress drag states.
+pub mut fn SceneHost.release_pointer_capture() {
+    if (self.captured_node.is_valid()) {
+        if let surf = self.canvases.surface_mut(self.captured_node) {
+            surf.pointer_captured = false;
+            surf.capture_button = 0;
+        }
+    }
+    self.active_scroll_node = NodeId::invalid();
+    self.active_slider_node = NodeId::invalid();
+    self.text_selecting = false;
+    self.pending_drag_caret_x = null;
+    self.pending_drag_caret_y = null;
+    self.dnd.cancel();
+    self.dnd_drop_hover = NodeId::invalid();
+    self.focus.release_pointer();
+    self.set_captured_node(NodeId::invalid());
+}
+
+/// Cancels active pointer capture and in-flight drags when the OS steals window capture
+/// (for example `WM_CAPTURECHANGED`).
+pub mut fn SceneHost.dispatch_capture_lost() {
+    if (self.captured_node.is_valid()) {
+        if let surf = self.canvases.surface_mut(self.captured_node) {
+            surf.pointer_captured = false;
+            surf.capture_button = 0;
+        }
+    }
+    self.pressed_node = NodeId::invalid();
+    self.active_scroll_node = NodeId::invalid();
+    self.active_slider_node = NodeId::invalid();
+    self.text_selecting = false;
+    self.pending_drag_caret_x = null;
+    self.pending_drag_caret_y = null;
+    self.dnd.cancel();
+    self.dnd_drop_hover = NodeId::invalid();
+    self.focus.release_pointer();
+    self.set_captured_node(NodeId::invalid());
+    self.sync_interactive_states();
+}
+
 mut fn SceneHost.set_captured_node(next: NodeId) {
     if (self.captured_node.is_valid() && !self.captured_node.eq(next)) {
         if let prev_surf = self.canvases.surface_mut(self.captured_node) {
@@ -3234,6 +3422,74 @@ mut fn SceneHost.emit_canvas_key_event(
             captured: is_cap,
         }
     );
+}
+
+mut fn SceneHost.emit_canvas_text_event(
+    node: NodeId,
+    kind: CanvasEventKind,
+    text: StringView,
+    ime_cursor: usize,
+) {
+    let idx = self.canvases.ensure_surface(node);
+    let is_cap = self.canvases.surfaces[idx].pointer_captured || self.captured_node.eq(node);
+    match kind {
+        .text_input => {
+            let bytes = text.bytes();
+            if (bytes.is_empty()) {
+                return;
+            }
+            var offset: usize = 0;
+            while (offset < bytes.len()) {
+                var rem: StringView = "";
+                match utf8::view(bytes[offset..bytes.len()]) {
+                    ok(v) => {
+                        rem = v;
+                    },
+                    err(_) => {
+                        break;
+                    },
+                }
+                var ev = CanvasEvent {
+                    kind: .text_input,
+                    mods: self.held_mods,
+                    captured: is_cap,
+                };
+                let written = ev.set_text(rem);
+                if (written == 0) {
+                    break;
+                }
+                self.canvases.surfaces[idx].pending_events.push(ev);
+                offset += written;
+            }
+        },
+        .ime_preedit => {
+            var ev = CanvasEvent {
+                kind: .ime_preedit,
+                mods: self.held_mods,
+                captured: is_cap,
+            };
+            ev.set_text(text);
+            let max_cur = ev.text_len as usize;
+            var cur = ime_cursor;
+            if (cur > max_cur) {
+                cur = max_cur;
+            }
+            ev.ime_cursor = cur.saturating_to_u32();
+            self.canvases.surfaces[idx].pending_events.push(ev);
+        },
+        .ime_end => {
+            let ev = CanvasEvent {
+                kind: .ime_end,
+                mods: self.held_mods,
+                captured: is_cap,
+            };
+            self.canvases.surfaces[idx].pending_events.push(ev);
+        },
+        _ => {
+            return;
+        },
+    }
+    self.needs_paint = true;
 }
 
 struct CanvasReleaseResult {
@@ -3590,7 +3846,8 @@ pub mut fn SceneHost.tick_caret_blink(now_ms: u64): bool {
     return false;
 }
 
-/// Routes text to the focused editor, ignoring empty input and single ASCII control bytes.
+/// Routes text to the focused editor or canvas, ignoring empty input and single ASCII control
+/// bytes.
 pub mut fn SceneHost.dispatch_text_str(text: StringView) {
     if (text.bytes().is_empty()) {
         return;
@@ -3598,6 +3855,11 @@ pub mut fn SceneHost.dispatch_text_str(text: StringView) {
     if (
         text.bytes().len() == 1 && (text.bytes()[0] < 32 || text.bytes()[0] == 127)
     ) {
+        return;
+    }
+    if (self.focused_canvas_accepts_text()) {
+        self.timestamp_ms += 8;
+        self.emit_canvas_text_event(self.focus.focused, .text_input, text, 0);
         return;
     }
     self.timestamp_ms += 8;
@@ -3742,16 +4004,30 @@ pub mut fn SceneHost.take_paste_pending(): bool {
     return p;
 }
 
-/// Starts an empty composition when a text input has focus.
+/// Starts an empty composition when a text input or canvas has focus.
 pub mut fn SceneHost.dispatch_ime_start() {
+    if (self.focused_canvas_accepts_text()) {
+        let node = self.focus.focused;
+        let idx = self.canvases.ensure_surface(node);
+        self.canvases.surfaces[idx].ime_composing = true;
+        self.emit_canvas_text_event(node, .ime_preedit, "", 0);
+        return;
+    }
     if (!self.focused_is_text_input()) {
         return;
     }
     self.dispatch_ime_preedit("", 0);
 }
 
-/// Updates the active editor's provisional text and cursor without committing the composition.
+/// Updates the active editor's or canvas's provisional text and cursor without committing.
 pub mut fn SceneHost.dispatch_ime_preedit(preview: StringView, cursor: usize) {
+    if (self.focused_canvas_accepts_text()) {
+        let node = self.focus.focused;
+        let idx = self.canvases.ensure_surface(node);
+        self.canvases.surfaces[idx].ime_composing = true;
+        self.emit_canvas_text_event(node, .ime_preedit, preview, cursor);
+        return;
+    }
     if (!self.focused_is_text_input()) {
         return;
     }
@@ -3771,8 +4047,20 @@ pub mut fn SceneHost.dispatch_ime_preedit(preview: StringView, cursor: usize) {
     self.needs_paint = true;
 }
 
-/// Commits composition text to the focused editor and resets the caret blink clock.
+/// Commits composition text to the focused editor or canvas and resets the caret blink clock.
 pub mut fn SceneHost.dispatch_ime_commit(committed: StringView) {
+    if (self.focused_canvas_accepts_text()) {
+        let node = self.focus.focused;
+        let idx = self.canvases.ensure_surface(node);
+        self.canvases.surfaces[idx].ime_composing = false;
+        self.timestamp_ms += 8;
+        if (!committed.bytes().is_empty()) {
+            self.emit_canvas_text_event(node, .text_input, committed, 0);
+        } else {
+            self.needs_paint = true;
+        }
+        return;
+    }
     if (!self.focused_is_text_input()) {
         return;
     }
@@ -3784,8 +4072,15 @@ pub mut fn SceneHost.dispatch_ime_commit(committed: StringView) {
     }
 }
 
-/// Cancels provisional text in the active editor and requests a repaint.
+/// Cancels provisional text in the active editor or canvas and requests a repaint.
 pub mut fn SceneHost.dispatch_ime_end() {
+    if (self.is_canvas_focused() && !self.focused_is_text_input()) {
+        let node = self.focus.focused;
+        let idx = self.canvases.ensure_surface(node);
+        self.canvases.surfaces[idx].ime_composing = false;
+        self.emit_canvas_text_event(node, .ime_end, "", 0);
+        return;
+    }
     if (self.uses_comp_edit()) {
         self.comp.edit_ctrl.ime_cancel();
     } else {
@@ -3818,8 +4113,14 @@ pub mut fn SceneHost.commit_ime_text(text: StringView) {
     self.dispatch_ime_commit(text);
 }
 
-/// Reports composition state for the focused editor. No text focus means false.
+/// Reports composition state for the focused editor or canvas.
 pub fn SceneHost.is_ime_composing(): bool {
+    if (self.is_canvas_focused() && !self.focused_is_text_input()) {
+        if let surf = self.canvases.surface(self.focus.focused) {
+            return surf.ime_composing;
+        }
+        return false;
+    }
     if (!self.focused_is_text_input()) {
         return false;
     }
@@ -4352,6 +4653,11 @@ pub mut fn SceneHost.dispatch_key_down(key: u32, mods: u8): bool {
         }
     }
     if (key == 9 || key == 0xFF09) {
+        if (self.is_canvas_focused() && self.canvas_captures_tab(self.focus.focused)) {
+            if (self.route_canvas_key_down(key, m)) {
+                return true;
+            }
+        }
         let prev_focus = self.focus.focused;
         let moved = self.focus.tab_move(&self.store, self.root, (m & MOD_SHIFT) != 0);
         self.finish_keyboard_focus(prev_focus);
