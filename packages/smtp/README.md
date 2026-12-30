@@ -12,7 +12,7 @@ Or pin in `agni.toml`:
 
 ```toml
 [dependencies]
-smtp = "0.12.0"
+smtp = "0.12.1"
 ```
 
 ## Quickstart

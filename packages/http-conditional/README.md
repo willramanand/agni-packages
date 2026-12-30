@@ -12,7 +12,7 @@ Or pin in `agni.toml`:
 
 ```toml
 [dependencies]
-http-conditional = "0.12.0"
+http-conditional = "0.12.1"
 ```
 
 Import as `http_conditional` in Agni source files.

@@ -12,7 +12,7 @@ Or pin in `agni.toml`:
 
 ```toml
 [dependencies]
-knot = "0.12.0"
+knot = "0.12.1"
 ```
 
 ## Quickstart

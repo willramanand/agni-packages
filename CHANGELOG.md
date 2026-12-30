@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.1
+
+- fix(rhift/capi): update panic-allowlist for AtomicShared.get/header split ([aa2a3078d](https://github.com/willramanand/agni-packages/commit/aa2a3078d7bb7ff8ae62621e26288dc6a74be6d9))
+- chore: update first\_party\_limits file\_length.total (+2 for yaml typed decode fix) ([a0a14dd29](https://github.com/willramanand/agni-packages/commit/a0a14dd29a6cfe90d6c9e69ab914f8a60de92b7e))
+- ci: pin Agni compiler to ccc63c307 (runtime optimizations + stdlib audit remediation) ([54d63b3c4](https://github.com/willramanand/agni-packages/commit/54d63b3c48ed074f56681c0207e3734ae4eb7507))
+- fix(yaml): use statement if for meta::Field.default check in Decode ([fc66ea108](https://github.com/willramanand/agni-packages/commit/fc66ea10842b5f80965038e89bd34a1446a6d248))
+
 ## 0.12.0
 
 - fix(veyl/examples): handle text/IME CanvasEventKind variants in node\_graph sample ([400028e46](https://github.com/willramanand/agni-packages/commit/400028e46df4f0c7a527debb4606344a744ce393))
