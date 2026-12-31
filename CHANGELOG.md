@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.1
+
+- chore(ci): update first-party audit limits for perf-maximized-editor ([eeab97f83](https://github.com/willramanand/agni-packages/commit/eeab97f835c51e56d4bb0fb0f8e256ada5d29254))
+- Suspend Veyl rendering for minimized Win32 windows with nonzero client bounds ([d7c3f43f7](https://github.com/willramanand/agni-packages/commit/d7c3f43f7e4f978b1bb0dc7a7d0a639f8a546826))
+- Enable frame latency pacing for Seam Windows D3D12 hosts ([30ce942da](https://github.com/willramanand/agni-packages/commit/30ce942dac002b73455bc7a6e4dad7338a914c08))
+- Match DXGI presents to full-buffer writes and bound Veyl frame waits ([a6ccfe21c](https://github.com/willramanand/agni-packages/commit/a6ccfe21c434b32f33e84032cdd041094bfa7baf))
+- Fit Veyl custom chrome to the monitor work area before WM\_SIZE ([5aacaece6](https://github.com/willramanand/agni-packages/commit/5aacaece61f4e45bb0a9273b50351a42f41de042))
+
 ## 0.15.0
 
 - chore(ci): format enterprise veyl/seam additions and update audit/policy limits ([669213c89](https://github.com/willramanand/agni-packages/commit/669213c8928ace2abe574fced7d1da4ef982456f))
