@@ -707,16 +707,13 @@ fn prepare_window_scene<B: Backend>(
 }
 
 @target::os("windows")
-fn pump_win32_window_events<B: Backend>(
+fn pump_win32_window_events(
     window: &mut Win32Window,
     scene: &mut SceneHost,
-    surface: &mut (SwapchainSurface<B>?),
-    renderer: &mut RhiftRenderer<B>,
     dw: &mut DirectWriteBackend,
     dpi_scale: &mut f32,
     phys_width: &mut u32,
     phys_height: &mut u32,
-    swapchain_resize_pending: &mut bool,
     dpi_changed_pending: &mut bool,
     pending_dpi_scale: &mut f32,
     pending_dropped_files: &mut ArrayList<(f32, f32, ArrayList<String>)>,
@@ -734,20 +731,10 @@ fn pump_win32_window_events<B: Backend>(
                 *phys_height = *height;
                 if (*width > 0 && *height > 0) {
                     scene.resize_physical(*width, *height);
-                    if let sc = surface {
-                        match sc.resize(renderer, *width, *height) {
-                            ok() => {
-                                *swapchain_resize_pending = false;
-                                scene.force_full_present = true;
-                                scene.needs_paint = true;
-                            },
-                            // Mark resize pending so tick_present retries before drawing to a stale extent.
-                            err(_) => {
-                                *swapchain_resize_pending = true;
-                                scene.needs_paint = true;
-                            },
-                        }
-                    }
+                    // Keep logical geometry in event order. Resize the GPU
+                    // once, after the batch, to the final nonzero extent.
+                    scene.force_full_present = true;
+                    scene.needs_paint = true;
                 }
             },
             .close_requested => {
@@ -878,16 +865,13 @@ fn tick_present_window<B: Backend>(
     pending_dropped_files: &mut ArrayList<(f32, f32, ArrayList<String>)>,
     clear_rgba: f32[4],
 ): RenderFrameResult fails GpuError {
-    pump_win32_window_events<B>(
+    pump_win32_window_events(
         window,
         scene,
-        surface,
-        renderer,
         &mut text_sync.dw,
         dpi_scale,
         phys_width,
         phys_height,
-        swapchain_resize_pending,
         dpi_changed_pending,
         pending_dpi_scale,
         pending_dropped_files,
@@ -971,9 +955,17 @@ fn tick_present_window<B: Backend>(
             scene.force_full_present
         );
         let gpu_ms = elapsed_ms_since(gpu_t0);
-        scene.force_full_present = false;
-        scene.needs_paint = false;
-        scene.frames_rendered += 1;
+        // Preparation can consume damage before a waitable surface is
+        // ready. Retain that update for the next tick, even if input stops.
+        let retry = res.skipped_idle &&
+            (scene.force_full_present || scene.paint.damage.len() > 0);
+        scene.force_full_present = retry;
+        scene.needs_paint = retry;
+        if (res.presented) {
+            scene.frames_rendered += 1;
+        } else if (res.skipped_idle) {
+            scene.frames_skipped_idle += 1;
+        }
         record_scene_telemetry(
             scene,
             text_sync,
@@ -1004,16 +996,13 @@ fn tick_present_window<B: Backend>(
 /// Polls the window and routes pending platform events through the scene.
 @target::os("windows")
 pub mut fn Win32DesktopHost.pump_events() {
-    pump_win32_window_events<B>(
+    pump_win32_window_events(
         &mut self.window,
         &mut self.scene,
-        &mut self.surface,
-        &mut self.renderer,
         &mut self.text_sync.dw,
         &mut self.dpi_scale,
         &mut self.phys_width,
         &mut self.phys_height,
-        &mut self.swapchain_resize_pending,
         &mut self.dpi_changed_pending,
         &mut self.pending_dpi_scale,
         &mut self.pending_dropped_files,
@@ -1643,16 +1632,13 @@ pub mut fn Win32DesktopHost.pump_secondary_events(id: WindowId): bool {
     };
     let slot = &mut self.secondary_windows[idx];
     if let win = &mut slot.window {
-        pump_win32_window_events<B>(
+        pump_win32_window_events(
             win,
             &mut slot.scene,
-            &mut slot.surface,
-            &mut self.renderer,
             &mut self.text_sync.dw,
             &mut slot.dpi_scale,
             &mut slot.phys_width,
             &mut slot.phys_height,
-            &mut slot.swapchain_resize_pending,
             &mut slot.dpi_changed_pending,
             &mut slot.pending_dpi_scale,
             &mut slot.pending_dropped_files,
@@ -1670,16 +1656,13 @@ pub mut fn Win32DesktopHost.pump_all_events() {
         let slot = &mut self.secondary_windows[i];
         if (slot.open) {
             if let win = &mut slot.window {
-                pump_win32_window_events<B>(
+                pump_win32_window_events(
                     win,
                     &mut slot.scene,
-                    &mut slot.surface,
-                    &mut self.renderer,
                     &mut self.text_sync.dw,
                     &mut slot.dpi_scale,
                     &mut slot.phys_width,
                     &mut slot.phys_height,
-                    &mut slot.swapchain_resize_pending,
                     &mut slot.dpi_changed_pending,
                     &mut slot.pending_dpi_scale,
                     &mut slot.pending_dropped_files,
@@ -2825,6 +2808,34 @@ test "win32_host_buttons_cursor_measure_capture_and_hidpi_resize" {
                 !host.scene.has_pointer_capture(),
                 "release_pointer_capture clears scene capture"
             );
+
+            // A message batch can include several intermediate client sizes.
+            // Event pumping updates geometry but must not drain the GPU queue.
+            let before = if let sc = &host.surface {
+                sc.swap.extent()
+            } else {
+                Extent2D { width: 0, height: 0 }
+            };
+            assert(host.window.set_bounds(120, 120, 640, 400));
+            assert(host.window.set_bounds(120, 120, 710, 440));
+            host.pump_events();
+            assert(host.phys_width != before.width && host.phys_height != before.height);
+            if let sc = &host.surface {
+                let current = sc.swap.extent();
+                assert(current.width == before.width && current.height == before.height);
+            }
+            match host.tick_present([0.05, 0.06, 0.08, 1.0]) {
+                ok(_) => {},
+                err(_) => {
+                    assert(false, "present after resize batch");
+                },
+            };
+            if let sc = &host.surface {
+                let current = sc.swap.extent();
+                assert(
+                    current.width == host.phys_width && current.height == host.phys_height
+                );
+            }
 
             // HiDPI logical resize + phys_width/phys_height sync + swapchain extent check
             host.dpi_scale = 2.0;

@@ -54,7 +54,7 @@ import rhift::RenderPassDesc;
 import rhift::ResourceState;
 import rhift::Submission;
 import rhift::Swapchain;
-import rhift::SwapchainDesc;
+import rhift::SwapchainExDesc;
 import rhift::Texture;
 import rhift::TextureDesc;
 import rhift::TextureUsage;
@@ -176,7 +176,10 @@ pub unsafe fn SwapchainSurface::create(
     waitable: bool,
 ): SwapchainSurface<B> fails GpuError {
     if let cap = r.dev.features.swapchain {
-        let sc_desc = SwapchainDesc {
+        // Two images are needed for flipping, but only one DXGI present
+        // should be outstanding on a latency-sensitive desktop surface.
+        let latency: u32 = if (waitable && B::kind() == .d3d12) { 1 } else { 0 };
+        let sc_desc = SwapchainExDesc {
             width: width,
             height: height,
             format: r.inner.cfg.target_format,
@@ -184,12 +187,14 @@ pub unsafe fn SwapchainSurface::create(
             present_mode: PresentMode::fifo,
             alpha_mode: alpha_mode,
             waitable: waitable,
+            max_frame_latency: latency,
+            ..
         };
         var sc_first: Swapchain<B>? = null;
         /// SAFETY(handle): The caller keeps the native window alive for the swapchain and supplies
         /// its backend's handle type.
         unsafe {
-            sc_first = try r.dev.core.create_swapchain(
+            sc_first = try r.dev.core.create_swapchain_ex(
                 cap,
                 &mut r.dev.graphics,
                 window,
@@ -208,19 +213,12 @@ pub unsafe fn SwapchainSurface::create(
                 if (r.inner.cfg.target_format == Format::bgra8_unorm) {
                     alt_fmt = Format::rgba8_unorm;
                 }
-                let alt_desc = SwapchainDesc {
-                    width: width,
-                    height: height,
-                    format: alt_fmt,
-                    buffer_count: 2,
-                    present_mode: PresentMode::fifo,
-                    alpha_mode: alpha_mode,
-                    waitable: waitable,
-                };
+                var alt_desc = sc_desc;
+                alt_desc.format = alt_fmt;
                 /// SAFETY(handle): The replacement uses the same caller-owned live window and
                 /// device with a revised format request.
                 unsafe {
-                    sc_opt = try r.dev.core.create_swapchain(
+                    sc_opt = try r.dev.core.create_swapchain_ex(
                         cap,
                         &mut r.dev.graphics,
                         window,
@@ -883,7 +881,12 @@ mut fn SwapchainBacking.present_acquired<B: Backend>(
     }
 
     var dirty_rects = ArrayList<DirtyRect>::new();
-    collect_dirty_rects(list, ext, force_present, &mut dirty_rects);
+    // All record_acquired paths clear, copy or composite the entire frame image.
+    // DXGI Present1 forbids writes outside its reported rectangles. Logical
+    // damage can still skip idle frames and hint Vulkan incremental present.
+    if (B::kind() != .d3d12) {
+        collect_dirty_rects(list, ext, force_present, &mut dirty_rects);
+    }
 
     let want_rb = pixels_out != null;
     let rb_bpp = self.swap_format.byte_size();
@@ -1033,7 +1036,18 @@ mut fn SwapchainSurface.render_and_present_impl(
     }
     try validate_paint_list_ranges(list);
     let has_damage = force_present || list.damage.len() > 0;
-    if (!has_damage) {
+    // Wait only for an actual update. A stalled compositor must not hold
+    // the HWND message pump for the general resource wait timeout.
+    var ready = has_damage;
+    if (has_damage && self.waitable) {
+        let interactive = B::kind() == .d3d12 && pixels_out == null;
+        let limit = if (interactive) { 16_000_000 } else { DEFAULT_WAIT_NS };
+        ready = try self.swap.wait_for_frame(limit);
+        if (!ready && !interactive) {
+            return err(GpuError::timeout);
+        }
+    }
+    if (!ready) {
         r.inner.idle_present_skips += 1;
         return ok(
             RenderFrameResult {
@@ -1049,10 +1063,6 @@ mut fn SwapchainSurface.render_and_present_impl(
                 submission: empty_submission(r.dev.graphics.id()),
             }
         );
-    }
-
-    if (self.waitable) {
-        try self.swap.wait_for_frame(DEFAULT_WAIT_NS);
     }
 
     var resizes: u32 = 0;

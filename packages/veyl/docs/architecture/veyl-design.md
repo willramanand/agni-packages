@@ -510,10 +510,9 @@ pub interface RenderBackend {
     backdrops to minimize pass breaks. Automatic solid fallback when `reduce_transparency` / `high_contrast` / software
     GPU / budget exceeded, reporting exact fallback reason to inspector. Window-level Mica/Acrylic via DWM on Windows /
     `ext-background-effect-v1` on Wayland.
-  - **Damage tracking:** each frame computes the union of previous and current dirty node bounds (≤ 8 damage rects). When
-    damage is empty, **no render or present occurs**. When non-empty, `PaintList` culls primitives outside damage/viewport
-    and passes dirty rects to DXGI `Present1` / Vulkan incremental present (full-frame fallback when backdrops or layer
-    scrolls invalidate the full viewport).
+  - **Damage tracking** skips idle frames unless the host requires a refresh. Vulkan can use incremental
+    presentation hints. Veyl writes the entire D3D12 back buffer, so it always requests a full present.
+    DXGI requires writes to stay inside any reported [dirty rectangles](https://learn.microsoft.com/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_present_parameters).
 - **Shaders:** Authored once in **Slang**, compiled offline to DXIL + SPIR-V with reflection + hash lock and embedded via
   `@build::embed` (matching Rhift G1.3 / G2). **Eliminates C3's 109 ms runtime FXC shader compilation at startup!**
 
