@@ -95,7 +95,7 @@ Because `agni 0.19.0` does not provide `agni new --template`, `agni run --watch`
 
 ## Migration & Security Notes
 
-- **Breaking controller migration:** See [docs/migration-guide.md](docs/migration-guide.md) and [../../docs/first-party-migrations.md](../../docs/first-party-migrations.md) for all 9 before/after examples and the full replacement table.
+- **Breaking controller migration:** See [docs/migration-guide.md](docs/migration-guide.md) and [docs/first-party-migrations.md](https://github.com/willramanand/agni-packages/blob/master/docs/first-party-migrations.md) for all 9 before/after examples and the full replacement table.
 - **Security responsibilities:** Applications must configure and verify auth requirements on sensitive routes (e.g. `/metrics`, admin APIs), `allow_hosts`, trusted proxy CIDRs, CORS origins, secret custody/rotation, upload/body limits, TLS policies, and production error redaction.
 
 ## License

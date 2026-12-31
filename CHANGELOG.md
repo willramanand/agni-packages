@@ -1,10 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- feat(weft)!: remove legacy `Bindable`, `FromParam`, `EmptyInput`, unified dispatch, and `_v2` registration APIs; promote canonical unversioned names, modular `controller_{plan,invoke,discover,export}`, `AppExtractor`/`ExtractorRegistry`, `after_config<T>`/`ConfigRegistrar`, `OutcomeDesc`/`WEFT_*` diagnostics, canonical OpenAPI 3.1 + `openapi_diff`, `RouteHandle`/`Created::at`, 3-state `PatchField<T>` + RFC 9110 `IfMatch`, native async `AsyncRequestFrame`/`AsyncFilter`/`AsyncMiddleware`, `RequestBudget`/`OpsFrameState`, opt-in `rate_limit`/`admission`, `sse`/`StagedUploadFile`, standalone `tools/weft_cli` (W12/W13 client codegen), `examples/hello_server` real listener, and `samples/contacts_api` (in-memory + SQLite 3.54.1)
-- feat(weft): add `HostBuilder.allow_hosts` (`AllowedHostsConfig`), `ValidatorRegistry` / `HostBuilder.add_validator<T>`, controller `@UseRateLimit`/`@ReplaceRateLimit`/`@UseAdmission`/`@AdmissionClassAttr` reflection, `record_route_export_view`, dual sync+async `trusted_proxies`/`cookie_session_refresh`/`install_async_auth_middleware`, bounded JSON nesting + strict `.json_partial` 415 enforcement, `TestRequestBuilder.send_async`/`send_async_with_context`, OpenAPI 3.1 golden fixture (`tests/fixtures/openapi_golden.json`), and `docs/migration-guide.md`
-
 ## 0.12.1
 
 - fix(rhift/capi): update panic-allowlist for AtomicShared.get/header split ([aa2a3078d](https://github.com/willramanand/agni-packages/commit/aa2a3078d7bb7ff8ae62621e26288dc6a74be6d9))
