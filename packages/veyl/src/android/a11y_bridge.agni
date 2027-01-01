@@ -1,0 +1,390 @@
+// Android AccessibilityNodeProvider bridge mapping Veyl's 64-bit (a11y_id, incarnation)
+// to collision-free session-local i32 virtual IDs — NEVER truncating 64-bit IDs!
+// Supports incarnation pinning/retirement, stale-action rejection, focus repair,
+// screen/parent bounds via unified ViewportTransform, hit-test, and diffed events (A7-08).
+module android::a11y_bridge;
+
+import a11y::tree::A11Y_CHECKED;
+import a11y::tree::A11Y_DISABLED;
+import a11y::tree::A11Y_EXPANDED;
+import a11y::tree::A11Y_FOCUSABLE;
+import a11y::tree::A11Y_HIDDEN;
+import a11y::tree::A11Y_INVALID;
+import a11y::tree::A11Y_READ_ONLY;
+import a11y::tree::A11Y_SELECTED;
+import a11y::tree::A11ySnapshot;
+import a11y::tree::ACT_CLICK;
+import a11y::tree::ACT_COLLAPSE;
+import a11y::tree::ACT_EXPAND;
+import a11y::tree::ACT_FOCUS;
+import a11y::tree::ACT_SCROLL_INTO_VIEW;
+import a11y::tree::ACT_SET_VALUE;
+import a11y::tree::ROLE_BUTTON;
+import a11y::tree::ROLE_CHECK_BOX;
+import a11y::tree::ROLE_LIST;
+import a11y::tree::ROLE_LIST_ITEM;
+import a11y::tree::ROLE_MULTILINE_TEXT_INPUT;
+import a11y::tree::ROLE_SCROLL_VIEW;
+import a11y::tree::ROLE_SLIDER;
+import a11y::tree::ROLE_SWITCH;
+import a11y::tree::ROLE_TAB;
+import a11y::tree::ROLE_TAB_LIST;
+import a11y::tree::ROLE_TEXT_INPUT;
+import a11y::tree::SnapshotNode;
+import android::viewport::RectDp;
+import android::viewport::RectPx;
+import android::viewport::ViewportTransform;
+import std::collection::ArrayList;
+import std::collection::Map;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+
+pub const VIRTUAL_HOST_ROOT_ID: i32 = -1;
+
+pub struct NodeIdentity: Copy {
+    pub a11y_id: u64;
+    pub incarnation: u32;
+}
+
+struct VirtualSlot {
+    virtual_id: i32;
+    id: NodeIdentity;
+    alive: bool;
+}
+
+pub enum A11yEventKind: Copy, ops::Eq {
+    view_focused,
+    view_clicked,
+    view_text_changed,
+    view_scrolled,
+    window_content_changed,
+    a11y_focused,
+    a11y_focus_cleared,
+}
+
+pub struct A11yEvent {
+    pub kind: A11yEventKind;
+    pub virtual_id: i32;
+    pub revision: u64;
+}
+
+pub enum A11yActionKind: Copy, ops::Eq {
+    click,
+    focus,
+    clear_focus,
+    set_text,
+    expand,
+    collapse,
+    scroll_into_view,
+}
+
+pub enum A11yActionResult: Copy, ops::Eq {
+    ok,
+    stale_virtual_id,
+    stale_incarnation,
+    node_disabled,
+    action_unsupported,
+    node_hidden,
+}
+
+pub struct AndroidNodeInfo {
+    pub virtual_id: i32;
+    pub a11y_id: u64;
+    pub incarnation: u32;
+    pub parent_virtual_id: i32;
+    pub class_name: String;
+    pub label: String;
+    pub value: String;
+    pub description: String;
+    pub is_heading: bool;
+    pub is_checkable: bool;
+    pub is_checked: bool;
+    pub is_enabled: bool;
+    pub is_focusable: bool;
+    pub is_editable: bool;
+    pub is_selected: bool;
+    pub is_expanded: bool;
+    pub is_invalid: bool;
+    pub is_scrollable: bool;
+    pub pos_in_set: u32;
+    pub size_of_set: u32;
+    pub screen_bounds: RectPx;
+    pub parent_bounds: RectPx;
+    pub actions: u16;
+    pub child_virtual_ids: ArrayList<i32>;
+}
+
+pub fn role_to_android_class(role: u16): StringView {
+    if (role == ROLE_BUTTON) {
+        return "android.widget.Button";
+    }
+    if (role == ROLE_TEXT_INPUT || role == ROLE_MULTILINE_TEXT_INPUT) {
+        return "android.widget.EditText";
+    }
+    if (role == ROLE_CHECK_BOX) {
+        return "android.widget.CheckBox";
+    }
+    if (role == ROLE_SWITCH) {
+        return "android.widget.Switch";
+    }
+    if (role == ROLE_LIST || role == ROLE_TAB_LIST) {
+        return "android.widget.ListView";
+    }
+    if (role == ROLE_SCROLL_VIEW) {
+        return "android.widget.ScrollView";
+    }
+    if (role == ROLE_SLIDER) {
+        return "android.widget.SeekBar";
+    }
+    if (role == ROLE_TAB) {
+        return "android.widget.TabWidget";
+    }
+    return "android.view.View";
+}
+
+/// Collision-free bijective session-local virtual ID allocator for Android AccessibilityNodeProvider.
+pub struct A11yBridge {
+    next_virtual_id: i32;
+    slots: ArrayList<VirtualSlot>;
+    id_to_slot: Map<u64, usize>;
+    virtual_to_slot: Map<i32, usize>;
+    pub nodes: ArrayList<AndroidNodeInfo>;
+    pub focused_virtual_id: i32;
+    pub last_revision: u64;
+    pub stale_action_rejections: u64;
+    pub focus_repairs: u64;
+}
+
+pub fn A11yBridge::new(): A11yBridge {
+    return A11yBridge {
+        next_virtual_id: 1,
+        slots: ArrayList<VirtualSlot>::new(),
+        id_to_slot: Map<u64, usize>::new(),
+        virtual_to_slot: Map<i32, usize>::new(),
+        nodes: ArrayList<AndroidNodeInfo>::new(),
+        focused_virtual_id: VIRTUAL_HOST_ROOT_ID,
+        last_revision: 0,
+        stale_action_rejections: 0,
+        focus_repairs: 0,
+    };
+}
+
+mut fn A11yBridge.alloc_or_get(a11y_id: u64, incarnation: u32): i32 {
+    if let slot_idx = self.id_to_slot.get(&a11y_id) {
+        let s = &mut self.slots[*slot_idx];
+        if (s.id.incarnation == incarnation) {
+            s.alive = true;
+            return s.virtual_id;
+        }
+        // Incarnation changed -> retire old virtual ID permanently, mint a brand-new ID!
+        s.alive = false;
+    }
+    let vid = self.next_virtual_id;
+    self.next_virtual_id += 1;
+    let idx = self.slots.len();
+    self.slots.push(VirtualSlot {
+        virtual_id: vid,
+        id: NodeIdentity { a11y_id: a11y_id, incarnation: incarnation },
+        alive: true,
+    });
+    self.id_to_slot.insert(a11y_id, idx);
+    self.virtual_to_slot.insert(vid, idx);
+    return vid;
+}
+
+pub fn A11yBridge.lookup_identity(virtual_id: i32): NodeIdentity? {
+    if let slot_idx = self.virtual_to_slot.get(&virtual_id) {
+        let s = &self.slots[*slot_idx];
+        if (s.alive) {
+            return s.id;
+        }
+    }
+    return null;
+}
+
+/// Projects a committed `A11ySnapshot` through the unified `ViewportTransform`.
+/// Returns ONLY change-specific events (no redundant full-screen announcements,
+/// no duplicate host node).
+pub mut fn A11yBridge.sync_snapshot(snap: &A11ySnapshot, vp: &ViewportTransform): ArrayList<A11yEvent> {
+    var events = ArrayList<A11yEvent>::new();
+    var prev_values = Map<i32, String>::new();
+    for (i in 0..self.nodes.len()) {
+        prev_values.insert(self.nodes[i].virtual_id, self.nodes[i].value.clone());
+    }
+
+    // Retire slots not present in new snapshot.
+    for (i in 0..self.slots.len()) {
+        self.slots[i].alive = false;
+    }
+
+    var built = ArrayList<AndroidNodeInfo>::new();
+    // Track parent virtual ID stack by snapshot depth.
+    var depth_stack = ArrayList<i32>::new();
+    var depth_bounds = ArrayList<RectPx>::new();
+    var next_focus_vid: i32 = VIRTUAL_HOST_ROOT_ID;
+
+    for (i in 0..snap.nodes.len()) {
+        let n = &snap.nodes[i];
+        if ((n.states & A11Y_HIDDEN) != 0) {
+            continue;
+        }
+        let vid = self.alloc_or_get(n.a11y_id, n.incarnation);
+        while (depth_stack.len() > n.depth as usize) {
+            discard depth_stack.pop();
+            discard depth_bounds.pop();
+        }
+        let parent_vid = if (!depth_stack.is_empty()) {
+            depth_stack[depth_stack.len() - 1]
+        } else {
+            VIRTUAL_HOST_ROOT_ID
+        };
+        let screen_b = vp.dp_rect_to_screen_px(RectDp { x: n.x, y: n.y, w: n.w, h: n.h });
+        let parent_origin = if (!depth_bounds.is_empty()) {
+            depth_bounds[depth_bounds.len() - 1]
+        } else {
+            RectPx { left: vp.surface_origin_x_px, top: vp.surface_origin_y_px, right: 0, bottom: 0 }
+        };
+        let parent_b = RectPx {
+            left: screen_b.left - parent_origin.left,
+            top: screen_b.top - parent_origin.top,
+            right: screen_b.right - parent_origin.left,
+            bottom: screen_b.bottom - parent_origin.top,
+        };
+        if (n.a11y_id == snap.focus_id) {
+            next_focus_vid = vid;
+        }
+        let info = AndroidNodeInfo {
+            virtual_id: vid,
+            a11y_id: n.a11y_id,
+            incarnation: n.incarnation,
+            parent_virtual_id: parent_vid,
+            class_name: String::from(role_to_android_class(n.role)),
+            label: n.name.clone(),
+            value: n.value.clone(),
+            description: n.description.clone(),
+            is_heading: n.author_id.view().starts_with("heading"),
+            is_checkable: n.role == ROLE_CHECK_BOX || n.role == ROLE_SWITCH,
+            is_checked: (n.states & A11Y_CHECKED) != 0,
+            is_enabled: (n.states & A11Y_DISABLED) == 0,
+            is_focusable: (n.states & A11Y_FOCUSABLE) != 0,
+            is_editable: (n.role == ROLE_TEXT_INPUT || n.role == ROLE_MULTILINE_TEXT_INPUT) &&
+                (n.states & A11Y_READ_ONLY) == 0,
+            is_selected: (n.states & A11Y_SELECTED) != 0,
+            is_expanded: (n.states & A11Y_EXPANDED) != 0,
+            is_invalid: (n.states & A11Y_INVALID) != 0,
+            is_scrollable: n.role == ROLE_SCROLL_VIEW || n.role == ROLE_LIST,
+            pos_in_set: n.pos_in_set,
+            size_of_set: n.size_of_set,
+            screen_bounds: screen_b,
+            parent_bounds: parent_b,
+            actions: n.actions,
+            child_virtual_ids: ArrayList<i32>::new(),
+        };
+        // Register child link on parent.
+        if (parent_vid != VIRTUAL_HOST_ROOT_ID) {
+            var p = built.len();
+            while (p > 0) {
+                p -= 1;
+                if (built[p].virtual_id == parent_vid) {
+                    built[p].child_virtual_ids.push(vid);
+                    break;
+                }
+            }
+        }
+        if let old_val = prev_values.get(&vid) {
+            if (*old_val != info.value) {
+                events.push(A11yEvent {
+                    kind: .view_text_changed,
+                    virtual_id: vid,
+                    revision: snap.revision,
+                });
+            }
+        }
+        built.push(move info);
+        depth_stack.push(vid);
+        depth_bounds.push(screen_b);
+    }
+
+    // Focus repair if the previously focused virtual ID was retired/removed.
+    let prev_focus = self.focused_virtual_id;
+    if (next_focus_vid == VIRTUAL_HOST_ROOT_ID && prev_focus != VIRTUAL_HOST_ROOT_ID) {
+        if (self.lookup_identity(prev_focus) == null) {
+            self.focus_repairs += 1;
+            events.push(A11yEvent {
+                kind: .a11y_focus_cleared,
+                virtual_id: prev_focus,
+                revision: snap.revision,
+            });
+        }
+    } else if (next_focus_vid != prev_focus && next_focus_vid != VIRTUAL_HOST_ROOT_ID) {
+        events.push(A11yEvent {
+            kind: .a11y_focused,
+            virtual_id: next_focus_vid,
+            revision: snap.revision,
+        });
+    }
+    self.focused_virtual_id = next_focus_vid;
+    self.nodes = move built;
+    self.last_revision = snap.revision;
+    return events;
+}
+
+/// Validates virtual ID and incarnation BEFORE dispatching any assistive action.
+pub mut fn A11yBridge.validate_action(
+    virtual_id: i32,
+    expected_incarnation: u32,
+    action: A11yActionKind,
+): A11yActionResult {
+    if let slot_idx = self.virtual_to_slot.get(&virtual_id) {
+        let s = &self.slots[*slot_idx];
+        if (!s.alive) {
+            self.stale_action_rejections += 1;
+            return .stale_virtual_id;
+        }
+        if (s.id.incarnation != expected_incarnation) {
+            self.stale_action_rejections += 1;
+            return .stale_incarnation;
+        }
+        for (i in 0..self.nodes.len()) {
+            if (self.nodes[i].virtual_id == virtual_id) {
+                let n = &self.nodes[i];
+                if (!n.is_enabled && action != .focus && action != .clear_focus) {
+                    return .node_disabled;
+                }
+                let req_bit: u16 = match action {
+                    .click => ACT_CLICK,
+                    .focus => ACT_FOCUS,
+                    .clear_focus => 0,
+                    .set_text => ACT_SET_VALUE,
+                    .expand => ACT_EXPAND,
+                    .collapse => ACT_COLLAPSE,
+                    .scroll_into_view => ACT_SCROLL_INTO_VIEW,
+                };
+                if (req_bit != 0 && (n.actions & req_bit) == 0) {
+                    return .action_unsupported;
+                }
+                return .ok;
+            }
+        }
+        self.stale_action_rejections += 1;
+        return .stale_virtual_id;
+    }
+    self.stale_action_rejections += 1;
+    return .stale_virtual_id;
+}
+
+/// Deepest screen-space hit-test matching the unified ViewportTransform.
+pub fn A11yBridge.hit_test_screen_px(sx: i32, sy: i32): i32 {
+    var best: i32 = VIRTUAL_HOST_ROOT_ID;
+    var i = self.nodes.len();
+    while (i > 0) {
+        i -= 1;
+        let b = self.nodes[i].screen_bounds;
+        if (sx >= b.left && sx < b.right && sy >= b.top && sy < b.bottom) {
+            best = self.nodes[i].virtual_id;
+            break;
+        }
+    }
+    return best;
+}

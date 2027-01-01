@@ -1,0 +1,608 @@
+/// Android Platform Host Service Core Contract (A8-01).
+///
+/// Provides versioned wire v1 encoding/decoding, stable numeric error taxonomy
+/// (never parsing localized exception strings), immutable capability snapshots,
+/// generation-tagged session/request/observer/handle bookkeeping, single
+/// terminal outcome enforcement, conflicting-dialog admission guard, and
+/// restart reconciliation without auto-reissuing prompts, purchases, or shares.
+///
+/// Zero optional permissions, native libraries, or provider initializers.
+module lib;
+
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+pub const WIRE_SCHEMA_VERSION: u32 = 1;
+pub const WIRE_MAGIC_0: u8 = 0x41; // 'A'
+pub const WIRE_MAGIC_1: u8 = 0x47; // 'G'
+pub const WIRE_MAGIC_2: u8 = 0x53; // 'S'
+pub const WIRE_MAGIC_3: u8 = 0x56; // 'V'
+pub const WIRE_HEADER_BYTES: usize = 32;
+pub const MAX_WIRE_PAYLOAD_BYTES: usize = 16_777_216;
+pub const MAX_PERSISTED_OPS: usize = 128;
+
+// Stable error codes — must match schema/wire-v1.json and ServiceError.kt.
+pub const ERR_OK: u16 = 0;
+pub const ERR_UNAVAILABLE: u16 = 1;
+pub const ERR_UNSUPPORTED_API: u16 = 2;
+pub const ERR_PERMISSION_DENIED: u16 = 3;
+pub const ERR_SETTINGS_REQUIRED: u16 = 4;
+pub const ERR_USER_CANCELLED: u16 = 5;
+pub const ERR_LIFECYCLE_CANCELLED: u16 = 6;
+pub const ERR_INVALID_ARGUMENT: u16 = 7;
+pub const ERR_RESOURCE_EXHAUSTED: u16 = 8;
+pub const ERR_PROVIDER_FAILURE: u16 = 9;
+
+// Capability states — must match schema/wire-v1.json.
+pub const CAP_AVAILABLE: u8 = 0;
+pub const CAP_UNAVAILABLE: u8 = 1;
+pub const CAP_UNSUPPORTED_API: u8 = 2;
+pub const CAP_PERMISSION_REQUIRED: u8 = 3;
+pub const CAP_SETTINGS_REQUIRED: u8 = 4;
+pub const CAP_MISSING_HARDWARE: u8 = 5;
+pub const CAP_TEST_ONLY: u8 = 6;
+
+// Terminal states.
+pub const STATE_PENDING: u8 = 0;
+pub const STATE_COMPLETED: u8 = 1;
+pub const STATE_CANCELLED: u8 = 2;
+pub const STATE_FAILED: u8 = 3;
+
+// Cancellation reasons.
+pub const CANCEL_NONE: u8 = 0;
+pub const CANCEL_USER: u8 = 1;
+pub const CANCEL_LIFECYCLE: u8 = 2;
+pub const CANCEL_SESSION_CLOSED: u8 = 3;
+pub const CANCEL_TIMEOUT: u8 = 4;
+
+// Service IDs — must match schema/wire-v1.json.
+pub const SVC_CORE: u16 = 0;
+pub const SVC_P0_LIFECYCLE: u16 = 1;
+pub const SVC_P0_IME: u16 = 2;
+pub const SVC_P0_STORAGE: u16 = 3;
+pub const SVC_P0_CLIPBOARD: u16 = 4;
+pub const SVC_P0_PERMISSIONS: u16 = 5;
+pub const SVC_P1_SAF: u16 = 6;
+pub const SVC_P1_SHARE: u16 = 7;
+pub const SVC_P1_INTENTS: u16 = 8;
+pub const SVC_P1_NOTIFICATIONS: u16 = 9;
+pub const SVC_P1_CONNECTIVITY: u16 = 10;
+pub const SVC_P2_CAMERA_PICKER: u16 = 11;
+pub const SVC_P2_LOCATION: u16 = 12;
+pub const SVC_P2_BIOMETRICS: u16 = 13;
+pub const SVC_P2_SENSORS: u16 = 14;
+pub const SVC_P3_WORKMANAGER: u16 = 15;
+pub const SVC_P3_APPWIDGET: u16 = 16;
+pub const SVC_P4_BILLING: u16 = 17;
+pub const SVC_P4_MEDIA: u16 = 18;
+
+// Wire op codes.
+pub const OP_CAPABILITIES_SNAPSHOT: u16 = 1;
+pub const OP_REQUEST_SUBMIT: u16 = 2;
+pub const OP_REQUEST_CANCEL: u16 = 3;
+pub const OP_REQUEST_COMPLETE: u16 = 4;
+pub const OP_OBSERVER_SUBSCRIBE: u16 = 5;
+pub const OP_OBSERVER_EVENT: u16 = 6;
+pub const OP_OBSERVER_UNSUBSCRIBE: u16 = 7;
+pub const OP_SESSION_CLOSE: u16 = 8;
+pub const OP_RECONCILE_PENDING: u16 = 9;
+
+// Persisted operation kinds for restart reconciliation.
+pub const PERSIST_KIND_SAFE_READ: u8 = 0;
+pub const PERSIST_KIND_PERMISSION_PROMPT: u8 = 1;
+pub const PERSIST_KIND_PURCHASE: u8 = 2;
+pub const PERSIST_KIND_SHARE: u8 = 3;
+pub const PERSIST_KIND_WORK_JOB: u8 = 4;
+
+// Reconciliation decisions on restart.
+pub const RECONCILE_KEEP_QUERYABLE: u8 = 0;
+pub const RECONCILE_MARK_INTERRUPTED_NO_REISSUE: u8 = 1;
+pub const RECONCILE_RESUME_IDEMPOTENT_JOB: u8 = 2;
+
+/// Returns true when `code` is a defined stable service error code (`0..=9`).
+pub fn is_valid_error_code(code: u16): bool => code <= ERR_PROVIDER_FAILURE;
+
+/// Maps stable error code to canonical machine-readable identifier (never localized).
+pub fn error_name(code: u16): StringView {
+    match (code) {
+        0 => { return "ok"; }
+        1 => { return "unavailable"; }
+        2 => { return "unsupported_api"; }
+        3 => { return "permission_denied"; }
+        4 => { return "settings_required"; }
+        5 => { return "user_cancelled"; }
+        6 => { return "lifecycle_cancelled"; }
+        7 => { return "invalid_argument"; }
+        8 => { return "resource_exhausted"; }
+        9 => { return "provider_failure"; }
+        _ => { return "unknown_error"; }
+    }
+}
+
+/// Maps wire error code from external input; unknown values collapse to `ERR_PROVIDER_FAILURE`.
+pub fn normalize_error_code(code: u16): u16 {
+    if (is_valid_error_code(code)) {
+        return code;
+    }
+    return ERR_PROVIDER_FAILURE;
+}
+
+/// Typed status carrying stable code, optional provider subcode (numeric only), and sanitized detail.
+pub struct ServiceStatus {
+    pub code: u16;
+    pub subcode: i32;
+    pub detail: String;
+}
+
+pub fn ServiceStatus::ok(): ServiceStatus {
+    return ServiceStatus { code: ERR_OK, subcode: 0, detail: String::new(), };
+}
+
+pub fn ServiceStatus::err(code: u16, subcode: i32, detail: StringView): ServiceStatus {
+    return ServiceStatus {
+        code: normalize_error_code(code),
+        subcode: subcode,
+        detail: String::from(detail),
+    };
+}
+
+pub fn ServiceStatus.is_ok(): bool => self.code == ERR_OK;
+
+/// Single immutable capability entry for one service ID.
+pub struct ServiceCapability: Copy {
+    pub service_id: u16;
+    pub state: u8;
+    pub min_api: u16;
+    pub feature_flags: u32;
+}
+
+/// Immutable snapshot of host capabilities at a given session generation and Android API level.
+pub struct CapabilitiesSnapshot {
+    pub schema_version: u32;
+    pub api_level: u16;
+    pub session_generation: u32;
+    pub entries: ArrayList<ServiceCapability>;
+}
+
+pub fn CapabilitiesSnapshot::new(api_level: u16, session_generation: u32): CapabilitiesSnapshot {
+    return CapabilitiesSnapshot {
+        schema_version: WIRE_SCHEMA_VERSION,
+        api_level: api_level,
+        session_generation: session_generation,
+        entries: ArrayList<ServiceCapability>::new(),
+    };
+}
+
+pub mut fn CapabilitiesSnapshot.add(cap: ServiceCapability) {
+    self.entries.push(cap);
+}
+
+pub fn CapabilitiesSnapshot.lookup(service_id: u16): ServiceCapability? {
+    for (i in 0..self.entries.len()) {
+        let e = self.entries[i];
+        if (e.service_id == service_id) {
+            return e;
+        }
+    }
+    return null;
+}
+
+/// Versioned wire v1 header (32 bytes, little-endian).
+/// Layout: magic[4], schema[4], op[2], service_id[2], error_code[2], flags[2],
+///         session_gen[4], request_id[8], payload_len[4].
+pub struct WireFrameHeader: Copy {
+    pub schema_version: u32;
+    pub op: u16;
+    pub service_id: u16;
+    pub error_code: u16;
+    pub flags: u16;
+    pub session_generation: u32;
+    pub request_id: u64;
+    pub payload_len: u32;
+}
+
+fn push_u16_le(out: &mut ArrayList<u8>, v: u16) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+}
+
+fn push_u32_le(out: &mut ArrayList<u8>, v: u32) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 24) & 0xFF) as u8);
+}
+
+fn push_u64_le(out: &mut ArrayList<u8>, v: u64) {
+    push_u32_le(out, (v & 0xFFFF_FFFF) as u32);
+    push_u32_le(out, ((v >> 32) & 0xFFFF_FFFF) as u32);
+}
+
+fn read_u16_le(bytes: Slice<u8>, off: usize): u16 {
+    return (bytes[off] as u16) | ((bytes[off + 1] as u16) << 8);
+}
+
+fn read_u32_le(bytes: Slice<u8>, off: usize): u32 {
+    return (bytes[off] as u32)
+        | ((bytes[off + 1] as u32) << 8)
+        | ((bytes[off + 2] as u32) << 16)
+        | ((bytes[off + 3] as u32) << 24);
+}
+
+fn read_u64_le(bytes: Slice<u8>, off: usize): u64 {
+    let lo = read_u32_le(bytes, off) as u64;
+    let hi = read_u32_le(bytes, off + 4) as u64;
+    return lo | (hi << 32);
+}
+
+/// Encodes a versioned wire v1 frame (header + payload). Rejects oversized payloads.
+pub fn encode_wire_frame(hdr: WireFrameHeader, payload: Slice<u8>): ArrayList<u8>? {
+    if (hdr.schema_version != WIRE_SCHEMA_VERSION) {
+        return null;
+    }
+    if (payload.len() > MAX_WIRE_PAYLOAD_BYTES) {
+        return null;
+    }
+    if (hdr.payload_len as usize != payload.len()) {
+        return null;
+    }
+    var out = ArrayList<u8>::new();
+    out.push(WIRE_MAGIC_0);
+    out.push(WIRE_MAGIC_1);
+    out.push(WIRE_MAGIC_2);
+    out.push(WIRE_MAGIC_3);
+    push_u32_le(&mut out, hdr.schema_version);
+    push_u16_le(&mut out, hdr.op);
+    push_u16_le(&mut out, hdr.service_id);
+    push_u16_le(&mut out, normalize_error_code(hdr.error_code));
+    push_u16_le(&mut out, hdr.flags);
+    push_u32_le(&mut out, hdr.session_generation);
+    push_u64_le(&mut out, hdr.request_id);
+    push_u32_le(&mut out, hdr.payload_len);
+    for (i in 0..payload.len()) {
+        out.push(payload[i]);
+    }
+    return out;
+}
+
+/// Decodes and validates a wire v1 header from `bytes`. Rejects bad magic, version, or truncated len.
+pub fn decode_wire_header(bytes: Slice<u8>): WireFrameHeader? {
+    if (bytes.len() < WIRE_HEADER_BYTES) {
+        return null;
+    }
+    if (bytes[0] != WIRE_MAGIC_0 || bytes[1] != WIRE_MAGIC_1 ||
+        bytes[2] != WIRE_MAGIC_2 || bytes[3] != WIRE_MAGIC_3) {
+        return null;
+    }
+    let schema = read_u32_le(bytes, 4);
+    if (schema != WIRE_SCHEMA_VERSION) {
+        return null;
+    }
+    let op = read_u16_le(bytes, 8);
+    let service_id = read_u16_le(bytes, 10);
+    let err_code = read_u16_le(bytes, 12);
+    let flags = read_u16_le(bytes, 14);
+    let session_gen = read_u32_le(bytes, 16);
+    let request_id = read_u64_le(bytes, 20);
+    let payload_len = read_u32_le(bytes, 28);
+    if (payload_len as usize > MAX_WIRE_PAYLOAD_BYTES) {
+        return null;
+    }
+    if (!is_valid_error_code(err_code)) {
+        return null;
+    }
+    if (bytes.len() < WIRE_HEADER_BYTES + (payload_len as usize)) {
+        return null;
+    }
+    return WireFrameHeader {
+        schema_version: schema,
+        op: op,
+        service_id: service_id,
+        error_code: err_code,
+        flags: flags,
+        session_generation: session_gen,
+        request_id: request_id,
+        payload_len: payload_len,
+    };
+}
+
+/// Tracked in-flight request record enforcing single terminal transition.
+pub struct TrackedRequest: Copy {
+    pub request_id: u64;
+    pub service_id: u16;
+    pub session_generation: u32;
+    pub state: u8;
+    pub error_code: u16;
+    pub cancel_reason: u8;
+    pub uses_dialog: bool;
+    pub handle_id: u64;
+}
+
+/// Persisted operation record saved across process death.
+pub struct PersistedOp: Copy {
+    pub request_id: u64;
+    pub service_id: u16;
+    pub kind: u8;
+    pub prior_state: u8;
+}
+
+/// Reconciliation outcome for a persisted operation on restart.
+pub struct ReconcileOutcome: Copy {
+    pub request_id: u64;
+    pub service_id: u16;
+    pub decision: u8;
+    pub status_code: u16;
+    pub auto_reissued: bool;
+}
+
+/// Reconciles one persisted op on restart: NEVER auto-reissues prompts, purchases, or shares.
+pub fn reconcile_persisted_op(op: PersistedOp): ReconcileOutcome {
+    if (op.prior_state != STATE_PENDING) {
+        return ReconcileOutcome {
+            request_id: op.request_id,
+            service_id: op.service_id,
+            decision: RECONCILE_KEEP_QUERYABLE,
+            status_code: ERR_OK,
+            auto_reissued: false,
+        };
+    }
+    if (op.kind == PERSIST_KIND_PERMISSION_PROMPT ||
+        op.kind == PERSIST_KIND_PURCHASE ||
+        op.kind == PERSIST_KIND_SHARE) {
+        return ReconcileOutcome {
+            request_id: op.request_id,
+            service_id: op.service_id,
+            decision: RECONCILE_MARK_INTERRUPTED_NO_REISSUE,
+            status_code: ERR_LIFECYCLE_CANCELLED,
+            auto_reissued: false,
+        };
+    }
+    if (op.kind == PERSIST_KIND_WORK_JOB) {
+        return ReconcileOutcome {
+            request_id: op.request_id,
+            service_id: op.service_id,
+            decision: RECONCILE_RESUME_IDEMPOTENT_JOB,
+            status_code: ERR_OK,
+            auto_reissued: false,
+        };
+    }
+    return ReconcileOutcome {
+        request_id: op.request_id,
+        service_id: op.service_id,
+        decision: RECONCILE_KEEP_QUERYABLE,
+        status_code: ERR_OK,
+        auto_reissued: false,
+    };
+}
+
+/// Generation-scoped host coordinator enforcing:
+/// - No global Activity singleton (explicit session_generation ownership)
+/// - Single conflicting dialog admission guard
+/// - Single terminal outcome per request
+/// - Late-handle release on cancel/close
+/// - Zero leaked handles/observers on idempotent close
+pub struct ServiceSession {
+    pub session_generation: u32;
+    pub closed: bool;
+    pub launchers_locked: bool;
+    pub active_dialog_request: u64;
+    pub next_request_id: u64;
+    pub next_observer_id: u64;
+    pub next_handle_id: u64;
+    pub live_handles: u64;
+    pub released_handles: u64;
+    pub live_observers: u64;
+    pub requests: ArrayList<TrackedRequest>;
+    pub observer_ids: ArrayList<u64>;
+    pub persisted_ops: ArrayList<PersistedOp>;
+}
+
+pub fn ServiceSession::new(session_generation: u32): ServiceSession {
+    return ServiceSession {
+        session_generation: session_generation,
+        closed: false,
+        launchers_locked: false,
+        active_dialog_request: 0,
+        next_request_id: 1,
+        next_observer_id: 1,
+        next_handle_id: 1,
+        live_handles: 0,
+        released_handles: 0,
+        live_observers: 0,
+        requests: ArrayList<TrackedRequest>::new(),
+        observer_ids: ArrayList<u64>::new(),
+        persisted_ops: ArrayList<PersistedOp>::new(),
+    };
+}
+
+/// Marks ActivityResultLauncher registration closed (must happen before STARTED).
+pub mut fn ServiceSession.on_started() {
+    self.launchers_locked = true;
+}
+
+/// Attempts to register a launcher; rejected after STARTED or after close.
+pub fn ServiceSession.can_register_launcher(): bool {
+    return !self.closed && !self.launchers_locked;
+}
+
+/// Submits a request. Returns request_id (`> 0`) on success, or `0` with error code via `out_err`?
+/// Uses `SubmitResult` for typed return without raw pointers.
+pub struct SubmitResult: Copy {
+    pub request_id: u64;
+    pub error_code: u16;
+}
+
+pub mut fn ServiceSession.submit(service_id: u16, uses_dialog: bool, max_inflight: usize): SubmitResult {
+    if (self.closed) {
+        return SubmitResult { request_id: 0, error_code: ERR_LIFECYCLE_CANCELLED, };
+    }
+    var pending_count: usize = 0;
+    for (i in 0..self.requests.len()) {
+        if (self.requests[i].state == STATE_PENDING) {
+            pending_count += 1;
+        }
+    }
+    if (pending_count >= max_inflight) {
+        return SubmitResult { request_id: 0, error_code: ERR_RESOURCE_EXHAUSTED, };
+    }
+    if (uses_dialog && self.active_dialog_request != 0) {
+        return SubmitResult { request_id: 0, error_code: ERR_RESOURCE_EXHAUSTED, };
+    }
+    let req_id = self.next_request_id;
+    self.next_request_id += 1;
+    let handle_id = self.next_handle_id;
+    self.next_handle_id += 1;
+    self.live_handles += 1;
+    if (uses_dialog) {
+        self.active_dialog_request = req_id;
+    }
+    self.requests.push(TrackedRequest {
+        request_id: req_id,
+        service_id: service_id,
+        session_generation: self.session_generation,
+        state: STATE_PENDING,
+        error_code: ERR_OK,
+        cancel_reason: CANCEL_NONE,
+        uses_dialog: uses_dialog,
+        handle_id: handle_id,
+    });
+    return SubmitResult { request_id: req_id, error_code: ERR_OK, };
+}
+
+/// Attempts terminal completion for `request_id`. Returns `true` only on the first transition.
+/// Late completions on already-cancelled/failed/completed requests return `false` and release
+/// any late handle immediately.
+pub mut fn ServiceSession.complete(request_id: u64, error_code: u16, has_late_handle: bool): bool {
+    let norm = normalize_error_code(error_code);
+    for (i in 0..self.requests.len()) {
+        if (self.requests[i].request_id == request_id) {
+            if (self.requests[i].state != STATE_PENDING) {
+                if (has_late_handle) {
+                    self.released_handles += 1;
+                }
+                return false;
+            }
+            if (norm == ERR_OK) {
+                self.requests[i].state = STATE_COMPLETED;
+            } else {
+                self.requests[i].state = STATE_FAILED;
+            }
+            self.requests[i].error_code = norm;
+            if (self.requests[i].handle_id != 0) {
+                self.requests[i].handle_id = 0;
+                self.live_handles -= 1;
+                self.released_handles += 1;
+            }
+            if (self.requests[i].uses_dialog && self.active_dialog_request == request_id) {
+                self.active_dialog_request = 0;
+            }
+            return true;
+        }
+    }
+    if (has_late_handle) {
+        self.released_handles += 1;
+    }
+    return false;
+}
+
+/// Explicit cancellation. First transition wins; releases handle & dialog guard immediately.
+pub mut fn ServiceSession.cancel(request_id: u64, reason: u8): bool {
+    let err = if (reason == CANCEL_USER) { ERR_USER_CANCELLED } else { ERR_LIFECYCLE_CANCELLED };
+    for (i in 0..self.requests.len()) {
+        if (self.requests[i].request_id == request_id) {
+            if (self.requests[i].state != STATE_PENDING) {
+                return false;
+            }
+            self.requests[i].state = STATE_CANCELLED;
+            self.requests[i].error_code = err;
+            self.requests[i].cancel_reason = reason;
+            if (self.requests[i].handle_id != 0) {
+                self.requests[i].handle_id = 0;
+                self.live_handles -= 1;
+                self.released_handles += 1;
+            }
+            if (self.requests[i].uses_dialog && self.active_dialog_request == request_id) {
+                self.active_dialog_request = 0;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn ServiceSession.request_state(request_id: u64): TrackedRequest? {
+    for (i in 0..self.requests.len()) {
+        if (self.requests[i].request_id == request_id) {
+            return self.requests[i];
+        }
+    }
+    return null;
+}
+
+pub mut fn ServiceSession.subscribe(): u64 {
+    if (self.closed) {
+        return 0;
+    }
+    let id = self.next_observer_id;
+    self.next_observer_id += 1;
+    self.observer_ids.push(id);
+    self.live_observers += 1;
+    return id;
+}
+
+pub mut fn ServiceSession.unsubscribe(observer_id: u64): bool {
+    for (i in 0..self.observer_ids.len()) {
+        if (self.observer_ids[i] == observer_id) {
+            self.observer_ids.remove(i);
+            self.live_observers -= 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+pub mut fn ServiceSession.record_persisted_op(op: PersistedOp): u16 {
+    if (self.persisted_ops.len() >= MAX_PERSISTED_OPS) {
+        return ERR_RESOURCE_EXHAUSTED;
+    }
+    self.persisted_ops.push(op);
+    return ERR_OK;
+}
+
+/// Idempotent close: cancels all pending requests with `CANCEL_SESSION_CLOSED`,
+/// releases all live handles and observers, clears dialog guard.
+pub mut fn ServiceSession.close() {
+    if (self.closed) {
+        return;
+    }
+    self.closed = true;
+    for (i in 0..self.requests.len()) {
+        if (self.requests[i].state == STATE_PENDING) {
+            self.requests[i].state = STATE_CANCELLED;
+            self.requests[i].error_code = ERR_LIFECYCLE_CANCELLED;
+            self.requests[i].cancel_reason = CANCEL_SESSION_CLOSED;
+            if (self.requests[i].handle_id != 0) {
+                self.requests[i].handle_id = 0;
+                self.live_handles -= 1;
+                self.released_handles += 1;
+            }
+        }
+    }
+    self.active_dialog_request = 0;
+    self.observer_ids.clear();
+    self.live_observers = 0;
+}
+
+pub mut fn ServiceSession.reconcile_all(): ArrayList<ReconcileOutcome> {
+    var out = ArrayList<ReconcileOutcome>::new();
+    for (i in 0..self.persisted_ops.len()) {
+        out.push(reconcile_persisted_op(self.persisted_ops[i]));
+    }
+    return out;
+}
+
+/// Verifies zero leaked handles, observers, or stuck dialog guards after close.
+pub fn ServiceSession.is_clean(): bool {
+    return self.live_handles == 0 && self.live_observers == 0 && self.active_dialog_request == 0;
+}

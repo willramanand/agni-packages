@@ -1,0 +1,904 @@
+// Strict generation-tagged ANativeWindow ownership, lifetime separation, and
+// synchronous deadlock-free `surfaceDestroyed` detach barrier (A6-02, A6-04).
+//
+// Lifetimes tracked independently:
+//   1. AppSession  (active / paused / visible)
+//   2. Device      (epoch / lost)
+//   3. WindowRef   (ANativeWindow_acquire / ANativeWindow_release, per generation)
+//   4. Surface     (VkSurfaceKHR create / destroy, per generation)
+//   5. Swapchain   (VkSwapchainKHR create / recreate / destroy, per generation)
+//
+// Thread-safety / deadlock-free invariant:
+// - Main thread NEVER holds any lock needed by the render thread while waiting on
+//   the detach acknowledgement gate (`ack_gen_word` via `WaitableWord`).
+// - Render thread NEVER synchronously waits on the main thread.
+// - After `on_surface_destroyed(N)` returns `DetachResult::detached`, ZERO render
+//   accesses to generation N can start or remain in flight.
+module android::lifecycle;
+
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::memory;
+import std::ops;
+import std::sync::AtomicShared;
+import std::sync::Mutex;
+import std::sync::wait::WaitableWord;
+import std::time::duration::Duration;
+import types::Extent2D;
+
+/// Pre-transform orientation matching Khronos `VkSurfaceTransformFlagBitsKHR`.
+pub enum PreTransform: u32 impl ops::Eq, Copy {
+    identity = 0x0001,
+    rotate_90 = 0x0002,
+    rotate_180 = 0x0004,
+    rotate_270 = 0x0008,
+    horizontal_mirror = 0x0010,
+    horizontal_mirror_rotate_90 = 0x0020,
+    horizontal_mirror_rotate_180 = 0x0040,
+    horizontal_mirror_rotate_270 = 0x0080,
+}
+
+/// Compare two pre-transform orientations.
+pub fn PreTransform.eq(other: &PreTransform): bool {
+    return self.raw() == other.raw();
+}
+
+/// True when the pre-transform swaps display width and height (90° / 270°).
+pub fn PreTransform.swaps_axes(): bool {
+    return match *self {
+        .rotate_90 => true,
+        .rotate_270 => true,
+        .horizontal_mirror_rotate_90 => true,
+        .horizontal_mirror_rotate_270 => true,
+        _ => false,
+    };
+}
+
+/// Return rotation angle in degrees clockwise (`0`, `90`, `180`, `270`).
+pub fn PreTransform.rotation_degrees(): u32 {
+    return match *self {
+        .rotate_90 => 90,
+        .rotate_180 => 180,
+        .rotate_270 => 270,
+        .horizontal_mirror_rotate_90 => 90,
+        .horizontal_mirror_rotate_180 => 180,
+        .horizontal_mirror_rotate_270 => 270,
+        _ => 0,
+    };
+}
+
+/// Compute effective swapchain image extent in surface space for a given pre-transform.
+/// For 90° and 270° rotations, width and height are swapped so the compositor avoids
+/// a slow hardware rotation blit.
+pub fn PreTransform.swapchain_extent(display_w: u32, display_h: u32): Extent2D {
+    if (self.swaps_axes()) {
+        return Extent2D { width: display_h, height: display_w };
+    }
+    return Extent2D { width: display_w, height: display_h };
+}
+
+/// Transform a normalized `(u, v)` coordinate in `[0, 1]^2` according to `pre_transform`.
+pub fn PreTransform.transform_uv(u: f32, v: f32): f32[2] {
+    return match *self {
+        .identity => [u, v],
+        .rotate_90 => [1.0 - v, u],
+        .rotate_180 => [1.0 - u, 1.0 - v],
+        .rotate_270 => [v, 1.0 - u],
+        .horizontal_mirror => [1.0 - u, v],
+        .horizontal_mirror_rotate_90 => [1.0 - v, 1.0 - u],
+        .horizontal_mirror_rotate_180 => [u, 1.0 - v],
+        .horizontal_mirror_rotate_270 => [v, u],
+    };
+}
+
+/// Status discriminant of the synchronous `surfaceDestroyed` detach barrier.
+pub enum DetachStatus: u32 impl ops::Eq, Copy {
+    /// Generation N was revoked, render owner drained & released surface/swapchain/window,
+    /// and zero accesses to generation N remain possible.
+    detached = 0,
+    /// Generation N had already been detached before this call.
+    already_detached = 1,
+    /// Supplied generation does not match the active or pending generation.
+    stale_generation = 2,
+    /// Render owner did not acknowledge detachment before `timeout_ns` elapsed.
+    timed_out = 3,
+}
+
+/// Compare detach barrier status discriminants.
+pub fn DetachStatus.eq(other: &DetachStatus): bool {
+    return self.raw() == other.raw();
+}
+
+/// Structured outcome of the synchronous `surfaceDestroyed` detach barrier.
+pub struct DetachResult: Copy {
+    pub generation: u64;
+    pub status: DetachStatus;
+    pub detached: bool;
+    pub timed_out: bool;
+    pub released_window_ref: bool;
+}
+
+/// Outcome of attempting to bind a Vulkan surface to a generation-tagged native window.
+pub enum WindowBindResult: u32 impl ops::Eq, Copy {
+    bound = 0,
+    surface_create_failed = 1,
+    null_window = 2,
+    stale_generation = 3,
+}
+
+/// Compare window bind outcomes.
+pub fn WindowBindResult.eq(other: &WindowBindResult): bool {
+    return self.raw() == other.raw();
+}
+
+/// Snapshot of independent lifetime counts for leak and balance auditing.
+pub struct AndroidLifetimeStats: Copy {
+    pub current_generation: u64;
+    pub acked_generation: u64;
+    pub window_acquires: u64;
+    pub window_releases: u64;
+    pub surface_creates: u64;
+    pub surface_destroys: u64;
+    pub swapchain_creates: u64;
+    pub swapchain_destroys: u64;
+    pub swapchain_recreates: u64;
+    pub live_windows: i64;
+    pub live_surfaces: i64;
+    pub live_swapchains: i64;
+    pub stale_events_rejected: u64;
+    pub zero_extent_parks: u64;
+    pub detach_timeouts: u64;
+    pub post_detach_access_prevented: u64;
+}
+
+/// True when every acquire/create has been matched with a release/destroy.
+pub fn AndroidLifetimeStats.is_balanced(): bool {
+    return self.live_windows == 0 && self.live_surfaces == 0 && self.live_swapchains == 0 &&
+        self.window_acquires == self.window_releases &&
+        self.surface_creates == self.surface_destroys &&
+        self.swapchain_creates == self.swapchain_destroys;
+}
+
+/// True when no negative live count occurred (would indicate double-release/destroy).
+pub fn AndroidLifetimeStats.has_double_release(): bool {
+    return self.live_windows < 0 || self.live_surfaces < 0 || self.live_swapchains < 0;
+}
+
+// =========================================================================
+// Native `ANativeWindow_acquire` / `ANativeWindow_release` bindings
+// =========================================================================
+
+@target::os("android")
+extern C fn ANativeWindow_acquire(window: void*);
+
+@target::os("android")
+extern C fn ANativeWindow_release(window: void*);
+
+fn native_window_acquire_raw(window_addr: usize) {
+    @target::os("android") {
+        if (window_addr != 0) {
+            /// SAFETY(handle): Android guarantees the ANativeWindow pointer is valid during `surfaceCreated`.
+            unsafe {
+                ANativeWindow_acquire(memory::with_exposed_provenance<void>(window_addr));
+            }
+        }
+    }
+    @target::os("windows") {
+        window_addr;
+    }
+    @target::os("linux") {
+        window_addr;
+    }
+}
+
+fn native_window_release_raw(window_addr: usize) {
+    @target::os("android") {
+        if (window_addr != 0) {
+            /// SAFETY(handle): Matches a prior `ANativeWindow_acquire` for this generation exactly once.
+            unsafe {
+                ANativeWindow_release(memory::with_exposed_provenance<void>(window_addr));
+            }
+        }
+    }
+    @target::os("windows") {
+        window_addr;
+    }
+    @target::os("linux") {
+        window_addr;
+    }
+}
+
+// =========================================================================
+// Generation-tagged native window ref guard (matches acquire & release)
+// =========================================================================
+
+/// RAII guard for a single generation-tagged `ANativeWindow` reference.
+/// Guarantees `ANativeWindow_release` runs on every path including early error
+/// returns during surface creation before any `VkSurfaceKHR` exists.
+pub struct NativeWindowRef {
+    window_addr: usize;
+    gen: u64;
+    active: bool;
+    tracker: AtomicShared<LifetimeCounters>?;
+}
+
+/// Acquire a native window ref tagged with `generation` and record in `tracker`.
+pub fn acquire_window_ref(
+    window_addr: usize,
+    generation: u64,
+    tracker: AtomicShared<LifetimeCounters>?,
+): NativeWindowRef {
+    if (window_addr == 0 || generation == 0) {
+        return NativeWindowRef { window_addr: 0, gen: 0, active: false, tracker: null, };
+    }
+    native_window_acquire_raw(window_addr);
+    if let t = &tracker {
+        t.get().window_acquires.fetch_add_wrapping(1);
+    }
+    return NativeWindowRef {
+        window_addr: window_addr,
+        gen: generation,
+        active: true,
+        tracker: move tracker,
+    };
+}
+
+/// Borrow the raw `ANativeWindow` address while the ref is active.
+pub fn NativeWindowRef.addr(): usize {
+    return if (self.active) { self.window_addr } else { 0 };
+}
+
+/// Generation tag attached when this window was acquired.
+pub fn NativeWindowRef.generation(): u64 {
+    return self.gen;
+}
+
+/// Explicitly release the window reference (idempotent).
+pub mut fn NativeWindowRef.release() {
+    if (self.active) {
+        self.active = false;
+        let addr = self.window_addr;
+        self.window_addr = 0;
+        native_window_release_raw(addr);
+        if let t = &self.tracker {
+            t.get().window_releases.fetch_add_wrapping(1);
+        }
+    }
+}
+
+drop fn NativeWindowRef(self: &mut NativeWindowRef) {
+    self.release();
+}
+
+// =========================================================================
+// Shared atomic counters & surface descriptor (never locked during waits)
+// =========================================================================
+
+/// Lock-free lifetime counters shared between main thread, render thread, and tests.
+pub struct LifetimeCounters {
+    pub window_acquires: Atomic<u64>;
+    pub window_releases: Atomic<u64>;
+    pub surface_creates: Atomic<u64>;
+    pub surface_destroys: Atomic<u64>;
+    pub swapchain_creates: Atomic<u64>;
+    pub swapchain_destroys: Atomic<u64>;
+    pub swapchain_recreates: Atomic<u64>;
+    pub stale_events_rejected: Atomic<u64>;
+    pub zero_extent_parks: Atomic<u64>;
+    pub detach_timeouts: Atomic<u64>;
+    pub post_detach_access_prevented: Atomic<u64>;
+}
+
+// `LifetimeCounters` satisfies `Share` and `Transfer` structurally (all atomic fields).
+
+/// Construct zeroed atomic lifetime counters.
+pub fn LifetimeCounters::new(): LifetimeCounters {
+    return LifetimeCounters {
+        window_acquires: Atomic<u64>::new(0),
+        window_releases: Atomic<u64>::new(0),
+        surface_creates: Atomic<u64>::new(0),
+        surface_destroys: Atomic<u64>::new(0),
+        swapchain_creates: Atomic<u64>::new(0),
+        swapchain_destroys: Atomic<u64>::new(0),
+        swapchain_recreates: Atomic<u64>::new(0),
+        stale_events_rejected: Atomic<u64>::new(0),
+        zero_extent_parks: Atomic<u64>::new(0),
+        detach_timeouts: Atomic<u64>::new(0),
+        post_detach_access_prevented: Atomic<u64>::new(0),
+    };
+}
+
+/// Active geometry and transform snapshot protected by a short non-blocking mutex.
+pub struct SurfaceSpec: Copy {
+    pub generation: u64;
+    pub window_addr: usize;
+    pub width: u32;
+    pub height: u32;
+    pub pre_transform: PreTransform;
+    pub surface_handle: u64;
+    pub swapchain_live: bool;
+}
+
+/// Lease returned to the render thread while accessing generation N's surface/swapchain.
+/// Must be passed back to `end_render_surface_access`.
+pub struct RenderSurfaceLease: Copy {
+    pub generation: u64;
+    pub window_addr: usize;
+    pub width: u32;
+    pub height: u32;
+    pub pre_transform: PreTransform;
+    pub swapchain_extent: Extent2D;
+    pub minimized: bool;
+}
+
+struct RetiredWindowRef {
+    generation: u64;
+    window_addr: usize;
+}
+
+/// Shared synchronization core between main thread (`SurfaceHolder.Callback`) and
+/// the dedicated Rhift render thread.
+struct HostShared {
+    counters: AtomicShared<LifetimeCounters>;
+    spec: Mutex<SurfaceSpec>;
+    retired_windows: Mutex<ArrayList<RetiredWindowRef>>;
+    // Monotonic generation assigned on each `on_surface_created`.
+    next_gen: Atomic<u64>;
+    // Currently admitted generation (`0` means no surface admitted for render access).
+    admitted_gen: Atomic<u64>;
+    // Highest generation revoked by `on_surface_destroyed`.
+    revoked_gen: Atomic<u64>;
+    // Generation currently being accessed by render thread (`0` if idle).
+    in_flight_render_gen: Atomic<u64>;
+    // Highest generation fully torn down and acknowledged by render owner.
+    acked_gen: Atomic<u64>;
+    // Futex-backed low-32-bit epoch incremented every time `acked_gen` advances.
+    ack_seq: WaitableWord;
+    // Wake flag poked by main thread when requesting detach.
+    detach_wake: WaitableWord;
+    // App session flags (separate lifetime from surface/swapchain).
+    visible: Atomic<u32>;
+    paused: Atomic<u32>;
+    // Device lifetime epoch (separate from surface/swapchain).
+    device_epoch: Atomic<u64>;
+    device_lost: Atomic<u32>;
+    // Track whether the render owner holds an un-released window/surface/swapchain.
+    render_holds_window_gen: Atomic<u64>;
+    render_holds_window_addr: Atomic<u64>;
+    render_holds_surface_gen: Atomic<u64>;
+    render_holds_swapchain_gen: Atomic<u64>;
+}
+
+// `HostShared` satisfies `Share` and `Transfer` structurally.
+
+/// Thread-safe handle to the generation-tagged Android surface lifecycle coordinator.
+pub struct SurfaceHost {
+    shared: AtomicShared<HostShared>;
+}
+
+/// Construct a fresh `SurfaceHost` starting at generation 0 (detached, visible, active).
+pub fn SurfaceHost::new(): SurfaceHost {
+    let counters = AtomicShared<LifetimeCounters>::new(LifetimeCounters::new());
+    let empty_spec = SurfaceSpec {
+        generation: 0,
+        window_addr: 0,
+        width: 0,
+        height: 0,
+        pre_transform: PreTransform::identity,
+        surface_handle: 0,
+        swapchain_live: false,
+    };
+    let shared = AtomicShared<HostShared>::new(
+        HostShared {
+            counters: move counters,
+            spec: Mutex<SurfaceSpec>::new(empty_spec),
+            retired_windows: Mutex<ArrayList<RetiredWindowRef>>::new(
+                ArrayList<RetiredWindowRef>::new()
+            ),
+            next_gen: Atomic<u64>::new(0),
+            admitted_gen: Atomic<u64>::new(0),
+            revoked_gen: Atomic<u64>::new(0),
+            in_flight_render_gen: Atomic<u64>::new(0),
+            acked_gen: Atomic<u64>::new(0),
+            ack_seq: WaitableWord::new(0),
+            detach_wake: WaitableWord::new(0),
+            visible: Atomic<u32>::new(1),
+            paused: Atomic<u32>::new(0),
+            device_epoch: Atomic<u64>::new(1),
+            device_lost: Atomic<u32>::new(0),
+            render_holds_window_gen: Atomic<u64>::new(0),
+            render_holds_window_addr: Atomic<u64>::new(0),
+            render_holds_surface_gen: Atomic<u64>::new(0),
+            render_holds_swapchain_gen: Atomic<u64>::new(0),
+        }
+    );
+    return SurfaceHost { shared: move shared };
+}
+
+/// Clone a thread-safe handle to the same `SurfaceHost` (for handing to the render thread).
+pub fn SurfaceHost.clone_handle(): SurfaceHost {
+    return SurfaceHost { shared: self.shared.clone() };
+}
+
+/// Share the underlying lifetime counters (e.g. for `NativeWindowRef` tracking).
+pub fn SurfaceHost.counters(): AtomicShared<LifetimeCounters> {
+    return self.shared.get().counters.clone();
+}
+
+/// Update visibility without tearing down the surface or device.
+pub fn SurfaceHost.set_visible(visible: bool) {
+    self.shared.get().visible.store(if (visible) { 1 } else { 0 });
+}
+
+/// Update pause state (separate from surface destruction).
+pub fn SurfaceHost.set_paused(paused: bool) {
+    self.shared.get().paused.store(if (paused) { 1 } else { 0 });
+}
+
+/// True when the app session is both visible and unpaused.
+pub fn SurfaceHost.is_active(): bool {
+    let s = self.shared.get();
+    return s.visible.load() != 0 && s.paused.load() == 0 && s.device_lost.load() == 0;
+}
+
+/// Advance the device lifetime epoch (e.g. after recreating a lost device).
+pub fn SurfaceHost.set_device_epoch(epoch: u64, lost: bool) {
+    let s = self.shared.get();
+    s.device_epoch.store(epoch);
+    s.device_lost.store(if (lost) { 1 } else { 0 });
+}
+
+/// Called on the main thread from `SurfaceHolder.Callback.surfaceCreated`.
+/// Acquires an `ANativeWindow` reference immediately and admits a new generation N.
+/// Returns `0` if `window_addr == 0`.
+pub fn SurfaceHost.on_surface_created(
+    window_addr: usize,
+    width: u32,
+    height: u32,
+    pre_transform: PreTransform,
+): u64 {
+    if (window_addr == 0) {
+        return 0;
+    }
+    let s = self.shared.get();
+    // Ensure any previous admitted generation is marked revoked and its window ref queued
+    // for reverse-order release before replacing so rapid surface replacement never leaks.
+    let prev = s.admitted_gen.load();
+    if (prev > 0 && s.revoked_gen.load() < prev) {
+        s.revoked_gen.store_explicit(prev, .seq_cst);
+        s.detach_wake.fetch_add(1, .release);
+        s.detach_wake.notify_all();
+    }
+    let old_w_gen = s.render_holds_window_gen.load();
+    if (old_w_gen != 0) {
+        let old_addr = s.render_holds_window_addr.swap(0) as usize;
+        s.render_holds_window_gen.store(0);
+        if (old_addr != 0) {
+            var rg = s.retired_windows.lock();
+            discard rg.get_mut().try_push(
+                RetiredWindowRef { generation: old_w_gen, window_addr: old_addr, }
+            );
+        }
+    }
+    // Acquire native ref on main thread so it stays alive until render owner finishes teardown.
+    native_window_acquire_raw(window_addr);
+    s.counters.get().window_acquires.fetch_add_wrapping(1);
+
+    let gen = s.next_gen.fetch_add_wrapping(1) +% 1;
+    {
+        var g = s.spec.lock();
+        *g.get_mut() = SurfaceSpec {
+            generation: gen,
+            window_addr: window_addr,
+            width: width,
+            height: height,
+            pre_transform: pre_transform,
+            surface_handle: 0,
+            swapchain_live: false,
+        };
+    }
+    s.render_holds_window_addr.store(window_addr as u64);
+    s.render_holds_window_gen.store(gen);
+    if (width == 0 || height == 0) {
+        s.counters.get().zero_extent_parks.fetch_add_wrapping(1);
+    }
+    s.admitted_gen.store_explicit(gen, .release);
+    return gen;
+}
+
+/// Called on the main thread from `SurfaceHolder.Callback.surfaceChanged`.
+/// Rejects stale generations cleanly without mutating the active spec.
+pub fn SurfaceHost.on_surface_changed(
+    gen: u64,
+    width: u32,
+    height: u32,
+    pre_transform: PreTransform,
+): bool {
+    let s = self.shared.get();
+    if (gen == 0 || s.admitted_gen.load_explicit(.acquire) != gen) {
+        s.counters.get().stale_events_rejected.fetch_add_wrapping(1);
+        return false;
+    }
+    {
+        var g = s.spec.lock();
+        let sp = g.get_mut();
+        if (sp.generation != gen) {
+            s.counters.get().stale_events_rejected.fetch_add_wrapping(1);
+            return false;
+        }
+        sp.width = width;
+        sp.height = height;
+        sp.pre_transform = pre_transform;
+    }
+    if (width == 0 || height == 0) {
+        s.counters.get().zero_extent_parks.fetch_add_wrapping(1);
+    }
+    return true;
+}
+
+/// Tear down render-owned objects for generation `<= max_gen` in strict reverse lifetime order:
+/// swapchain -> surface -> window release. Called ONLY by the render owner when no access is in flight.
+fn teardown_held_resources(s: &HostShared, up_to_gen: u64) {
+    let sc_gen = s.render_holds_swapchain_gen.load();
+    if (sc_gen != 0 && sc_gen <= up_to_gen) {
+        s.render_holds_swapchain_gen.store(0);
+        s.counters.get().swapchain_destroys.fetch_add_wrapping(1);
+    }
+    let sf_gen = s.render_holds_surface_gen.load();
+    if (sf_gen != 0 && sf_gen <= up_to_gen) {
+        s.render_holds_surface_gen.store(0);
+        s.counters.get().surface_destroys.fetch_add_wrapping(1);
+    }
+    // Drain any replaced-surface window refs retired with generation <= up_to_gen.
+    var to_release = ArrayList<usize>::new();
+    {
+        var rg = s.retired_windows.lock();
+        let list = rg.get_mut();
+        var write_i: usize = 0;
+        for (i in 0..list.len()) {
+            let entry = list[i];
+            if (entry.generation <= up_to_gen) {
+                discard to_release.try_push(entry.window_addr);
+            } else {
+                list[write_i] = entry;
+                write_i += 1;
+            }
+        }
+        while (list.len() > write_i) {
+            list.pop();
+        }
+    }
+    for (i in 0..to_release.len()) {
+        native_window_release_raw(to_release[i]);
+        s.counters.get().window_releases.fetch_add_wrapping(1);
+    }
+    let w_gen = s.render_holds_window_gen.load();
+    if (w_gen != 0 && w_gen <= up_to_gen) {
+        let addr = s.render_holds_window_addr.swap(0) as usize;
+        s.render_holds_window_gen.store(0);
+        if (addr != 0) {
+            native_window_release_raw(addr);
+            s.counters.get().window_releases.fetch_add_wrapping(1);
+        }
+    }
+}
+
+/// Called by the render thread when a `VkSurfaceKHR` is successfully created for `gen`.
+pub fn SurfaceHost.record_surface_created(gen: u64, surface_handle: u64): bool {
+    let s = self.shared.get();
+    if (gen == 0 || s.revoked_gen.load_explicit(.acquire) >= gen) {
+        // Surface was revoked while creating — caller must destroy `surface_handle` immediately.
+        s.counters.get().stale_events_rejected.fetch_add_wrapping(1);
+        return false;
+    }
+    let prev_sf = s.render_holds_surface_gen.load();
+    if (prev_sf != 0 && prev_sf != gen) {
+        teardown_held_resources(s, gen - 1);
+    }
+    s.render_holds_surface_gen.store(gen);
+    s.counters.get().surface_creates.fetch_add_wrapping(1);
+    {
+        var g = s.spec.lock();
+        if (g.get_mut().generation == gen) {
+            g.get_mut().surface_handle = surface_handle;
+        }
+    }
+    return true;
+}
+
+/// Called by the render thread when a swapchain is created or recreated for `gen`.
+pub fn SurfaceHost.record_swapchain_created(gen: u64, is_recreate: bool): bool {
+    let s = self.shared.get();
+    if (gen == 0 || s.revoked_gen.load_explicit(.acquire) >= gen) {
+        s.counters.get().stale_events_rejected.fetch_add_wrapping(1);
+        return false;
+    }
+    let prev_sc = s.render_holds_swapchain_gen.load();
+    if (prev_sc != 0 && prev_sc != gen) {
+        teardown_held_resources(s, gen - 1);
+    }
+    if (is_recreate && s.render_holds_swapchain_gen.load() == gen) {
+        s.counters.get().swapchain_recreates.fetch_add_wrapping(1);
+    } else {
+        s.render_holds_swapchain_gen.store(gen);
+        s.counters.get().swapchain_creates.fetch_add_wrapping(1);
+    }
+    {
+        var g = s.spec.lock();
+        if (g.get_mut().generation == gen) {
+            g.get_mut().swapchain_live = true;
+        }
+    }
+    return true;
+}
+
+/// Record a failed surface creation before `VkSurfaceKHR` existed; releases the
+/// generation's `ANativeWindow` ref immediately so acquire/release stay exact.
+pub fn SurfaceHost.record_surface_create_failed(gen: u64) {
+    let s = self.shared.get();
+    if (gen == 0) {
+        return;
+    }
+    // Revoke admission so no subsequent draw tries to use this failed window.
+    if (s.admitted_gen.load() == gen) {
+        s.admitted_gen.store_explicit(0, .release);
+    }
+    if (s.revoked_gen.load() < gen) {
+        s.revoked_gen.store_explicit(gen, .release);
+    }
+    teardown_held_resources(s, gen);
+    if (s.acked_gen.load() < gen) {
+        s.acked_gen.store_explicit(gen, .release);
+        s.ack_seq.fetch_add(1, .release);
+        s.ack_seq.notify_all();
+    }
+}
+
+/// Render-thread admission gate. Returns a lease if generation N is currently admitted
+/// and not revoked; returns `null` if detached, revoked, or paused/invisible.
+pub fn SurfaceHost.begin_render_surface_access(): RenderSurfaceLease? {
+    let s = self.shared.get();
+    let gen = s.admitted_gen.load_explicit(.acquire);
+    if (gen == 0 || s.revoked_gen.load_explicit(.acquire) >= gen) {
+        s.counters.get().post_detach_access_prevented.fetch_add_wrapping(1);
+        return null;
+    }
+    // Publish in-flight render generation before re-checking revocation (store-load barrier).
+    s.in_flight_render_gen.store_explicit(gen, .seq_cst);
+    if (
+        s.admitted_gen.load_explicit(.seq_cst) != gen ||
+            s.revoked_gen.load_explicit(.seq_cst) >= gen
+    ) {
+        s.in_flight_render_gen.store_explicit(0, .release);
+        s.counters.get().post_detach_access_prevented.fetch_add_wrapping(1);
+        return null;
+    }
+    var sp = SurfaceSpec {
+        generation: 0,
+        window_addr: 0,
+        width: 0,
+        height: 0,
+        pre_transform: PreTransform::identity,
+        surface_handle: 0,
+        swapchain_live: false,
+    };
+    {
+        var g = s.spec.lock();
+        sp = *g.get_mut();
+    }
+    if (sp.generation != gen || sp.window_addr == 0) {
+        s.in_flight_render_gen.store_explicit(0, .release);
+        s.counters.get().post_detach_access_prevented.fetch_add_wrapping(1);
+        return null;
+    }
+    let minimized = sp.width == 0 || sp.height == 0;
+    return RenderSurfaceLease {
+        generation: sp.generation,
+        window_addr: sp.window_addr,
+        width: sp.width,
+        height: sp.height,
+        pre_transform: sp.pre_transform,
+        swapchain_extent: sp.pre_transform.swapchain_extent(sp.width, sp.height),
+        minimized: minimized,
+    };
+}
+
+/// Complete a render-thread surface access. If revocation arrived during the frame,
+/// tears down swapchain/surface/window in strict reverse order and wakes the main thread.
+pub fn SurfaceHost.end_render_surface_access(lease: RenderSurfaceLease) {
+    let s = self.shared.get();
+    s.in_flight_render_gen.store_explicit(0, .seq_cst);
+    let rev = s.revoked_gen.load_explicit(.seq_cst);
+    if (rev >= lease.generation) {
+        teardown_held_resources(s, rev);
+        if (s.acked_gen.load_explicit(.acquire) < rev) {
+            s.acked_gen.store_explicit(rev, .release);
+            s.ack_seq.fetch_add(1, .release);
+            s.ack_seq.notify_all();
+        }
+    }
+}
+
+/// Poll and complete any pending detach request when the render thread is idle.
+/// Returns `true` if a detach was acknowledged.
+pub fn SurfaceHost.poll_pending_detach(): bool {
+    let s = self.shared.get();
+    let rev = s.revoked_gen.load_explicit(.acquire);
+    let acked = s.acked_gen.load_explicit(.acquire);
+    if (rev > acked && s.in_flight_render_gen.load_explicit(.acquire) == 0) {
+        teardown_held_resources(s, rev);
+        s.acked_gen.store_explicit(rev, .release);
+        s.ack_seq.fetch_add(1, .release);
+        s.ack_seq.notify_all();
+        return true;
+    }
+    return false;
+}
+
+/// Synchronous `surfaceDestroyed` detach barrier called on the main thread.
+/// 1. Atomically revokes admission for `gen`.
+/// 2. Signals the render owner (`detach_wake`).
+/// 3. Waits without holding any lock on the bounded `ack_seq` gate until the render
+///    owner confirms zero in-flight accesses and complete reverse-order teardown.
+pub fn SurfaceHost.on_surface_destroyed(gen: u64, timeout_ns: u64): DetachResult {
+    let s = self.shared.get();
+    if (gen == 0) {
+        return DetachResult {
+            generation: gen,
+            status: DetachStatus::stale_generation,
+            detached: false,
+            timed_out: false,
+            released_window_ref: false,
+        };
+    }
+    if (s.acked_gen.load_explicit(.acquire) >= gen) {
+        return DetachResult {
+            generation: gen,
+            status: DetachStatus::already_detached,
+            detached: true,
+            timed_out: false,
+            released_window_ref: s.render_holds_window_gen.load() != gen,
+        };
+    }
+    let cur = s.admitted_gen.load_explicit(.acquire);
+    if (cur != 0 && gen > cur) {
+        s.counters.get().stale_events_rejected.fetch_add_wrapping(1);
+        return DetachResult {
+            generation: gen,
+            status: DetachStatus::stale_generation,
+            detached: false,
+            timed_out: false,
+            released_window_ref: false,
+        };
+    }
+
+    // Revoke admission and publish `revoked_gen` with full barrier before checking in-flight.
+    if (cur == gen) {
+        s.admitted_gen.store_explicit(0, .seq_cst);
+    }
+    if (s.revoked_gen.load_explicit(.acquire) < gen) {
+        s.revoked_gen.store_explicit(gen, .seq_cst);
+    }
+    // Wake idle render owner without holding any mutex.
+    s.detach_wake.fetch_add(1, .release);
+    s.detach_wake.notify_all();
+
+    let wait_dur = Duration::from_nanos(timeout_ns);
+    while (true) {
+        if (s.acked_gen.load_explicit(.acquire) >= gen) {
+            return DetachResult {
+                generation: gen,
+                status: DetachStatus::detached,
+                detached: true,
+                timed_out: false,
+                released_window_ref: s.render_holds_window_gen.load() != gen,
+            };
+        }
+        let observed_seq = s.ack_seq.load(.acquire);
+        if (s.acked_gen.load_explicit(.acquire) >= gen) {
+            return DetachResult {
+                generation: gen,
+                status: DetachStatus::detached,
+                detached: true,
+                timed_out: false,
+                released_window_ref: s.render_holds_window_gen.load() != gen,
+            };
+        }
+        if (!s.ack_seq.wait_while_equal_timeout(observed_seq, wait_dur)) {
+            if (s.acked_gen.load_explicit(.acquire) >= gen) {
+                return DetachResult {
+                    generation: gen,
+                    status: DetachStatus::detached,
+                    detached: true,
+                    timed_out: false,
+                    released_window_ref: s.render_holds_window_gen.load() != gen,
+                };
+            }
+            s.counters.get().detach_timeouts.fetch_add_wrapping(1);
+            return DetachResult {
+                generation: gen,
+                status: DetachStatus::timed_out,
+                detached: false,
+                timed_out: true,
+                released_window_ref: false,
+            };
+        }
+    }
+    return DetachResult {
+        generation: gen,
+        status: DetachStatus::timed_out,
+        detached: false,
+        timed_out: true,
+        released_window_ref: false,
+    };
+}
+
+/// Snapshot current lifetime and balance counters.
+pub fn SurfaceHost.stats(): AndroidLifetimeStats {
+    let s = self.shared.get();
+    let c = s.counters.get();
+    let wa = c.window_acquires.load();
+    let wr = c.window_releases.load();
+    let sc = c.surface_creates.load();
+    let sd = c.surface_destroys.load();
+    let swc = c.swapchain_creates.load();
+    let swd = c.swapchain_destroys.load();
+    return AndroidLifetimeStats {
+        current_generation: s.admitted_gen.load(),
+        acked_generation: s.acked_gen.load(),
+        window_acquires: wa,
+        window_releases: wr,
+        surface_creates: sc,
+        surface_destroys: sd,
+        swapchain_creates: swc,
+        swapchain_destroys: swd,
+        swapchain_recreates: c.swapchain_recreates.load(),
+        live_windows: (wa as i64) - (wr as i64),
+        live_surfaces: (sc as i64) - (sd as i64),
+        live_swapchains: (swc as i64) - (swd as i64),
+        stale_events_rejected: c.stale_events_rejected.load(),
+        zero_extent_parks: c.zero_extent_parks.load(),
+        detach_timeouts: c.detach_timeouts.load(),
+        post_detach_access_prevented: c.post_detach_access_prevented.load(),
+    };
+}
+
+@build::test
+test "pre_transform_extent_and_uv_rotation" {
+    let id = PreTransform::identity;
+    let r90 = PreTransform::rotate_90;
+    let r180 = PreTransform::rotate_180;
+    let r270 = PreTransform::rotate_270;
+
+    let e0 = id.swapchain_extent(1080, 2400);
+    assert(e0.width == 1080 && e0.height == 2400);
+    let e90 = r90.swapchain_extent(1080, 2400);
+    assert(e90.width == 2400 && e90.height == 1080);
+    let e180 = r180.swapchain_extent(1080, 2400);
+    assert(e180.width == 1080 && e180.height == 2400);
+    let e270 = r270.swapchain_extent(1080, 2400);
+    assert(e270.width == 2400 && e270.height == 1080);
+
+    let uv0 = id.transform_uv(0.25, 0.75);
+    assert(uv0[0] == 0.25 && uv0[1] == 0.75);
+    let uv90 = r90.transform_uv(0.0, 0.0);
+    assert(uv90[0] == 1.0 && uv90[1] == 0.0);
+    let uv180 = r180.transform_uv(0.25, 0.75);
+    assert(uv180[0] == 0.75 && uv180[1] == 0.25);
+    let uv270 = r270.transform_uv(0.0, 0.0);
+    assert(uv270[0] == 0.0 && uv270[1] == 1.0);
+}
+
+@build::test
+test "window_acquire_release_balance_on_surface_create_failure" {
+    let host = SurfaceHost::new();
+    let gen = host.on_surface_created(0x1000, 1080, 1920, PreTransform::identity);
+    assert(gen == 1);
+    // Simulate vkCreateAndroidSurfaceKHR failing before any VkSurfaceKHR exists.
+    host.record_surface_create_failed(gen);
+    let st = host.stats();
+    assert(st.window_acquires == 1 && st.window_releases == 1);
+    assert(st.surface_creates == 0 && st.surface_destroys == 0);
+    assert(st.is_balanced() && !st.has_double_release());
+    assert(host.begin_render_surface_access() == null);
+}

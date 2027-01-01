@@ -686,6 +686,7 @@ enum {
     RhiftWindowKind_dcomp = 2,
     RhiftWindowKind_xcb = 3,
     RhiftWindowKind_wayland = 4,
+    RhiftWindowKind_android = 5,
 };
 
 typedef uint32_t RhiftPresentMode;

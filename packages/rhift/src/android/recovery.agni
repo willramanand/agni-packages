@@ -1,0 +1,333 @@
+// Bounded Vulkan surface & device error recovery with deterministic fault injection (A6-05).
+// Handles `VK_ERROR_OUT_OF_DATE_KHR`, `VK_SUBOPTIMAL_KHR`, `VK_ERROR_SURFACE_LOST_KHR`,
+// and `VK_ERROR_DEVICE_LOST` with bounded recovery or a single clean stop carrying an
+// actionable diagnostic message.
+module android::recovery;
+
+import std::collection::ArrayList;
+import std::ops;
+import std::string::String;
+import std::string::StringView;
+
+/// Surface/device status codes matching Khronos `VkResult` values without importing platform bindings.
+pub const VK_RESULT_SUCCESS: i32 = 0;
+/// `VK_SUBOPTIMAL_KHR` result code.
+pub const VK_RESULT_SUBOPTIMAL_KHR: i32 = 1000001003;
+/// `VK_ERROR_OUT_OF_DATE_KHR` result code.
+pub const VK_RESULT_ERROR_OUT_OF_DATE_KHR: i32 = -1000001004;
+/// `VK_ERROR_SURFACE_LOST_KHR` result code.
+pub const VK_RESULT_ERROR_SURFACE_LOST_KHR: i32 = -1000000000;
+/// `VK_ERROR_DEVICE_LOST` result code.
+pub const VK_RESULT_ERROR_DEVICE_LOST: i32 = -4;
+
+/// Action directed by `SurfaceRecoveryController.handle_result`.
+pub enum RecoveryAction: u32 impl ops::Eq, Copy {
+    /// No error — continue normal presentation.
+    proceed = 0,
+    /// Present succeeded suboptimally; schedule swapchain recreate at next safe boundary.
+    mark_suboptimal_recreate = 1,
+    /// Recreate the swapchain (preserving surface and device).
+    recreate_swapchain = 2,
+    /// Destroy and recreate both the Vulkan surface and swapchain.
+    recreate_surface_and_swapchain = 3,
+    /// Fatal `VK_ERROR_DEVICE_LOST` — stop rendering once with actionable message.
+    stop_device_lost = 4,
+    /// Retry budget exhausted — stop rendering once with actionable message.
+    stop_exhausted = 5,
+    /// Already stopped from an earlier fatal event — ignore further frames cleanly.
+    already_stopped = 6,
+    /// Unclassified Vulkan error — surface directly without blind infinite retries.
+    stop_unhandled_error = 7,
+}
+
+/// Compare two recovery actions.
+pub fn RecoveryAction.eq(other: &RecoveryAction): bool {
+    return self.raw() == other.raw();
+}
+
+/// Configurable retry limits for bounded recovery.
+pub struct RecoveryPolicy: Copy {
+    /// Maximum consecutive `VK_ERROR_OUT_OF_DATE_KHR` swapchain rebuilds before stopping.
+    pub max_out_of_date_retries: u32 = 5;
+    /// Maximum consecutive `VK_ERROR_SURFACE_LOST_KHR` surface+swapchain rebuilds before stopping.
+    pub max_surface_lost_retries: u32 = 3;
+    /// Maximum consecutive `VK_SUBOPTIMAL_KHR` frames before forcing an immediate recreate.
+    pub max_suboptimal_frames: u32 = 2;
+}
+
+/// Default bounded recovery policy.
+pub fn RecoveryPolicy::defaults(): RecoveryPolicy {
+    return RecoveryPolicy {
+        max_out_of_date_retries: 5,
+        max_surface_lost_retries: 3,
+        max_suboptimal_frames: 2,
+    };
+}
+
+/// Recovery counters and state snapshot for diagnostics and assertions.
+pub struct RecoveryStats: Copy {
+    pub suboptimal_count: u64;
+    pub out_of_date_count: u64;
+    pub surface_lost_count: u64;
+    pub device_lost_count: u64;
+    pub swapchain_recreates_requested: u64;
+    pub surface_recreates_requested: u64;
+    pub stop_count: u64;
+    pub stopped: bool;
+}
+
+/// Deterministic fault injector for exercising recovery sequences in headless & device tests.
+pub struct RecoveryFaultInjector {
+    script: ArrayList<i32>;
+    cursor: usize;
+}
+
+/// Construct an empty fault injector (passes real driver results through unchanged).
+pub fn RecoveryFaultInjector::new(): RecoveryFaultInjector {
+    return RecoveryFaultInjector { script: ArrayList<i32>::new(), cursor: 0, };
+}
+
+/// Append a scripted `VkResult` value to be returned by `next_result`.
+pub mut fn RecoveryFaultInjector.push(vk_result: i32) {
+    discard self.script.try_push(vk_result);
+}
+
+/// Clear scripted faults and reset the playback cursor.
+pub mut fn RecoveryFaultInjector.clear() {
+    while (self.script.pop() != null) {}
+    self.cursor = 0;
+}
+
+/// Return the next scripted `VkResult`, or `real_result` once the script finishes.
+pub mut fn RecoveryFaultInjector.next_result(real_result: i32): i32 {
+    if (self.cursor < self.script.len()) {
+        let r = self.script[self.cursor];
+        self.cursor += 1;
+        return r;
+    }
+    return real_result;
+}
+
+/// Stateful bounded recovery controller for one Vulkan surface/swapchain pair.
+pub struct SurfaceRecoveryController {
+    policy: RecoveryPolicy;
+    consecutive_out_of_date: u32;
+    consecutive_surface_lost: u32;
+    consecutive_suboptimal: u32;
+    pending_recreate: bool;
+    stopped: bool;
+    stop_emitted: bool;
+    stop_message: String;
+    suboptimal_count: u64;
+    out_of_date_count: u64;
+    surface_lost_count: u64;
+    device_lost_count: u64;
+    swapchain_recreates_requested: u64;
+    surface_recreates_requested: u64;
+    stop_count: u64;
+}
+
+/// Construct a recovery controller with the supplied retry bounds.
+pub fn SurfaceRecoveryController::new(policy: RecoveryPolicy): SurfaceRecoveryController {
+    return SurfaceRecoveryController {
+        policy: policy,
+        consecutive_out_of_date: 0,
+        consecutive_surface_lost: 0,
+        consecutive_suboptimal: 0,
+        pending_recreate: false,
+        stopped: false,
+        stop_emitted: false,
+        stop_message: String::new(),
+        suboptimal_count: 0,
+        out_of_date_count: 0,
+        surface_lost_count: 0,
+        device_lost_count: 0,
+        swapchain_recreates_requested: 0,
+        surface_recreates_requested: 0,
+        stop_count: 0,
+    };
+}
+
+/// Reset transient retry counters when a brand-new surface generation is attached
+/// (does NOT clear a latched `device_lost` stop — caller must recreate the device).
+pub mut fn SurfaceRecoveryController.on_new_surface_generation() {
+    if (self.device_lost_count == 0 && !self.stopped) {
+        self.consecutive_out_of_date = 0;
+        self.consecutive_surface_lost = 0;
+        self.consecutive_suboptimal = 0;
+        self.pending_recreate = false;
+    }
+}
+
+/// True when a previous `VK_SUBOPTIMAL_KHR` marked the swapchain for recreation.
+pub fn SurfaceRecoveryController.needs_recreate(): bool {
+    return self.pending_recreate;
+}
+
+/// True after a terminal stop (device lost, retry exhaustion, or fatal driver error).
+pub fn SurfaceRecoveryController.is_stopped(): bool {
+    return self.stopped;
+}
+
+/// Actionable diagnostic message from the most recent stop or recovery decision.
+pub fn SurfaceRecoveryController.last_message(): StringView {
+    return self.stop_message.view();
+}
+
+/// Snapshot recovery counters.
+pub fn SurfaceRecoveryController.stats(): RecoveryStats {
+    return RecoveryStats {
+        suboptimal_count: self.suboptimal_count,
+        out_of_date_count: self.out_of_date_count,
+        surface_lost_count: self.surface_lost_count,
+        device_lost_count: self.device_lost_count,
+        swapchain_recreates_requested: self.swapchain_recreates_requested,
+        surface_recreates_requested: self.surface_recreates_requested,
+        stop_count: self.stop_count,
+        stopped: self.stopped,
+    };
+}
+
+mut fn SurfaceRecoveryController.latch_stop(msg: StringView) {
+    self.stopped = true;
+    if (!self.stop_emitted) {
+        self.stop_emitted = true;
+        self.stop_count += 1;
+        self.stop_message.clear();
+        discard self.stop_message.try_push_str(msg);
+    }
+}
+
+/// Classify a Vulkan acquire/present/swapchain result into a bounded recovery action.
+pub mut fn SurfaceRecoveryController.handle_result(vk_result: i32): RecoveryAction {
+    if (self.stopped) {
+        return RecoveryAction::already_stopped;
+    }
+    if (vk_result == VK_RESULT_SUCCESS) {
+        self.consecutive_out_of_date = 0;
+        self.consecutive_surface_lost = 0;
+        self.consecutive_suboptimal = 0;
+        return RecoveryAction::proceed;
+    }
+    if (vk_result == VK_RESULT_SUBOPTIMAL_KHR) {
+        self.suboptimal_count += 1;
+        self.consecutive_suboptimal += 1;
+        self.pending_recreate = true;
+        if (self.consecutive_suboptimal >= self.policy.max_suboptimal_frames) {
+            self.consecutive_suboptimal = 0;
+            self.swapchain_recreates_requested += 1;
+            return RecoveryAction::recreate_swapchain;
+        }
+        return RecoveryAction::mark_suboptimal_recreate;
+    }
+    if (vk_result == VK_RESULT_ERROR_OUT_OF_DATE_KHR) {
+        self.out_of_date_count += 1;
+        self.consecutive_out_of_date += 1;
+        self.pending_recreate = true;
+        if (self.consecutive_out_of_date > self.policy.max_out_of_date_retries) {
+            self.latch_stop(
+                "Vulkan swapchain recovery exhausted after repeated VK_ERROR_OUT_OF_DATE_KHR; recreate surface or pause rendering."
+            );
+            return RecoveryAction::stop_exhausted;
+        }
+        self.swapchain_recreates_requested += 1;
+        return RecoveryAction::recreate_swapchain;
+    }
+    if (vk_result == VK_RESULT_ERROR_SURFACE_LOST_KHR) {
+        self.surface_lost_count += 1;
+        self.consecutive_surface_lost += 1;
+        self.pending_recreate = true;
+        if (self.consecutive_surface_lost > self.policy.max_surface_lost_retries) {
+            self.latch_stop(
+                "Vulkan surface recovery exhausted after repeated VK_ERROR_SURFACE_LOST_KHR; wait for new Android Surface."
+            );
+            return RecoveryAction::stop_exhausted;
+        }
+        self.surface_recreates_requested += 1;
+        return RecoveryAction::recreate_surface_and_swapchain;
+    }
+    if (vk_result == VK_RESULT_ERROR_DEVICE_LOST) {
+        self.device_lost_count += 1;
+        self.latch_stop(
+            "Vulkan VK_ERROR_DEVICE_LOST; rendering stopped. Recreate Vulkan device, pipelines, and swapchain to recover."
+        );
+        return RecoveryAction::stop_device_lost;
+    }
+    self.latch_stop(
+        "Unhandled fatal Vulkan presentation error; rendering stopped. Inspect driver status and recreate session."
+    );
+    return RecoveryAction::stop_unhandled_error;
+}
+
+/// Clear `needs_recreate` once the caller successfully rebuilt the swapchain.
+pub mut fn SurfaceRecoveryController.mark_recreated() {
+    self.pending_recreate = false;
+}
+
+@build::test
+test "recovery_handles_all_surface_and_device_errors_bounded" {
+    var ctrl = SurfaceRecoveryController::new(
+        RecoveryPolicy {
+            max_out_of_date_retries: 2,
+            max_surface_lost_retries: 1,
+            max_suboptimal_frames: 2,
+        }
+    );
+    assert(ctrl.handle_result(VK_RESULT_SUCCESS) == RecoveryAction::proceed);
+    assert(
+        ctrl.handle_result(VK_RESULT_SUBOPTIMAL_KHR) == RecoveryAction::mark_suboptimal_recreate
+    );
+    assert(ctrl.needs_recreate());
+    assert(
+        ctrl.handle_result(VK_RESULT_SUBOPTIMAL_KHR) == RecoveryAction::recreate_swapchain
+    );
+    ctrl.mark_recreated();
+    assert(!ctrl.needs_recreate());
+
+    // Bounded OUT_OF_DATE retries -> stop_exhausted with single stop emission.
+    assert(
+        ctrl.handle_result(VK_RESULT_ERROR_OUT_OF_DATE_KHR) == RecoveryAction::recreate_swapchain
+    );
+    assert(
+        ctrl.handle_result(VK_RESULT_ERROR_OUT_OF_DATE_KHR) == RecoveryAction::recreate_swapchain
+    );
+    assert(
+        ctrl.handle_result(VK_RESULT_ERROR_OUT_OF_DATE_KHR) == RecoveryAction::stop_exhausted
+    );
+    assert(ctrl.is_stopped());
+    assert(ctrl.stats().stop_count == 1);
+    assert(
+        ctrl.handle_result(VK_RESULT_ERROR_OUT_OF_DATE_KHR) == RecoveryAction::already_stopped
+    );
+    assert(ctrl.stats().stop_count == 1);
+
+    // SURFACE_LOST bounded recovery.
+    var sl = SurfaceRecoveryController::new(
+        RecoveryPolicy {
+            max_out_of_date_retries: 2,
+            max_surface_lost_retries: 1,
+            max_suboptimal_frames: 2,
+        }
+    );
+    assert(
+        sl.handle_result(
+            VK_RESULT_ERROR_SURFACE_LOST_KHR
+        ) == RecoveryAction::recreate_surface_and_swapchain
+    );
+    assert(
+        sl.handle_result(VK_RESULT_ERROR_SURFACE_LOST_KHR) == RecoveryAction::stop_exhausted
+    );
+    assert(sl.stats().surface_recreates_requested == 1);
+    assert(sl.stats().stop_count == 1);
+
+    // DEVICE_LOST immediate single clean stop.
+    var dl = SurfaceRecoveryController::new(RecoveryPolicy::defaults());
+    assert(
+        dl.handle_result(VK_RESULT_ERROR_DEVICE_LOST) == RecoveryAction::stop_device_lost
+    );
+    assert(
+        dl.is_stopped() && dl.stats().device_lost_count == 1 && dl.stats().stop_count == 1
+    );
+    assert(dl.last_message().byte_len() > 20);
+    assert(dl.handle_result(VK_RESULT_SUCCESS) == RecoveryAction::already_stopped);
+}

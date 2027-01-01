@@ -1,0 +1,227 @@
+/// P0 App-Private Storage: files/cache/temp roots, atomic versioned write
+/// with prior-state backup recovery, quota (storage-full) & corruption handling.
+module storage;
+
+import android_services;
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+pub const ROOT_FILES: u8 = 0;
+pub const ROOT_CACHE: u8 = 1;
+pub const ROOT_TEMP: u8 = 2;
+
+/// Rejects empty, absolute, backslash, NUL, or `..` traversal paths.
+pub fn is_valid_relative_path(path: StringView): bool {
+    let bytes = path.bytes();
+    if (bytes.len() == 0) {
+        return false;
+    }
+    if (bytes[0] == 0x2F || bytes[0] == 0x5C) { // '/' or '\'
+        return false;
+    }
+    var seg_start: usize = 0;
+    for (i in 0..bytes.len()) {
+        let b = bytes[i];
+        if (b == 0 || b == 0x5C || b == 0x3A) { // NUL, '\', ':'
+            return false;
+        }
+        if (b == 0x2F) {
+            let seg_len = i - seg_start;
+            if (seg_len == 0) {
+                return false;
+            }
+            if (seg_len == 2 && bytes[seg_start] == 0x2E && bytes[seg_start + 1] == 0x2E) {
+                return false;
+            }
+            seg_start = i + 1;
+        }
+    }
+    let last_len = bytes.len() - seg_start;
+    if (last_len == 0) {
+        return false;
+    }
+    if (last_len == 2 && bytes[seg_start] == 0x2E && bytes[seg_start + 1] == 0x2E) {
+        return false;
+    }
+    return true;
+}
+
+/// FNV-1a 64-bit checksum for detecting corrupted stored payloads.
+pub fn fnv1a_checksum(bytes: Slice<u8>): u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (i in 0..bytes.len()) {
+        h = h ^ (bytes[i] as u64);
+        h = h *% 0x100000001b3;
+    }
+    return h;
+}
+
+fn fnv1a_checksum_list(bytes: &ArrayList<u8>): u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (i in 0..bytes.len()) {
+        h = h ^ (bytes[i] as u64);
+        h = h *% 0x100000001b3;
+    }
+    return h;
+}
+
+/// One stored file slot with atomic current + prior backup version.
+pub struct StorageRecord {
+    pub root: u8;
+    pub path: String;
+    pub version: u64;
+    pub checksum: u64;
+    pub data: ArrayList<u8>;
+    pub has_backup: bool;
+    pub backup_version: u64;
+    pub backup_checksum: u64;
+    pub backup_data: ArrayList<u8>;
+}
+
+pub struct ReadOutcome {
+    pub error_code: u16;
+    pub version: u64;
+    pub recovered_from_backup: bool;
+    pub data: ArrayList<u8>;
+}
+
+/// Deterministic in-memory app-private storage backend modeling atomic rename + backup recovery.
+pub struct PrivateStorage {
+    pub quota_bytes: usize;
+    pub used_bytes: usize;
+    pub records: ArrayList<StorageRecord>;
+}
+
+pub fn PrivateStorage::new(quota_bytes: usize): PrivateStorage {
+    return PrivateStorage {
+        quota_bytes: quota_bytes,
+        used_bytes: 0,
+        records: ArrayList<StorageRecord>::new(),
+    };
+}
+
+fn clone_bytes(src: Slice<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>::new();
+    for (i in 0..src.len()) {
+        out.push(src[i]);
+    }
+    return out;
+}
+
+fn clone_list(src: &ArrayList<u8>): ArrayList<u8> {
+    var out = ArrayList<u8>::new();
+    for (i in 0..src.len()) {
+        out.push(src[i]);
+    }
+    return out;
+}
+
+/// Atomically writes `data` to `(root, rel_path)` preserving previous version as backup.
+/// Rejects invalid root/path (`ERR_INVALID_ARGUMENT`) and quota overflow (`ERR_RESOURCE_EXHAUSTED`).
+pub mut fn PrivateStorage.write_atomic(root: u8, rel_path: StringView, data: Slice<u8>): u16 {
+    if (root > ROOT_TEMP || !is_valid_relative_path(rel_path)) {
+        return android_services::ERR_INVALID_ARGUMENT;
+    }
+    var found: usize = self.records.len();
+    for (i in 0..self.records.len()) {
+        if (self.records[i].root == root && self.records[i].path.view() == rel_path) {
+            found = i;
+            break;
+        }
+    }
+    let new_sum = fnv1a_checksum(data);
+    if (found < self.records.len()) {
+        let old_total = self.records[found].data.len() + self.records[found].backup_data.len();
+        let next_total = data.len() + self.records[found].data.len();
+        if (self.used_bytes - old_total + next_total > self.quota_bytes) {
+            return android_services::ERR_RESOURCE_EXHAUSTED;
+        }
+        let prev_data = clone_list(&self.records[found].data);
+        let prev_ver = self.records[found].version;
+        let prev_sum = self.records[found].checksum;
+        self.records[found].backup_data = move prev_data;
+        self.records[found].backup_version = prev_ver;
+        self.records[found].backup_checksum = prev_sum;
+        self.records[found].has_backup = true;
+        self.records[found].data = clone_bytes(data);
+        self.records[found].version = prev_ver + 1;
+        self.records[found].checksum = new_sum;
+        self.used_bytes = self.used_bytes - old_total + next_total;
+        return android_services::ERR_OK;
+    }
+    if (self.used_bytes + data.len() > self.quota_bytes) {
+        return android_services::ERR_RESOURCE_EXHAUSTED;
+    }
+    self.records.push(StorageRecord {
+        root: root,
+        path: String::from(rel_path),
+        version: 1,
+        checksum: new_sum,
+        data: clone_bytes(data),
+        has_backup: false,
+        backup_version: 0,
+        backup_checksum: 0,
+        backup_data: ArrayList<u8>::new(),
+    });
+    self.used_bytes += data.len();
+    return android_services::ERR_OK;
+}
+
+/// Reads `(root, rel_path)`, verifying checksum and automatically recovering prior backup if corrupt.
+pub fn PrivateStorage.read(root: u8, rel_path: StringView): ReadOutcome {
+    if (root > ROOT_TEMP || !is_valid_relative_path(rel_path)) {
+        return ReadOutcome {
+            error_code: android_services::ERR_INVALID_ARGUMENT,
+            version: 0,
+            recovered_from_backup: false,
+            data: ArrayList<u8>::new(),
+        };
+    }
+    for (i in 0..self.records.len()) {
+        if (self.records[i].root == root && self.records[i].path.view() == rel_path) {
+            let r = &self.records[i];
+            if (fnv1a_checksum_list(&r.data) == r.checksum) {
+                return ReadOutcome {
+                    error_code: android_services::ERR_OK,
+                    version: r.version,
+                    recovered_from_backup: false,
+                    data: clone_list(&r.data),
+                };
+            }
+            if (r.has_backup && fnv1a_checksum_list(&r.backup_data) == r.backup_checksum) {
+                return ReadOutcome {
+                    error_code: android_services::ERR_OK,
+                    version: r.backup_version,
+                    recovered_from_backup: true,
+                    data: clone_list(&r.backup_data),
+                };
+            }
+            return ReadOutcome {
+                error_code: android_services::ERR_PROVIDER_FAILURE,
+                version: r.version,
+                recovered_from_backup: false,
+                data: ArrayList<u8>::new(),
+            };
+        }
+    }
+    return ReadOutcome {
+        error_code: android_services::ERR_UNAVAILABLE,
+        version: 0,
+        recovered_from_backup: false,
+        data: ArrayList<u8>::new(),
+    };
+}
+
+/// Fault-injection helper for contract tests: flips a byte without updating checksum.
+pub mut fn PrivateStorage.corrupt_current(root: u8, rel_path: StringView): bool {
+    for (i in 0..self.records.len()) {
+        if (self.records[i].root == root && self.records[i].path.view() == rel_path) {
+            if (self.records[i].data.len() > 0) {
+                self.records[i].data[0] = self.records[i].data[0] ^ 0xFF;
+                return true;
+            }
+        }
+    }
+    return false;
+}

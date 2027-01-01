@@ -1,0 +1,780 @@
+// Android host-driven session controller, atomic batch validation, lifecycle state machine,
+// and bounded versioned serializable recovery state (A7-03, A7-04, A7-10).
+module android::host_session;
+
+import abi::handles::HandleTable;
+import abi::types::VeylHandle;
+import core::app::App;
+import core::app::AppDesc;
+import core::app::WindowDesc;
+import core::app::WindowId;
+import std::collection::ArrayList;
+import std::collection::Map;
+import std::ops;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+
+pub const RECOVERY_SCHEMA: u32 = 1;
+pub const MAX_RECOVERY_BYTES: usize = 65536;
+pub const MAX_EVENT_BATCH: usize = 256;
+pub const MAX_RECOVERY_ROUTE_BYTES: usize = 256;
+pub const MAX_RECOVERY_TEXT_BYTES: usize = 32768;
+
+pub const HOST_KIND_SESSION: u8 = 1;
+pub const HOST_KIND_SURFACE: u8 = 2;
+pub const HOST_KIND_EDITOR: u8 = 3;
+
+pub enum LifecycleState: Copy, ops::Eq {
+    created,
+    attached,
+    started,
+    resumed,
+    paused,
+    stopped,
+    surface_lost,
+    closed,
+}
+
+pub enum BatchErrorKind: Copy, ops::Eq {
+    none,
+    closed,
+    stale_generation,
+    stale_sequence,
+    non_monotonic_time,
+    unknown_field,
+    type_mismatch,
+    invalid_value,
+    batch_too_large,
+    out_of_order_coord_gen,
+}
+
+pub struct BatchError {
+    pub kind: BatchErrorKind;
+    pub index: usize;
+    pub field: String;
+}
+
+pub fn BatchError::ok(): BatchError {
+    return BatchError { kind: .none, index: 0, field: String::new() };
+}
+
+pub enum StateValueKind: Copy, ops::Eq {
+    bool_val,
+    i64_val,
+    f64_val,
+    str_val,
+}
+
+pub struct StateValue {
+    pub kind: StateValueKind;
+    pub b: bool = false;
+    pub i: i64 = 0;
+    pub f: f64 = 0.0;
+    pub s: String;
+}
+
+pub fn StateValue::bool(v: bool): StateValue {
+    return StateValue { kind: .bool_val, b: v, s: String::new() };
+}
+
+pub fn StateValue::i64(v: i64): StateValue {
+    return StateValue { kind: .i64_val, i: v, s: String::new() };
+}
+
+pub fn StateValue::f64(v: f64): StateValue {
+    return StateValue { kind: .f64_val, f: v, s: String::new() };
+}
+
+pub fn StateValue::str(v: StringView): StateValue {
+    return StateValue { kind: .str_val, s: String::from(v) };
+}
+
+pub fn StateValue.clone_val(): StateValue {
+    return StateValue {
+        kind: self.kind,
+        b: self.b,
+        i: self.i,
+        f: self.f,
+        s: self.s.clone(),
+    };
+}
+
+pub fn StateValue.eq_val(other: &StateValue): bool {
+    if (self.kind != other.kind) {
+        return false;
+    }
+    return match self.kind {
+        .bool_val => self.b == other.b,
+        .i64_val => self.i == other.i,
+        .f64_val => self.f == other.f,
+        .str_val => self.s == other.s,
+    };
+}
+
+fn is_finite(x: f64): bool {
+    // Reject NaN and +/-Infinity without external libm calls.
+    if (x != x) {
+        return false;
+    }
+    let inf = 1.0e308 * 10.0;
+    return x < inf && x > -inf;
+}
+
+pub struct HostEventHeader: Copy {
+    pub host_gen: u64;
+    pub seq: u64;
+    pub monotonic_ns: u64;
+    pub coord_space_gen: u64;
+}
+
+pub struct StatePatchEntry {
+    pub name: String;
+    pub value: StateValue;
+}
+
+pub struct StatePatchBatch {
+    pub header: HostEventHeader;
+    pub patches: ArrayList<StatePatchEntry>;
+}
+
+pub struct RecoverySnapshot {
+    pub schema: u32 = RECOVERY_SCHEMA;
+    pub route: String;
+    pub editor_text: String;
+    pub selection_start: u32 = 0;
+    pub selection_end: u32 = 0;
+    pub scroll_offset_y: f32 = 0.0;
+    pub dark_theme: bool = false;
+    pub calc_qty: String;
+    pub calc_price: String;
+    pub search_query: String;
+    pub selected_note_id: i64 = -1;
+}
+
+pub fn RecoverySnapshot::empty(): RecoverySnapshot {
+    return RecoverySnapshot {
+        schema: RECOVERY_SCHEMA,
+        route: String::from("list"),
+        editor_text: String::new(),
+        selection_start: 0,
+        selection_end: 0,
+        scroll_offset_y: 0.0,
+        dark_theme: false,
+        calc_qty: String::new(),
+        calc_price: String::new(),
+        search_query: String::new(),
+        selected_note_id: -1,
+    };
+}
+
+pub fn RecoverySnapshot.is_bounded(): bool {
+    if (self.schema != RECOVERY_SCHEMA) {
+        return false;
+    }
+    if (self.route.len() > MAX_RECOVERY_ROUTE_BYTES) {
+        return false;
+    }
+    if (self.editor_text.len() > MAX_RECOVERY_TEXT_BYTES) {
+        return false;
+    }
+    if (self.selection_start > self.editor_text.len() as u32) {
+        return false;
+    }
+    if (self.selection_end > self.editor_text.len() as u32) {
+        return false;
+    }
+    if (self.scroll_offset_y < 0.0 || !is_finite(self.scroll_offset_y as f64)) {
+        return false;
+    }
+    let total = self.route.len() + self.editor_text.len() + self.calc_qty.len() +
+        self.calc_price.len() + self.search_query.len() + 64;
+    return total <= MAX_RECOVERY_BYTES;
+}
+
+fn push_escaped_line(out: &mut String, key: StringView, val: StringView) {
+    out.push_str(key);
+    out.push('=');
+    let bytes = val.bytes();
+    for (i in 0..bytes.len()) {
+        let b = bytes[i];
+        if (b == 92) {
+            out.push_str("\\\\");
+        } else if (b == 10) {
+            out.push_str("\\n");
+        } else if (b == 13) {
+            out.push_str("\\r");
+        } else if (b == 0) {
+            out.push_str("\\0");
+        } else {
+            if let ch = char::from_u32(b as u32) {
+                out.push(ch);
+            }
+        }
+    }
+    out.push('\n');
+}
+
+fn unescape_line(raw: StringView): String {
+    var out = String::new();
+    let bytes = raw.bytes();
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        if (bytes[i] == 92 && i + 1 < bytes.len()) {
+            let nxt = bytes[i + 1];
+            if (nxt == 110) {
+                out.push('\n');
+                i += 2;
+                continue;
+            } else if (nxt == 114) {
+                out.push('\r');
+                i += 2;
+                continue;
+            } else if (nxt == 48) {
+                if let z = char::from_u32(0) {
+                    out.push(z);
+                }
+                i += 2;
+                continue;
+            } else if (nxt == 92) {
+                out.push('\\');
+                i += 2;
+                continue;
+            }
+        }
+        if let ch = char::from_u32(bytes[i] as u32) {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn parse_i64(s: StringView): i64? {
+    let bytes = s.bytes();
+    if (bytes.is_empty()) {
+        return null;
+    }
+    var neg = false;
+    var i: usize = 0;
+    if (bytes[0] == 45) {
+        neg = true;
+        i = 1;
+    }
+    if (i >= bytes.len()) {
+        return null;
+    }
+    var acc: i64 = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b < 48 || b > 57) {
+            return null;
+        }
+        acc = acc * 10 + (b - 48) as i64;
+        i += 1;
+    }
+    return if (neg) { -acc } else { acc };
+}
+
+fn push_i64(out: &mut String, v: i64) {
+    if (v == 0) {
+        out.push('0');
+        return;
+    }
+    var x = v;
+    if (x < 0) {
+        out.push('-');
+        x = -x;
+    }
+    var buf: u8[24] = [0; 24];
+    var n: usize = 0;
+    while (x > 0) {
+        buf[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        if let ch = char::from_u32(buf[n] as u32) {
+            out.push(ch);
+        }
+    }
+}
+
+/// Serialize strictly typed, bounded recovery state. Never persists pointers, handles, or surfaces.
+pub fn encode_recovery_snapshot(snap: &RecoverySnapshot): String? {
+    if (!snap.is_bounded()) {
+        return null;
+    }
+    var out = String::from("fn_state/1\n");
+    out.push_str("schema=");
+    push_i64(&mut out, snap.schema as i64);
+    out.push('\n');
+    push_escaped_line(&mut out, "route", snap.route.view());
+    push_escaped_line(&mut out, "editor_text", snap.editor_text.view());
+    out.push_str("sel_start=");
+    push_i64(&mut out, snap.selection_start as i64);
+    out.push('\n');
+    out.push_str("sel_end=");
+    push_i64(&mut out, snap.selection_end as i64);
+    out.push('\n');
+    // Encode scroll_offset_y as exact integer tenths of dp to stay locale-free & deterministic.
+    let scroll_tenths = (snap.scroll_offset_y * 10.0) as i64;
+    out.push_str("scroll_tenths=");
+    push_i64(&mut out, scroll_tenths);
+    out.push('\n');
+    out.push_str(if (snap.dark_theme) { "dark_theme=1\n" } else { "dark_theme=0\n" });
+    push_escaped_line(&mut out, "calc_qty", snap.calc_qty.view());
+    push_escaped_line(&mut out, "calc_price", snap.calc_price.view());
+    push_escaped_line(&mut out, "search_query", snap.search_query.view());
+    out.push_str("selected_note_id=");
+    push_i64(&mut out, snap.selected_note_id);
+    out.push('\n');
+    if (out.len() > MAX_RECOVERY_BYTES) {
+        return null;
+    }
+    return out;
+}
+
+/// Decode and validate a versioned recovery snapshot. Rejects malformed, oversized, or
+/// forbidden pointer/handle/surface keys.
+pub fn decode_recovery_snapshot(raw: StringView): RecoverySnapshot? {
+    if (raw.byte_len() == 0 || raw.byte_len() > MAX_RECOVERY_BYTES) {
+        return null;
+    }
+    var snap = RecoverySnapshot::empty();
+    let bytes = raw.bytes();
+    var start: usize = 0;
+    var first = true;
+    while (start < bytes.len()) {
+        var end = start;
+        while (end < bytes.len() && bytes[end] != 10) {
+            end += 1;
+        }
+        let line = raw.slice(start, end);
+        start = end + 1;
+        if (first) {
+            first = false;
+            if (line != "fn_state/1") {
+                return null;
+            }
+            continue;
+        }
+        if (line.is_empty()) {
+            continue;
+        }
+        var eq: usize = 0;
+        var found_eq = false;
+        let lb = line.bytes();
+        while (eq < lb.len()) {
+            if (lb[eq] == 61) {
+                found_eq = true;
+                break;
+            }
+            eq += 1;
+        }
+        if (!found_eq) {
+            return null;
+        }
+        let k = line.slice(0, eq);
+        let v = line.slice(eq + 1, lb.len());
+        if (k == "schema") {
+            if let n = parse_i64(v) {
+                if (n != RECOVERY_SCHEMA as i64) {
+                    return null;
+                }
+                snap.schema = n as u32;
+            } else {
+                return null;
+            }
+        } else if (k == "route") {
+            snap.route = unescape_line(v);
+        } else if (k == "editor_text") {
+            snap.editor_text = unescape_line(v);
+        } else if (k == "sel_start") {
+            if let n = parse_i64(v) {
+                if (n < 0) {
+                    return null;
+                }
+                snap.selection_start = n as u32;
+            } else {
+                return null;
+            }
+        } else if (k == "sel_end") {
+            if let n = parse_i64(v) {
+                if (n < 0) {
+                    return null;
+                }
+                snap.selection_end = n as u32;
+            } else {
+                return null;
+            }
+        } else if (k == "scroll_tenths") {
+            if let n = parse_i64(v) {
+                if (n < 0) {
+                    return null;
+                }
+                snap.scroll_offset_y = (n as f32) / 10.0;
+            } else {
+                return null;
+            }
+        } else if (k == "dark_theme") {
+            if (v == "1") {
+                snap.dark_theme = true;
+            } else if (v == "0") {
+                snap.dark_theme = false;
+            } else {
+                return null;
+            }
+        } else if (k == "calc_qty") {
+            snap.calc_qty = unescape_line(v);
+        } else if (k == "calc_price") {
+            snap.calc_price = unescape_line(v);
+        } else if (k == "search_query") {
+            snap.search_query = unescape_line(v);
+        } else if (k == "selected_note_id") {
+            if let n = parse_i64(v) {
+                snap.selected_note_id = n;
+            } else {
+                return null;
+            }
+        } else {
+            // Reject unknown keys including any forged pointer/handle/surface fields.
+            return null;
+        }
+    }
+    if (!snap.is_bounded()) {
+        return null;
+    }
+    return snap;
+}
+
+/// Result of applying an atomic batch update.
+pub struct BatchApplyOutcome {
+    pub accepted: bool;
+    pub changed: bool;
+    pub noop: bool;
+    pub error: BatchError;
+}
+
+/// Host-driven Android session owning Veyl's `App`, generational `HandleTable`,
+/// lifecycle state, strict event ordering, and atomic state schema.
+pub struct AndroidHostSession {
+    pub app: App;
+    pub window_id: WindowId;
+    pub handles: HandleTable;
+    pub session_handle: VeylHandle;
+    pub lifecycle: LifecycleState;
+    pub host_gen: u64;
+    pub last_seq: u64;
+    pub last_monotonic_ns: u64;
+    pub coord_space_gen: u64;
+    pub frame_callbacks_enabled: bool;
+    pub checkpoint_count: u64;
+    pub applied_batches: u64;
+    pub noop_batches: u64;
+    pub rejected_batches: u64;
+    pub transition_count: u64;
+    pub restore_count: u64;
+    pub retained_snapshot: RecoverySnapshot;
+    schema_types: Map<String, StateValueKind>;
+    state: Map<String, StateValue>;
+}
+
+pub fn AndroidHostSession::create(max_nodes: u32): AndroidHostSession {
+    var app = App::new(AppDesc {
+        host_driven: true,
+        max_nodes_per_window: max_nodes,
+        max_windows: 4,
+        max_timers: 1024,
+    });
+    let wid = app.create_window(WindowDesc {
+        title: "AndroidHost",
+        width: 1080,
+        height: 2400,
+        scale_num: 420,
+        scale_den: 160,
+        visible: false,
+        resizable: true,
+        close_manual: true,
+        is_external: true,
+    }).ok().expect("host-driven external window");
+    var handles = HandleTable::new();
+    let h = handles.alloc(HOST_KIND_SESSION, 1).expect("session handle");
+    return AndroidHostSession {
+        app: move app,
+        window_id: wid,
+        handles: move handles,
+        session_handle: h,
+        lifecycle: .created,
+        host_gen: 1,
+        last_seq: 0,
+        last_monotonic_ns: 0,
+        coord_space_gen: 1,
+        frame_callbacks_enabled: false,
+        checkpoint_count: 0,
+        applied_batches: 0,
+        noop_batches: 0,
+        rejected_batches: 0,
+        transition_count: 0,
+        restore_count: 0,
+        retained_snapshot: RecoverySnapshot::empty(),
+        schema_types: Map<String, StateValueKind>::new(),
+        state: Map<String, StateValue>::new(),
+    };
+}
+
+pub mut fn AndroidHostSession.register_field(name: StringView, initial: StateValue) {
+    let k = String::from(name);
+    self.schema_types.insert(k.clone(), initial.kind);
+    self.state.insert(move k, move initial);
+}
+
+pub fn AndroidHostSession.get_field(name: StringView): StateValue? {
+    let k = String::from(name);
+    if let v = self.state.get(&k) {
+        return v.clone_val();
+    }
+    return null;
+}
+
+pub fn AndroidHostSession.is_alive(): bool {
+    if (self.lifecycle == .closed) {
+        return false;
+    }
+    return self.handles.resolve_kind(self.session_handle, HOST_KIND_SESSION) != null;
+}
+
+pub mut fn AndroidHostSession.attach_surface(): VeylHandle? {
+    if (self.lifecycle == .closed) {
+        return null;
+    }
+    self.host_gen += 1;
+    self.coord_space_gen += 1;
+    self.last_seq = 0;
+    self.lifecycle = .attached;
+    self.transition_count += 1;
+    return self.handles.alloc(HOST_KIND_SURFACE, self.host_gen as u32);
+}
+
+pub mut fn AndroidHostSession.on_start() {
+    if (self.lifecycle == .closed) {
+        return;
+    }
+    self.lifecycle = .started;
+    self.transition_count += 1;
+}
+
+pub mut fn AndroidHostSession.on_resume() {
+    if (self.lifecycle == .closed) {
+        return;
+    }
+    self.lifecycle = .resumed;
+    self.frame_callbacks_enabled = true;
+    self.transition_count += 1;
+}
+
+pub mut fn AndroidHostSession.on_pause() {
+    if (self.lifecycle == .closed) {
+        return;
+    }
+    self.lifecycle = .paused;
+    self.frame_callbacks_enabled = false;
+    self.transition_count += 1;
+}
+
+pub mut fn AndroidHostSession.on_stop() {
+    if (self.lifecycle == .closed) {
+        return;
+    }
+    self.lifecycle = .stopped;
+    self.frame_callbacks_enabled = false;
+    self.checkpoint_count += 1;
+    self.transition_count += 1;
+}
+
+pub mut fn AndroidHostSession.on_surface_lost() {
+    if (self.lifecycle == .closed) {
+        return;
+    }
+    self.lifecycle = .surface_lost;
+    self.frame_callbacks_enabled = false;
+    self.coord_space_gen += 1;
+    self.transition_count += 1;
+}
+
+/// Memory pressure stops frame callbacks and checkpoints recoverable state without Activity leak.
+pub mut fn AndroidHostSession.on_memory_pressure(level: i32): String? {
+    if (self.lifecycle == .closed) {
+        return null;
+    }
+    // TRIM_MEMORY_UI_HIDDEN (20) or TRIM_MEMORY_BACKGROUND (40)+
+    if (level >= 20) {
+        self.frame_callbacks_enabled = false;
+    }
+    self.checkpoint_count += 1;
+    return encode_recovery_snapshot(&self.retained_snapshot);
+}
+
+/// Config change retains snapshot while rotating/resizing without leaking Activity references.
+pub mut fn AndroidHostSession.on_config_change(): RecoverySnapshot {
+    self.coord_space_gen += 1;
+    self.checkpoint_count += 1;
+    self.transition_count += 1;
+    let encoded = encode_recovery_snapshot(&self.retained_snapshot) ?? String::new();
+    return decode_recovery_snapshot(encoded.view()) ?? RecoverySnapshot::empty();
+}
+
+/// Restore after process death from a bounded versioned payload. Never accepts handles/pointers.
+pub mut fn AndroidHostSession.restore_from_bytes(payload: StringView): bool {
+    if (self.lifecycle == .closed) {
+        return false;
+    }
+    if let snap = decode_recovery_snapshot(payload) {
+        self.retained_snapshot = move snap;
+        self.restore_count += 1;
+        self.transition_count += 1;
+        return true;
+    }
+    return false;
+}
+
+/// Validates the entire batch BEFORE mutating any state.
+/// Any invalid field/header rejects and rolls back the entire batch.
+/// An unchanged batch is a zero-work no-op.
+pub mut fn AndroidHostSession.apply_atomic_batch(batch: &StatePatchBatch): BatchApplyOutcome {
+    if (self.lifecycle == .closed) {
+        self.rejected_batches += 1;
+        return BatchApplyOutcome {
+            accepted: false,
+            changed: false,
+            noop: false,
+            error: BatchError { kind: .closed, index: 0, field: String::new() },
+        };
+    }
+    if (batch.header.host_gen != self.host_gen) {
+        self.rejected_batches += 1;
+        return BatchApplyOutcome {
+            accepted: false,
+            changed: false,
+            noop: false,
+            error: BatchError { kind: .stale_generation, index: 0, field: String::new() },
+        };
+    }
+    if (batch.header.coord_space_gen != self.coord_space_gen) {
+        self.rejected_batches += 1;
+        return BatchApplyOutcome {
+            accepted: false,
+            changed: false,
+            noop: false,
+            error: BatchError { kind: .out_of_order_coord_gen, index: 0, field: String::new() },
+        };
+    }
+    if (batch.header.seq <= self.last_seq) {
+        self.rejected_batches += 1;
+        return BatchApplyOutcome {
+            accepted: false,
+            changed: false,
+            noop: false,
+            error: BatchError { kind: .stale_sequence, index: 0, field: String::new() },
+        };
+    }
+    if (batch.header.monotonic_ns < self.last_monotonic_ns) {
+        self.rejected_batches += 1;
+        return BatchApplyOutcome {
+            accepted: false,
+            changed: false,
+            noop: false,
+            error: BatchError { kind: .non_monotonic_time, index: 0, field: String::new() },
+        };
+    }
+    if (batch.patches.len() > MAX_EVENT_BATCH) {
+        self.rejected_batches += 1;
+        return BatchApplyOutcome {
+            accepted: false,
+            changed: false,
+            noop: false,
+            error: BatchError { kind: .batch_too_large, index: 0, field: String::new() },
+        };
+    }
+
+    // Phase 1: validate EVERY entry before mutating anything.
+    var any_change = false;
+    for (i in 0..batch.patches.len()) {
+        let p = &batch.patches[i];
+        if let expected = self.schema_types.get(&p.name) {
+            if (*expected != p.value.kind) {
+                self.rejected_batches += 1;
+                return BatchApplyOutcome {
+                    accepted: false,
+                    changed: false,
+                    noop: false,
+                    error: BatchError { kind: .type_mismatch, index: i, field: p.name.clone() },
+                };
+            }
+            if (p.value.kind == .f64_val && !is_finite(p.value.f)) {
+                self.rejected_batches += 1;
+                return BatchApplyOutcome {
+                    accepted: false,
+                    changed: false,
+                    noop: false,
+                    error: BatchError { kind: .invalid_value, index: i, field: p.name.clone() },
+                };
+            }
+            if let existing = self.state.get(&p.name) {
+                if (!existing.eq_val(&p.value)) {
+                    any_change = true;
+                }
+            } else {
+                any_change = true;
+            }
+        } else {
+            self.rejected_batches += 1;
+            return BatchApplyOutcome {
+                accepted: false,
+                changed: false,
+                noop: false,
+                error: BatchError { kind: .unknown_field, index: i, field: p.name.clone() },
+            };
+        }
+    }
+
+    self.last_seq = batch.header.seq;
+    self.last_monotonic_ns = batch.header.monotonic_ns;
+
+    // Phase 2: unchanged batch = zero-work no-op.
+    if (!any_change) {
+        self.noop_batches += 1;
+        return BatchApplyOutcome {
+            accepted: true,
+            changed: false,
+            noop: true,
+            error: BatchError::ok(),
+        };
+    }
+
+    // Phase 3: commit validated entries atomically.
+    for (i in 0..batch.patches.len()) {
+        let p = &batch.patches[i];
+        self.state.insert(p.name.clone(), p.value.clone_val());
+    }
+    self.applied_batches += 1;
+    return BatchApplyOutcome {
+        accepted: true,
+        changed: true,
+        noop: false,
+        error: BatchError::ok(),
+    };
+}
+
+/// Idempotent close: safe to call repeatedly, retires all handles and stops frame callbacks.
+pub mut fn AndroidHostSession.close() {
+    if (self.lifecycle == .closed) {
+        return;
+    }
+    self.frame_callbacks_enabled = false;
+    self.lifecycle = .closed;
+    self.handles.clear_all();
+    discard self.app.close_window(self.window_id);
+    self.transition_count += 1;
+}

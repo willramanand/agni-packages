@@ -5,6 +5,8 @@ module hal::vulkan::device;
 import rhift_vulkan::win32 as vk;
 @target::os("linux")
 import rhift_vulkan::linux as vk;
+@target::os("android")
+import rhift_vulkan::android as vk;
 import error::GpuError;
 import error::InvalidKind;
 import error::NativeBackend;
@@ -16,12 +18,17 @@ import hal::backend::unbox_raw;
 import hal::vulkan::adapter_info::decode_vk_luid;
 import hal::vulkan::adapter_info::probe_vk_present_wait;
 import hal::vulkan::adapter_info::sum_vk_device_local_vram;
+import hal::vulkan::capabilities::VulkanCapabilityInput;
+import hal::vulkan::capabilities::VulkanCapabilityReport;
+import hal::vulkan::capabilities::VulkanHeapInfo;
+import hal::vulkan::capabilities::evaluate_vulkan_capabilities;
 import hal::vulkan::convert::check_vk;
 import hal::vulkan::convert::load_dev_fn;
 import hal::vulkan::convert::load_gipa;
 import hal::vulkan::convert::load_inst_fn;
 import hal::vulkan::convert::map_vk;
 import hal::vulkan::convert::open_vulkan_lib;
+import hal::vulkan::convert::rhift_format_from_vk;
 import hal::vulkan::convert::vk_byte_stride;
 import hal::vulkan::state::DebugSinkState;
 import hal::vulkan::state::LinuxFdExtensions;
@@ -90,6 +97,7 @@ import types::DeviceDesc;
 import types::InstanceDesc;
 import types::Limits;
 import types::Picked;
+import types::PresentMode;
 import types::QueueId;
 import types::QueueKind;
 import types::copy_ascii_name;
@@ -2377,6 +2385,242 @@ pub fn probe_wayland_extension(vkg: &VkGlobalFns): bool fails GpuError {
 @target::os("linux")
 pub fn probe_wayland_extension(vkg: &VkGlobalFns): bool fails GpuError {
     return has_instance_extension(vkg, null, c"VK_KHR_wayland_surface");
+}
+
+/// Report no Wayland surface support in the Android build.
+/// @fails device_lost,out_of_memory,unsupported,invalid,surface_lost,timeout,library_unavailable,validation_unavailable,validation_messages,no_suitable_adapter,alloc,native Android uses `VK_KHR_android_surface` and never queries Wayland extensions.
+@target::os("android")
+pub fn probe_wayland_extension(vkg: &VkGlobalFns): bool fails GpuError {
+    discard vkg;
+    return ok(false);
+}
+
+/// Evaluate ALL mandatory Vulkan 1.3 and surface capabilities for a physical device
+/// against an actual live `VkSurfaceKHR` without short-circuiting.
+/// Used before loading renderer paths that require missing symbols or extensions.
+pub fn vk_evaluate_adapter_for_surface(
+    inst_shared: &VkInstanceShared,
+    phys: vk::VkPhysicalDevice,
+    surface: vk::VkSurfaceKHR,
+    loader_api_version: u32,
+    allow_software: bool,
+): VulkanCapabilityReport fails GpuError {
+    let vki = &inst_shared.vki;
+    var input = VulkanCapabilityInput::empty();
+    input.loader_api_version = loader_api_version;
+
+    var props = memory::c_zeroed<vk::VkPhysicalDeviceProperties>();
+    var mem_props = memory::c_zeroed<vk::VkPhysicalDeviceMemoryProperties>();
+    var f2 = memory::c_zeroed<vk::VkPhysicalDeviceFeatures2>();
+    var v11 = memory::c_zeroed<vk::VkPhysicalDeviceVulkan11Features>();
+    var v12 = memory::c_zeroed<vk::VkPhysicalDeviceVulkan12Features>();
+    var v13 = memory::c_zeroed<vk::VkPhysicalDeviceVulkan13Features>();
+
+    v13.sType = vk::VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    v13.pNext = null;
+    v12.sType = vk::VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    v12.pNext = (&raw mut v13).cast<void>();
+    v11.sType = vk::VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    v11.pNext = (&raw mut v12).cast<void>();
+    f2.sType = vk::VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = (&raw mut v11).cast<void>();
+
+    /// SAFETY(ffi): Live physical device belongs to `inst_shared`; all structs stay local through synchronous calls.
+    unsafe {
+        (vki.get_physical_device_properties)(phys, &raw mut props);
+        (vki.get_physical_device_memory_properties)(phys, &raw mut mem_props);
+        (vki.get_physical_device_features2)(phys, &raw mut f2);
+    }
+
+    input.device_api_version = props.apiVersion;
+    input.adapter_kind = map_vk_adapter_kind(props.deviceType);
+    input.is_emulated_driver = input.adapter_kind == AdapterKind::software;
+    input.vendor_id = props.vendorID;
+    input.device_id = props.deviceID;
+    input.driver_version = props.driverVersion;
+    for (var ui: usize = 0; ui < 16; ui += 1) {
+        input.pipeline_cache_uuid[ui] = props.pipelineCacheUUID[ui];
+    }
+    input.has_dynamic_rendering = v13.dynamicRendering != 0;
+    input.has_synchronization2 = v13.synchronization2 != 0;
+    input.has_timeline_semaphore = v12.timelineSemaphore != 0;
+    input.has_shader_draw_parameters = v11.shaderDrawParameters != 0;
+    input.min_uniform_offset_align = props.limits.minUniformBufferOffsetAlignment;
+    input.min_storage_offset_align = props.limits.minStorageBufferOffsetAlignment;
+
+    // Memory heaps.
+    let dev_local_bit = memory::bitcast<u32>(
+        vk::VkMemoryHeapFlagBits::VK_MEMORY_HEAP_DEVICE_LOCAL_BIT.raw()
+    );
+    var heap_n = mem_props.memoryHeapCount;
+    if (heap_n > 16) {
+        heap_n = 16;
+    }
+    for (hi in 0..heap_n) {
+        let h = mem_props.memoryHeaps[hi as usize];
+        discard input.heaps.try_push(
+            VulkanHeapInfo {
+                size_bytes: h.size,
+                device_local: (h.flags & dev_local_bit) != 0,
+            }
+        );
+    }
+
+    // Instance & device surface extensions.
+    input.has_khr_surface = inst_shared.has_surface;
+    input.has_platform_surface_ext = inst_shared.has_plat_surface;
+    input.has_khr_swapchain = try has_device_extension(vki, phys, c"VK_KHR_swapchain");
+    input.has_incremental_present = input.has_khr_swapchain &&
+        (try has_device_extension(vki, phys, c"VK_KHR_incremental_present"));
+    let pw = try probe_vk_present_wait(vki, phys, input.has_khr_swapchain);
+    input.has_present_id = pw.has_present_id;
+    input.has_present_wait = pw.has_present_wait;
+
+    // Queue families + actual surface presentation support.
+    var qf_count: u32 = 0;
+    /// SAFETY(ffi): Null output queries queue family count for this live physical device.
+    unsafe {
+        (vki.get_physical_device_queue_family_properties)(phys, &raw mut qf_count, null);
+    }
+    if (qf_count > 0) {
+        var qfs = ArrayList<vk::VkQueueFamilyProperties>::new();
+        try qfs.try_resize_zeroed(qf_count as usize);
+        /// SAFETY(parts): `qfs` holds `qf_count` writable elements.
+        unsafe {
+            (vki.get_physical_device_queue_family_properties)(
+                phys,
+                &raw mut qf_count,
+                qfs.as_mut_slice().as_mut_ptr(),
+            );
+        }
+        let gfx_bit = memory::bitcast<u32>(
+            vk::VkQueueFlagBits::VK_QUEUE_GRAPHICS_BIT.raw()
+        );
+        var qn = qf_count as usize;
+        if (qn > qfs.len()) {
+            qn = qfs.len();
+        }
+        for (q in 0..qn) {
+            if ((qfs[q].queueFlags & gfx_bit) != 0) {
+                if (!input.has_graphics_queue) {
+                    input.has_graphics_queue = true;
+                    input.graphics_queue_family = q as u32;
+                }
+                if (surface.repr() != 0) {
+                    if let fn_sup = vki.get_surface_support {
+                        var sup: vk::VkBool32 = vk::VK_FALSE;
+                        /// SAFETY(ffi): Checks presentation support against the actual live surface.
+                        unsafe {
+                            let sr = fn_sup(phys, q as u32, surface, &raw mut sup);
+                            if (sr == vk::VkResult::VK_SUCCESS && sup == vk::VK_TRUE) {
+                                input.surface_present_supported = true;
+                                input.graphics_queue_family = q as u32;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Surface capabilities, formats, and present modes (all queried without short-circuiting).
+    if (surface.repr() != 0) {
+        if let fn_caps = vki.get_surface_capabilities {
+            var caps = memory::c_zeroed<vk::VkSurfaceCapabilitiesKHR>();
+            /// SAFETY(ffi): Local caps struct written synchronously for this live surface.
+            unsafe {
+                if (fn_caps(phys, surface, &raw mut caps) == vk::VkResult::VK_SUCCESS) {
+                    input.min_image_count = caps.minImageCount;
+                    input.max_image_count = caps.maxImageCount;
+                    input.supported_transforms = caps.supportedTransforms;
+                    input.current_transform = memory::bitcast<u32>(
+                        caps.currentTransform.raw()
+                    );
+                    input.supported_composite_alpha = caps.supportedCompositeAlpha;
+                }
+            }
+        }
+        if let fn_fmts = vki.get_surface_formats {
+            var fc: u32 = 0;
+            /// SAFETY(ffi): Count query with null output.
+            unsafe {
+                if (
+                    fn_fmts(phys, surface, &raw mut fc, null) == vk::VkResult::VK_SUCCESS && fc > 0
+                ) {
+                    var fbuf = ArrayList<vk::VkSurfaceFormatKHR>::new();
+                    try fbuf.try_reserve(fc as usize);
+                    for (var fi: usize = 0; fi < (fc as usize); fi += 1) {
+                        fbuf.push_within_capacity(
+                            memory::c_zeroed<vk::VkSurfaceFormatKHR>()
+                        );
+                    }
+                    let fr = fn_fmts(
+                        phys,
+                        surface,
+                        &raw mut fc,
+                        fbuf.as_mut_slice().as_mut_ptr()
+                    );
+                    if (
+                        fr == vk::VkResult::VK_SUCCESS || fr == vk::VkResult::VK_INCOMPLETE
+                    ) {
+                        var fn_n = fc as usize;
+                        if (fn_n > fbuf.len()) {
+                            fn_n = fbuf.len();
+                        }
+                        for (i in 0..fn_n) {
+                            discard input.surface_formats.try_push(
+                                rhift_format_from_vk(fbuf[i].format)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let fn_modes = vki.get_surface_present_modes {
+            var mc: u32 = 0;
+            /// SAFETY(ffi): Count query with null output.
+            unsafe {
+                if (
+                    fn_modes(phys, surface, &raw mut mc, null) == vk::VkResult::VK_SUCCESS && mc > 0
+                ) {
+                    var mbuf = ArrayList<vk::VkPresentModeKHR>::new();
+                    try mbuf.try_reserve(mc as usize);
+                    for (var mi: usize = 0; mi < (mc as usize); mi += 1) {
+                        mbuf.push_within_capacity(
+                            vk::VkPresentModeKHR::VK_PRESENT_MODE_FIFO_KHR
+                        );
+                    }
+                    let mr = fn_modes(
+                        phys,
+                        surface,
+                        &raw mut mc,
+                        mbuf.as_mut_slice().as_mut_ptr()
+                    );
+                    if (
+                        mr == vk::VkResult::VK_SUCCESS || mr == vk::VkResult::VK_INCOMPLETE
+                    ) {
+                        var mn_n = mc as usize;
+                        if (mn_n > mbuf.len()) {
+                            mn_n = mbuf.len();
+                        }
+                        for (i in 0..mn_n) {
+                            let pm = if (mbuf[i] == vk::VkPresentModeKHR::VK_PRESENT_MODE_MAILBOX_KHR) {
+                                PresentMode::mailbox
+                            } else if (mbuf[i] == vk::VkPresentModeKHR::VK_PRESENT_MODE_IMMEDIATE_KHR) {
+                                PresentMode::immediate
+                            } else {
+                                PresentMode::fifo
+                            };
+                            discard input.present_modes.try_push(pm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return ok(evaluate_vulkan_capabilities(&input, surface.repr() != 0, allow_software));
 }
 
 /// Vulkan implementation of Backend.destroy_queue.

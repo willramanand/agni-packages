@@ -1,0 +1,730 @@
+// Choreographer-driven single-clock frame pacing, memory budget accounting with
+// LRU pressure eviction, and UUID/driver-keyed pipeline cache recovery (A6-06).
+module android::frame_pacing;
+
+import cache::PIPELINE_CACHE_MAX_BYTES;
+import cache::PipelineCacheStatus;
+import cache::seal_cache_blob;
+import cache::verify_cache_blob;
+import std::collection::ArrayList;
+import std::ops;
+import types::CacheFingerprint;
+
+/// Hard cap on frames in flight for Android mobile GPUs (device-capped below this).
+pub const ANDROID_MAX_FRAMES_IN_FLIGHT: u32 = 2;
+
+/// Android `ComponentCallbacks2` memory pressure levels mapped cleanly to eviction intensity.
+pub enum TrimMemoryLevel: u32 impl ops::Eq, Copy {
+    none = 0,
+    /// Trim down to soft limits (`TRIM_MEMORY_UI_HIDDEN` / moderate).
+    moderate = 1,
+    /// Trim aggressively to 50% of soft limits (`TRIM_MEMORY_RUNNING_LOW`).
+    low = 2,
+    /// Evict all unpinned evictable entries (`TRIM_MEMORY_RUNNING_CRITICAL`).
+    critical = 3,
+}
+
+/// Compare memory pressure levels.
+pub fn TrimMemoryLevel.eq(other: &TrimMemoryLevel): bool {
+    return self.raw() == other.raw();
+}
+
+/// Allocation categories tracked by `MemoryBudgetTracker`.
+pub enum MemoryCategory: u32 impl ops::Eq, Copy {
+    render_targets = 0,
+    pipeline_caches = 1,
+    staging_buffers = 2,
+    ui_vertices = 3,
+    images = 4,
+    font_atlases = 5,
+}
+
+/// Number of distinct tracked memory categories.
+pub const MEMORY_CATEGORY_COUNT: usize = 6;
+
+/// Compare memory categories.
+pub fn MemoryCategory.eq(other: &MemoryCategory): bool {
+    return self.raw() == other.raw();
+}
+
+// =========================================================================
+// Choreographer single-clock frame pacer
+// =========================================================================
+
+/// Token authorizing one GPU frame submission from an active Choreographer vsync tick.
+pub struct FramePermit: Copy {
+    pub frame_index: u64;
+    pub vsync_timestamp_ns: u64;
+    pub in_flight_after_submit: u32;
+}
+
+/// Frame pacing and queue-depth telemetry snapshot.
+pub struct PacerStats: Copy {
+    pub submitted_frames: u64;
+    pub completed_frames: u64;
+    pub skipped_idle: u64;
+    pub skipped_invisible: u64;
+    pub skipped_in_flight_cap: u64;
+    pub coalesced_requests: u64;
+    pub callbacks_scheduled: u64;
+    pub max_in_flight_observed: u32;
+    pub current_in_flight: u32;
+    pub effective_max_in_flight: u32;
+    pub last_vsync_ns: u64;
+    pub last_frame_duration_ns: u64;
+    pub wait_total_ns: u64;
+    pub wait_count: u64;
+    pub pending_callback: bool;
+}
+
+/// Single-clock Choreographer frame pacer for one Android surface.
+/// Guarantees:
+/// - At most ONE pending frame callback per surface.
+/// - ZERO submissions when idle/clean or invisible/paused/stopped.
+/// - At most `min(requested, min(2, device_max_in_flight))` frames in flight.
+pub struct ChoreographerPacer {
+    max_in_flight: u32;
+    pending_callback: bool;
+    dirty: bool;
+    surface_ready: bool;
+    visible: bool;
+    paused: bool;
+    stopped: bool;
+    in_flight_serials: ArrayList<u64>;
+    next_frame_index: u64;
+    submitted_frames: u64;
+    completed_frames: u64;
+    skipped_idle: u64;
+    skipped_invisible: u64;
+    skipped_in_flight_cap: u64;
+    coalesced_requests: u64;
+    callbacks_scheduled: u64;
+    max_in_flight_observed: u32;
+    last_vsync_ns: u64;
+    last_frame_duration_ns: u64;
+    wait_total_ns: u64;
+    wait_count: u64;
+}
+
+/// Construct a pacer capped to `min(requested_in_flight, min(2, device_max_in_flight))`.
+pub fn ChoreographerPacer::new(
+    requested_in_flight: u32,
+    device_max_in_flight: u32,
+): ChoreographerPacer {
+    var cap = ANDROID_MAX_FRAMES_IN_FLIGHT;
+    if (device_max_in_flight > 0 && device_max_in_flight < cap) {
+        cap = device_max_in_flight;
+    }
+    if (requested_in_flight > 0 && requested_in_flight < cap) {
+        cap = requested_in_flight;
+    }
+    if (cap == 0) {
+        cap = 1;
+    }
+    var serials = ArrayList<u64>::new();
+    discard serials.try_reserve(cap as usize);
+    return ChoreographerPacer {
+        max_in_flight: cap,
+        pending_callback: false,
+        dirty: false,
+        surface_ready: false,
+        visible: true,
+        paused: false,
+        stopped: false,
+        in_flight_serials: move serials,
+        next_frame_index: 1,
+        submitted_frames: 0,
+        completed_frames: 0,
+        skipped_idle: 0,
+        skipped_invisible: 0,
+        skipped_in_flight_cap: 0,
+        coalesced_requests: 0,
+        callbacks_scheduled: 0,
+        max_in_flight_observed: 0,
+        last_vsync_ns: 0,
+        last_frame_duration_ns: 0,
+        wait_total_ns: 0,
+        wait_count: 0,
+    };
+}
+
+/// Update whether a valid non-zero-extent surface is attached.
+pub mut fn ChoreographerPacer.set_surface_ready(ready: bool) {
+    self.surface_ready = ready;
+    if (!ready) {
+        self.pending_callback = false;
+    }
+}
+
+/// Update surface visibility (cancels pending callback when hidden).
+pub mut fn ChoreographerPacer.set_visible(visible: bool) {
+    self.visible = visible;
+    if (!visible) {
+        self.pending_callback = false;
+    }
+}
+
+/// Update lifecycle pause state (cancels pending callback when paused).
+pub mut fn ChoreographerPacer.set_paused(paused: bool) {
+    self.paused = paused;
+    if (paused) {
+        self.pending_callback = false;
+    }
+}
+
+/// Permanently stop scheduling after a fatal device loss or unrecoverable error.
+pub mut fn ChoreographerPacer.set_stopped(stopped: bool) {
+    self.stopped = stopped;
+    if (stopped) {
+        self.pending_callback = false;
+    }
+}
+
+/// Mark UI/scene state dirty so the next `request_frame()` schedules one Choreographer tick.
+pub mut fn ChoreographerPacer.mark_dirty() {
+    self.dirty = true;
+}
+
+/// Request a Choreographer `doFrame` callback. Returns `true` ONLY when the host must
+/// actually call `Choreographer.postFrameCallback(...)` (at most one pending at a time).
+pub mut fn ChoreographerPacer.request_frame(): bool {
+    if (self.stopped || !self.surface_ready || !self.visible || self.paused) {
+        self.skipped_invisible += 1;
+        return false;
+    }
+    if (!self.dirty) {
+        self.skipped_idle += 1;
+        return false;
+    }
+    if (self.pending_callback) {
+        self.coalesced_requests += 1;
+        return false;
+    }
+    self.pending_callback = true;
+    self.callbacks_scheduled += 1;
+    return true;
+}
+
+/// Called on Choreographer `doFrame(frameTimeNanos)`. Consumes the single pending callback.
+/// Returns a `FramePermit` only when surface is ready/visible/unpaused, state is dirty,
+/// and frames-in-flight is strictly below `effective_max_in_flight`.
+pub mut fn ChoreographerPacer.on_vsync(vsync_timestamp_ns: u64): FramePermit? {
+    self.pending_callback = false;
+    if (self.stopped || !self.surface_ready || !self.visible || self.paused) {
+        self.skipped_invisible += 1;
+        return null;
+    }
+    if (!self.dirty) {
+        self.skipped_idle += 1;
+        return null;
+    }
+    let cur = self.in_flight_serials.len() as u32;
+    if (cur >= self.max_in_flight) {
+        self.skipped_in_flight_cap += 1;
+        return null;
+    }
+    if (self.last_vsync_ns > 0 && vsync_timestamp_ns > self.last_vsync_ns) {
+        self.last_frame_duration_ns = vsync_timestamp_ns - self.last_vsync_ns;
+    }
+    self.last_vsync_ns = vsync_timestamp_ns;
+    self.dirty = false;
+    let idx = self.next_frame_index;
+    self.next_frame_index += 1;
+    return FramePermit {
+        frame_index: idx,
+        vsync_timestamp_ns: vsync_timestamp_ns,
+        in_flight_after_submit: cur + 1,
+    };
+}
+
+/// Record a GPU submission carrying `serial`. Updates in-flight depth and high-water mark.
+pub mut fn ChoreographerPacer.notify_frame_submitted(serial: u64) {
+    discard self.in_flight_serials.try_push(serial);
+    self.submitted_frames += 1;
+    let depth = self.in_flight_serials.len() as u32;
+    if (depth > self.max_in_flight_observed) {
+        self.max_in_flight_observed = depth;
+    }
+}
+
+/// Record GPU completion up to and including `completed_serial`.
+pub mut fn ChoreographerPacer.notify_frame_completed(completed_serial: u64) {
+    var write_i: usize = 0;
+    for (i in 0..self.in_flight_serials.len()) {
+        let s = self.in_flight_serials[i];
+        if (s <= completed_serial) {
+            self.completed_frames += 1;
+        } else {
+            self.in_flight_serials[write_i] = s;
+            write_i += 1;
+        }
+    }
+    while (self.in_flight_serials.len() > write_i) {
+        self.in_flight_serials.pop();
+    }
+}
+
+/// Record time spent waiting for acquire/fence/present pacing.
+pub mut fn ChoreographerPacer.record_wait(wait_ns: u64) {
+    self.wait_total_ns = self.wait_total_ns +% wait_ns;
+    self.wait_count += 1;
+}
+
+/// Snapshot current pacing telemetry.
+pub fn ChoreographerPacer.stats(): PacerStats {
+    return PacerStats {
+        submitted_frames: self.submitted_frames,
+        completed_frames: self.completed_frames,
+        skipped_idle: self.skipped_idle,
+        skipped_invisible: self.skipped_invisible,
+        skipped_in_flight_cap: self.skipped_in_flight_cap,
+        coalesced_requests: self.coalesced_requests,
+        callbacks_scheduled: self.callbacks_scheduled,
+        max_in_flight_observed: self.max_in_flight_observed,
+        current_in_flight: self.in_flight_serials.len() as u32,
+        effective_max_in_flight: self.max_in_flight,
+        last_vsync_ns: self.last_vsync_ns,
+        last_frame_duration_ns: self.last_frame_duration_ns,
+        wait_total_ns: self.wait_total_ns,
+        wait_count: self.wait_count,
+        pending_callback: self.pending_callback,
+    };
+}
+
+// =========================================================================
+// Memory budget accounting & LRU eviction under pressure
+// =========================================================================
+
+/// Snapshot of live bytes, peak bytes, allocation count, and soft limit per category.
+pub struct CategoryMemoryStats: Copy {
+    pub live_bytes: u64;
+    pub peak_bytes: u64;
+    pub alloc_count: u64;
+    pub soft_limit_bytes: u64;
+}
+
+/// Summary returned by `MemoryBudgetTracker.trim_memory` or `evict_to_budget`.
+pub struct EvictionReport: Copy {
+    pub evicted_entries: u64;
+    pub freed_bytes: u64;
+    pub remaining_bytes: u64;
+    pub skipped_pinned: u64;
+}
+
+struct TrackedAllocEntry {
+    id: u64;
+    category: MemoryCategory;
+    bytes: u64;
+    last_used_tick: u64;
+    evictable: bool;
+    pinned: bool;
+    alive: bool;
+}
+
+/// Tracks GPU/renderer memory totals across all 6 required categories with soft limits
+/// and deterministic LRU eviction respecting pinned/in-flight resources.
+pub struct MemoryBudgetTracker {
+    categories: CategoryMemoryStats[6];
+    global_soft_limit_bytes: u64;
+    live_bytes_total: u64;
+    peak_bytes_total: u64;
+    evicted_entries_total: u64;
+    evicted_total_bytes: u64;
+    tick: u64;
+    entries: ArrayList<TrackedAllocEntry>;
+}
+
+/// Construct a budget tracker with sensible mobile soft limits (all customizable).
+pub fn MemoryBudgetTracker::new(global_soft_limit_bytes: u64): MemoryBudgetTracker {
+    let default_cat = CategoryMemoryStats {
+        live_bytes: 0,
+        peak_bytes: 0,
+        alloc_count: 0,
+        soft_limit_bytes: global_soft_limit_bytes,
+    };
+    return MemoryBudgetTracker {
+        categories: [default_cat; 6],
+        global_soft_limit_bytes: global_soft_limit_bytes,
+        live_bytes_total: 0,
+        peak_bytes_total: 0,
+        evicted_entries_total: 0,
+        evicted_total_bytes: 0,
+        tick: 0,
+        entries: ArrayList<TrackedAllocEntry>::new(),
+    };
+}
+
+/// Override the soft byte limit for one allocation category.
+pub mut fn MemoryBudgetTracker.set_category_soft_limit(cat: MemoryCategory, bytes: u64) {
+    self.categories[cat.raw() as usize].soft_limit_bytes = bytes;
+}
+
+/// Read totals for one allocation category.
+pub fn MemoryBudgetTracker.category_stats(cat: MemoryCategory): CategoryMemoryStats {
+    return self.categories[cat.raw() as usize];
+}
+
+/// Combined live bytes across all 6 categories.
+pub fn MemoryBudgetTracker.total_live_bytes(): u64 {
+    return self.live_bytes_total;
+}
+
+/// Peak combined live bytes observed.
+pub fn MemoryBudgetTracker.total_peak_bytes(): u64 {
+    return self.peak_bytes_total;
+}
+
+/// Total entries evicted over the lifetime of this tracker.
+pub fn MemoryBudgetTracker.evicted_total_entries(): u64 {
+    return self.evicted_entries_total;
+}
+
+/// True when any category or the global total exceeds its soft limit.
+pub fn MemoryBudgetTracker.is_over_soft_limit(): bool {
+    if (self.live_bytes_total > self.global_soft_limit_bytes) {
+        return true;
+    }
+    for (i in 0..MEMORY_CATEGORY_COUNT) {
+        if (self.categories[i].live_bytes > self.categories[i].soft_limit_bytes) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Register a tracked allocation under `cat`.
+pub mut fn MemoryBudgetTracker.track_alloc(
+    id: u64,
+    cat: MemoryCategory,
+    bytes: u64,
+    evictable: bool,
+) {
+    self.tick += 1;
+    let ci = cat.raw() as usize;
+    self.categories[ci].live_bytes = self.categories[ci].live_bytes +% bytes;
+    if (self.categories[ci].live_bytes > self.categories[ci].peak_bytes) {
+        self.categories[ci].peak_bytes = self.categories[ci].live_bytes;
+    }
+    self.categories[ci].alloc_count += 1;
+    self.live_bytes_total = self.live_bytes_total +% bytes;
+    if (self.live_bytes_total > self.peak_bytes_total) {
+        self.peak_bytes_total = self.live_bytes_total;
+    }
+    let new_entry = TrackedAllocEntry {
+        id: id,
+        category: cat,
+        bytes: bytes,
+        last_used_tick: self.tick,
+        evictable: evictable,
+        pinned: false,
+        alive: true,
+    };
+    for (i in 0..self.entries.len()) {
+        if (!self.entries[i].alive) {
+            self.entries[i] = new_entry;
+            return;
+        }
+    }
+    discard self.entries.try_push(new_entry);
+}
+
+/// Mark an entry as recently used (moves it to MRU position).
+pub mut fn MemoryBudgetTracker.touch(id: u64): bool {
+    self.tick += 1;
+    for (i in 0..self.entries.len()) {
+        if (self.entries[i].alive && self.entries[i].id == id) {
+            self.entries[i].last_used_tick = self.tick;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Pin or unpin an entry (pinned / in-flight entries are never evicted).
+pub mut fn MemoryBudgetTracker.set_pinned(id: u64, pinned: bool): bool {
+    for (i in 0..self.entries.len()) {
+        if (self.entries[i].alive && self.entries[i].id == id) {
+            self.entries[i].pinned = pinned;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Release a tracked allocation explicitly.
+pub mut fn MemoryBudgetTracker.track_free(id: u64): bool {
+    for (i in 0..self.entries.len()) {
+        if (self.entries[i].alive && self.entries[i].id == id) {
+            let b = self.entries[i].bytes;
+            let ci = self.entries[i].category.raw() as usize;
+            self.entries[i].alive = false;
+            if (self.categories[ci].live_bytes >= b) {
+                self.categories[ci].live_bytes -= b;
+            } else {
+                self.categories[ci].live_bytes = 0;
+            }
+            if (self.categories[ci].alloc_count > 0) {
+                self.categories[ci].alloc_count -= 1;
+            }
+            if (self.live_bytes_total >= b) {
+                self.live_bytes_total -= b;
+            } else {
+                self.live_bytes_total = 0;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Evict least-recently-used unpinned evictable entries until `total_live_bytes <= target_bytes`
+/// (or no eligible entries remain).
+pub mut fn MemoryBudgetTracker.evict_to_budget(target_bytes: u64): EvictionReport {
+    var evicted: u64 = 0;
+    var freed: u64 = 0;
+    var skipped_pinned: u64 = 0;
+
+    for (i in 0..self.entries.len()) {
+        if (
+            self.entries[i].alive && self.entries[i].evictable && self.entries[i].pinned
+        ) {
+            skipped_pinned += 1;
+        }
+    }
+
+    while (self.live_bytes_total > target_bytes) {
+        var victim_found = false;
+        var victim_idx: usize = 0;
+        var victim_tick: u64 = 0xFFFFFFFFFFFFFFFF;
+        for (i in 0..self.entries.len()) {
+            let e = self.entries[i];
+            if (e.alive && e.evictable && !e.pinned && e.last_used_tick < victim_tick) {
+                victim_tick = e.last_used_tick;
+                victim_idx = i;
+                victim_found = true;
+            }
+        }
+        if (!victim_found) {
+            break;
+        }
+        let b = self.entries[victim_idx].bytes;
+        let ci = self.entries[victim_idx].category.raw() as usize;
+        self.entries[victim_idx].alive = false;
+        if (self.categories[ci].live_bytes >= b) {
+            self.categories[ci].live_bytes -= b;
+        } else {
+            self.categories[ci].live_bytes = 0;
+        }
+        if (self.categories[ci].alloc_count > 0) {
+            self.categories[ci].alloc_count -= 1;
+        }
+        if (self.live_bytes_total >= b) {
+            self.live_bytes_total -= b;
+        } else {
+            self.live_bytes_total = 0;
+        }
+        evicted += 1;
+        freed = freed +% b;
+        self.evicted_entries_total += 1;
+        self.evicted_total_bytes = self.evicted_total_bytes +% b;
+    }
+
+    return EvictionReport {
+        evicted_entries: evicted,
+        freed_bytes: freed,
+        remaining_bytes: self.live_bytes_total,
+        skipped_pinned: skipped_pinned,
+    };
+}
+
+/// Respond to Android memory pressure notifications (`onTrimMemory`).
+pub mut fn MemoryBudgetTracker.trim_memory(level: TrimMemoryLevel): EvictionReport {
+    return match level {
+        .none => EvictionReport {
+            evicted_entries: 0,
+            freed_bytes: 0,
+            remaining_bytes: self.live_bytes_total,
+            skipped_pinned: 0,
+        },
+        .moderate => self.evict_to_budget(self.global_soft_limit_bytes),
+        .low => self.evict_to_budget(self.global_soft_limit_bytes / 2),
+        .critical => self.evict_to_budget(0),
+    };
+}
+
+// =========================================================================
+// UUID / driver-keyed pipeline cache manager with corruption recovery
+// =========================================================================
+
+/// Outcome of validating an untrusted pipeline cache blob before passing to Vulkan.
+pub struct PipelineCacheValidation: Copy {
+    pub status: PipelineCacheStatus;
+    pub payload_offset: usize;
+    pub payload_len: usize;
+    pub recovered_from_error: bool;
+}
+
+/// Manages UUID/driver-keyed pipeline cache validation and automatic corruption recovery.
+/// Untrusted bytes NEVER reach `vkCreatePipelineCache` unless magic, version, size cap,
+/// SHA-256 digest, and device fingerprint all match.
+pub struct PipelineCacheManager {
+    fingerprint: CacheFingerprint;
+    loads_ok_count: u64;
+    misses: u64;
+    recoveries_count: u64;
+    last_status_val: PipelineCacheStatus;
+}
+
+/// Construct a pipeline cache manager bound to the active device/driver UUID fingerprint.
+pub fn PipelineCacheManager::new(fingerprint: CacheFingerprint): PipelineCacheManager {
+    return PipelineCacheManager {
+        fingerprint: fingerprint,
+        loads_ok_count: 0,
+        misses: 0,
+        recoveries_count: 0,
+        last_status_val: PipelineCacheStatus::missing,
+    };
+}
+
+/// Validate a raw blob from disk. On corruption, version mismatch, fingerprint mismatch,
+/// or oversize, increments recovery counter and returns zero payload so the caller starts
+/// cleanly with an empty pipeline cache.
+pub mut fn PipelineCacheManager.validate_or_recover(raw: Slice<u8>): PipelineCacheValidation {
+    if (raw.len() == 0) {
+        self.misses += 1;
+        self.last_status_val = PipelineCacheStatus::missing;
+        return PipelineCacheValidation {
+            status: PipelineCacheStatus::missing,
+            payload_offset: 0,
+            payload_len: 0,
+            recovered_from_error: false,
+        };
+    }
+    if (raw.len() > PIPELINE_CACHE_MAX_BYTES) {
+        self.recoveries_count += 1;
+        self.last_status_val = PipelineCacheStatus::rejected_oversize;
+        return PipelineCacheValidation {
+            status: PipelineCacheStatus::rejected_oversize,
+            payload_offset: 0,
+            payload_len: 0,
+            recovered_from_error: true,
+        };
+    }
+    let v = verify_cache_blob(&self.fingerprint, raw);
+    if (v.status == PipelineCacheStatus::loaded) {
+        self.loads_ok_count += 1;
+        self.last_status_val = PipelineCacheStatus::loaded;
+        return PipelineCacheValidation {
+            status: PipelineCacheStatus::loaded,
+            payload_offset: v.payload_offset,
+            payload_len: v.payload_len,
+            recovered_from_error: false,
+        };
+    }
+    self.recoveries_count += 1;
+    self.last_status_val = v.status;
+    return PipelineCacheValidation {
+        status: v.status,
+        payload_offset: 0,
+        payload_len: 0,
+        recovered_from_error: true,
+    };
+}
+
+/// Seal a verified cache payload bound to this manager's UUID/driver fingerprint.
+pub fn PipelineCacheManager.seal(payload: Slice<u8>): ArrayList<u8>? {
+    return match seal_cache_blob(&self.fingerprint, payload) {
+        ok(blob) => blob,
+        err(_) => null,
+    };
+}
+
+/// Number of valid caches loaded.
+pub fn PipelineCacheManager.loads_ok(): u64 {
+    return self.loads_ok_count;
+}
+
+/// Number of corrupt/mismatched/oversize caches cleanly recovered by resetting empty.
+pub fn PipelineCacheManager.recoveries(): u64 {
+    return self.recoveries_count;
+}
+
+/// Most recent validation status.
+pub fn PipelineCacheManager.last_status(): PipelineCacheStatus {
+    return self.last_status_val;
+}
+
+@build::test
+test "choreographer_pacer_enforces_single_callback_idle_and_cap_2" {
+    var pacer = ChoreographerPacer::new(4, 3);
+    assert(pacer.stats().effective_max_in_flight == 2, "Android hard cap must be 2");
+
+    // Surface not yet ready -> skipped as invisible/unavailable.
+    assert(!pacer.request_frame());
+    assert(pacer.on_vsync(500) == null);
+    assert(pacer.stats().submitted_frames == 0);
+    assert(pacer.stats().skipped_invisible == 2);
+
+    // Ready surface + idle/clean -> zero callbacks & zero permits (skipped_idle == 2).
+    pacer.set_surface_ready(true);
+    assert(!pacer.request_frame());
+    assert(pacer.on_vsync(1000) == null);
+    assert(pacer.stats().submitted_frames == 0);
+    assert(pacer.stats().skipped_idle == 2);
+
+    // Ready surface + dirty -> exactly one pending callback; duplicates coalesce.
+    pacer.mark_dirty();
+    assert(pacer.request_frame());
+    assert(!pacer.request_frame());
+    assert(pacer.stats().callbacks_scheduled == 1);
+    assert(pacer.stats().coalesced_requests == 1);
+
+    // Frame 1 & Frame 2 allowed; Frame 3 blocked by in-flight cap = 2.
+    assert(pacer.on_vsync(16666666) != null);
+    pacer.notify_frame_submitted(1);
+    pacer.mark_dirty();
+    assert(pacer.request_frame());
+    assert(pacer.on_vsync(33333333) != null);
+    pacer.notify_frame_submitted(2);
+    assert(pacer.stats().last_frame_duration_ns == 16666667);
+
+    pacer.mark_dirty();
+    assert(pacer.request_frame());
+    assert(pacer.on_vsync(50000000) == null);
+    assert(pacer.stats().skipped_in_flight_cap == 1);
+
+    // Completing serial 1 frees a slot.
+    pacer.notify_frame_completed(1);
+    assert(pacer.stats().current_in_flight == 1);
+    assert(pacer.on_vsync(66666666) != null);
+
+    // Invisible/paused -> zero submissions.
+    pacer.set_visible(false);
+    pacer.mark_dirty();
+    assert(!pacer.request_frame());
+    assert(pacer.on_vsync(83333333) == null);
+}
+
+@build::test
+test "memory_budget_lru_eviction_respects_pinned_and_categories" {
+    var budget = MemoryBudgetTracker::new(100);
+    budget.track_alloc(1, MemoryCategory::images, 40, true);
+    budget.track_alloc(2, MemoryCategory::font_atlases, 40, true);
+    budget.track_alloc(3, MemoryCategory::render_targets, 30, false);
+    budget.track_alloc(4, MemoryCategory::staging_buffers, 20, true);
+    budget.set_pinned(1, true);
+    discard budget.touch(2);
+    assert(budget.is_over_soft_limit());
+    assert(budget.total_live_bytes() == 130);
+
+    // Must evict id=4 (LRU unpinned evictable) before id=2, skip pinned id=1 & non-evictable id=3.
+    let rep = budget.trim_memory(TrimMemoryLevel::moderate);
+    assert(rep.evicted_entries == 2);
+    assert(rep.freed_bytes == 60);
+    assert(rep.skipped_pinned == 1);
+    assert(budget.total_live_bytes() == 70);
+    assert(budget.category_stats(MemoryCategory::images).live_bytes == 40);
+    assert(budget.category_stats(MemoryCategory::render_targets).live_bytes == 30);
+    assert(budget.category_stats(MemoryCategory::font_atlases).live_bytes == 0);
+    assert(budget.category_stats(MemoryCategory::staging_buffers).live_bytes == 0);
+}

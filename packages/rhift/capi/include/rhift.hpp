@@ -193,6 +193,7 @@ enum class WindowKind : uint32_t {
     DComp = RhiftWindowKind_dcomp,
     Xcb = RhiftWindowKind_xcb,
     Wayland = RhiftWindowKind_wayland,
+    Android = RhiftWindowKind_android,
 };
 
 enum class PresentMode : uint32_t {

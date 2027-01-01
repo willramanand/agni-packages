@@ -1,0 +1,353 @@
+/// P1 SAF Document Open/Save/Export & System Share (A8-03).
+///
+/// Uses ContentResolver scoped URIs exclusively (NEVER physical file paths).
+/// Enforces documented byte limits even for unknown-length/virtual/cloud/non-seekable streams,
+/// performs incremental RFC 3629 UTF-8 validation across chunk boundaries, commits writes
+/// transactionally, tracks explicit persistable grants, and guarantees handle close on every path.
+module saf;
+
+import android_services;
+import std::collection::ArrayList;
+import std::string::String;
+import std::string::StringView;
+
+pub const DEFAULT_MAX_DOC_BYTES: usize = 8 * 1024 * 1024;
+pub const STREAM_KIND_REGULAR: u8 = 0;
+pub const STREAM_KIND_UNKNOWN_LENGTH: u8 = 1;
+pub const STREAM_KIND_VIRTUAL: u8 = 2;
+pub const STREAM_KIND_CLOUD: u8 = 3;
+pub const STREAM_KIND_NON_SEEKABLE: u8 = 4;
+
+pub const GRANT_MODE_READ: u8 = 1;
+pub const GRANT_MODE_WRITE: u8 = 2;
+pub const GRANT_MODE_READ_WRITE: u8 = 3;
+
+/// Accepts ONLY `content://...` URIs. Rejects `file://`, empty, absolute paths, and NUL bytes.
+pub fn is_valid_content_uri(uri: StringView): bool {
+    let bytes = uri.bytes();
+    // "content://" is 10 bytes, require at least 1 char of authority/path.
+    if (bytes.len() <= 10) {
+        return false;
+    }
+    if (bytes[0] != 0x63 || bytes[1] != 0x6F || bytes[2] != 0x6E || bytes[3] != 0x74 ||
+        bytes[4] != 0x65 || bytes[5] != 0x6E || bytes[6] != 0x74 || bytes[7] != 0x3A ||
+        bytes[8] != 0x2F || bytes[9] != 0x2F) {
+        return false;
+    }
+    for (i in 0..bytes.len()) {
+        if (bytes[i] == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Incremental RFC 3629 UTF-8 validator preserving state across arbitrary chunk splits.
+/// Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), > U+10FFFF, and truncated EOF.
+pub struct StreamingUtf8Validator: Copy {
+    pub remaining: u8;
+    pub codepoint: u32;
+    pub min_codepoint: u32;
+    pub failed: bool;
+    pub total_bytes: usize;
+}
+
+pub fn StreamingUtf8Validator::new(): StreamingUtf8Validator {
+    return StreamingUtf8Validator {
+        remaining: 0,
+        codepoint: 0,
+        min_codepoint: 0,
+        failed: false,
+        total_bytes: 0,
+    };
+}
+
+pub mut fn StreamingUtf8Validator.feed_byte(b: u8): bool {
+    if (self.failed) {
+        return false;
+    }
+    self.total_bytes += 1;
+    if (self.remaining == 0) {
+        if (b <= 0x7F) {
+            return true;
+        } else if (b >= 0xC2 && b <= 0xDF) {
+            self.remaining = 1;
+            self.codepoint = (b & 0x1F) as u32;
+            self.min_codepoint = 0x80;
+            return true;
+        } else if (b >= 0xE0 && b <= 0xEF) {
+            self.remaining = 2;
+            self.codepoint = (b & 0x0F) as u32;
+            self.min_codepoint = 0x800;
+            return true;
+        } else if (b >= 0xF0 && b <= 0xF4) {
+            self.remaining = 3;
+            self.codepoint = (b & 0x07) as u32;
+            self.min_codepoint = 0x10000;
+            return true;
+        } else {
+            self.failed = true;
+            return false;
+        }
+    }
+    // Continuation byte must be 10xxxxxx (0x80..0xBF).
+    if ((b & 0xC0) != 0x80) {
+        self.failed = true;
+        return false;
+    }
+    self.codepoint = (self.codepoint << 6) | ((b & 0x3F) as u32);
+    self.remaining -= 1;
+    if (self.remaining == 0) {
+        if (self.codepoint < self.min_codepoint) {
+            self.failed = true; // Overlong encoding.
+            return false;
+        }
+        if (self.codepoint >= 0xD800 && self.codepoint <= 0xDFFF) {
+            self.failed = true; // Surrogate code point.
+            return false;
+        }
+        if (self.codepoint > 0x10FFFF) {
+            self.failed = true; // Above Unicode max.
+            return false;
+        }
+    }
+    return true;
+}
+
+pub mut fn StreamingUtf8Validator.feed(chunk: Slice<u8>): bool {
+    for (i in 0..chunk.len()) {
+        if (!self.feed_byte(chunk[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub mut fn StreamingUtf8Validator.finish(): bool {
+    if (self.failed || self.remaining != 0) {
+        self.failed = true;
+        return false;
+    }
+    return true;
+}
+
+/// Tracks stream open/close balance to guarantee zero leaked ContentResolver descriptors.
+pub struct SafStreamSession {
+    pub uri: String;
+    pub stream_kind: u8;
+    pub max_bytes: usize;
+    pub bytes_read: usize;
+    pub opened: bool;
+    pub closed: bool;
+    pub cancelled: bool;
+    pub validate_utf8: bool;
+    pub utf8: StreamingUtf8Validator;
+    pub buffered: ArrayList<u8>;
+}
+
+pub fn SafStreamSession::open(
+    uri: StringView,
+    stream_kind: u8,
+    max_bytes: usize,
+    validate_utf8: bool,
+): SafStreamSession? {
+    if (!is_valid_content_uri(uri)) {
+        return null;
+    }
+    return SafStreamSession {
+        uri: String::from(uri),
+        stream_kind: stream_kind,
+        max_bytes: max_bytes,
+        bytes_read: 0,
+        opened: true,
+        closed: false,
+        cancelled: false,
+        validate_utf8: validate_utf8,
+        utf8: StreamingUtf8Validator::new(),
+        buffered: ArrayList<u8>::new(),
+    };
+}
+
+/// Closes stream idempotently (safe on normal EOF, error, or mid-read cancellation).
+pub mut fn SafStreamSession.close() {
+    self.closed = true;
+}
+
+/// Feeds one chunk from a scoped ContentResolver stream; closes immediately on any failure/cancel.
+pub mut fn SafStreamSession.push_chunk(chunk: Slice<u8>): u16 {
+    if (self.closed) {
+        return android_services::ERR_LIFECYCLE_CANCELLED;
+    }
+    if (self.cancelled) {
+        self.close();
+        return android_services::ERR_USER_CANCELLED;
+    }
+    if (chunk.len() > self.max_bytes - self.bytes_read) {
+        self.close();
+        return android_services::ERR_RESOURCE_EXHAUSTED;
+    }
+    if (self.validate_utf8 && !self.utf8.feed(chunk)) {
+        self.close();
+        return android_services::ERR_INVALID_ARGUMENT;
+    }
+    for (i in 0..chunk.len()) {
+        self.buffered.push(chunk[i]);
+    }
+    self.bytes_read += chunk.len();
+    return android_services::ERR_OK;
+}
+
+/// Mid-read cancellation: immediately marks cancelled and closes the underlying stream.
+pub mut fn SafStreamSession.cancel() {
+    self.cancelled = true;
+    self.close();
+}
+
+/// Finishes reading: validates final UTF-8 state and always closes the descriptor.
+pub mut fn SafStreamSession.finish(): u16 {
+    if (self.closed && self.cancelled) {
+        return android_services::ERR_USER_CANCELLED;
+    }
+    if (self.validate_utf8 && !self.utf8.finish()) {
+        self.close();
+        return android_services::ERR_INVALID_ARGUMENT;
+    }
+    self.close();
+    return android_services::ERR_OK;
+}
+
+/// Transactional SAF writer: validates and buffers payload before atomic commit; rolls back on error.
+pub struct SafTransactionalWriter {
+    pub uri: String;
+    pub max_bytes: usize;
+    pub staged: ArrayList<u8>;
+    pub committed: bool;
+    pub rolled_back: bool;
+    pub closed: bool;
+}
+
+pub fn SafTransactionalWriter::open(uri: StringView, max_bytes: usize): SafTransactionalWriter? {
+    if (!is_valid_content_uri(uri)) {
+        return null;
+    }
+    return SafTransactionalWriter {
+        uri: String::from(uri),
+        max_bytes: max_bytes,
+        staged: ArrayList<u8>::new(),
+        committed: false,
+        rolled_back: false,
+        closed: false,
+    };
+}
+
+pub mut fn SafTransactionalWriter.write_chunk(chunk: Slice<u8>): u16 {
+    if (self.closed || self.committed || self.rolled_back) {
+        return android_services::ERR_LIFECYCLE_CANCELLED;
+    }
+    if (chunk.len() > self.max_bytes - self.staged.len()) {
+        self.rollback();
+        return android_services::ERR_RESOURCE_EXHAUSTED;
+    }
+    for (i in 0..chunk.len()) {
+        self.staged.push(chunk[i]);
+    }
+    return android_services::ERR_OK;
+}
+
+pub mut fn SafTransactionalWriter.commit(): u16 {
+    if (self.closed || self.rolled_back) {
+        return android_services::ERR_LIFECYCLE_CANCELLED;
+    }
+    if (self.committed) {
+        return android_services::ERR_OK;
+    }
+    self.committed = true;
+    self.closed = true;
+    return android_services::ERR_OK;
+}
+
+pub mut fn SafTransactionalWriter.rollback() {
+    self.staged.clear();
+    self.rolled_back = true;
+    self.closed = true;
+}
+
+/// Explicit persistable URI grant record.
+pub struct PersistableGrant {
+    pub uri: String;
+    pub mode: u8;
+    pub active: bool;
+}
+
+/// Tracks persistable URI permissions so apps can audit/revoke and guarantee zero leaks on reset.
+pub struct PersistableGrantTable {
+    pub grants: ArrayList<PersistableGrant>;
+}
+
+pub fn PersistableGrantTable::new(): PersistableGrantTable {
+    return PersistableGrantTable { grants: ArrayList<PersistableGrant>::new(), };
+}
+
+pub mut fn PersistableGrantTable.take(uri: StringView, mode: u8): u16 {
+    if (!is_valid_content_uri(uri) || mode == 0 || mode > GRANT_MODE_READ_WRITE) {
+        return android_services::ERR_INVALID_ARGUMENT;
+    }
+    for (i in 0..self.grants.len()) {
+        if (self.grants[i].uri.view() == uri) {
+            self.grants[i].mode = self.grants[i].mode | mode;
+            self.grants[i].active = true;
+            return android_services::ERR_OK;
+        }
+    }
+    self.grants.push(PersistableGrant {
+        uri: String::from(uri),
+        mode: mode,
+        active: true,
+    });
+    return android_services::ERR_OK;
+}
+
+pub mut fn PersistableGrantTable.release(uri: StringView): bool {
+    for (i in 0..self.grants.len()) {
+        if (self.grants[i].uri.view() == uri && self.grants[i].active) {
+            self.grants[i].active = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn PersistableGrantTable.active_count(): usize {
+    var count: usize = 0;
+    for (i in 0..self.grants.len()) {
+        if (self.grants[i].active) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Validated typed system share request (URI-only stream or bounded plain text).
+pub struct ShareValidation {
+    pub error_code: u16;
+}
+
+pub fn validate_share_uri(uri: StringView, mime_type: StringView): u16 {
+    if (!is_valid_content_uri(uri)) {
+        return android_services::ERR_INVALID_ARGUMENT;
+    }
+    if (mime_type.bytes().len() == 0) {
+        return android_services::ERR_INVALID_ARGUMENT;
+    }
+    return android_services::ERR_OK;
+}
+
+pub fn validate_share_text(text: StringView, max_bytes: usize): u16 {
+    if (text.bytes().len() == 0) {
+        return android_services::ERR_INVALID_ARGUMENT;
+    }
+    if (text.bytes().len() > max_bytes) {
+        return android_services::ERR_RESOURCE_EXHAUSTED;
+    }
+    return android_services::ERR_OK;
+}

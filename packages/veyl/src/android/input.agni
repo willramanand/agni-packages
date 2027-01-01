@@ -1,0 +1,330 @@
+// Android multi-pointer tracking, gesture cancellation, scroll/fling/nested arbitration,
+// stylus/hover/wheel/keys, and predictive back state machine (A7-06).
+module android::input;
+
+import std::collection::ArrayList;
+import std::ops;
+
+pub enum PointerTool: Copy, ops::Eq {
+    finger,
+    stylus,
+    mouse,
+    eraser,
+    unknown,
+}
+
+pub enum PointerAction: Copy, ops::Eq {
+    down,
+    move_ev,
+    up,
+    cancel,
+    hover_enter,
+    hover_move,
+    hover_exit,
+    scroll,
+}
+
+pub struct PointerSample: Copy {
+    pub pointer_id: i32; // Stable Android pointer ID (NOT array index!)
+    pub tool: PointerTool;
+    pub x_dp: f32;
+    pub y_dp: f32;
+    pub pressure: f32;
+    pub tilt_rad: f32;
+    pub event_time_ns: u64;
+    pub historical: bool;
+}
+
+pub struct ActivePointer: Copy {
+    pub pointer_id: i32;
+    pub tool: PointerTool;
+    pub down_x_dp: f32;
+    pub down_y_dp: f32;
+    pub last_x_dp: f32;
+    pub last_y_dp: f32;
+    pub down_time_ns: u64;
+    pub last_time_ns: u64;
+    pub dragging: bool;
+    pub long_pressed: bool;
+}
+
+pub struct KeyEventData: Copy {
+    pub key_code: i32;
+    pub unicode_char: u32;
+    pub meta_state: i32;
+    pub is_down: bool;
+    pub repeat_count: i32;
+    pub from_hardware_keyboard: bool;
+}
+
+pub enum BackEdge: Copy, ops::Eq {
+    left,
+    right,
+}
+
+pub enum PredictiveBackPhase: Copy, ops::Eq {
+    idle,
+    previewing,
+    committed,
+    cancelled,
+}
+
+pub struct PredictiveBackState: Copy {
+    pub phase: PredictiveBackPhase = .idle;
+    pub edge: BackEdge = .left;
+    pub progress: f32 = 0.0;
+    pub saved_route_depth: u32 = 0;
+    pub commit_count: u64 = 0;
+    pub cancel_count: u64 = 0;
+}
+
+pub fn PredictiveBackState::new(): PredictiveBackState {
+    return PredictiveBackState {
+        phase: .idle,
+        edge: .left,
+        progress: 0.0,
+        saved_route_depth: 0,
+        commit_count: 0,
+        cancel_count: 0,
+    };
+}
+
+pub mut fn PredictiveBackState.on_back_started(edge: BackEdge, current_depth: u32): bool {
+    if (current_depth <= 1) {
+        return false; // Let system handle root-level back!
+    }
+    self.phase = .previewing;
+    self.edge = edge;
+    self.progress = 0.0;
+    self.saved_route_depth = current_depth;
+    return true;
+}
+
+pub mut fn PredictiveBackState.on_back_progressed(progress: f32): bool {
+    if (self.phase != .previewing) {
+        return false;
+    }
+    var p = progress;
+    if (p < 0.0) {
+        p = 0.0;
+    }
+    if (p > 1.0) {
+        p = 1.0;
+    }
+    self.progress = p;
+    return true;
+}
+
+pub mut fn PredictiveBackState.on_back_invoked(): bool {
+    if (self.phase != .previewing) {
+        return false;
+    }
+    self.phase = .committed;
+    self.progress = 1.0;
+    self.commit_count += 1;
+    return true;
+}
+
+pub mut fn PredictiveBackState.on_back_cancelled(): bool {
+    if (self.phase != .previewing) {
+        return false;
+    }
+    self.phase = .cancelled;
+    self.progress = 0.0;
+    self.cancel_count += 1;
+    return true;
+}
+
+pub mut fn PredictiveBackState.reset_idle() {
+    self.phase = .idle;
+    self.progress = 0.0;
+}
+
+pub struct NestedScrollResult: Copy {
+    pub consumed_inner_y: f32;
+    pub consumed_outer_y: f32;
+    pub overscroll_y: f32;
+}
+
+/// Arbitrates vertical drag/fling between an inner scrollable container and an outer parent.
+pub fn arbitrate_nested_scroll(
+    delta_y: f32,
+    inner_offset: f32,
+    inner_max: f32,
+    outer_offset: f32,
+    outer_max: f32,
+): NestedScrollResult {
+    var rem = delta_y;
+    var c_inner: f32 = 0.0;
+    var c_outer: f32 = 0.0;
+    if (rem > 0.0) {
+        let inner_room = if (inner_max > inner_offset) { inner_max - inner_offset } else { 0.0 };
+        c_inner = if (rem < inner_room) { rem } else { inner_room };
+        rem -= c_inner;
+        let outer_room = if (outer_max > outer_offset) { outer_max - outer_offset } else { 0.0 };
+        c_outer = if (rem < outer_room) { rem } else { outer_room };
+        rem -= c_outer;
+    } else if (rem < 0.0) {
+        let inner_room = if (inner_offset > 0.0) { -inner_offset } else { 0.0 };
+        c_inner = if (rem > inner_room) { rem } else { inner_room };
+        rem -= c_inner;
+        let outer_room = if (outer_offset > 0.0) { -outer_offset } else { 0.0 };
+        c_outer = if (rem > outer_room) { rem } else { outer_room };
+        rem -= c_outer;
+    }
+    return NestedScrollResult {
+        consumed_inner_y: c_inner,
+        consumed_outer_y: c_outer,
+        overscroll_y: rem,
+    };
+}
+
+/// Tracks multi-pointer input by stable Android pointer ID (never array index),
+/// handles touch slop, long-press, velocity/fling, and cancels cleanly on focus/surface loss.
+pub struct AndroidInputTracker {
+    pub active: ArrayList<ActivePointer>;
+    pub touch_slop_dp: f32;
+    pub long_press_ms: u64;
+    pub fling_velocity_y_dp_s: f32;
+    pub hover_active: bool;
+    pub hover_x_dp: f32;
+    pub hover_y_dp: f32;
+    pub last_wheel_x: f32;
+    pub last_wheel_y: f32;
+    pub cancel_count: u64;
+    pub historical_samples_seen: u64;
+    pub key_events_seen: u64;
+    pub back: PredictiveBackState;
+}
+
+pub fn AndroidInputTracker::new(touch_slop_dp: f32, long_press_ms: u64): AndroidInputTracker {
+    return AndroidInputTracker {
+        active: ArrayList<ActivePointer>::new(),
+        touch_slop_dp: if (touch_slop_dp > 0.0) { touch_slop_dp } else { 8.0 },
+        long_press_ms: if (long_press_ms > 0) { long_press_ms } else { 500 },
+        fling_velocity_y_dp_s: 0.0,
+        hover_active: false,
+        hover_x_dp: 0.0,
+        hover_y_dp: 0.0,
+        last_wheel_x: 0.0,
+        last_wheel_y: 0.0,
+        cancel_count: 0,
+        historical_samples_seen: 0,
+        key_events_seen: 0,
+        back: PredictiveBackState::new(),
+    };
+}
+
+fn AndroidInputTracker.find_slot(pointer_id: i32): usize? {
+    for (i in 0..self.active.len()) {
+        if (self.active[i].pointer_id == pointer_id) {
+            return i;
+        }
+    }
+    return null;
+}
+
+pub mut fn AndroidInputTracker.on_pointer(action: PointerAction, sample: PointerSample): bool {
+    if (sample.historical) {
+        self.historical_samples_seen += 1;
+    }
+    if (action == .down) {
+        if (self.find_slot(sample.pointer_id) != null) {
+            return false;
+        }
+        self.active.push(ActivePointer {
+            pointer_id: sample.pointer_id,
+            tool: sample.tool,
+            down_x_dp: sample.x_dp,
+            down_y_dp: sample.y_dp,
+            last_x_dp: sample.x_dp,
+            last_y_dp: sample.y_dp,
+            down_time_ns: sample.event_time_ns,
+            last_time_ns: sample.event_time_ns,
+            dragging: false,
+            long_pressed: false,
+        });
+        return true;
+    }
+    if (action == .move_ev) {
+        if let idx = self.find_slot(sample.pointer_id) {
+            let p = &mut self.active[idx];
+            let dt_ns = if (sample.event_time_ns > p.last_time_ns) {
+                sample.event_time_ns - p.last_time_ns
+            } else {
+                0
+            };
+            if (dt_ns > 0) {
+                let dy = sample.y_dp - p.last_y_dp;
+                self.fling_velocity_y_dp_s = dy / ((dt_ns as f32) / 1.0e9);
+            }
+            p.last_x_dp = sample.x_dp;
+            p.last_y_dp = sample.y_dp;
+            p.last_time_ns = sample.event_time_ns;
+            let dx_total = p.last_x_dp - p.down_x_dp;
+            let dy_total = p.last_y_dp - p.down_y_dp;
+            let dist_sq = dx_total * dx_total + dy_total * dy_total;
+            if (dist_sq >= self.touch_slop_dp * self.touch_slop_dp) {
+                p.dragging = true;
+            }
+            let held_ms = if (sample.event_time_ns >= p.down_time_ns) {
+                (sample.event_time_ns - p.down_time_ns) / 1_000_000
+            } else {
+                0
+            };
+            if (!p.dragging && held_ms >= self.long_press_ms) {
+                p.long_pressed = true;
+            }
+            return true;
+        }
+        return false;
+    }
+    if (action == .up) {
+        if let idx = self.find_slot(sample.pointer_id) {
+            discard self.active.remove(idx);
+            return true;
+        }
+        return false;
+    }
+    if (action == .cancel) {
+        self.cancel_all_gestures();
+        return true;
+    }
+    if (action == .hover_enter || action == .hover_move) {
+        self.hover_active = true;
+        self.hover_x_dp = sample.x_dp;
+        self.hover_y_dp = sample.y_dp;
+        return true;
+    }
+    if (action == .hover_exit) {
+        self.hover_active = false;
+        return true;
+    }
+    if (action == .scroll) {
+        self.last_wheel_x = sample.x_dp;
+        self.last_wheel_y = sample.y_dp;
+        return true;
+    }
+    return false;
+}
+
+pub mut fn AndroidInputTracker.on_key(ev: KeyEventData) {
+    self.key_events_seen += 1;
+    // Clear pending predictive back if user presses escape while previewing.
+    if (ev.is_down && ev.key_code == 111 && self.back.phase == .previewing) {
+        discard self.back.on_back_cancelled();
+    }
+}
+
+/// Cancels all active pointers, hover, and in-flight predictive back on focus/surface loss.
+pub mut fn AndroidInputTracker.cancel_all_gestures() {
+    if (!self.active.is_empty() || self.back.phase == .previewing) {
+        self.cancel_count += 1;
+    }
+    self.active.clear();
+    self.hover_active = false;
+    self.fling_velocity_y_dp_s = 0.0;
+    if (self.back.phase == .previewing) {
+        discard self.back.on_back_cancelled();
+    }
+}

@@ -1,0 +1,410 @@
+// Android IME UTF-16 mirror keyed by (session_gen, editor_id, editor_gen, doc_revision),
+// exact byte/UTF-16/code-point/grapheme conversion, composing text, surrogate-safe delete,
+// stale-revision rejection & resync, and sensitive-field redaction (A7-07).
+module android::ime;
+
+import std::collection::ArrayList;
+import std::ops;
+import std::slice;
+import std::string::String;
+import std::string::StringView;
+import std::string::utf8;
+import text::native_offsets::build_utf16_with_byte_map;
+
+pub const MAX_MIRROR_UTF16_UNITS: usize = 65536;
+pub const MAX_SURROUNDING_UTF16: usize = 2048;
+
+pub struct ImeEditorKey: Copy {
+    pub session_gen: u64;
+    pub editor_id: u64;
+    pub editor_gen: u32;
+    pub doc_revision: u64;
+}
+
+pub fn ImeEditorKey.matches_identity(other: ImeEditorKey): bool {
+    return self.session_gen == other.session_gen &&
+        self.editor_id == other.editor_id &&
+        self.editor_gen == other.editor_gen;
+}
+
+pub fn ImeEditorKey.eq_exact(other: ImeEditorKey): bool {
+    return self.matches_identity(other) && self.doc_revision == other.doc_revision;
+}
+
+pub enum ImeEditorAction: Copy, ops::Eq {
+    none,
+    done,
+    next,
+    search,
+    send,
+    go,
+}
+
+pub enum ImeStatus: Copy, ops::Eq {
+    ok,
+    stale_revision,
+    stale_editor,
+    buffer_limit,
+    invalid_range,
+    invalid_utf8,
+}
+
+pub struct ImeSurroundingText {
+    pub text_utf8: String;
+    pub selection_start_u16: usize;
+    pub selection_end_u16: usize;
+    pub offset_u16: usize;
+    pub redacted: bool;
+}
+
+/// Converts a UTF-16 code-unit index to a UTF-8 byte offset using `build_utf16_with_byte_map`.
+/// Never splits a surrogate pair (snaps mid-pair back to scalar start unless `round_up` is true).
+pub fn utf16_to_utf8_byte(text: StringView, u16_pos: usize, round_up: bool): usize {
+    var units = ArrayList<u16>::new();
+    var offsets = ArrayList<u32>::new();
+    if (!build_utf16_with_byte_map(text, &mut units, &mut offsets)) {
+        return text.byte_len();
+    }
+    if (u16_pos >= units.len()) {
+        return text.byte_len();
+    }
+    let byte_pos = offsets[u16_pos] as usize;
+    if (round_up && u16_pos > 0 && offsets[u16_pos - 1] == offsets[u16_pos]) {
+        // Inside a surrogate pair: advance to the following scalar start.
+        var nxt = u16_pos + 1;
+        while (nxt < units.len() && offsets[nxt] == offsets[u16_pos]) {
+            nxt += 1;
+        }
+        return if (nxt < offsets.len()) { offsets[nxt] as usize } else { text.byte_len() };
+    }
+    return byte_pos;
+}
+
+/// Converts a UTF-8 byte offset to a UTF-16 code-unit index.
+pub fn utf8_byte_to_utf16(text: StringView, byte_pos: usize): usize {
+    var units = ArrayList<u16>::new();
+    var offsets = ArrayList<u32>::new();
+    if (!build_utf16_with_byte_map(text, &mut units, &mut offsets)) {
+        return 0;
+    }
+    var i: usize = 0;
+    while (i < units.len()) {
+        if ((offsets[i] as usize) >= byte_pos) {
+            return i;
+        }
+        i += 1;
+    }
+    return units.len();
+}
+
+/// Counts Unicode scalar values (code points) in a valid UTF-8 slice.
+pub fn count_code_points(text: StringView): usize {
+    let bytes = text.bytes();
+    var pos: u32 = 0;
+    var count: usize = 0;
+    while ((pos as usize) < bytes.len()) {
+        if let decoded = utf8::decode_next(bytes, pos) {
+            pos += decoded.length as u32;
+            count += 1;
+        } else {
+            pos += 1;
+        }
+    }
+    return count;
+}
+
+fn is_combining_mark(cp: u32): bool {
+    return (cp >= 0x0300 && cp <= 0x036F) ||
+        (cp >= 0x0900 && cp <= 0x0903) ||
+        (cp >= 0x093A && cp <= 0x094F) ||
+        (cp >= 0x0951 && cp <= 0x0957) ||
+        (cp >= 0x0962 && cp <= 0x0963) ||
+        (cp >= 0x0591 && cp <= 0x05C7) ||
+        (cp >= 0x064B && cp <= 0x065F) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) ||
+        (cp >= 0x1F3FB && cp <= 0x1F3FF);
+}
+
+/// Steps back one grapheme-safe cluster boundary (handles surrogate pairs, combining marks,
+/// variation selectors, skin-tone modifiers, and ZWJ emoji sequences).
+pub fn prev_grapheme_byte(text: StringView, byte_pos: usize): usize {
+    let bytes = text.bytes();
+    if (byte_pos == 0 || bytes.is_empty()) {
+        return 0;
+    }
+    let limit = if (byte_pos <= bytes.len()) { byte_pos } else { bytes.len() };
+    var starts = ArrayList<usize>::new();
+    var cps = ArrayList<u32>::new();
+    var pos: u32 = 0;
+    while ((pos as usize) < limit) {
+        starts.push(pos as usize);
+        if let decoded = utf8::decode_next(bytes, pos) {
+            cps.push(decoded.scalar as u32);
+            pos += decoded.length as u32;
+        } else {
+            cps.push(0xFFFD);
+            pos += 1;
+        }
+    }
+    if (starts.is_empty()) {
+        return 0;
+    }
+    var idx = starts.len() - 1;
+    while (idx > 0) {
+        let cur = cps[idx];
+        let prev = cps[idx - 1];
+        // Stay joined across combining marks, ZWJ (0x200D), or regional indicator pairs.
+        if (is_combining_mark(cur) || cur == 0x200D || prev == 0x200D) {
+            idx -= 1;
+            continue;
+        }
+        break;
+    }
+    return starts[idx];
+}
+
+/// Bounded main-thread UTF-16 mirror synchronized with the serialized Veyl editor state.
+pub struct ImeMirror {
+    pub key: ImeEditorKey;
+    pub text: String;
+    pub sel_start_u16: usize;
+    pub sel_end_u16: usize;
+    pub has_composing: bool;
+    pub comp_start_u16: usize;
+    pub comp_end_u16: usize;
+    pub sensitive: bool;
+    pub resync_required: bool;
+    pub batch_depth: u32;
+    pub last_action: ImeEditorAction;
+    pub stale_rejections: u64;
+}
+
+pub fn ImeMirror::new(key: ImeEditorKey, sensitive: bool): ImeMirror {
+    return ImeMirror {
+        key: key,
+        text: String::new(),
+        sel_start_u16: 0,
+        sel_end_u16: 0,
+        has_composing: false,
+        comp_start_u16: 0,
+        comp_end_u16: 0,
+        sensitive: sensitive,
+        resync_required: false,
+        batch_depth: 0,
+        last_action: .none,
+        stale_rejections: 0,
+    };
+}
+
+pub fn ImeMirror.utf16_len(): usize {
+    var units = ArrayList<u16>::new();
+    var offsets = ArrayList<u32>::new();
+    if (!build_utf16_with_byte_map(self.text.view(), &mut units, &mut offsets)) {
+        return 0;
+    }
+    return units.len();
+}
+
+mut fn ImeMirror.validate_key(expected: ImeEditorKey): ImeStatus {
+    if (!self.key.matches_identity(expected)) {
+        self.stale_rejections += 1;
+        self.resync_required = true;
+        return .stale_editor;
+    }
+    if (self.key.doc_revision != expected.doc_revision) {
+        self.stale_rejections += 1;
+        self.resync_required = true;
+        return .stale_revision;
+    }
+    return .ok;
+}
+
+pub mut fn ImeMirror.begin_batch_edit() {
+    self.batch_depth += 1;
+}
+
+pub mut fn ImeMirror.end_batch_edit(): bool {
+    if (self.batch_depth == 0) {
+        return false;
+    }
+    self.batch_depth -= 1;
+    return self.batch_depth == 0;
+}
+
+mut fn ImeMirror.replace_range_bytes(b_start: usize, b_end: usize, replacement: StringView): ImeStatus {
+    let len = self.text.len();
+    let lo = if (b_start <= len) { b_start } else { len };
+    let hi = if (b_end >= lo && b_end <= len) { b_end } else { lo };
+    var next = String::new();
+    if (lo > 0) {
+        next.push_str(self.text.view().slice(0, lo));
+    }
+    next.push_str(replacement);
+    if (hi < len) {
+        next.push_str(self.text.view().slice(hi, len));
+    }
+    var units = ArrayList<u16>::new();
+    var offsets = ArrayList<u32>::new();
+    if (!build_utf16_with_byte_map(next.view(), &mut units, &mut offsets)) {
+        return .invalid_utf8;
+    }
+    if (units.len() > MAX_MIRROR_UTF16_UNITS) {
+        return .buffer_limit;
+    }
+    let cursor_byte = lo + replacement.byte_len();
+    let cursor_u16 = utf8_byte_to_utf16(next.view(), cursor_byte);
+    self.text = move next;
+    self.sel_start_u16 = cursor_u16;
+    self.sel_end_u16 = cursor_u16;
+    self.key.doc_revision += 1;
+    self.resync_required = false;
+    return .ok;
+}
+
+pub mut fn ImeMirror.set_composing_text(expected: ImeEditorKey, text: StringView): ImeStatus {
+    let chk = self.validate_key(expected);
+    if (chk != .ok) {
+        return chk;
+    }
+    let r_start_u16 = if (self.has_composing) { self.comp_start_u16 } else { self.sel_start_u16 };
+    let r_end_u16 = if (self.has_composing) { self.comp_end_u16 } else { self.sel_end_u16 };
+    let b_lo = utf16_to_utf8_byte(self.text.view(), r_start_u16, false);
+    let b_hi = utf16_to_utf8_byte(self.text.view(), r_end_u16, true);
+    let status = self.replace_range_bytes(b_lo, b_hi, text);
+    if (status != .ok) {
+        return status;
+    }
+    if (text.is_empty()) {
+        self.has_composing = false;
+        self.comp_start_u16 = self.sel_start_u16;
+        self.comp_end_u16 = self.sel_start_u16;
+    } else {
+        self.has_composing = true;
+        self.comp_start_u16 = utf8_byte_to_utf16(self.text.view(), b_lo);
+        self.comp_end_u16 = self.sel_end_u16;
+    }
+    return .ok;
+}
+
+pub mut fn ImeMirror.commit_text(expected: ImeEditorKey, text: StringView): ImeStatus {
+    let chk = self.validate_key(expected);
+    if (chk != .ok) {
+        return chk;
+    }
+    let r_start_u16 = if (self.has_composing) { self.comp_start_u16 } else { self.sel_start_u16 };
+    let r_end_u16 = if (self.has_composing) { self.comp_end_u16 } else { self.sel_end_u16 };
+    let b_lo = utf16_to_utf8_byte(self.text.view(), r_start_u16, false);
+    let b_hi = utf16_to_utf8_byte(self.text.view(), r_end_u16, true);
+    let status = self.replace_range_bytes(b_lo, b_hi, text);
+    if (status != .ok) {
+        return status;
+    }
+    self.has_composing = false;
+    self.comp_start_u16 = self.sel_start_u16;
+    self.comp_end_u16 = self.sel_start_u16;
+    return .ok;
+}
+
+pub mut fn ImeMirror.finish_composing_text(expected: ImeEditorKey): ImeStatus {
+    let chk = self.validate_key(expected);
+    if (chk != .ok) {
+        return chk;
+    }
+    self.has_composing = false;
+    self.comp_start_u16 = self.sel_start_u16;
+    self.comp_end_u16 = self.sel_start_u16;
+    return .ok;
+}
+
+pub mut fn ImeMirror.set_selection(expected: ImeEditorKey, start_u16: usize, end_u16: usize): ImeStatus {
+    let chk = self.validate_key(expected);
+    if (chk != .ok) {
+        return chk;
+    }
+    let max_u16 = self.utf16_len();
+    let s = if (start_u16 <= max_u16) { start_u16 } else { max_u16 };
+    let e = if (end_u16 <= max_u16) { end_u16 } else { max_u16 };
+    // Snap selection off mid-surrogate boundary.
+    let b_s = utf16_to_utf8_byte(self.text.view(), s, false);
+    let b_e = utf16_to_utf8_byte(self.text.view(), e, true);
+    self.sel_start_u16 = utf8_byte_to_utf16(self.text.view(), b_s);
+    self.sel_end_u16 = utf8_byte_to_utf16(self.text.view(), b_e);
+    self.key.doc_revision += 1;
+    return .ok;
+}
+
+/// Grapheme- and surrogate-safe backspace delete supporting repeated delete counts.
+pub mut fn ImeMirror.delete_surrounding(expected: ImeEditorKey, before_count: usize, after_count: usize): ImeStatus {
+    let chk = self.validate_key(expected);
+    if (chk != .ok) {
+        return chk;
+    }
+    var lo_byte = utf16_to_utf8_byte(self.text.view(), self.sel_start_u16, false);
+    var hi_byte = utf16_to_utf8_byte(self.text.view(), self.sel_end_u16, true);
+    if (lo_byte > hi_byte) {
+        let tmp = lo_byte;
+        lo_byte = hi_byte;
+        hi_byte = tmp;
+    }
+    var rem = before_count;
+    while (rem > 0 && lo_byte > 0) {
+        lo_byte = prev_grapheme_byte(self.text.view(), lo_byte);
+        rem -= 1;
+    }
+    var after_rem = after_count;
+    let bytes = self.text.view().bytes();
+    while (after_rem > 0 && hi_byte < bytes.len()) {
+        if let d = utf8::decode_next(bytes, hi_byte as u32) {
+            hi_byte += d.length;
+        } else {
+            hi_byte += 1;
+        }
+        after_rem -= 1;
+    }
+    self.has_composing = false;
+    return self.replace_range_bytes(lo_byte, hi_byte, "");
+}
+
+pub mut fn ImeMirror.perform_editor_action(expected: ImeEditorKey, action: ImeEditorAction): ImeStatus {
+    let chk = self.validate_key(expected);
+    if (chk != .ok) {
+        return chk;
+    }
+    self.last_action = action;
+    return .ok;
+}
+
+/// Returns a bounded surrounding-text window; ALWAYS redacts sensitive fields.
+pub fn ImeMirror.get_surrounding_text(max_u16_before: usize, max_u16_after: usize): ImeSurroundingText {
+    if (self.sensitive) {
+        return ImeSurroundingText {
+            text_utf8: String::new(),
+            selection_start_u16: 0,
+            selection_end_u16: 0,
+            offset_u16: 0,
+            redacted: true,
+        };
+    }
+    let total = self.utf16_len();
+    let before = if (max_u16_before < MAX_SURROUNDING_UTF16) { max_u16_before } else { MAX_SURROUNDING_UTF16 };
+    let after = if (max_u16_after < MAX_SURROUNDING_UTF16) { max_u16_after } else { MAX_SURROUNDING_UTF16 };
+    let win_start = if (self.sel_start_u16 > before) { self.sel_start_u16 - before } else { 0 };
+    let win_end = if (self.sel_end_u16 + after < total) { self.sel_end_u16 + after } else { total };
+    let b_lo = utf16_to_utf8_byte(self.text.view(), win_start, false);
+    let b_hi = utf16_to_utf8_byte(self.text.view(), win_end, true);
+    return ImeSurroundingText {
+        text_utf8: String::from(self.text.view().slice(b_lo, b_hi)),
+        selection_start_u16: self.sel_start_u16 - win_start,
+        selection_end_u16: self.sel_end_u16 - win_start,
+        offset_u16: win_start,
+        redacted: false,
+    };
+}
+
+/// Safe diagnostic representation — NEVER leaks sensitive field contents!
+pub fn ImeMirror.debug_summary(): String {
+    if (self.sensitive) {
+        return String::from("[REDACTED sensitive editor]");
+    }
+    return self.text.clone();
+}

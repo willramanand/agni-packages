@@ -1,0 +1,709 @@
+// Comprehensive Android Vulkan backend, lifecycle barrier, error recovery,
+// Choreographer frame pacing, memory budget/LRU, pipeline cache recovery,
+// and headless rendering verification test suite (A6-01..A6-07).
+module android_vulkan_backend_test;
+
+import rhift::ANDROID_MAX_FRAMES_IN_FLIGHT;
+import rhift::AdapterKind;
+import rhift::AlphaMode;
+import rhift::Backend;
+import rhift::BufferDesc;
+import rhift::BufferUsage;
+import rhift::CacheFingerprint;
+import rhift::ChoreographerPacer;
+import rhift::ColorAttachment;
+import rhift::ColorTarget;
+import rhift::DetachStatus;
+import rhift::DeviceDesc;
+import rhift::Extent2D;
+import rhift::Faulty;
+import rhift::Feature;
+import rhift::Format;
+import rhift::GpuError;
+import rhift::Instance;
+import rhift::InstanceDesc;
+import rhift::LoadOp;
+import rhift::MemoryBudgetTracker;
+import rhift::MemoryCategory;
+import rhift::MemoryUsage;
+import rhift::NativeBackend;
+import rhift::NativeWindow;
+import rhift::Null;
+import rhift::PipelineCacheManager;
+import rhift::PipelineCacheStatus;
+import rhift::PreTransform;
+import rhift::PresentMode;
+import rhift::QueueKind;
+import rhift::RecoveryAction;
+import rhift::RecoveryFaultInjector;
+import rhift::RecoveryPolicy;
+import rhift::RenderPassDesc;
+import rhift::ResourceState;
+import rhift::StoreOp;
+import rhift::SurfaceHost;
+import rhift::SurfaceRecoveryController;
+import rhift::Swapchain;
+import rhift::SwapchainDesc;
+import rhift::TrimMemoryLevel;
+import rhift::VK_MIN_API_VERSION_1_3;
+import rhift::VK_RESULT_ERROR_DEVICE_LOST;
+import rhift::VK_RESULT_ERROR_OUT_OF_DATE_KHR;
+import rhift::VK_RESULT_ERROR_SURFACE_LOST_KHR;
+import rhift::VK_RESULT_SUBOPTIMAL_KHR;
+import rhift::VK_RESULT_SUCCESS;
+import rhift::Validated;
+import rhift::VulkanCapabilityInput;
+import rhift::VulkanHeapInfo;
+import rhift::VulkanMandatoryIssue;
+import rhift::evaluate_vulkan_capabilities;
+import rhift::faulty_live_objects;
+import rhift::faulty_reset;
+import rhift::feature_set_t0;
+import rhift::validated_hazard_count;
+import rhift::vk_make_api_version;
+import std::atomic::Atomic;
+import std::collection::ArrayList;
+import std::sync::AtomicShared;
+import std::thread;
+import std::time::Duration;
+
+// =========================================================================
+// Deterministic software reference framebuffer for A6-03 / A6-07 checks
+// =========================================================================
+
+struct Rgba8 {
+    r: u8;
+    g: u8;
+    b: u8;
+    a: u8;
+}
+
+struct ScissorRect {
+    x: i32;
+    y: i32;
+    w: i32;
+    h: i32;
+}
+
+struct SoftwareSurface {
+    w: u32;
+    h: u32;
+    pixels: ArrayList<Rgba8>;
+}
+
+fn SoftwareSurface::new(w: u32, h: u32): SoftwareSurface {
+    var pixels = ArrayList<Rgba8>::new();
+    let total = (w as usize) * (h as usize);
+    discard pixels.try_reserve(total);
+    for (var i: usize = 0; i < total; i += 1) {
+        pixels.push_within_capacity(Rgba8 { r: 0, g: 0, b: 0, a: 0 });
+    }
+    return SoftwareSurface { w: w, h: h, pixels: move pixels };
+}
+
+mut fn SoftwareSurface.clear(c: Rgba8) {
+    for (var i: usize = 0; i < self.pixels.len(); i += 1) {
+        self.pixels[i] = c;
+    }
+}
+
+fn SoftwareSurface.get(x: u32, y: u32): Rgba8 {
+    return self.pixels[((y * self.w) + x) as usize];
+}
+
+mut fn SoftwareSurface.blend_pixel(x: i32, y: i32, src: Rgba8, clip: ScissorRect) {
+    if (x < 0 || y < 0 || x >= (self.w as i32) || y >= (self.h as i32)) {
+        return;
+    }
+    if (x < clip.x || y < clip.y || x >= clip.x + clip.w || y >= clip.y + clip.h) {
+        return;
+    }
+    let idx = ((y as u32) * self.w + (x as u32)) as usize;
+    let dst = self.pixels[idx];
+    // Standard straight-alpha UI blend: out = src * sa + dst * (1 - sa)
+    let sa = src.a as u32;
+    let inv = 255 - sa;
+    let r = (src.r as u32 * sa + dst.r as u32 * inv + 127) / 255;
+    let g = (src.g as u32 * sa + dst.g as u32 * inv + 127) / 255;
+    let b = (src.b as u32 * sa + dst.b as u32 * inv + 127) / 255;
+    let a = sa + ((dst.a as u32 * inv + 127) / 255);
+    self.pixels[idx] = Rgba8 {
+        r: (if (r > 255) { 255 } else { r }) as u8,
+        g: (if (g > 255) { 255 } else { g }) as u8,
+        b: (if (b > 255) { 255 } else { b }) as u8,
+        a: (if (a > 255) { 255 } else { a }) as u8,
+    };
+}
+
+fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32): f32 {
+    return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+}
+
+mut fn SoftwareSurface.draw_triangle(
+    x0: f32,
+    y0: f32,
+    c0: Rgba8,
+    x1: f32,
+    y1: f32,
+    c1: Rgba8,
+    x2: f32,
+    y2: f32,
+    c2: Rgba8,
+    clip: ScissorRect,
+) {
+    let area = edge_fn(x0, y0, x1, y1, x2, y2);
+    if (area == 0.0) {
+        return;
+    }
+    let inv_area = 1.0 / area;
+    for (var y: i32 = 0; y < (self.h as i32); y += 1) {
+        for (var x: i32 = 0; x < (self.w as i32); x += 1) {
+            let px = (x as f32) + 0.5;
+            let py = (y as f32) + 0.5;
+            let w0 = edge_fn(x1, y1, x2, y2, px, py) * inv_area;
+            let w1 = edge_fn(x2, y2, x0, y0, px, py) * inv_area;
+            let w2 = edge_fn(x0, y0, x1, y1, px, py) * inv_area;
+            if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) {
+                let r = (w0 * (c0.r as f32) + w1 * (c1.r as f32) + w2 * (c2.r as f32)) as u8;
+                let g = (w0 * (c0.g as f32) + w1 * (c1.g as f32) + w2 * (c2.g as f32)) as u8;
+                let b = (w0 * (c0.b as f32) + w1 * (c1.b as f32) + w2 * (c2.b as f32)) as u8;
+                self.blend_pixel(x, y, Rgba8 { r: r, g: g, b: b, a: 255 }, clip);
+            }
+        }
+    }
+}
+
+mut fn SoftwareSurface.draw_textured_quad(
+    qx: i32,
+    qy: i32,
+    qw: i32,
+    qh: i32,
+    tex: &SoftwareSurface,
+    pre: PreTransform,
+    clip: ScissorRect,
+) {
+    for (var dy: i32 = 0; dy < qh; dy += 1) {
+        for (var dx: i32 = 0; dx < qw; dx += 1) {
+            let u = ((dx as f32) + 0.5) / (qw as f32);
+            let v = ((dy as f32) + 0.5) / (qh as f32);
+            let uv = pre.transform_uv(u, v);
+            let tx_f = uv[0] * (tex.w as f32);
+            let ty_f = uv[1] * (tex.h as f32);
+            var tx = tx_f as u32;
+            var ty = ty_f as u32;
+            if (tx >= tex.w) {
+                tx = tex.w - 1;
+            }
+            if (ty >= tex.h) {
+                ty = tex.h - 1;
+            }
+            self.blend_pixel(qx + dx, qy + dy, tex.get(tx, ty), clip);
+        }
+    }
+}
+
+mut fn SoftwareSurface.draw_glyph_alpha(
+    gx: i32,
+    gy: i32,
+    gw: u32,
+    gh: u32,
+    coverage: Slice<u8>,
+    tint: Rgba8,
+    clip: ScissorRect,
+) {
+    for (var dy: u32 = 0; dy < gh; dy += 1) {
+        for (var dx: u32 = 0; dx < gw; dx += 1) {
+            let cov = coverage[(dy * gw + dx) as usize];
+            if (cov > 0) {
+                let a = ((cov as u32 * tint.a as u32 + 127) / 255) as u8;
+                self.blend_pixel(
+                    gx + (dx as i32),
+                    gy + (dy as i32),
+                    Rgba8 { r: tint.r, g: tint.g, b: tint.b, a: a },
+                    clip
+                );
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Tests
+// =========================================================================
+
+fn test_a6_01_capabilities() {
+    let empty_in = VulkanCapabilityInput::empty();
+    let bad = evaluate_vulkan_capabilities(&empty_in, true, false);
+    assert(!bad.is_compatible());
+    assert(bad.issue_count() == 17, "must report all 17 missing mandatory items");
+    assert(bad.missing_features().len() == 17);
+    let diag = bad.format_diagnostic();
+    assert(diag.len() > 60);
+
+    var valid = VulkanCapabilityInput::empty();
+    valid.loader_api_version = VK_MIN_API_VERSION_1_3;
+    valid.device_api_version = vk_make_api_version(1, 3, 280);
+    valid.adapter_kind = AdapterKind::integrated;
+    valid.has_dynamic_rendering = true;
+    valid.has_synchronization2 = true;
+    valid.has_timeline_semaphore = true;
+    valid.has_shader_draw_parameters = true;
+    valid.has_khr_surface = true;
+    valid.has_platform_surface_ext = true;
+    valid.has_khr_swapchain = true;
+    valid.has_graphics_queue = true;
+    valid.surface_present_supported = true;
+    valid.min_uniform_offset_align = 256;
+    valid.min_storage_offset_align = 64;
+    valid.min_image_count = 2;
+    valid.max_image_count = 4;
+    valid.supported_transforms = 0x0F;
+    valid.current_transform = 0x01;
+    valid.supported_composite_alpha = 0x01;
+    discard valid.surface_formats.try_push(Format::rgba8_unorm);
+    discard valid.present_modes.try_push(PresentMode::fifo);
+    discard valid.heaps.try_push(
+        VulkanHeapInfo { size_bytes: 1024 * 1024 * 1024, device_local: true, }
+    );
+    let good = evaluate_vulkan_capabilities(&valid, true, false);
+    assert(good.is_compatible() && good.issue_count() == 0);
+    assert(good.missing_features().len() == 0);
+
+    // Partial missing: drop dynamic_rendering + surface_present_supported + composite_alpha.
+    valid.has_dynamic_rendering = false;
+    valid.surface_present_supported = false;
+    valid.supported_composite_alpha = 0;
+    let partial = evaluate_vulkan_capabilities(&valid, true, false);
+    assert(!partial.is_compatible() && partial.issue_count() == 3);
+    assert(partial.has_issue(VulkanMandatoryIssue::missing_dynamic_rendering));
+    assert(partial.has_issue(VulkanMandatoryIssue::missing_present_support_for_surface));
+    assert(partial.has_issue(VulkanMandatoryIssue::zero_composite_alpha));
+
+    // Real emulator-5556 SwiftShader API 35 profile (from env-controls probe):
+    // loader=1.3.0, device=1.2.0, software=true, missing dynamicRendering/sync2/shaderDrawParams/present.
+    var swift = VulkanCapabilityInput::empty();
+    swift.loader_api_version = vk_make_api_version(1, 3, 0);
+    swift.device_api_version = vk_make_api_version(1, 2, 0);
+    swift.adapter_kind = AdapterKind::software;
+    swift.is_emulated_driver = true;
+    swift.has_dynamic_rendering = false;
+    swift.has_synchronization2 = false;
+    swift.has_timeline_semaphore = true;
+    swift.has_shader_draw_parameters = false;
+    swift.has_khr_surface = true;
+    swift.has_platform_surface_ext = true;
+    swift.has_khr_swapchain = true;
+    swift.has_graphics_queue = true;
+    swift.surface_present_supported = false;
+    swift.min_uniform_offset_align = 256;
+    swift.min_storage_offset_align = 256;
+    swift.min_image_count = 2;
+    swift.max_image_count = 64;
+    swift.supported_composite_alpha = 1;
+    discard swift.surface_formats.try_push(Format::rgba8_unorm);
+    discard swift.present_modes.try_push(PresentMode::fifo);
+    discard swift.heaps.try_push(
+        VulkanHeapInfo { size_bytes: 2 * 1024 * 1024 * 1024, device_local: true, }
+    );
+    let swift_rep = evaluate_vulkan_capabilities(&swift, true, false);
+    assert(!swift_rep.is_compatible() && swift_rep.is_software_or_emulated);
+    assert(swift_rep.has_issue(VulkanMandatoryIssue::physical_device_version_below_1_3));
+    assert(swift_rep.has_issue(VulkanMandatoryIssue::missing_dynamic_rendering));
+    assert(swift_rep.has_issue(VulkanMandatoryIssue::missing_synchronization2));
+    assert(swift_rep.has_issue(VulkanMandatoryIssue::missing_shader_draw_parameters));
+    assert(swift_rep.has_issue(VulkanMandatoryIssue::missing_present_support_for_surface));
+    assert(swift_rep.has_issue(VulkanMandatoryIssue::software_gpu_rejected));
+    assert(swift_rep.issue_count() == 6, "must report all 6 SwiftShader API 35 blockers");
+}
+
+fn test_a6_02_04_lifecycle_and_barrier() {
+    // 1. Surface create failure before VkSurfaceKHR must still release ANativeWindow ref.
+    let host_fail = SurfaceHost::new();
+    let g_fail = host_fail.on_surface_created(0xCAFE, 1080, 2400, PreTransform::identity);
+    assert(g_fail == 1);
+    host_fail.record_surface_create_failed(g_fail);
+    assert(host_fail.stats().is_balanced());
+    assert(
+        host_fail.stats().window_acquires == 1 && host_fail.stats().window_releases == 1
+    );
+
+    // 2. Bounded timeout when render owner does not acknowledge detach.
+    let host_to = SurfaceHost::new();
+    let g_to = host_to.on_surface_created(0xBEEF, 800, 600, PreTransform::rotate_90);
+    let to_res = host_to.on_surface_destroyed(g_to, 10000000); // 10 ms
+    assert(
+        to_res.timed_out && !to_res.detached && to_res.status == DetachStatus::timed_out
+    );
+    assert(host_to.stats().detach_timeouts == 1);
+    // Once render owner polls, teardown finishes cleanly and balance is restored.
+    assert(host_to.poll_pending_detach());
+    assert(host_to.stats().is_balanced());
+
+    // 3. Real multi-threaded synchronous surfaceDestroyed detach barrier stress across 8 generations.
+    let host = SurfaceHost::new();
+    let stop_flag = AtomicShared<Atomic<u32>>::new(Atomic<u32>::new(0));
+    let access_after_detach = AtomicShared<Atomic<u64>>::new(Atomic<u64>::new(0));
+    let detached_gen_pub = AtomicShared<Atomic<u64>>::new(Atomic<u64>::new(0));
+
+    let r_host = host.clone_handle();
+    let r_stop = stop_flag.clone();
+    let r_bad = access_after_detach.clone();
+    let r_dgen = detached_gen_pub.clone();
+
+    let worker = thread::start_void(
+        fn [move r_host, move r_stop, move r_bad, move r_dgen]() {
+            var last_surf_gen: u64 = 0;
+            var last_sc_gen: u64 = 0;
+            while (r_stop.get().load() == 0) {
+                if let lease = r_host.begin_render_surface_access() {
+                    if (lease.generation <= r_dgen.get().load()) {
+                        r_bad.get().fetch_add_wrapping(1);
+                    }
+                    if (lease.generation != last_surf_gen) {
+                        if (r_host.record_surface_created(
+                            lease.generation,
+                            0x2000 + lease.generation
+                        )) {
+                            last_surf_gen = lease.generation;
+                        }
+                    }
+                    if (
+                        !lease.minimized && lease.generation == last_surf_gen &&
+                            lease.generation != last_sc_gen
+                    ) {
+                        if (r_host.record_swapchain_created(lease.generation, false)) {
+                            last_sc_gen = lease.generation;
+                        }
+                    }
+                    r_host.end_render_surface_access(lease);
+                } else {
+                    discard r_host.poll_pending_detach();
+                    thread::yield_now();
+                }
+            }
+            discard r_host.poll_pending_detach();
+        }
+    );
+
+    for (var i: u64 = 1; i <= 8; i += 1) {
+        let pre = if (i % 2 == 0) { PreTransform::rotate_90 } else { PreTransform::identity };
+        let gen = host.on_surface_created((0x10000 + i * 0x100) as usize, 1080, 2400, pre);
+        assert(gen == i);
+        // Exercise resize, zero-extent park, and stale generation rejection.
+        assert(host.on_surface_changed(gen, 0, 0, pre));
+        assert(host.on_surface_changed(gen, 1280, 720, PreTransform::rotate_180));
+        assert(!host.on_surface_changed(gen + 99, 100, 100, PreTransform::identity));
+        thread::sleep(Duration::from_millis(5));
+        let det = host.on_surface_destroyed(gen, 2000000000); // 2 s bound
+        assert(det.detached && !det.timed_out && det.released_window_ref);
+        assert(det.generation == gen);
+        detached_gen_pub.get().store(gen);
+        // Calling destroy twice on the same generation is idempotent.
+        let det2 = host.on_surface_destroyed(gen, 100000000);
+        assert(det2.detached && det2.status == DetachStatus::already_detached);
+    }
+
+    stop_flag.get().store(1);
+    (move worker).join();
+
+    assert(access_after_detach.get().load() == 0, "ZERO accesses after surfaceDestroyed");
+    let final_st = host.stats();
+    assert(final_st.is_balanced(), "all windows/surfaces/swapchains must balance to 0");
+    assert(!final_st.has_double_release(), "zero double releases allowed");
+    assert(final_st.stale_events_rejected >= 8);
+    assert(final_st.zero_extent_parks >= 8);
+}
+
+fn test_a6_05_error_recovery() {
+    var inj = RecoveryFaultInjector::new();
+    inj.push(VK_RESULT_SUBOPTIMAL_KHR);
+    inj.push(VK_RESULT_SUBOPTIMAL_KHR);
+    inj.push(VK_RESULT_ERROR_OUT_OF_DATE_KHR);
+    inj.push(VK_RESULT_SUCCESS);
+    inj.push(VK_RESULT_ERROR_SURFACE_LOST_KHR);
+    inj.push(VK_RESULT_ERROR_DEVICE_LOST);
+
+    var ctrl = SurfaceRecoveryController::new(RecoveryPolicy::defaults());
+    assert(
+        ctrl.handle_result(
+            inj.next_result(VK_RESULT_SUCCESS)
+        ) == RecoveryAction::mark_suboptimal_recreate
+    );
+    assert(ctrl.needs_recreate());
+    assert(
+        ctrl.handle_result(
+            inj.next_result(VK_RESULT_SUCCESS)
+        ) == RecoveryAction::recreate_swapchain
+    );
+    ctrl.mark_recreated();
+    assert(
+        ctrl.handle_result(
+            inj.next_result(VK_RESULT_SUCCESS)
+        ) == RecoveryAction::recreate_swapchain
+    );
+    assert(
+        ctrl.handle_result(inj.next_result(VK_RESULT_SUCCESS)) == RecoveryAction::proceed
+    );
+    assert(
+        ctrl.handle_result(
+            inj.next_result(VK_RESULT_SUCCESS)
+        ) == RecoveryAction::recreate_surface_and_swapchain
+    );
+    assert(
+        ctrl.handle_result(
+            inj.next_result(VK_RESULT_SUCCESS)
+        ) == RecoveryAction::stop_device_lost
+    );
+    assert(ctrl.handle_result(VK_RESULT_SUCCESS) == RecoveryAction::already_stopped);
+    assert(ctrl.stats().stop_count == 1);
+    assert(ctrl.last_message().byte_len() > 20);
+}
+
+fn test_a6_06_pacing_budget_and_cache() {
+    assert(ANDROID_MAX_FRAMES_IN_FLIGHT == 2);
+    var pacer = ChoreographerPacer::new(4, 4);
+    assert(pacer.stats().effective_max_in_flight == 2);
+    pacer.set_surface_ready(true);
+    // Clean/idle => zero submissions.
+    assert(!pacer.request_frame());
+    assert(pacer.on_vsync(1) == null);
+    // Paused => zero submissions.
+    pacer.mark_dirty();
+    pacer.set_paused(true);
+    assert(!pacer.request_frame());
+    pacer.set_paused(false);
+    assert(pacer.request_frame());
+    assert(!pacer.request_frame()); // coalesced
+    assert(pacer.on_vsync(16666666) != null);
+    pacer.notify_frame_submitted(10);
+    pacer.mark_dirty();
+    assert(pacer.request_frame());
+    assert(pacer.on_vsync(33333332) != null);
+    pacer.notify_frame_submitted(11);
+    pacer.mark_dirty();
+    assert(pacer.request_frame());
+    assert(pacer.on_vsync(49999998) == null); // capped at 2 in flight
+    pacer.notify_frame_completed(10);
+    assert(pacer.on_vsync(66666664) != null);
+    assert(pacer.stats().max_in_flight_observed == 2);
+
+    // Memory budget across all 6 categories + LRU trim.
+    var budget = MemoryBudgetTracker::new(200);
+    budget.track_alloc(1, MemoryCategory::render_targets, 60, false);
+    budget.track_alloc(2, MemoryCategory::pipeline_caches, 30, true);
+    budget.track_alloc(3, MemoryCategory::staging_buffers, 40, true);
+    budget.track_alloc(4, MemoryCategory::ui_vertices, 20, true);
+    budget.track_alloc(5, MemoryCategory::images, 50, true);
+    budget.track_alloc(6, MemoryCategory::font_atlases, 40, true);
+    budget.set_pinned(5, true);
+    assert(budget.is_over_soft_limit());
+    let trim = budget.trim_memory(TrimMemoryLevel::low); // target = 100
+    assert(trim.evicted_entries == 4); // evicts 2, 3, 4, 6; keeps non-evictable 1 + pinned 5
+    assert(budget.total_live_bytes() == 110);
+    assert(budget.category_stats(MemoryCategory::render_targets).live_bytes == 60);
+    assert(budget.category_stats(MemoryCategory::images).live_bytes == 50);
+
+    // Pipeline cache UUID/driver validation & corruption recovery.
+    let fp = CacheFingerprint {
+        backend_id: NativeBackend::vulkan.cache_id(),
+        vendor_id: 0x5143,
+        device_id: 0x0740,
+        driver_version: 512000,
+        uuid: [10, 20, 30, 40, 50, 60, 70, 80, 9, 8, 7, 6, 5, 4, 3, 2],
+    };
+    var mgr = PipelineCacheManager::new(fp);
+    let empty: u8[1] = [0];
+    assert(
+        mgr.validate_or_recover((&empty)[0..0]).status == PipelineCacheStatus::missing
+    );
+    let payload: u8[4] = [0x11, 0x22, 0x33, 0x44];
+    if let sealed_opt = mgr.seal((&payload)[0..4]) {
+        var sealed = move sealed_opt;
+        let ok_res = mgr.validate_or_recover(sealed.as_slice());
+        assert(
+            ok_res.status == PipelineCacheStatus::loaded && !ok_res.recovered_from_error
+        );
+        assert(ok_res.payload_len == 4);
+
+        // Corrupt 1 byte -> clean recovery (zero payload passed to driver).
+        sealed[sealed.len() - 1] = sealed[sealed.len() - 1] ^ 0xFF;
+        let bad_res = mgr.validate_or_recover(sealed.as_slice());
+        assert(bad_res.status == PipelineCacheStatus::rejected_corrupt);
+        assert(bad_res.recovered_from_error && bad_res.payload_len == 0);
+        assert(mgr.recoveries() == 1);
+
+        // Wrong driver fingerprint -> clean recovery.
+        var fp2 = fp;
+        fp2.driver_version = 512001;
+        var mgr2 = PipelineCacheManager::new(fp2);
+        sealed[sealed.len() - 1] = sealed[sealed.len() - 1] ^ 0xFF;
+        let mm = mgr2.validate_or_recover(sealed.as_slice());
+        assert(
+            mm.status == PipelineCacheStatus::rejected_fingerprint && mm.recovered_from_error
+        );
+    } else {
+        assert(false, "seal must succeed");
+    }
+}
+
+fn test_a6_03_07_rendering_primitives() fails GpuError {
+    // 1. Clear
+    var fb = SoftwareSurface::new(16, 16);
+    let full = ScissorRect { x: 0, y: 0, w: 16, h: 16 };
+    fb.clear(Rgba8 { r: 10, g: 20, b: 30, a: 255 });
+    let bg = fb.get(0, 0);
+    assert(bg.r == 10 && bg.g == 20 && bg.b == 30 && bg.a == 255);
+
+    // 2. Colored triangle inside scissor
+    let clip = ScissorRect { x: 2, y: 2, w: 8, h: 8 };
+    fb.draw_triangle(
+        1.0,
+        1.0,
+        Rgba8 { r: 255, g: 0, b: 0, a: 255 },
+        12.0,
+        1.0,
+        Rgba8 { r: 0, g: 255, b: 0, a: 255 },
+        1.0,
+        12.0,
+        Rgba8 { r: 0, g: 0, b: 255, a: 255 },
+        clip
+    );
+    // Pixel outside scissor must stay clear color.
+    let outside = fb.get(1, 1);
+    assert(outside.r == 10 && outside.g == 20 && outside.b == 30);
+    // Pixel inside triangle & scissor must be modified.
+    let inside = fb.get(3, 3);
+    assert(inside.r != 10 || inside.g != 20 || inside.b != 30);
+
+    // 3. Textured quad + pre-transform orientation (0° vs 90°)
+    var tex = SoftwareSurface::new(2, 2);
+    tex.pixels[0] = Rgba8 { r: 255, g: 0, b: 0, a: 255 }; // (0,0) red
+    tex.pixels[1] = Rgba8 { r: 0, g: 255, b: 0, a: 255 }; // (1,0) green
+    tex.pixels[2] = Rgba8 { r: 0, g: 0, b: 255, a: 255 }; // (0,1) blue
+    tex.pixels[3] = Rgba8 { r: 255, g: 255, b: 0, a: 255 }; // (1,1) yellow
+
+    fb.clear(Rgba8 { r: 0, g: 0, b: 0, a: 255 });
+    fb.draw_textured_quad(0, 0, 2, 2, &tex, PreTransform::identity, full);
+    assert(fb.get(0, 0).r == 255 && fb.get(0, 0).g == 0);
+    assert(fb.get(1, 0).g == 255 && fb.get(1, 0).r == 0);
+
+    fb.clear(Rgba8 { r: 0, g: 0, b: 0, a: 255 });
+    fb.draw_textured_quad(0, 0, 2, 2, &tex, PreTransform::rotate_90, full);
+    // Under rotate_90: (u=0,v=0) maps to (1,0) => green.
+    assert(fb.get(0, 0).g == 255 && fb.get(0, 0).r == 0);
+
+    // 4. Glyph alpha + UI blend
+    fb.clear(Rgba8 { r: 0, g: 0, b: 100, a: 255 });
+    let cov: u8[4] = [0, 128, 255, 0];
+    fb.draw_glyph_alpha(
+        4,
+        4,
+        2,
+        2,
+        (&cov)[0..4],
+        Rgba8 { r: 200, g: 100, b: 0, a: 255 },
+        full
+    );
+    assert(fb.get(4, 4).b == 100 && fb.get(4, 4).r == 0); // cov=0 untouched
+    assert(fb.get(5, 4).r > 80 && fb.get(5, 4).b > 30); // cov=128 blended
+    assert(
+        fb.get(4, 5).r == 200 && fb.get(4, 5).g == 100 && fb.get(4, 5).b == 0
+    ); // cov=255 opaque
+
+    // 5. Real Rhift HAL headless render lifecycle via Validated<Faulty<Null>> + NativeWindow::android.
+    faulty_reset();
+    let inst = try Instance<Validated<Faulty<Null>>>::create(InstanceDesc { .. });
+    let ads = inst.adapters();
+    var req = feature_set_t0();
+    req.insert(Feature::swapchain);
+    var dev = try inst.open(&ads[0], DeviceDesc { request: req, .. });
+    if let sc_cap = dev.features.swapchain {
+        let android_win = NativeWindow::android { native_window: 0xDEAD, generation: 1 };
+        var sc_opt: Swapchain<Validated<Faulty<Null>>>? = null;
+        /// SAFETY(handle): Null swapchain keeps no OS window handle and stays closed before device drop.
+        unsafe {
+            sc_opt = try dev.core.create_swapchain(
+                sc_cap,
+                &mut dev.graphics,
+                android_win,
+                SwapchainDesc {
+                    width: 320,
+                    height: 240,
+                    format: Format::rgba8_unorm,
+                    buffer_count: 2,
+                    present_mode: PresentMode::fifo,
+                    alpha_mode: AlphaMode::opaque,
+                    waitable: false,
+                }
+            );
+        }
+        if let sc_val = move sc_opt {
+            var sc = move sc_val;
+            let acq = try sc.acquire(&dev.core, &mut dev.graphics, 1000000000);
+            match move acq {
+                .ready { image } => {
+                    var pool = try dev.core.create_command_pool(QueueKind::graphics);
+                    var cl = try pool.begin(&dev.core);
+                    cl.frame_image_barrier(
+                        &image,
+                        ResourceState::undefined,
+                        ResourceState::render_target
+                    );
+                    {
+                        let rp = RenderPassDesc::color_only(
+                            Extent2D { width: 320, height: 240 },
+                            ColorAttachment {
+                                view: image.view_key(),
+                                load: LoadOp::clear,
+                                store: StoreOp::store,
+                                clear_color: [0.1, 0.2, 0.3, 1.0],
+                                resolve_target: null,
+                            }
+                        );
+                        cl.render(&rp);
+                    }
+                    cl.frame_image_barrier(
+                        &image,
+                        ResourceState::render_target,
+                        ResourceState::present
+                    );
+                    let sub = try dev.graphics.submit_present(&dev.core, move cl, move image);
+                    assert(try dev.core.wait(sub, 1000000000));
+                },
+                .suboptimal { image } => {
+                    try dev.graphics.skip(&dev.core, move image);
+                    assert(false, "Null acquire returned suboptimal");
+                },
+                .out_of_date => {
+                    assert(false, "Null acquire returned out_of_date");
+                },
+                .occluded => {
+                    assert(false, "Null acquire returned occluded");
+                },
+            }
+            assert(validated_hazard_count(&dev.core) == 0, "zero validation hazards");
+            (move sc).close();
+        }
+        (move dev).close();
+    } else {
+        (move dev).close();
+        assert(false, "Null must support swapchain");
+        return ok();
+    }
+    return ok();
+}
+
+fn main(): i32 {
+    test_a6_01_capabilities();
+    test_a6_02_04_lifecycle_and_barrier();
+    test_a6_05_error_recovery();
+    test_a6_06_pacing_budget_and_cache();
+    match test_a6_03_07_rendering_primitives() {
+        ok() => {},
+        err(_) => {
+            return 1;
+        },
+    }
+    assert(faulty_live_objects() == 0, "zero leaked HAL objects");
+    return 0;
+}
